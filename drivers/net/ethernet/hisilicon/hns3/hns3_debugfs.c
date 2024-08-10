@@ -807,6 +807,8 @@ static void hns3_dbg_dev_specs(struct hnae3_handle *h, struct seq_file *s)
 		   dev->watchdog_timeo / HZ);
 	seq_printf(s, "mac tunnel number: %u\n", dev_specs->tnl_num);
 	seq_printf(s, "Hilink Version: %u\n", dev_specs->hilink_version);
+	seq_printf(s, "total rx buffer size: %u\n", dev_specs->total_rx_buffer_size);
+	seq_printf(s, "min rx buffer size per tc: %u\n", dev_specs->min_rx_buffer_size_per_tc);
 }
 
 static int hns3_dbg_dev_info(struct seq_file *s, void *data)
