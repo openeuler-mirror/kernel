@@ -845,7 +845,7 @@ static bool subflow_in_rm_list(const struct mptcp_subflow_context *subflow,
 void mptcp_pm_nl_addr_send_ack_avoid_list(struct mptcp_sock *msk,
 					  const struct mptcp_rm_list *rm_list)
 {
-	struct mptcp_subflow_context *subflow, *same_id = NULL;
+	struct mptcp_subflow_context *subflow, *stale = NULL, *same_id = NULL;
 
 	msk_owned_by_me(msk);
 	lockdep_assert_held(&msk->pm.lock);
@@ -858,8 +858,11 @@ void mptcp_pm_nl_addr_send_ack_avoid_list(struct mptcp_sock *msk,
 		if (!__mptcp_subflow_active(subflow))
 			continue;
 
-		if (unlikely(rm_list &&
-			     subflow_in_rm_list(subflow, rm_list))) {
+		if (unlikely(subflow->stale)) {
+			if (!stale)
+				stale = subflow;
+		} else if (unlikely(rm_list &&
+				    subflow_in_rm_list(subflow, rm_list))) {
 			if (!same_id)
 				same_id = subflow;
 		} else {
@@ -869,6 +872,8 @@ void mptcp_pm_nl_addr_send_ack_avoid_list(struct mptcp_sock *msk,
 
 	if (same_id)
 		subflow = same_id;
+	else if (stale)
+		subflow = stale;
 	else
 		return;
 
