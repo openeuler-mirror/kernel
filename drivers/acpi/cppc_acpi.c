@@ -40,6 +40,7 @@
 #include <linux/wait.h>
 #include <linux/topology.h>
 #include <linux/dmi.h>
+#include <linux/limits.h>
 #include <linux/units.h>
 #include <asm/unaligned.h>
 
@@ -1217,6 +1218,19 @@ int __weak cpc_write_ffh(int cpunum, struct cpc_reg *reg, u64 val)
  * we can directly write to it.
  */
 
+static bool cpc_ffh_reg_valid(const struct cpc_reg *reg)
+{
+	bool valid;
+
+	valid = reg->bit_width && reg->bit_width <= 64 &&
+		reg->bit_offset <= 64 - reg->bit_width;
+
+	if (IS_ENABLED(CONFIG_X86))
+		valid = valid && reg->address <= U32_MAX;
+
+	return valid;
+}
+
 static int cpc_read(int cpu, struct cpc_register_resource *reg_res, u64 *val)
 {
 	void __iomem *vaddr = NULL;
@@ -1230,6 +1244,13 @@ static int cpc_read(int cpu, struct cpc_register_resource *reg_res, u64 *val)
 	}
 
 	*val = 0;
+	if (reg->space_id == ACPI_ADR_SPACE_FIXED_HARDWARE) {
+		if (!cpc_ffh_reg_valid(reg))
+			return -EINVAL;
+
+		return cpc_read_ffh(cpu, reg, val);
+	}
+
 	size = GET_BIT_WIDTH(reg);
 
 	if (reg->space_id == ACPI_ADR_SPACE_SYSTEM_IO) {
@@ -1256,8 +1277,6 @@ static int cpc_read(int cpu, struct cpc_register_resource *reg_res, u64 *val)
 	}
 	else if (reg->space_id == ACPI_ADR_SPACE_SYSTEM_MEMORY)
 		vaddr = reg_res->sys_mem_vaddr;
-	else if (reg->space_id == ACPI_ADR_SPACE_FIXED_HARDWARE)
-		return cpc_read_ffh(cpu, reg, val);
 	else
 		return acpi_os_read_memory((acpi_physical_address)reg->address,
 				val, size);
@@ -1303,6 +1322,13 @@ static int cpc_write(int cpu, struct cpc_register_resource *reg_res, u64 val)
 	struct cpc_desc *cpc_desc;
 	unsigned long flags;
 
+	if (reg->space_id == ACPI_ADR_SPACE_FIXED_HARDWARE) {
+		if (!cpc_ffh_reg_valid(reg))
+			return -EINVAL;
+
+		return cpc_write_ffh(cpu, reg, val);
+	}
+
 	size = GET_BIT_WIDTH(reg);
 
 	if (reg->space_id == ACPI_ADR_SPACE_SYSTEM_IO) {
@@ -1327,8 +1353,6 @@ static int cpc_write(int cpu, struct cpc_register_resource *reg_res, u64 val)
 	}
 	else if (reg->space_id == ACPI_ADR_SPACE_SYSTEM_MEMORY)
 		vaddr = reg_res->sys_mem_vaddr;
-	else if (reg->space_id == ACPI_ADR_SPACE_FIXED_HARDWARE)
-		return cpc_write_ffh(cpu, reg, val);
 	else
 		return acpi_os_write_memory((acpi_physical_address)reg->address,
 				val, size);
@@ -1719,9 +1743,14 @@ static int cppc_read_fb_ctrs(int cpunum,
 	 * back to the existing per-register reads if unsupported.
 	 */
 	if (CPC_IN_FFH(delivered_reg) && CPC_IN_FFH(reference_reg)) {
-		ret = cpc_read_ffh_fb_ctrs(cpunum,
-					&delivered_reg->cpc_entry.reg, delivered,
-					&reference_reg->cpc_entry.reg, reference);
+		struct cpc_reg *reg1 = &delivered_reg->cpc_entry.reg;
+		struct cpc_reg *reg2 = &reference_reg->cpc_entry.reg;
+
+		if (!cpc_ffh_reg_valid(reg1) || !cpc_ffh_reg_valid(reg2))
+			return -EINVAL;
+
+		ret = cpc_read_ffh_fb_ctrs(cpunum, reg1, delivered,
+					   reg2, reference);
 		if (ret != -EOPNOTSUPP)
 			return ret;
 	}
@@ -2065,20 +2094,24 @@ int cppc_set_auto_sel_caps(int cpu, bool enable)
 EXPORT_SYMBOL_GPL(cppc_set_auto_sel_caps);
 
 /**
- * cppc_get_auto_sel_caps - Read autonomous selection register.
- * @cpunum : CPU from which to read register.
- * @perf_caps : struct where autonomous selection register value is updated.
+ * cppc_get_auto_sel_caps() - Read autonomous selection register.
+ * @cpu: CPU from which to read register.
+ * @enable: Return address.
  */
-int cppc_get_auto_sel_caps(int cpunum, struct cppc_perf_caps *perf_caps)
+int cppc_get_auto_sel_caps(int cpu, bool *enable)
 {
 	u64 auto_sel;
 	int ret;
 
-	ret = cppc_get_reg_val(cpunum, AUTO_SEL_ENABLE, &auto_sel);
+	if (enable == NULL)
+		return -EINVAL;
+
+	ret = cppc_get_reg_val(cpu, AUTO_SEL_ENABLE, &auto_sel);
 	if (ret)
 		return ret;
 
-	perf_caps->auto_sel = (bool)auto_sel;
+	*enable = (bool)auto_sel;
+
 	return 0;
 }
 EXPORT_SYMBOL_GPL(cppc_get_auto_sel_caps);
