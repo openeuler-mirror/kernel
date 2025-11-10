@@ -59,6 +59,9 @@
  * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  *
  *****************************************************************************/
+#include <linux/net.h>
+
+#include "iwl-debug.h"
 #include "iwl-drv.h"
 #include "runtime.h"
 #include "fw/api/commands.h"
@@ -72,18 +75,25 @@ static void iwl_parse_shared_mem_22000(struct iwl_fw_runtime *fwrt,
 	u8 api_ver = iwl_fw_lookup_notif_ver(fwrt->fw, SYSTEM_GROUP,
 					     SHARED_MEM_CFG_CMD, 0);
 
-	if (WARN_ON(lmac_num > ARRAY_SIZE(mem_cfg->lmac_smem)))
+	/* Note: notification has 3 entries, but we only expect 2 */
+	if (unlikely(lmac_num > ARRAY_SIZE(fwrt->smem_cfg.lmac))) {
+		__iwl_err(fwrt->dev, false, !net_ratelimit(),
+			  "FW advertises %d LMACs\n", lmac_num);
 		return;
+	}
 
 	fwrt->smem_cfg.num_lmacs = lmac_num;
 	fwrt->smem_cfg.num_txfifo_entries =
 		ARRAY_SIZE(mem_cfg->lmac_smem[0].txfifo_size);
 	fwrt->smem_cfg.rxfifo2_size = le32_to_cpu(mem_cfg->rxfifo2_size);
 
-	if (api_ver >= 4 &&
-	    !WARN_ON_ONCE(iwl_rx_packet_payload_len(pkt) < sizeof(*mem_cfg))) {
-		fwrt->smem_cfg.rxfifo2_control_size =
-			le32_to_cpu(mem_cfg->rxfifo2_control_size);
+	if (api_ver >= 4) {
+		if (unlikely(iwl_rx_packet_payload_len(pkt) < sizeof(*mem_cfg)))
+			__iwl_err(fwrt->dev, false, !net_ratelimit(),
+				  "bad shared mem notification size\n");
+		else
+			fwrt->smem_cfg.rxfifo2_control_size =
+				le32_to_cpu(mem_cfg->rxfifo2_control_size);
 	}
 
 	for (lmac = 0; lmac < lmac_num; lmac++) {
