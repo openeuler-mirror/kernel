@@ -26,11 +26,12 @@ struct pci_p2pdma {
 	struct gen_pool *pool;
 	bool p2pmem_published;
 	struct xarray map_types;
+	struct p2pdma_provider mem[PCI_STD_NUM_BARS];
 };
 
 struct pci_p2pdma_pagemap {
 	struct dev_pagemap pgmap;
-	struct p2pdma_provider mem;
+	struct p2pdma_provider *mem;
 };
 
 static struct pci_p2pdma_pagemap *to_p2p_pgmap(struct dev_pagemap *pgmap)
@@ -43,12 +44,14 @@ static ssize_t size_show(struct device *dev, struct device_attribute *attr,
 {
 	struct pci_dev *pdev = to_pci_dev(dev);
 	struct pci_p2pdma *p2pdma;
+	struct gen_pool *pool;
 	size_t size = 0;
 
 	rcu_read_lock();
 	p2pdma = rcu_dereference(pdev->p2pdma);
-	if (p2pdma && p2pdma->pool)
-		size = gen_pool_size(p2pdma->pool);
+	pool = p2pdma ? smp_load_acquire(&p2pdma->pool) : NULL;
+	if (pool)
+		size = gen_pool_size(pool);
 	rcu_read_unlock();
 
 	return sysfs_emit(buf, "%zd\n", size);
@@ -60,12 +63,14 @@ static ssize_t available_show(struct device *dev, struct device_attribute *attr,
 {
 	struct pci_dev *pdev = to_pci_dev(dev);
 	struct pci_p2pdma *p2pdma;
+	struct gen_pool *pool;
 	size_t avail = 0;
 
 	rcu_read_lock();
 	p2pdma = rcu_dereference(pdev->p2pdma);
-	if (p2pdma && p2pdma->pool)
-		avail = gen_pool_avail(p2pdma->pool);
+	pool = p2pdma ? smp_load_acquire(&p2pdma->pool) : NULL;
+	if (pool)
+		avail = gen_pool_avail(pool);
 	rcu_read_unlock();
 
 	return sysfs_emit(buf, "%zd\n", avail);
@@ -96,6 +101,7 @@ static int p2pmem_alloc_mmap(struct file *filp, struct kobject *kobj,
 	size_t len = vma->vm_end - vma->vm_start;
 	struct pci_p2pdma *p2pdma;
 	struct percpu_ref *ref;
+	struct gen_pool *pool;
 	unsigned long vaddr;
 	void *kaddr;
 	int ret;
@@ -121,8 +127,13 @@ static int p2pmem_alloc_mmap(struct file *filp, struct kobject *kobj,
 		ret = -ENODEV;
 		goto out;
 	}
+	pool = smp_load_acquire(&p2pdma->pool);
+	if (!pool) {
+		ret = -ENODEV;
+		goto out;
+	}
 
-	kaddr = (void *)gen_pool_alloc_owner(p2pdma->pool, len, (void **)&ref);
+	kaddr = (void *)gen_pool_alloc_owner(pool, len, (void **)&ref);
 	if (!kaddr) {
 		ret = -ENOMEM;
 		goto out;
@@ -142,7 +153,7 @@ static int p2pmem_alloc_mmap(struct file *filp, struct kobject *kobj,
 	for (vaddr = vma->vm_start; vaddr < vma->vm_end; vaddr += PAGE_SIZE) {
 		ret = vm_insert_page(vma, vaddr, virt_to_page(kaddr));
 		if (ret) {
-			gen_pool_free(p2pdma->pool, (uintptr_t)kaddr, len);
+			gen_pool_free(pool, (uintptr_t)kaddr, len);
 			percpu_ref_put(ref);
 			return ret;
 		}
@@ -156,7 +167,7 @@ static int p2pmem_alloc_mmap(struct file *filp, struct kobject *kobj,
 
 	return 0;
 out_free_mem:
-	gen_pool_free(p2pdma->pool, (uintptr_t)kaddr, len);
+	gen_pool_free(pool, (uintptr_t)kaddr, len);
 out:
 	rcu_read_unlock();
 	return ret;
@@ -197,7 +208,7 @@ static void p2pdma_page_free(struct page *page)
 	struct pci_p2pdma_pagemap *pgmap = to_p2p_pgmap(page_pgmap(page));
 	/* safe to dereference while a reference is held to the percpu ref */
 	struct pci_p2pdma *p2pdma = rcu_dereference_protected(
-		to_pci_dev(pgmap->mem.owner)->p2pdma, 1);
+		to_pci_dev(pgmap->mem->owner)->p2pdma, 1);
 	struct percpu_ref *ref;
 
 	gen_pool_free_owner(p2pdma->pool, (uintptr_t)page_to_virt(page),
@@ -220,17 +231,32 @@ static void pci_p2pdma_release(void *data)
 
 	/* Flush and disable pci_alloc_p2p_mem() */
 	pdev->p2pdma = NULL;
-	synchronize_rcu();
+	if (p2pdma->pool)
+		synchronize_rcu();
+	xa_destroy(&p2pdma->map_types);
+
+	if (!p2pdma->pool)
+		return;
 
 	gen_pool_destroy(p2pdma->pool);
 	sysfs_remove_group(&pdev->dev.kobj, &p2pmem_group);
-	xa_destroy(&p2pdma->map_types);
 }
 
-static int pci_p2pdma_setup(struct pci_dev *pdev)
+/**
+ * pcim_p2pdma_init - Initialize peer-to-peer DMA providers
+ * @pdev: PCI device to enable P2PDMA for
+ *
+ * Set up the providers for the standard MMIO BARs and their mapping state.
+ *
+ * Return: 0 on success or a negative error code.
+ */
+int pcim_p2pdma_init(struct pci_dev *pdev)
 {
-	int error = -ENOMEM;
 	struct pci_p2pdma *p2p;
+	int i, ret;
+
+	if (rcu_access_pointer(pdev->p2pdma))
+		return 0;
 
 	p2p = devm_kzalloc(&pdev->dev, sizeof(*p2p), GFP_KERNEL);
 	if (!p2p)
@@ -238,26 +264,73 @@ static int pci_p2pdma_setup(struct pci_dev *pdev)
 
 	xa_init(&p2p->map_types);
 
-	p2p->pool = gen_pool_create(PAGE_SHIFT, dev_to_node(&pdev->dev));
-	if (!p2p->pool)
-		goto out;
+	for (i = 0; i < PCI_STD_NUM_BARS; i++) {
+		if (!(pci_resource_flags(pdev, i) & IORESOURCE_MEM))
+			continue;
 
-	error = devm_add_action_or_reset(&pdev->dev, pci_p2pdma_release, pdev);
-	if (error)
-		goto out_pool_destroy;
+		p2p->mem[i].owner = &pdev->dev;
+		p2p->mem[i].bus_offset =
+			pci_bus_address(pdev, i) - pci_resource_start(pdev, i);
+	}
 
-	error = sysfs_create_group(&pdev->dev.kobj, &p2pmem_group);
-	if (error)
-		goto out_pool_destroy;
-
+	ret = devm_add_action_or_reset(&pdev->dev, pci_p2pdma_release, pdev);
+	if (ret) {
+		devm_kfree(&pdev->dev, p2p);
+		return ret;
+	}
 	rcu_assign_pointer(pdev->p2pdma, p2p);
 	return 0;
+}
+EXPORT_SYMBOL_GPL(pcim_p2pdma_init);
 
-out_pool_destroy:
-	gen_pool_destroy(p2p->pool);
-out:
-	devm_kfree(&pdev->dev, p2p);
-	return error;
+/**
+ * pcim_p2pdma_provider - Get a peer-to-peer DMA provider
+ * @pdev: PCI device that owns the BAR
+ * @bar: standard PCI BAR index
+ *
+ * The caller must release all provider references and DMA mappings before
+ * the driver remove() callback completes.
+ *
+ * Return: Provider for the BAR or %NULL if it is unavailable.
+ */
+struct p2pdma_provider *pcim_p2pdma_provider(struct pci_dev *pdev, int bar)
+{
+	struct pci_p2pdma *p2p;
+
+	if ((unsigned int)bar >= PCI_STD_NUM_BARS ||
+	    !(pci_resource_flags(pdev, bar) & IORESOURCE_MEM))
+		return NULL;
+
+	p2p = rcu_dereference_protected(pdev->p2pdma, 1);
+	if (WARN_ON(!p2p))
+		return NULL;
+
+	return &p2p->mem[bar];
+}
+EXPORT_SYMBOL_GPL(pcim_p2pdma_provider);
+
+static int pci_p2pdma_setup_pool(struct pci_dev *pdev)
+{
+	struct pci_p2pdma *p2pdma;
+	struct gen_pool *pool;
+	int ret;
+
+	p2pdma = rcu_dereference_protected(pdev->p2pdma, 1);
+	if (p2pdma->pool)
+		return 0;
+
+	pool = gen_pool_create(PAGE_SHIFT, dev_to_node(&pdev->dev));
+	if (!pool)
+		return -ENOMEM;
+
+	ret = sysfs_create_group(&pdev->dev.kobj, &p2pmem_group);
+	if (ret) {
+		gen_pool_destroy(pool);
+		return ret;
+	}
+
+	smp_store_release(&p2pdma->pool, pool);
+	return 0;
 }
 
 static void pci_p2pdma_unmap_mappings(void *data)
@@ -269,7 +342,7 @@ static void pci_p2pdma_unmap_mappings(void *data)
 	 * unmap_mapping_range() on the inode, teardown any existing userspace
 	 * mappings and prevent new ones from being created.
 	 */
-	sysfs_remove_file_from_group(&p2p_pgmap->mem.owner->kobj,
+	sysfs_remove_file_from_group(&p2p_pgmap->mem->owner->kobj,
 				     &p2pmem_alloc_attr.attr,
 				     p2pmem_group.name);
 }
@@ -322,12 +395,14 @@ int pci_p2pdma_add_resource(struct pci_dev *pdev, int bar, size_t size,
 			    u64 offset)
 {
 	struct pci_p2pdma_pagemap *p2p_pgmap;
+	struct p2pdma_provider *mem;
 	struct dev_pagemap *pgmap;
 	struct pci_p2pdma *p2pdma;
 	void *addr;
 	int error;
 
-	if (!(pci_resource_flags(pdev, bar) & IORESOURCE_MEM))
+	if ((unsigned int)bar >= PCI_STD_NUM_BARS ||
+	    !(pci_resource_flags(pdev, bar) & IORESOURCE_MEM))
 		return -EINVAL;
 
 	if (offset >= pci_resource_len(pdev, bar))
@@ -339,11 +414,17 @@ int pci_p2pdma_add_resource(struct pci_dev *pdev, int bar, size_t size,
 	if (size > pci_resource_len(pdev, bar) - offset)
 		return -EINVAL;
 
-	if (!pdev->p2pdma) {
-		error = pci_p2pdma_setup(pdev);
-		if (error)
-			return error;
-	}
+	error = pcim_p2pdma_init(pdev);
+	if (error)
+		return error;
+
+	mem = pcim_p2pdma_provider(pdev, bar);
+	if (!mem)
+		return -EINVAL;
+
+	error = pci_p2pdma_setup_pool(pdev);
+	if (error)
+		return error;
 
 	p2p_pgmap = devm_kzalloc(&pdev->dev, sizeof(*p2p_pgmap), GFP_KERNEL);
 	if (!p2p_pgmap)
@@ -356,9 +437,7 @@ int pci_p2pdma_add_resource(struct pci_dev *pdev, int bar, size_t size,
 	pgmap->type = MEMORY_DEVICE_PCI_P2PDMA;
 	pgmap->ops = &p2pdma_pgmap_ops;
 
-	p2p_pgmap->mem.owner = &pdev->dev;
-	p2p_pgmap->mem.bus_offset =
-		pci_bus_address(pdev, bar) - pci_resource_start(pdev, bar);
+	p2p_pgmap->mem = mem;
 
 	addr = devm_memremap_pages(&pdev->dev, pgmap);
 	if (IS_ERR(addr)) {
@@ -863,6 +942,7 @@ void *pci_alloc_p2pmem(struct pci_dev *pdev, size_t size)
 	void *ret = NULL;
 	struct percpu_ref *ref;
 	struct pci_p2pdma *p2pdma;
+	struct gen_pool *pool;
 
 	/*
 	 * Pairs with synchronize_rcu() in pci_p2pdma_release() to
@@ -873,13 +953,16 @@ void *pci_alloc_p2pmem(struct pci_dev *pdev, size_t size)
 	p2pdma = rcu_dereference(pdev->p2pdma);
 	if (unlikely(!p2pdma))
 		goto out;
+	pool = smp_load_acquire(&p2pdma->pool);
+	if (!pool)
+		goto out;
 
-	ret = (void *)gen_pool_alloc_owner(p2pdma->pool, size, (void **) &ref);
+	ret = (void *)gen_pool_alloc_owner(pool, size, (void **)&ref);
 	if (!ret)
 		goto out;
 
 	if (unlikely(!percpu_ref_tryget_live_rcu(ref))) {
-		gen_pool_free(p2pdma->pool, (unsigned long) ret, size);
+		gen_pool_free(pool, (unsigned long)ret, size);
 		ret = NULL;
 		goto out;
 	}
@@ -915,6 +998,7 @@ EXPORT_SYMBOL_GPL(pci_free_p2pmem);
 pci_bus_addr_t pci_p2pmem_virt_to_bus(struct pci_dev *pdev, void *addr)
 {
 	struct pci_p2pdma *p2pdma;
+	struct gen_pool *pool;
 
 	if (!addr)
 		return 0;
@@ -922,13 +1006,16 @@ pci_bus_addr_t pci_p2pmem_virt_to_bus(struct pci_dev *pdev, void *addr)
 	p2pdma = rcu_dereference_protected(pdev->p2pdma, 1);
 	if (!p2pdma)
 		return 0;
+	pool = smp_load_acquire(&p2pdma->pool);
+	if (!pool)
+		return 0;
 
 	/*
 	 * Note: when we added the memory to the pool we used the PCI
 	 * bus address as the physical address. So gen_pool_virt_to_phys()
 	 * actually returns the bus address despite the misleading name.
 	 */
-	return gen_pool_virt_to_phys(p2pdma->pool, (unsigned long)addr);
+	return gen_pool_virt_to_phys(pool, (unsigned long)addr);
 }
 EXPORT_SYMBOL_GPL(pci_p2pmem_virt_to_bus);
 
@@ -1063,8 +1150,8 @@ pci_p2pdma_map_segment(struct pci_p2pdma_map_state *state, struct device *dev,
 {
 	struct pci_p2pdma_pagemap *pgmap = to_p2p_pgmap(page_pgmap(sg_page(sg)));
 
-	if (state->mem != &pgmap->mem) {
-		state->mem = &pgmap->mem;
+	if (state->mem != pgmap->mem) {
+		state->mem = pgmap->mem;
 		state->map = pci_p2pdma_map_type(state->mem, dev);
 	}
 
