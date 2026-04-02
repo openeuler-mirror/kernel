@@ -143,8 +143,8 @@ static void ubmad_event_cb(struct ubcore_event *event,
 		ubcore_log_info_rl("No need to handle eid event.\n");
 		break;
 	default:
-		ubcore_log_err("Invalid event_type: %d, dev_name: %s.\n",
-			     event->event_type, event->ub_dev->dev_name);
+		ubcore_log_warn_rl("Invalid event_type: %d, dev_name: %s.\n",
+				   event->event_type, event->ub_dev->dev_name);
 		break;
 	}
 }
@@ -345,7 +345,7 @@ static int ubmad_ubc_eid_ops(struct ubcore_device *dev,
 	ret = ubcore_lookup_main_ue_eid(&eid_info->eid, &main_primary_eid);
 	if (ret != 0) {
 		mutex_unlock(&g_ubc_eid_lock);
-		ubcore_log_err_rl("Invalid eid "EID_FMT".\n", EID_ARGS(eid_info->eid));
+		ubcore_log_warn_rl("Invalid eid "EID_FMT".\n", EID_ARGS(eid_info->eid));
 		return -1;
 	}
 
