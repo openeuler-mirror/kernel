@@ -449,7 +449,8 @@ static int ipourma_tx_submit(struct ipourma_dev_priv *priv, struct sk_buff *skb,
 	u32 tx_idx;
 
 	refcount_inc(&tjetty_node->refcount);
-	if (IS_ERR_OR_NULL(priv->tx_ring[jetty_idx])) {
+	if (IS_ERR_OR_NULL(priv->tx_ring[jetty_idx]) ||
+	    IS_ERR_OR_NULL(priv->jetty[jetty_idx])) {
 		priv->runtime_stats.tx_stats.ring_invalid++;
 		dev_kfree_skb_any(skb);
 		dev->stats.tx_errors++;
