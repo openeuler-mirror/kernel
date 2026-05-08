@@ -387,8 +387,6 @@ void mpam_resctrl_exit(void);
  * Arm Architecture Reference Manual Supplement - Memory System Resource
  * Partitioning and Monitoring (MPAM), for Armv8-A. DDI 0598A.a
  */
-#define MPAM_ARCHITECTURE_V1    0x10
-
 /* Memory mapped control pages: */
 /* ID Register offsets in the memory mapped page */
 #define MPAMF_IDR               0x0000  /* features id register */
