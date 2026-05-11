@@ -588,7 +588,7 @@ static int ub_mem_ras_handler(uint64_t phys_addr, enum ras_err_type err_type)
 	int ret;
 
 	if (!g_ub_mem_fault_enable)
-		return NOTIFY_OK;
+		return 0;
 
 	msg.helper_msg_info.ub_mem_info.pa = phys_addr;
 	msg.helper_msg_info.ub_mem_info.raw_ubus_mem_err_type = err_type;
