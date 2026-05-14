@@ -30,12 +30,11 @@
 #include "udma_common.h"
 #include "udma_ctrlq_tp.h"
 #include "udma_mue.h"
-#include "udma_safe_mode.h"
 #include "udma_jetty_group.h"
 
 #define UDMA_DRV_VER "1.0"
 
-bool dev_name_style;
+bool dev_name_style = true;
 bool cqe_mode = true;
 uint32_t batch_flush_query_freq = 10;
 uint32_t batch_flush_query_timeout = 64000;
@@ -188,37 +187,40 @@ static int udma_query_device_attr(struct ubcore_device *dev,
 static int udma_set_sl(struct ubcore_device *dev, uint32_t priority, uint32_t SL)
 {
 	struct udma_dev *udma_dev = to_udma_dev(dev);
+	bool found = false;
+	uint8_t i;
 
 	if (priority >= UDMA_MAX_PRIORITY || SL >= UDMA_MAX_SL_NUM) {
 		dev_err(udma_dev->dev,
-			"invalid priority(%d) or SL(%d)\n", priority, SL);
+			"invalid priority(%u) or SL(%u)\n", priority, SL);
 		return -EINVAL;
 	}
 
-	for (int i = 0; i < udma_dev->udma_total_sl_num; i++) {
-		if (udma_dev->udma_sl[i] == SL) {
+	for (i = 0; i < udma_dev->udma_total_sl_num; i++) {
+		if (udma_dev->udma_sl[i] != SL)
+			continue;
+
+		if (!found) {
+			found = true;
 			udma_dev->priority_info[priority].SL = SL;
-			if (i < udma_dev->udma_tp_sl_num) {
-				udma_dev->priority_info[priority].tp_type.bs.rtp = 1;
-				udma_dev->priority_info[priority].tp_type.bs.ctp = 0;
-				udma_dev->priority_info[priority].tp_type.bs.utp = 0;
-			} else if (i < udma_dev->udma_tp_sl_num +
-					   udma_dev->udma_ctp_sl_num) {
-				udma_dev->priority_info[priority].tp_type.bs.rtp = 0;
-				udma_dev->priority_info[priority].tp_type.bs.ctp = 1;
-				udma_dev->priority_info[priority].tp_type.bs.utp = 0;
-			} else {
-				udma_dev->priority_info[priority].tp_type.bs.rtp = 0;
-				udma_dev->priority_info[priority].tp_type.bs.ctp = 0;
-				udma_dev->priority_info[priority].tp_type.bs.utp = 1;
-			}
-			return 0;
+			udma_dev->priority_info[priority].tp_type.value = 0;
 		}
+
+		if (i < udma_dev->udma_tp_sl_num)
+			udma_dev->priority_info[priority].tp_type.bs.rtp = 1;
+		else if (i < udma_dev->udma_tp_sl_num + udma_dev->udma_ctp_sl_num)
+			udma_dev->priority_info[priority].tp_type.bs.ctp = 1;
+		else
+			udma_dev->priority_info[priority].tp_type.bs.utp = 1;
 	}
 
-	dev_err(udma_dev->dev, "SL(%d) to set is not in correct range.\n", SL);
+	if (!found) {
+		dev_err(udma_dev->dev,
+			"SL(%u) to set is not in correct range.\n", SL);
+		return -EINVAL;
+	}
 
-	return -EINVAL;
+	return 0;
 }
 
 static int udma_query_stats(struct ubcore_device *dev, struct ubcore_stats_key *key,
@@ -527,12 +529,11 @@ static int udma_set_ubcore_dev(struct udma_dev *udma_dev)
 	ub_dev->dma_dev = ub_dev->dev.parent;
 	ub_dev->attr.dev_cap.feature.value = udma_dev->caps.feature;
 
-	if (dev_name_style) {
+	if (dev_name_style)
 		scnprintf(udma_dev->dev_name, UBCORE_MAX_DEV_NAME,
-			"udmac%ud%ue%u", udma_dev->chip_id, udma_dev->die_id, udma_dev->ue_id);
-	} else {
+			  "udmac%ud%ue%u", udma_dev->chip_id, udma_dev->die_id, udma_dev->ue_id);
+	else
 		scnprintf(udma_dev->dev_name, UBCORE_MAX_DEV_NAME, "udma%hu", udma_dev->adev_id);
-	}
 	strscpy(ub_dev->dev_name, udma_dev->dev_name, UBCORE_MAX_DEV_NAME);
 	scnprintf(ub_dev->ops->driver_name, UBCORE_MAX_DRIVER_NAME, "udma");
 
@@ -797,6 +798,45 @@ static void get_dev_caps_from_ubase(struct udma_dev *udma_dev)
 	udma_get_dtu_param(udma_dev, ubase_caps);
 }
 
+static void construct_priority_info(struct udma_dev *dev)
+{
+	struct ubcore_sl_info default_priority_info = {};
+	uint8_t i;
+
+	memset(dev->priority_info, 0, sizeof(dev->priority_info));
+
+	for (i = 0; i < dev->udma_tp_sl_num; i++) {
+		dev->priority_info[dev->udma_tp_sl[i]].SL = dev->udma_tp_sl[i];
+		dev->priority_info[dev->udma_tp_sl[i]].tp_type.bs.rtp = 1;
+	}
+
+	for (i = 0; i < dev->udma_ctp_sl_num; i++) {
+		dev->priority_info[dev->udma_ctp_sl[i]].SL = dev->udma_ctp_sl[i];
+		dev->priority_info[dev->udma_ctp_sl[i]].tp_type.bs.ctp = 1;
+	}
+
+	for (i = 0; i < dev->udma_utp_sl_num; i++) {
+		dev->priority_info[dev->udma_utp_sl[i]].SL = dev->udma_utp_sl[i];
+		dev->priority_info[dev->udma_utp_sl[i]].tp_type.bs.utp = 1;
+	}
+
+	if (dev->udma_tp_sl_num) {
+		default_priority_info.SL = dev->udma_tp_sl[UDMA_DEFAULT_SL_NUM];
+		default_priority_info.tp_type.bs.rtp = 1;
+	} else if (dev->udma_ctp_sl_num) {
+		default_priority_info.SL = dev->udma_ctp_sl[UDMA_DEFAULT_SL_NUM];
+		default_priority_info.tp_type.bs.ctp = 1;
+	} else {
+		default_priority_info.SL = dev->udma_utp_sl[UDMA_DEFAULT_SL_NUM];
+		default_priority_info.tp_type.bs.utp = 1;
+	}
+
+	for (i = 0; i < UDMA_MAX_SL_NUM; i++) {
+		if (dev->priority_info[i].tp_type.value == 0)
+			dev->priority_info[i] = default_priority_info;
+	}
+}
+
 static int udma_construct_qos_param(struct udma_dev *dev)
 {
 	struct ubase_adev_utp_qos *utp_qos_info;
@@ -821,70 +861,46 @@ static int udma_construct_qos_param(struct udma_dev *dev)
 	dev->udma_utp_sl_num = utp_qos_info->utp_sl_num;
 	dev->udma_tp_resp_vl_off = qos_info->tp_resp_vl_offset;
 	dev->udma_total_sl_num = dev->udma_tp_sl_num + dev->udma_ctp_sl_num +
-							 dev->udma_utp_sl_num;
-	if (dev->udma_total_sl_num > UDMA_MAX_SL_NUM ||
-	    dev->udma_total_sl_num == 0) {
+				 dev->udma_utp_sl_num;
+
+	if (dev->udma_total_sl_num == 0 ||
+	    dev->udma_tp_sl_num > UDMA_MAX_SL_NUM ||
+	    dev->udma_ctp_sl_num > UDMA_MAX_SL_NUM ||
+	    dev->udma_utp_sl_num > UDMA_MAX_SL_NUM ||
+	    dev->unic_sl_num > UDMA_MAX_SL_NUM) {
 		dev_err(dev->dev,
-			"total sl num is invalid, tp is %u, ctp is %u, utp is %u.\n",
+			"invalid sl num, tp %hhu, ctp %hhu, utp %hhu, nic %hhu.\n",
 			dev->udma_tp_sl_num, dev->udma_ctp_sl_num,
-			dev->udma_utp_sl_num);
+			dev->udma_utp_sl_num, dev->unic_sl_num);
 		return -EINVAL;
 	}
 
-	(void)memcpy(dev->udma_tp_sl,
-		     qos_info->tp_sl, sizeof(u8) * qos_info->tp_sl_num);
-	(void)memcpy(dev->udma_ctp_sl,
-		     qos_info->ctp_sl, sizeof(u8) * qos_info->ctp_sl_num);
-	(void)memcpy(dev->udma_utp_sl,
-		     utp_qos_info->utp_sl, sizeof(u8) * utp_qos_info->utp_sl_num);
-	(void)memcpy(dev->unic_sl,
-		     qos_info->nic_sl, sizeof(u8) * qos_info->nic_sl_num);
-	(void)memcpy(dev->udma_sl,
-		     qos_info->tp_sl, sizeof(u8) * qos_info->tp_sl_num);
+	(void)memcpy(dev->udma_tp_sl, qos_info->tp_sl,
+		     sizeof(uint8_t) * dev->udma_tp_sl_num);
+	(void)memcpy(dev->udma_ctp_sl, qos_info->ctp_sl,
+		     sizeof(uint8_t) * dev->udma_ctp_sl_num);
+	(void)memcpy(dev->udma_utp_sl, utp_qos_info->utp_sl,
+		     sizeof(uint8_t) * dev->udma_utp_sl_num);
+	(void)memcpy(dev->unic_sl, qos_info->nic_sl,
+		     sizeof(uint8_t) * dev->unic_sl_num);
 
-	for (i = 0; i < qos_info->ctp_sl_num; i++)
-		dev->udma_sl[qos_info->tp_sl_num + i] = qos_info->ctp_sl[i];
-	for (i = 0; i < utp_qos_info->utp_sl_num; i++)
-		dev->udma_sl[qos_info->tp_sl_num + qos_info->ctp_sl_num + i] =
-			utp_qos_info->utp_sl[i];
+	for (i = 0; i < dev->udma_tp_sl_num; i++)
+		dev->udma_sl[i] = dev->udma_tp_sl[i];
+	for (i = 0; i < dev->udma_ctp_sl_num; i++)
+		dev->udma_sl[dev->udma_tp_sl_num + i] = dev->udma_ctp_sl[i];
+	for (i = 0; i < dev->udma_utp_sl_num; i++)
+		dev->udma_sl[dev->udma_tp_sl_num + dev->udma_ctp_sl_num + i] =
+			dev->udma_utp_sl[i];
 
-	if (qos_info->tp_sl_num != 0) {
-		for (i = 0; i < UDMA_MAX_SL_NUM; i++) {
-			dev->priority_info[i].SL = dev->udma_tp_sl[UDMA_DEFAULT_SL_NUM];
-			dev->priority_info[i].tp_type.bs.rtp = 1;
-		}
-	} else if (qos_info->ctp_sl_num != 0) {
-		for (i = 0; i < UDMA_MAX_SL_NUM; i++) {
-			dev->priority_info[i].SL = dev->udma_ctp_sl[UDMA_DEFAULT_SL_NUM];
-			dev->priority_info[i].tp_type.bs.ctp = 1;
-		}
-	} else {
-		for (i = 0; i < UDMA_MAX_SL_NUM; i++) {
-			dev->priority_info[i].SL = dev->udma_utp_sl[UDMA_DEFAULT_SL_NUM];
-			dev->priority_info[i].tp_type.bs.utp = 1;
+	for (i = 0; i < dev->udma_total_sl_num; i++) {
+		if (dev->udma_sl[i] >= UDMA_MAX_SL_NUM) {
+			dev_err(dev->dev, "sl %u out of range, expected [0, %d]\n",
+				dev->udma_sl[i], UDMA_MAX_SL_NUM - 1);
+			return -EINVAL;
 		}
 	}
 
-	for (i = 0; i < dev->udma_tp_sl_num; i++) {
-		dev->priority_info[dev->udma_tp_sl[i]].SL = dev->udma_tp_sl[i];
-		dev->priority_info[dev->udma_tp_sl[i]].tp_type.bs.rtp = 1;
-		dev->priority_info[dev->udma_tp_sl[i]].tp_type.bs.ctp = 0;
-		dev->priority_info[dev->udma_tp_sl[i]].tp_type.bs.utp = 0;
-	}
-
-	for (i = 0; i < dev->udma_ctp_sl_num; i++) {
-		dev->priority_info[dev->udma_ctp_sl[i]].SL = dev->udma_ctp_sl[i];
-		dev->priority_info[dev->udma_ctp_sl[i]].tp_type.bs.rtp = 0;
-		dev->priority_info[dev->udma_ctp_sl[i]].tp_type.bs.ctp = 1;
-		dev->priority_info[dev->udma_ctp_sl[i]].tp_type.bs.utp = 0;
-	}
-
-	for (i = 0; i < dev->udma_utp_sl_num; i++) {
-		dev->priority_info[dev->udma_utp_sl[i]].SL = dev->udma_utp_sl[i];
-		dev->priority_info[dev->udma_utp_sl[i]].tp_type.bs.rtp = 0;
-		dev->priority_info[dev->udma_utp_sl[i]].tp_type.bs.ctp = 0;
-		dev->priority_info[dev->udma_utp_sl[i]].tp_type.bs.utp = 1;
-	}
+	construct_priority_info(dev);
 
 	return 0;
 }
@@ -978,9 +994,14 @@ static int udma_set_hw_caps(struct udma_dev *udma_dev)
 	udma_dev->caps.cqe_size = UDMA_CQE_SIZE;
 	udma_dev->caps.ipourma_en = ubase_adev_ip_over_urma_supported(udma_dev->comdev.adev);
 	udma_dev->caps.ctp_en = !(ubase_adev_ip_over_urma_utp_supported(udma_dev->comdev.adev));
+	udma_dev->caps.cont_hint_enable =
+		!!(ummu_sva_get_features(udma_dev->dev) & HW_CAP_CONT_HINT);
 	udma_dev->caps.rc_max_cnt = a_caps->rc_max_cnt;
-	udma_dev->caps.st64b_en = udma_dev->hw_ver != UBASE_HW_VER_A_0;
-
+	udma_dev->caps.st64b_en = (udma_dev->hw_ver != UBASE_HW_VER_A_0) &&
+				  (udma_dev->hw_ver != UBASE_HW_VER_S_0);
+	/* TODO: get dwqe_multi_bb_en from IMP */
+	udma_dev->caps.multi_wqebb_dwqe = (udma_dev->hw_ver == UBASE_HW_VER_K_1) &&
+					  !!(udma_dev->caps.feature & UDMA_CAP_FEATURE_DIRECT_WQE);
 	ret = udma_construct_qos_param(udma_dev);
 	if (ret)
 		return ret;
@@ -1063,28 +1084,11 @@ static int udma_init_dev_param(struct udma_dev *udma_dev)
 	udma_init_hugepage(udma_dev);
 	spin_lock_init(&udma_dev->caps.udp.lock);
 
-	if (!ubase_adev_mbx_supported(udma_dev->comdev.adev)) {
-		ret = udma_init_mbox_over_cmdq(udma_dev);
-		if (ret) {
-			dev_err(udma_dev->dev,
-				"failed to init mbox over cmdq, ret = %d.\n", ret);
-			udma_destroy_hugepage(udma_dev);
-
-			mutex_destroy(&udma_dev->db_mutex);
-			dev_set_drvdata(&udma_dev->comdev.adev->dev, NULL);
-			udma_destroy_tables(udma_dev);
-			return ret;
-		}
-	}
-
 	return 0;
 }
 
 static void udma_uninit_dev_param(struct udma_dev *udma_dev)
 {
-	if (!ubase_adev_mbx_supported(udma_dev->comdev.adev))
-		udma_uninit_mbox_over_cmdq(udma_dev);
-
 	udma_destroy_hugepage(udma_dev);
 	mutex_destroy(&udma_dev->db_mutex);
 	dev_set_drvdata(&udma_dev->comdev.adev->dev, NULL);
@@ -1500,15 +1504,15 @@ static int udma_init_dev(struct auxiliary_device *adev, bool is_probe)
 		goto err_create;
 	}
 
-	ret = udma_register_event(adev);
-	if (ret)
-		goto err_event_register;
-
 	ret = udma_register_workqueue(udma_dev);
 	if (ret) {
 		dev_err(udma_dev->dev, "UDMA activate workqueue failed.\n");
 		goto err_register_act_init;
 	}
+
+	ret = udma_register_event(adev);
+	if (ret)
+		goto err_event_register;
 
 	ret = udma_set_ubcore_dev(udma_dev);
 	if (ret) {
@@ -1533,11 +1537,11 @@ err_init_eid:
 	udma_dev->status = UDMA_INITIALIZING;
 	ubcore_unregister_device(&udma_dev->ub_dev);
 err_set_ubcore_dev:
-	udma_unregister_workqueue(udma_dev);
-err_register_act_init:
 	udma_unregister_none_crq_event(adev);
 	udma_unregister_crq_event(adev);
 err_event_register:
+	udma_unregister_workqueue(udma_dev);
+err_register_act_init:
 	udma_destroy_dev(udma_dev);
 err_create:
 	mutex_unlock(&udma_reset_mutex);
@@ -1629,10 +1633,10 @@ int udma_reset_uninit(struct auxiliary_device *adev)
 
 	udma_unregister_none_crq_event(adev);
 	ubcore_unregister_device(&udma_dev->ub_dev);
-	udma_unregister_workqueue(udma_dev);
 	udma_open_ue_rx(udma_dev, false, false, true, 0);
 	/* Crq event should unregister after wait flush done. */
 	udma_unregister_crq_event(adev);
+	udma_unregister_workqueue(udma_dev);
 	udma_destroy_dev(udma_dev);
 	mutex_unlock(&udma_reset_mutex);
 
@@ -1665,7 +1669,7 @@ int udma_reset_abort(struct auxiliary_device *adev)
 int udma_probe(struct auxiliary_device *adev,
 	       const struct auxiliary_device_id *id)
 {
-	struct udma_dev *udma_dev = NULL;
+	struct udma_dev *udma_dev;
 
 	if (udma_init_dev(adev, true)) {
 		ubase_adev_fault_log(adev, UDMA_FAULT_EVENT_ID_PROBE, NULL);
@@ -1687,6 +1691,7 @@ void udma_remove(struct auxiliary_device *adev)
 {
 	uint32_t wait_time = UDMA_MIN_SLEEP_TIME;
 	struct udma_dev *udma_dev;
+	uint32_t ver;
 
 	ubase_reset_unregister(adev);
 	ubase_reinit_unregister(adev);
@@ -1738,14 +1743,16 @@ void udma_remove(struct auxiliary_device *adev)
 	udma_report_reset_event(UBCORE_EVENT_ELR_ERR, udma_dev);
 	udma_unregister_none_crq_event(adev);
 	ubcore_unregister_device(&udma_dev->ub_dev);
-	udma_unregister_workqueue(udma_dev);
 	check_and_wait_flush_done(udma_dev);
 	if ((udma_dev->caps.feature & UDMA_CAP_FEATURE_UE_RX_CLOSE) && ubase_activate_dev(adev))
 		ubase_update_dev_status(adev, UBASE_DEV_NEED_TO_ACTIVATE);
 	/* Crq event should unregister after wait flush done,  */
 	udma_unregister_crq_event(adev);
+	udma_unregister_workqueue(udma_dev);
+	ver = udma_dev->hw_ver;
 	udma_destroy_dev(udma_dev);
-	mutex_unlock(&udma_reset_mutex);
+	if (ver == UBASE_HW_VER_A_1)
+		ubase_reset_event(adev, UBASE_ELR_RESET);
 	dev_info(&adev->dev, "udma device remove success.\n");
 }
 
@@ -1785,8 +1792,8 @@ module_exit(udma_exit);
 MODULE_VERSION(UDMA_DRV_VER);
 MODULE_LICENSE("GPL");
 
-module_param(dev_name_style, bool, 0644);
-MODULE_PARM_DESC(dev_name_style, "Set device name style, default: 0(0:disable, 1:enable)");
+module_param(dev_name_style, bool, 0444);
+MODULE_PARM_DESC(dev_name_style, "Set device name style, default: 1(0:disable, 1:enable)");
 
 module_param(cqe_mode, bool, 0444);
 MODULE_PARM_DESC(cqe_mode, "Set cqe reporting mode, default: 1 (0:BY_COUNT, 1:BY_CI_PI_GAP)");
