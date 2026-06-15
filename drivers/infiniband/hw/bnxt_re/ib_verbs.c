@@ -4307,7 +4307,7 @@ static int UVERBS_HANDLER(BNXT_RE_METHOD_ALLOC_PAGE)(struct uverbs_attr_bundle *
 	struct bnxt_re_dev *rdev;
 	u64 mmap_offset;
 	u32 length;
-	u32 dpi;
+	u32 dpi = 0;
 	u64 addr;
 	int err;
 
