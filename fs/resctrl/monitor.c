@@ -137,8 +137,8 @@ void __check_limbo(struct rdt_domain *d, bool force_free)
 
 	arch_mon_ctx = resctrl_arch_mon_ctx_alloc(r, QOS_L3_OCCUP_EVENT_ID);
 	if (IS_ERR(arch_mon_ctx)) {
-		pr_warn_ratelimited("Failed to allocate monitor context: %ld",
-				    PTR_ERR(arch_mon_ctx));
+		pr_warn_ratelimited("Failed to allocate monitor context: %pe",
+				    arch_mon_ctx);
 		return;
 	}
 
@@ -602,8 +602,8 @@ void resctrl_mbm_update_one(struct rdt_resource *r, struct rdt_domain *d,
 	rr.val = 0;
 	rr.arch_mon_ctx = resctrl_arch_mon_ctx_alloc(rr.r, rr.evtid);
 	if (IS_ERR(rr.arch_mon_ctx)) {
-		pr_warn_ratelimited("Failed to allocate monitor context: %ld",
-				     PTR_ERR(rr.arch_mon_ctx));
+		pr_warn_ratelimited("Failed to allocate monitor context: %pe",
+				     rr.arch_mon_ctx);
 		return;
 	}
 
