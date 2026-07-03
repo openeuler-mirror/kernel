@@ -9,6 +9,7 @@
 
 #include <linux/dma-map-ops.h>
 #include <linux/iova.h>
+#include <linux/ummu_core_def.h>
 
 #include "../../dma-iommu.h"
 
@@ -56,11 +57,16 @@ static inline bool check_iova_range(struct iova_slot *slot, dma_addr_t iova,
 		(slot->iova + (slot->nr_pages << PAGE_SHIFT)));
 }
 
-static dma_addr_t domain_alloc_iova(struct iommu_domain *domain, size_t size,
-				   u64 limit, struct device *dev)
+dma_addr_t domain_alloc_iova(struct iommu_domain *domain, size_t size,
+			     u64 limit, struct device *dev)
 {
 	unsigned long iova_size, iova_pfn, shift;
 	struct iova_domain *iovad;
+
+	if (!size) {
+		pr_err("iova size must be non-zero.\n");
+		return 0;
+	}
 
 	iovad = iommu_get_iova_domain(domain);
 	if (!iovad) {
@@ -73,7 +79,7 @@ static dma_addr_t domain_alloc_iova(struct iommu_domain *domain, size_t size,
 		pr_err("only supports page size based iova domain.\n");
 		return 0;
 	}
-	iova_size = size >> shift;
+	iova_size = iova_align(iovad, size) >> shift;
 	limit = min_not_zero(limit, dev->bus_dma_limit);
 	if (domain->geometry.force_aperture)
 		limit = min_t(u64, limit, (u64)domain->geometry.aperture_end);
@@ -81,15 +87,25 @@ static dma_addr_t domain_alloc_iova(struct iommu_domain *domain, size_t size,
 	iova_pfn = alloc_iova_fast(iovad, iova_size, limit >> shift, true);
 	return (dma_addr_t)(iova_pfn << shift);
 }
+EXPORT_SYMBOL_GPL(domain_alloc_iova);
 
-static void domain_free_iova(struct iommu_domain *domain, dma_addr_t iova,
-			    size_t size)
+void domain_free_iova(struct iommu_domain *domain, dma_addr_t iova,
+		      size_t size)
 {
 	struct iova_domain *iovad;
 
+	if (!size)
+		return;
+
 	iovad = iommu_get_iova_domain(domain);
-	free_iova_fast(iovad, iova_pfn(iovad, iova), size >> iova_shift(iovad));
+	if (!iovad) {
+		pr_err("cannot find iova domain.\n");
+		return;
+	}
+	free_iova_fast(iovad, iova_pfn(iovad, iova),
+		       iova_align(iovad, size) >> iova_shift(iovad));
 }
+EXPORT_SYMBOL_GPL(domain_free_iova);
 
 static struct page **allocate_pages(struct device *dev, unsigned long npages, gfp_t gfp)
 {

@@ -28,6 +28,9 @@ struct tid_dev {
 /* private definition */
 #define to_tid_dev(n) container_of(to_platform_device(n), struct tid_dev, pdev)
 
+/* flags used by ummu_alloc_tdev() to carry tdev attributes to the ummu driver */
+#define TDEV_F_NO_CONT_HINT	BIT(0)
+
 /* private variable */
 extern struct ummu_core_device *global_core_device;
 extern struct mutex global_device_lock;
@@ -36,7 +39,7 @@ extern struct device tid_bus;
 
 /* private interfaces */
 void ummu_flush_cached_eid(struct ummu_core_device *core_device);
-struct device *ummu_alloc_tdev(struct tdev_attr *attr, u32 *ptid);
+struct device *ummu_alloc_tdev(struct tdev_attr *attr, u32 *ptid, u32 tdev_flags);
 int ummu_core_get_resource(struct iommu_sva *sva, struct device *dev,
 			   struct resource_args *args);
 void ummu_core_put_resource(struct iommu_sva *sva, struct device *dev,

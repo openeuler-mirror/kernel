@@ -56,7 +56,6 @@
 
 #define INDEX_LEVEL_BITMAP_SIZE (UMMU_BLKTBL_MAX_ENTRIES >> 4)
 
-#define MAX_ADDRESS_BITS 48
 #define INVALID_ADDR 0xFFF
 
 static const u32 g_mapt_range_bits[MAPT_MAX_LVL_INDEX + 1][2] = { { 47, 39 },
