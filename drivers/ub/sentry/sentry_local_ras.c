@@ -26,6 +26,7 @@
 
 #include "../ubus/vendor/hisilicon/local-ras.h"
 #include "smh_message.h"
+#include "sentry_report_comm.h"
 #include "sentry_local_ras.h"
 
 #undef pr_fmt
