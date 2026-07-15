@@ -60,6 +60,7 @@
  *
  *****************************************************************************/
 #include <linux/net.h>
+#include <linux/stddef.h>
 
 #include "iwl-debug.h"
 #include "iwl-drv.h"
@@ -70,10 +71,19 @@ static void iwl_parse_shared_mem_22000(struct iwl_fw_runtime *fwrt,
 				       struct iwl_rx_packet *pkt)
 {
 	struct iwl_shared_mem_cfg *mem_cfg = (void *)pkt->data;
-	int i, lmac;
-	int lmac_num = le32_to_cpu(mem_cfg->lmac_num);
-	u8 api_ver = iwl_fw_lookup_notif_ver(fwrt->fw, SYSTEM_GROUP,
-					     SHARED_MEM_CFG_CMD, 0);
+	u32 len = iwl_rx_packet_payload_len(pkt);
+	int i, lmac, lmac_num;
+	u8 api_ver;
+
+	if (unlikely(len < offsetofend(struct iwl_shared_mem_cfg, lmac_smem[1]))) {
+		__iwl_err(fwrt->dev, false, !net_ratelimit(),
+			  "bad shared mem notification size\n");
+		return;
+	}
+
+	lmac_num = le32_to_cpu(mem_cfg->lmac_num);
+	api_ver = iwl_fw_lookup_notif_ver(fwrt->fw, SYSTEM_GROUP,
+					  SHARED_MEM_CFG_CMD, 0);
 
 	/* Note: notification has 3 entries, but we only expect 2 */
 	if (unlikely(lmac_num > ARRAY_SIZE(fwrt->smem_cfg.lmac))) {
@@ -88,9 +98,9 @@ static void iwl_parse_shared_mem_22000(struct iwl_fw_runtime *fwrt,
 	fwrt->smem_cfg.rxfifo2_size = le32_to_cpu(mem_cfg->rxfifo2_size);
 
 	if (api_ver >= 4) {
-		if (unlikely(iwl_rx_packet_payload_len(pkt) < sizeof(*mem_cfg)))
+		if (unlikely(len < sizeof(*mem_cfg)))
 			__iwl_err(fwrt->dev, false, !net_ratelimit(),
-				  "bad shared mem notification size\n");
+				  "bad shared mem notification size (v4)\n");
 		else
 			fwrt->smem_cfg.rxfifo2_control_size =
 				le32_to_cpu(mem_cfg->rxfifo2_control_size);
@@ -112,7 +122,14 @@ static void iwl_parse_shared_mem(struct iwl_fw_runtime *fwrt,
 				 struct iwl_rx_packet *pkt)
 {
 	struct iwl_shared_mem_cfg_v2 *mem_cfg = (void *)pkt->data;
+	u32 len = iwl_rx_packet_payload_len(pkt);
 	int i;
+
+	if (unlikely(len < offsetof(struct iwl_shared_mem_cfg_v2, rxfifo_addr))) {
+		__iwl_err(fwrt->dev, false, !net_ratelimit(),
+			  "bad shared mem notification size\n");
+		return;
+	}
 
 	fwrt->smem_cfg.num_lmacs = 1;
 
@@ -128,6 +145,12 @@ static void iwl_parse_shared_mem(struct iwl_fw_runtime *fwrt,
 	/* new API has more data, from rxfifo_addr field and on */
 	if (fw_has_capa(&fwrt->fw->ucode_capa,
 			IWL_UCODE_TLV_CAPA_EXTEND_SHARED_MEM_CFG)) {
+		if (unlikely(len < sizeof(*mem_cfg))) {
+			__iwl_err(fwrt->dev, false, !net_ratelimit(),
+				  "bad shared mem notification size (extend)\n");
+			return;
+		}
+
 		BUILD_BUG_ON(sizeof(fwrt->smem_cfg.internal_txfifo_size) !=
 			     sizeof(mem_cfg->internal_txfifo_size));
 
