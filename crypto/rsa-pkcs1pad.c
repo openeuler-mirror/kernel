@@ -382,7 +382,7 @@ static int pkcs1pad_sign(struct akcipher_request *req)
 	int err;
 	unsigned int ps_end, digest_info_size = 0;
 
-	if (!ctx->key_size)
+	if (ctx->key_size < 11)
 		return -EINVAL;
 
 	if (digest_info)
