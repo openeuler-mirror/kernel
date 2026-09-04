@@ -302,7 +302,6 @@ int preimport_commit_prefilled(phys_addr_t start, phys_addr_t end,
 	if (ret)
 		return ret;
 
-	/* TODO: move to out */
 	ret = check_preimport_datapath_common(&ppr->pr, datapath);
 	if (ret)
 		goto err_put_ppr;
