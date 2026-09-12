@@ -1194,7 +1194,9 @@ static int clear_refs_pte_range(pmd_t *pmd, unsigned long addr,
 		if (!pmd_present(*pmd))
 			goto out;
 
-		page = pmd_page(*pmd);
+		page = vm_normal_page_pmd(vma, addr, *pmd);
+		if (!page)
+			goto out;
 
 		/* Clear accessed and referenced bits. */
 		pmdp_test_and_clear_young(vma, addr, pmd);
@@ -1503,7 +1505,7 @@ static int pagemap_pmd_range(pmd_t *pmdp, unsigned long addr, unsigned long end,
 			flags |= PM_SOFT_DIRTY;
 
 		if (pmd_present(pmd)) {
-			page = pmd_page(pmd);
+			page = vm_normal_page_pmd(vma, addr, pmd);
 
 			flags |= PM_PRESENT;
 			if (pmd_soft_dirty(pmd))
