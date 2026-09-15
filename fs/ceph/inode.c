@@ -896,7 +896,7 @@ static int decode_encrypted_symlink(const char *encsym, int enclen, u8 **decsym)
 		kfree(sym);
 		return -EIO;
 	}
-	sym[declen + 1] = '\0';
+	sym[declen] = '\0';
 	*decsym = sym;
 	return declen;
 }
