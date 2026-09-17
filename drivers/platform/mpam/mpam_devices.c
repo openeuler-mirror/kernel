@@ -1693,19 +1693,27 @@ static int mpam_restore_mbwu_state(void *_ris)
 {
 	int i;
 	u64 val;
+	unsigned long flags;
 	struct mon_read mwbu_arg = {};
 	struct mpam_msc_ris *ris = _ris;
+	struct mpam_msc *msc = ris->msc;
 
 	for (i = 0; i < ris->props.num_mbwu_mon; i++) {
-		if (ris->mbwu_state[i].enabled) {
-			val = 0;
-			mwbu_arg.ris = ris;
-			mwbu_arg.ctx = &ris->mbwu_state[i].cfg;
-			mwbu_arg.type = mpam_feat_msmon_mbwu;
-			mwbu_arg.val = &val;
-
-			__ris_msmon_read(&mwbu_arg);
+		spin_lock_irqsave(&msc->mon_sel_lock, flags);
+		if (!ris->mbwu_state[i].enabled) {
+			spin_unlock_irqrestore(&msc->mon_sel_lock, flags);
+			continue;
 		}
+
+		val = 0;
+		mwbu_arg.ris = ris;
+		mwbu_arg.ctx = &ris->mbwu_state[i].cfg;
+		mwbu_arg.type = mpam_feat_msmon_mbwu;
+		mwbu_arg.val = &val;
+
+		spin_unlock_irqrestore(&msc->mon_sel_lock, flags);
+
+		__ris_msmon_read(&mwbu_arg);
 	}
 
 	return 0;
@@ -1723,10 +1731,10 @@ static int mpam_save_mbwu_state(void *arg)
 	struct msmon_mbwu_state *mbwu_state;
 
 	for (i = 0; i < ris->props.num_mbwu_mon; i++) {
+		spin_lock_irqsave(&msc->mon_sel_lock, flags);
 		mbwu_state = &ris->mbwu_state[i];
 		cfg = &mbwu_state->cfg;
 
-		spin_lock_irqsave(&msc->mon_sel_lock, flags);
 		mon_sel = FIELD_PREP(MSMON_CFG_MON_SEL_MON_SEL, i) |
 			  FIELD_PREP(MSMON_CFG_MON_SEL_RIS, ris->ris_idx);
 		mpam_write_monsel_reg(msc, CFG_MON_SEL, mon_sel);
