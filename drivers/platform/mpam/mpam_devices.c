@@ -1868,6 +1868,8 @@ static void mpam_reset_msc(struct mpam_msc *msc, bool online)
 	srcu_read_unlock(&mpam_srcu, idx);
 }
 
+static int mpam_enable_msc_ecr(void *_msc);
+
 static void mpam_reprogram_msc(struct mpam_msc *msc)
 {
 	int idx;
@@ -1922,8 +1924,17 @@ static int mpam_cpu_online(unsigned int cpu)
 		if (msc->reenable_error_ppi)
 			_enable_percpu_irq(&msc->reenable_error_ppi);
 
-		if (atomic_fetch_inc(&msc->online_refs) == 0)
+		if (atomic_fetch_inc(&msc->online_refs) == 0) {
+			/*
+			 * The MSC may have lost its state, including
+			 * MPAMF_ECR.INTEN, while no associated CPU was
+			 * online. Restore the error interrupt enable.
+			 */
+			if (msc->error_irq_hw_enabled)
+				mpam_touch_msc(msc, mpam_enable_msc_ecr, msc);
+
 			mpam_reprogram_msc(msc);
+		}
 		mutex_unlock(&msc->lock);
 	}
 	srcu_read_unlock(&mpam_srcu, idx);
