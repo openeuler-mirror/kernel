@@ -1253,7 +1253,15 @@ static void __ris_msmon_read(void *arg)
 	if (config_mismatch || reset_on_next_read) {
 		write_msmon_ctl_flt_vals(m, ctl_val, flt_val);
 		if (mbwu_state) {
-			mbwu_state->correction = 0;
+			/*
+			 * Reconfiguring a multiplexed monitor for another
+			 * PARTID/PMG invalidates the saved correction.
+			 * Callers setting reset_on_next_read either already
+			 * reset correction themselves (the reset helpers) or
+			 * preserve it across a monitor reset (save/restore).
+			 */
+			if (config_mismatch && !reset_on_next_read)
+				mbwu_state->correction = 0;
 			mbwu_overflow = false;
 		}
 	}
@@ -1711,6 +1719,8 @@ static int mpam_restore_mbwu_state(void *_ris)
 		mwbu_arg.type = mpam_feat_msmon_mbwu;
 		mwbu_arg.val = &val;
 
+		ris->mbwu_state[i].reset_on_next_read = true;
+
 		spin_unlock_irqrestore(&msc->mon_sel_lock, flags);
 
 		__ris_msmon_read(&mwbu_arg);
@@ -1743,13 +1753,10 @@ static int mpam_save_mbwu_state(void *arg)
 		cur_ctl = mpam_read_monsel_reg(msc, CFG_MBWU_CTL);
 		mpam_write_monsel_reg(msc, CFG_MBWU_CTL, 0);
 
-		if (mpam_ris_has_mbwu_long_counter(ris)) {
+		if (mpam_ris_has_mbwu_long_counter(ris))
 			val = mpam_msc_read_mbwu_l(msc);
-			mpam_msc_zero_mbwu_l(msc);
-		} else {
+		else
 			val = mpam_read_monsel_reg(msc, MBWU);
-			mpam_write_monsel_reg(msc, MBWU, 0);
-		}
 
 		cfg->mon = i;
 		cfg->pmg = FIELD_GET(MSMON_CFG_MBWU_FLT_PMG, cur_flt);
