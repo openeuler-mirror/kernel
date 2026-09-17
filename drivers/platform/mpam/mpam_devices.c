@@ -1192,12 +1192,10 @@ static bool read_msmon_mbwu_is_overflow(struct mpam_msc *msc)
 	return overflow;
 }
 
-static void __ris_msmon_read(void *arg)
+static void __ris_msmon_read_locked(struct mon_read *m)
 {
 	bool nrdy = false;
-	unsigned long flags;
 	bool config_mismatch;
-	struct mon_read *m = arg;
 	u64 now;
 	bool mbwu_overflow = false;
 	struct mon_cfg *ctx = m->ctx;
@@ -1208,9 +1206,8 @@ static void __ris_msmon_read(void *arg)
 	struct msmon_csu_state *csu_state = NULL;
 	u32 mon_sel, ctl_val, flt_val, cur_ctl, cur_flt;
 
-	lockdep_assert_held(&msc->lock);
+	lockdep_assert_held(&msc->mon_sel_lock);
 
-	spin_lock_irqsave(&msc->mon_sel_lock, flags);
 	mon_sel = FIELD_PREP(MSMON_CFG_MON_SEL_MON_SEL, ctx->mon) |
 		  FIELD_PREP(MSMON_CFG_MON_SEL_RIS, ris->ris_idx);
 	mpam_write_monsel_reg(msc, CFG_MON_SEL, mon_sel);
@@ -1329,7 +1326,6 @@ static void __ris_msmon_read(void *arg)
 		m->err = -EINVAL;
 		break;
 	}
-	spin_unlock_irqrestore(&msc->mon_sel_lock, flags);
 
 	if (nrdy) {
 		m->err = -EBUSY;
@@ -1341,6 +1337,19 @@ static void __ris_msmon_read(void *arg)
 
 	*(m->val) += now;
 	m->err = 0;
+}
+
+static void __ris_msmon_read(void *arg)
+{
+	struct mon_read *m = arg;
+	struct mpam_msc *msc = m->ris->msc;
+	unsigned long flags;
+
+	lockdep_assert_held(&msc->lock);
+
+	spin_lock_irqsave(&msc->mon_sel_lock, flags);
+	__ris_msmon_read_locked(m);
+	spin_unlock_irqrestore(&msc->mon_sel_lock, flags);
 }
 
 static int _msmon_read(struct mpam_component *comp, struct mon_read *arg)
@@ -1721,9 +1730,9 @@ static int mpam_restore_mbwu_state(void *_ris)
 
 		ris->mbwu_state[i].reset_on_next_read = true;
 
-		spin_unlock_irqrestore(&msc->mon_sel_lock, flags);
+		__ris_msmon_read_locked(&mwbu_arg);
 
-		__ris_msmon_read(&mwbu_arg);
+		spin_unlock_irqrestore(&msc->mon_sel_lock, flags);
 	}
 
 	return 0;
@@ -1733,8 +1742,9 @@ static int mpam_save_mbwu_state(void *arg)
 {
 	int i;
 	u64 val;
-	struct mon_cfg *cfg;
 	unsigned long flags;
+	struct mon_cfg *cfg;
+	struct mon_read mbwu_arg;
 	u32 cur_flt, cur_ctl, mon_sel;
 	struct mpam_msc_ris *ris = arg;
 	struct mpam_msc *msc = ris->msc;
@@ -1753,17 +1763,37 @@ static int mpam_save_mbwu_state(void *arg)
 		cur_ctl = mpam_read_monsel_reg(msc, CFG_MBWU_CTL);
 		mpam_write_monsel_reg(msc, CFG_MBWU_CTL, 0);
 
-		if (mpam_ris_has_mbwu_long_counter(ris))
-			val = mpam_msc_read_mbwu_l(msc);
-		else
-			val = mpam_read_monsel_reg(msc, MBWU);
-
 		cfg->mon = i;
 		cfg->pmg = FIELD_GET(MSMON_CFG_MBWU_FLT_PMG, cur_flt);
 		cfg->match_pmg = FIELD_GET(MSMON_CFG_x_CTL_MATCH_PMG, cur_ctl);
 		cfg->partid = FIELD_GET(MSMON_CFG_MBWU_FLT_PARTID, cur_flt);
-		mbwu_state->correction += val;
 		mbwu_state->enabled = FIELD_GET(MSMON_CFG_x_CTL_EN, cur_ctl);
+
+		if (!mbwu_state->enabled) {
+			spin_unlock_irqrestore(&msc->mon_sel_lock, flags);
+			continue;
+		}
+
+		val = 0;
+		mbwu_arg = (struct mon_read) {
+			.ris = ris,
+			.ctx = cfg,
+			.type = mpam_feat_msmon_mbwu,
+			.val = &val,
+		};
+
+		__ris_msmon_read_locked(&mbwu_arg);
+
+		mbwu_state->reset_on_next_read = true;
+		if (!mbwu_arg.err &&
+		    !mpam_has_quirk(HISI_SKIP_MBM_OVERFLOW, msc)) {
+			/*
+			 * __ris_msmon_read_locked() already included the
+			 * previous correction value.
+			 */
+			mbwu_state->correction = val;
+		}
+
 		spin_unlock_irqrestore(&msc->mon_sel_lock, flags);
 	}
 
