@@ -49,6 +49,9 @@
 #include "qplib_rcfw.h"
 #include "qplib_sp.h"
 
+/* SRQ WQEs use a fixed 128 byte SGE array (struct rq_wqe). */
+#define BNXT_STATIC_MAX_SGE	6
+
 const struct bnxt_qplib_gid bnxt_qplib_gid_zero = {{ 0, 0, 0, 0, 0, 0, 0, 0,
 						     0, 0, 0, 0, 0, 0, 0, 0 } };
 
@@ -134,7 +137,7 @@ int bnxt_qplib_get_dev_attr(struct bnxt_qplib_rcfw *rcfw,
 
 	attr->max_srq = le16_to_cpu(sb->max_srq);
 	attr->max_srq_wqes = le32_to_cpu(sb->max_srq_wr) - 1;
-	attr->max_srq_sges = sb->max_srq_sge;
+	attr->max_srq_sges = min_t(u32, sb->max_srq_sge, BNXT_STATIC_MAX_SGE);
 	attr->max_pkey = le32_to_cpu(sb->max_pkeys);
 	/*
 	 * Some versions of FW reports more than 0xFFFF.
