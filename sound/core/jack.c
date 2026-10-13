@@ -163,7 +163,9 @@ static struct snd_jack_kctl * snd_jack_kctl_new(struct snd_card *card, const cha
 
 	return jack_kctl;
 error:
-	snd_ctl_free_one(kctl);
+	down_write(&card->controls_rwsem);
+	snd_ctl_remove(card, kctl);
+	up_write(&card->controls_rwsem);
 	return NULL;
 }
 
