@@ -268,6 +268,9 @@ struct kfd_dev {
 	/* QCM Device instance */
 	struct device_queue_manager *dqm;
 
+	/* Number of KFD processes currently using this device */
+	atomic_t kfd_processes_count;
+
 	bool init_complete;
 	/*
 	 * Interrupts of interest to KFD are copied
@@ -1114,6 +1117,7 @@ void kfd_signal_vm_fault_event(struct kfd_dev *dev, u32 pasid,
 				struct kfd_vm_fault_info *info);
 
 void kfd_signal_reset_event(struct kfd_dev *dev);
+void kfd_signal_process_terminate_event(struct kfd_process *p);
 
 void kfd_flush_tlb(struct kfd_process_device *pdd);
 
