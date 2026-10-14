@@ -1524,6 +1524,10 @@ void nf_conntrack_free(struct nf_conn *ct)
 	 */
 	WARN_ON(atomic_read(&ct->ct_general.use) != 0);
 
+	rcu_read_lock();
+	nf_ct_timeout_put(ct);
+	rcu_read_unlock();
+
 	nf_ct_ext_destroy(ct);
 	kmem_cache_free(nf_conntrack_cachep, ct);
 	smp_mb__before_atomic();
