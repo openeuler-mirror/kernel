@@ -920,7 +920,11 @@ void bpf_local_storage_map_free(struct bpf_map *map,
 				migrate_disable();
 				this_cpu_inc(*busy_counter);
 			}
-			bpf_selem_unlink(selem, true);
+			/* The owner is alive and a sleepable program may still walk
+			 * its list under rcu_read_lock_trace(), so free the selem
+			 * and storage only after an RCU Tasks Trace grace period.
+			 */
+			bpf_selem_unlink(selem, false);
 			if (busy_counter) {
 				this_cpu_dec(*busy_counter);
 				migrate_enable();
