@@ -2082,6 +2082,57 @@ void kvm_set_vm_id_reg(struct kvm *kvm, u32 reg, u64 val)
 	*p = val;
 }
 
+static bool kvm_idreg_has_feat(struct kvm *kvm, u32 reg, u64 mask, u64 imp)
+{
+	return FIELD_GET(mask, kvm_read_vm_id_reg(kvm, reg)) >= imp;
+}
+
+/*
+ * S1PIE and S1POE imply TCR2 and ATS1A, and S1POE also implies HPDS, but
+ * userspace can set them independently.
+ */
+static bool kvm_idreg_s1pie(struct kvm *kvm)
+{
+	return (kvm_idreg_has_feat(kvm, SYS_ID_AA64MMFR3_EL1,
+				    ID_AA64MMFR3_EL1_S1PIE_MASK,
+				    ID_AA64MMFR3_EL1_S1PIE_IMP) &&
+		kvm_idreg_has_feat(kvm, SYS_ID_AA64MMFR3_EL1,
+				   ID_AA64MMFR3_EL1_TCRX_MASK,
+				   ID_AA64MMFR3_EL1_TCRX_IMP) &&
+		kvm_idreg_has_feat(kvm, SYS_ID_AA64ISAR2_EL1,
+				   ID_AA64ISAR2_EL1_ATS1A_MASK,
+				   ID_AA64ISAR2_EL1_ATS1A_IMP));
+}
+
+static bool kvm_idreg_s1poe(struct kvm *kvm)
+{
+	return (kvm_idreg_has_feat(kvm, SYS_ID_AA64MMFR3_EL1,
+				    ID_AA64MMFR3_EL1_S1POE_MASK,
+				    ID_AA64MMFR3_EL1_S1POE_IMP) &&
+		kvm_idreg_has_feat(kvm, SYS_ID_AA64MMFR3_EL1,
+				   ID_AA64MMFR3_EL1_TCRX_MASK,
+				   ID_AA64MMFR3_EL1_TCRX_IMP) &&
+		kvm_idreg_has_feat(kvm, SYS_ID_AA64ISAR2_EL1,
+				   ID_AA64ISAR2_EL1_ATS1A_MASK,
+				   ID_AA64ISAR2_EL1_ATS1A_IMP) &&
+		kvm_idreg_has_feat(kvm, SYS_ID_AA64MMFR1_EL1,
+				   ID_AA64MMFR1_EL1_HPDS_MASK,
+				   ID_AA64MMFR1_EL1_HPDS_IMP));
+}
+
+void kvm_idregs_enforce_dependencies(struct kvm *kvm)
+{
+	u64 val = kvm_read_vm_id_reg(kvm, SYS_ID_AA64MMFR3_EL1);
+
+	if (!kvm_idreg_s1pie(kvm))
+		val &= ~ID_AA64MMFR3_EL1_S1PIE;
+
+	if (!kvm_idreg_s1poe(kvm))
+		val &= ~ID_AA64MMFR3_EL1_S1POE;
+
+	kvm_set_vm_id_reg(kvm, SYS_ID_AA64MMFR3_EL1, val);
+}
+
 static int get_raz_reg(struct kvm_vcpu *vcpu, const struct sys_reg_desc *rd,
 		       u64 *val)
 {

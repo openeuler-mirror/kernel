@@ -1508,6 +1508,7 @@ static inline u64 *__vm_id_reg(struct kvm_arch *ka, u32 reg)
 	({ u64 __val = *__vm_id_reg(&(kvm)->arch, reg); __val; })
 
 void kvm_set_vm_id_reg(struct kvm *kvm, u32 reg, u64 val);
+void kvm_idregs_enforce_dependencies(struct kvm *kvm);
 
 extern bool force_wfi_trap;
 extern bool kvm_ncsnp_support;
