@@ -203,10 +203,30 @@ static bool validate_update_info(const struct obmm_region *region,
 	return true;
 }
 
-static int obmm_vma_mprotect(struct vm_area_struct *vma __always_unused,
-			     unsigned long start __always_unused, unsigned long end __always_unused,
+static int obmm_vma_mprotect(struct vm_area_struct *vma,
+			     unsigned long start, unsigned long end,
 			     unsigned long newflags __always_unused)
 {
+	struct obmm_region *reg = vma->vm_file->private_data;
+
+	/* Kernel-managed mode pairs a permission change with cache maintenance
+	 * through OBMM_SHMDEV_UPDATE_RANGE; userspace-coherence mode has neither
+	 * counters nor kernel-side cache work to pair, so mprotect is a plain
+	 * protection change. Regions with mmap_granu == OBMM_MMAP_GRANU_PMD
+	 * require PMD-aligned ranges: a partial range would split the PMD leaf
+	 * into PTEs, giving up the PMD-granular mapping, and
+	 * obmm_vma_may_split() refuses an unaligned split anyway.
+	 */
+	if (obmm_usp_cc_available()) {
+		if (reg->mmap_granu == OBMM_MMAP_GRANU_PMD &&
+		    (!IS_ALIGNED(start, PMD_SIZE) || !IS_ALIGNED(end, PMD_SIZE))) {
+			pr_err("mprotect on PMD-granularity mapping must be PMD-aligned: start=%#lx end=%#lx\n",
+			       start, end);
+			return -EINVAL;
+		}
+		return 0;
+	}
+
 	pr_warn("mprotect not supported\n");
 	return -EOPNOTSUPP;
 }

@@ -79,8 +79,12 @@ static inline unsigned long vm_flags_to_mem_state(vm_flags_t vm_flags, bool cach
 {
 	unsigned long access = vm_flags_to_access(vm_flags);
 
-	if (access != OBMM_SHM_MEM_NO_ACCESS)
-		access |= cacheable ? OBMM_SHM_MEM_NORMAL : OBMM_SHM_MEM_NORMAL_NC;
+	/*
+	 * Keep the cacheability in the initial pgprot even for PROT_NONE:
+	 * mprotect() only preserves the memory type already encoded there, so
+	 * a non-cacheable mapping must not start from a plain PAGE_NONE.
+	 */
+	access |= cacheable ? OBMM_SHM_MEM_NORMAL : OBMM_SHM_MEM_NORMAL_NC;
 
 	return access;
 }
