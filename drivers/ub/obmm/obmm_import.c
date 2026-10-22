@@ -364,6 +364,9 @@ static int import_flush_range(struct obmm_backend *be, u64 off, u64 len, u8 cach
 	if (ret)
 		return ret;
 
+	/* Every hisi_soc maintenance hands the cleaned data to the UB write
+	 * queue, which does not reach the peer until it is drained.
+	 */
 	if (cache_ops == OBMM_SHM_CACHE_WB_INVAL || cache_ops == OBMM_SHM_CACHE_WB_ONLY)
 		return ub_write_queue_flush(imp->scna);
 	return 0;
