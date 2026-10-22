@@ -38,6 +38,12 @@ static void obmm_vma_open(struct vm_area_struct *vma)
 	/* atomic to avoid deadlock: update_range holds state_mutex when calling split_vma */
 	atomic_inc(&reg->mmap_count);
 
+	/* userspace-coherence mode has no ownership counters; ->open() only
+	 * keeps mmap_count in step with ->close().
+	 */
+	if (obmm_usp_cc_available())
+		return;
+
 	/*
 	 * ->open() is only called for a VMA the kernel derived from an
 	 * existing one, while ->close() releases the ownership counters of
@@ -62,7 +68,7 @@ static void obmm_vma_open(struct vm_area_struct *vma)
 	 * Split and copy are told apart by the address range: at split time
 	 * the new VMA is still inside the parent, whereas a copy never
 	 * intersects an existing VMA.  (fork() also calls ->open(), after
-	 * linking the VMA, but OBMM VMAs are VM_DONTCOPY.)
+	 * linking the VMA, but kernel-managed VMAs are VM_DONTCOPY.)
 	 */
 	other = find_vma_intersection(vma->vm_mm, vma->vm_start, vma->vm_end);
 	if (other && other != vma)
@@ -82,16 +88,13 @@ static void obmm_vma_open(struct vm_area_struct *vma)
 		       vma->vm_start, vma->vm_end, ERR_PTR(ret));
 }
 
-static void obmm_vma_close(struct vm_area_struct *vma)
+static void vma_close_managed(struct obmm_region *reg, struct vm_area_struct *vma)
 {
-	struct obmm_region *reg = vma->vm_file->private_data;
 	uint8_t access = vm_flags_to_access(vma->vm_flags);
 	unsigned long region_pgoff = vma->vm_pgoff;
 	unsigned long npages = (vma->vm_end - vma->vm_start) >> PAGE_SHIFT;
 	uint8_t cache_ops = OBMM_SHM_CACHE_NONE;
 	int ret;
-
-	mutex_lock(&reg->state_mutex);
 
 	/* Only cacheable mappings take ownership counters at mmap time.  Use
 	 * the VMA's own O_SYNC flag, exactly like the mmap side, so an O_SYNC
@@ -113,6 +116,34 @@ static void obmm_vma_close(struct vm_area_struct *vma)
 			if (ret)
 				pr_err("vma close: cache flush failed: %d\n", ret);
 		}
+	}
+}
+
+static void obmm_vma_close(struct vm_area_struct *vma)
+{
+	struct obmm_region *reg = vma->vm_file->private_data;
+	unsigned long region_pgoff = vma->vm_pgoff;
+	unsigned long npages = (vma->vm_end - vma->vm_start) >> PAGE_SHIFT;
+	int ret;
+
+	mutex_lock(&reg->state_mutex);
+
+	if (obmm_usp_cc_available()) {
+		/* no ownership counters, but still publish at teardown: an
+		 * abnormal munmap (kill, crash) cannot rely on the app having
+		 * run its userspace maintenance, and dirty lines left behind
+		 * would be lost by the unimport INVAL. WB_INVAL is a superset
+		 * of every release-side op and near-idempotent on clean lines.
+		 */
+		if (reg->mmap_mode == OBMM_MMAP_NORMAL) {
+			ret = obmm_region_flush_range(reg, region_pgoff << PAGE_SHIFT,
+						      npages << PAGE_SHIFT,
+						      OBMM_SHM_CACHE_WB_INVAL);
+			if (ret)
+				pr_err("vma close: cache flush failed: %d\n", ret);
+		}
+	} else {
+		vma_close_managed(reg, vma);
 	}
 
 	if (atomic_dec_and_test(&reg->mmap_count)) {
@@ -860,21 +891,23 @@ static int obmm_shm_fops_mmap(struct file *file, struct vm_area_struct *vma)
 	}
 
 	if (reg->mmap_mode == OBMM_MMAP_NORMAL) {
-		ret = init_ownership_info(reg);
-		if (ret)
-			goto reset_cur_osync;
+		if (!obmm_usp_cc_available()) {
+			ret = init_ownership_info(reg);
+			if (ret)
+				goto reset_cur_osync;
 
-		access = vm_flags_to_access(vma->vm_flags);
-		ret = update_vma_perm_count(reg, vma->vm_pgoff, size >> PAGE_SHIFT,
-					    OBMM_SHM_MEM_NO_ACCESS, access, NULL,
-					    &done_npages);
-		if (ret) {
-			pr_err("mmap region %d: failed to update ownership counters. ret=%pe\n",
-			       reg->regionid, ERR_PTR(ret));
-			/* undo only the prefix of pages that was committed */
-			update_vma_perm_count(reg, vma->vm_pgoff, done_npages,
-					      access, OBMM_SHM_MEM_NO_ACCESS, NULL, NULL);
-			goto reset_cur_osync;
+			access = vm_flags_to_access(vma->vm_flags);
+			ret = update_vma_perm_count(reg, vma->vm_pgoff, size >> PAGE_SHIFT,
+						    OBMM_SHM_MEM_NO_ACCESS, access, NULL,
+						    &done_npages);
+			if (ret) {
+				pr_err("mmap region %d: failed to update ownership counters. ret=%pe\n",
+				       reg->regionid, ERR_PTR(ret));
+				/* undo only the prefix of pages that was committed */
+				update_vma_perm_count(reg, vma->vm_pgoff, done_npages,
+						      access, OBMM_SHM_MEM_NO_ACCESS, NULL, NULL);
+				goto reset_cur_osync;
+			}
 		}
 	}
 
