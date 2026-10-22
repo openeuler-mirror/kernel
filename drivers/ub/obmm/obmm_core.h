@@ -221,6 +221,11 @@ static inline bool region_switch_in_flight(const struct obmm_region *reg)
 	return obmm_switch_state_transitional(READ_ONCE(reg->switch_state));
 }
 
+/* Userspace-coherence mode: derived from the probed hardware capabilities. */
+bool obmm_usp_cc_available(void);
+bool obmm_hw_clean_no_flush(void);
+bool obmm_hw_wb_needs_drain(void);
+
 /* per-node memseg lists of an export-pool backend (obmm_backend.h) */
 struct mem_description_pool {
 	struct list_head head[OBMM_MAX_LOCAL_NUMA_NODES];
