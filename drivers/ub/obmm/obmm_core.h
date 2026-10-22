@@ -41,7 +41,10 @@
 extern size_t __obmm_memseg_size;
 #define OBMM_MEMSEG_SIZE __obmm_memseg_size
 /*
- * The maximum of {OBMM_MEMSEG_SIZE, PAGE_SIZE and CACHE_MAINTAIN_GRANU}.
+ * The maximum of {OBMM_MEMSEG_SIZE, PAGE_SIZE and the granularity of the
+ * hardware cache-maintenance interface}. The 2M floor comes from
+ * OBMM_MEMSEG_SIZE and PMD-sized mappings; HHA maintenance only requires
+ * 128B alignment.
  */
 #define OBMM_BASIC_GRANU ((unsigned long)SZ_2M)
 

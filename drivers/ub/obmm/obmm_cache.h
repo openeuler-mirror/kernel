@@ -28,7 +28,6 @@ static inline bool obmm_is_valid_cache_ops(unsigned long cache_ops)
 }
 /* Caller must guarantee that there is no concurrent modify requests made to the same va range. */
 int modify_pgtable_prot(struct mm_struct *mm, void *va, size_t size, bool cacheable);
-int obmm_cache_clear(void);
 
 /* Defined in drivsers/soc/hisilicon, exported but not defined in their header file. */
 extern int hisi_soc_cache_maintain(phys_addr_t addr, size_t size,

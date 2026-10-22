@@ -99,7 +99,8 @@ static int clear_block(struct conti_mem_allocator *a __always_unused, struct mem
 
 	ret = set_linear_mapping_invalid(pa >> PAGE_SHIFT, (pa + size) >> PAGE_SHIFT, false);
 	if (ret < 0) {
-		pr_err_ratelimited("%s: error setting kernel pagetable; set_inval=false", __func__);
+		pr_err_ratelimited("%s: error setting kernel pagetable; set_invalid=false\n",
+				   __func__);
 		return ret;
 	}
 	va = ioremap_cache(pa, size);
@@ -113,13 +114,14 @@ static int clear_block(struct conti_mem_allocator *a __always_unused, struct mem
 	/* flush cache after set_linear_mapping_invalid */
 	ret = set_linear_mapping_invalid(pa >> PAGE_SHIFT, (pa + size) >> PAGE_SHIFT, true);
 	if (ret < 0) {
-		pr_err_ratelimited("%s: error setting kernel pagetable; set_inval=false", __func__);
+		pr_err_ratelimited("%s: error setting kernel pagetable; set_invalid=true\n",
+				   __func__);
 		return ret;
 	}
 	ret = flush_cache_by_pa(pa, size, OBMM_SHM_CACHE_WB_INVAL);
 	if (ret) {
 		pr_err_ratelimited("%s: failed to flush cache: %d; retval=%d\n", __func__,
-				   OBMM_SHM_CACHE_INVAL, ret);
+				   OBMM_SHM_CACHE_WB_INVAL, ret);
 		return ret;
 	}
 	return 0;
@@ -220,22 +222,22 @@ static bool cma_need_expand(struct conti_mem_allocator *a)
 	return false;
 }
 
-static int set_memseg_linear_mapping_invalid(struct memseg_node *node, bool set_nc)
+static int set_memseg_linear_mapping_invalid(struct memseg_node *node, bool set_invalid)
 {
 	int ret;
 	unsigned long start_pfn, end_pfn;
 
 	start_pfn = PHYS_PFN(node->addr);
 	end_pfn = PHYS_PFN(node->addr + node->size);
-	pr_debug("call external: set_linear_mapping_invalid(set_nc=%d)\n", set_nc);
-	ret = set_linear_mapping_invalid(start_pfn, end_pfn, set_nc);
+	pr_debug("call external: set_linear_mapping_invalid(set_invalid=%d)\n", set_invalid);
+	ret = set_linear_mapping_invalid(start_pfn, end_pfn, set_invalid);
 	if (ret) {
-		pr_err("failed to update kernel linear mapping cacheability: error=%pe.\n",
+		pr_err("failed to invalidate kernel linear mapping: error=%pe.\n",
 		       ERR_PTR(ret));
 		return ret;
 	}
-	pr_debug("external called: set_linear_mapping_invalid(set_nc=%d, ret=%pe)\n",
-		 set_nc, ERR_PTR(ret));
+	pr_debug("external called: set_linear_mapping_invalid(set_invalid=%d, ret=%pe)\n",
+		 set_invalid, ERR_PTR(ret));
 	return 0;
 }
 
