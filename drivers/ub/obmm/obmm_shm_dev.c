@@ -1076,8 +1076,8 @@ static bool validate_ownership_perm(struct file *file,
 #define OBMM_UPDATE_VM_FLAGS_MASK \
 	(VM_READ | VM_WRITE | VM_MAYREAD | VM_MAYWRITE | VM_EXEC)
 
-static long obmm_shm_update_range(struct file *file,
-				  const struct obmm_cmd_update_range *update_info)
+static long update_range_managed(struct file *file,
+				 const struct obmm_cmd_update_range *update_info)
 {
 	struct obmm_region *reg = file->private_data;
 	struct mm_struct *mm = current->mm;
@@ -1346,6 +1346,21 @@ rollback:
 	mutex_unlock(&reg->state_mutex);
 	mmap_write_unlock(mm);
 	return ret;
+}
+
+static long obmm_shm_update_range(struct file *file,
+				  const struct obmm_cmd_update_range *update_info)
+{
+	/* in userspace-coherence mode caches are maintained in user space and
+	 * the ownership machinery was never initialized. Must precede
+	 * validate_update_info, whose ownership_info check would misreport
+	 * -EINVAL instead of the agreed -EOPNOTSUPP; callers on old libobmm
+	 * fail loudly here.
+	 */
+	if (obmm_usp_cc_available())
+		return -EOPNOTSUPP;
+
+	return update_range_managed(file, update_info);
 }
 
 static long obmm_shm_fops_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
