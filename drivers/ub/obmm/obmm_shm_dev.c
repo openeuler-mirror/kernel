@@ -848,8 +848,15 @@ static int obmm_shm_fops_mmap(struct file *file, struct vm_area_struct *vma)
 	 * later UPDATE_RANGE write grant would turn this PFNMAP VMA into a
 	 * COW mapping and trip vmf_insert_pfn's BUG_ON.
 	 */
-	set_flags = VM_DONTCOPY | VM_DONTEXPAND | VM_LOCKED | VM_PFNMAP |
+	set_flags = VM_DONTEXPAND | VM_LOCKED | VM_PFNMAP |
 		    VM_IO | VM_DONTDUMP | VM_SHARED;
+	/* VM_DONTCOPY protects the ownership counters, which are seeded in
+	 * mmap only: a forked child's vma_close would drop counters it never
+	 * added. userspace-coherence mode has no counters, and its static
+	 * cacheable PTEs are inherited verbatim by fork.
+	 */
+	if (!obmm_usp_cc_available())
+		set_flags |= VM_DONTCOPY;
 	vm_flags_set(vma, set_flags);
 	cacheable = !o_sync;
 	mem_state = vm_flags_to_mem_state(vma->vm_flags, cacheable);
