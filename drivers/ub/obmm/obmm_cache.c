@@ -47,6 +47,11 @@ int ub_write_queue_flush(uint32_t scna)
 /* the flush_cache_by_pa will yield CPU */
 #define MAX_RESCHED_ROUND 10
 #define CACHE_FLUSH_RETRY_MS 10
+/*
+ * HHA maintenance is globally serialized (concurrent requests get -EBUSY), so
+ * callers queue on this semaphore instead of msleep-retrying against a busy
+ * engine.
+ */
 int flush_cache_by_pa(phys_addr_t addr, size_t size, unsigned long cache_ops)
 {
 	static DEFINE_SEMAPHORE(sem, 1);
