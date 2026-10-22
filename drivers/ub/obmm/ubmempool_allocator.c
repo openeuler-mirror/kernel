@@ -90,7 +90,7 @@ void free_memory_contiguous(struct mem_description_pool *desc)
 	}
 }
 
-static int clear_block(struct conti_mem_allocator *a __always_unused, struct memseg_node *p)
+static int clear_block_managed(struct memseg_node *p)
 {
 	phys_addr_t pa = p->addr;
 	size_t size = p->size;
@@ -128,6 +128,27 @@ static int clear_block(struct conti_mem_allocator *a __always_unused, struct mem
 out_recover_kernel_pagetable:
 	WARN_ON(set_linear_mapping_invalid(pa >> PAGE_SHIFT, (pa + size) >> PAGE_SHIFT, true));
 	return ret;
+}
+
+static int clear_block(struct conti_mem_allocator *a __always_unused, struct memseg_node *p)
+{
+	phys_addr_t pa = p->addr;
+	size_t size = p->size;
+	int ret;
+
+	/* The provider keeps its linear mapping where a kernel clean by PA does
+	 * not flush the data back to the remote node, independent of the mode.
+	 */
+	if (!obmm_hw_clean_no_flush())
+		return clear_block_managed(p);
+
+	memset(phys_to_virt(pa), 0, size);
+	ret = flush_cache_by_pa(pa, size, OBMM_SHM_CACHE_WB_INVAL);
+	if (ret) {
+		pr_err_ratelimited("%s: failed to flush cache: ret=%d\n", __func__, ret);
+		return ret;
+	}
+	return 0;
 }
 
 int allocate_memory_contiguous(uint64_t size[], int length, struct mem_description_pool *desc,
@@ -265,9 +286,11 @@ static struct memseg_node *hugetlb_pmd_alloc_memseg(struct conti_mem_allocator *
 		goto out_free_seg;
 	}
 
-	ret = set_memseg_linear_mapping_invalid(node, true);
-	if (unlikely(ret))
-		goto out_free_seg;
+	if (!obmm_hw_clean_no_flush()) {
+		ret = set_memseg_linear_mapping_invalid(node, true);
+		if (unlikely(ret))
+			goto out_free_seg;
+	}
 
 	return node;
 
@@ -293,7 +316,11 @@ static void hugetlb_free_memseg(struct conti_mem_allocator *a __always_unused,
 
 	folio = pfn_folio(node->addr >> PAGE_SHIFT);
 
-	set_memseg_linear_mapping_invalid(node, false);
+	/* Nothing to restore where the mapping was never invalidated; the
+	 * capability is fixed for the module's lifetime.
+	 */
+	if (!obmm_hw_clean_no_flush())
+		set_memseg_linear_mapping_invalid(node, false);
 
 	ret = hugetlb_pool_free(folio);
 	if (unlikely(ret != 0))
@@ -326,9 +353,11 @@ static struct memseg_node *hugetlb_pud_alloc_memseg(struct conti_mem_allocator *
 		goto out_free_seg;
 	}
 
-	ret = set_memseg_linear_mapping_invalid(node, true);
-	if (unlikely(ret))
-		goto out_free_seg;
+	if (!obmm_hw_clean_no_flush()) {
+		ret = set_memseg_linear_mapping_invalid(node, true);
+		if (unlikely(ret))
+			goto out_free_seg;
+	}
 
 	return node;
 
@@ -354,8 +383,11 @@ static void buddy_free_memseg(struct conti_mem_allocator *a __always_unused,
 
 	folio = pfn_folio(node->addr >> PAGE_SHIFT);
 
-	set_memseg_linear_mapping_invalid(node, false);
-
+	/* Only a provider that invalidated its linear mapping has to restore it;
+	 * pfn_range_free() releases either kind of folio.
+	 */
+	if (!obmm_hw_clean_no_flush())
+		set_memseg_linear_mapping_invalid(node, false);
 	ret = pfn_range_free(folio);
 	if (unlikely(ret != 0))
 		pr_err("failed to free buddy folio, ret=%pe.\n", ERR_PTR(ret));
@@ -388,9 +420,11 @@ static struct memseg_node *buddy_alloc_memseg(struct conti_mem_allocator *a)
 		goto out_free_seg;
 	}
 
-	ret = set_memseg_linear_mapping_invalid(node, true);
-	if (unlikely(ret))
-		goto out_free_seg;
+	if (!obmm_hw_clean_no_flush()) {
+		ret = set_memseg_linear_mapping_invalid(node, true);
+		if (unlikely(ret))
+			goto out_free_seg;
+	}
 
 	return node;
 
