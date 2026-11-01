@@ -688,9 +688,15 @@ static struct bpf_prog_list *find_detach_entry(struct list_head *progs,
 			return ERR_PTR(-ENOENT);
 
 		/* to maintain backward compatibility NONE and OVERRIDE cgroups
-		 * allow detaching with invalid FD (prog==NULL) in legacy mode
+		 * allow detaching with invalid FD (prog==NULL) in legacy mode.
+		 * Without the FD of the attached program the caller needs
+		 * CAP_NET_ADMIN or CAP_SYS_ADMIN in the initial user namespace.
 		 */
-		return list_first_entry(progs, typeof(*pl), node);
+		pl = list_first_entry(progs, typeof(*pl), node);
+		if (pl->prog != prog &&
+		    !capable(CAP_NET_ADMIN) && !capable(CAP_SYS_ADMIN))
+			return ERR_PTR(-EPERM);
+		return pl;
 	}
 
 	if (!prog && !link)
