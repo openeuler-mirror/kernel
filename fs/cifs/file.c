@@ -1969,6 +1969,7 @@ cifs_get_writable_file(struct cifsInodeInfo *cifs_inode, int flags,
 	unsigned int refind = 0;
 	bool fsuid_only = flags & FIND_WR_FSUID_ONLY;
 	bool with_delete = flags & FIND_WR_WITH_DELETE;
+	bool no_direct = flags & FIND_WR_NO_DIRECT;
 	*ret_file = NULL;
 
 	/*
@@ -2001,6 +2002,8 @@ refind_writable:
 		if (fsuid_only && !uid_eq(open_file->uid, current_fsuid()))
 			continue;
 		if (with_delete && !(open_file->fid.access & DELETE))
+			continue;
+		if (no_direct && (open_file->f_flags & O_DIRECT))
 			continue;
 		if (OPEN_FMODE(open_file->f_flags) & FMODE_WRITE) {
 			if (!open_file->invalidHandle) {
@@ -2167,8 +2170,11 @@ static int cifs_partialpagewrite(struct page *page, unsigned from, unsigned to)
 	if (mapping->host->i_size - offset < (loff_t)to)
 		to = (unsigned)(mapping->host->i_size - offset);
 
-	rc = cifs_get_writable_file(CIFS_I(mapping->host), FIND_WR_ANY,
+	rc = cifs_get_writable_file(CIFS_I(mapping->host), FIND_WR_NO_DIRECT,
 				    &open_file);
+	if (rc)
+		rc = cifs_get_writable_file(CIFS_I(mapping->host), FIND_WR_ANY,
+					    &open_file);
 	if (!rc) {
 		bytes_written = cifs_write(open_file, open_file->pid,
 					   write_data, to - from, &offset);
@@ -2367,7 +2373,11 @@ retry:
 		if (cfile)
 			cifsFileInfo_put(cfile);
 
-		rc = cifs_get_writable_file(CIFS_I(inode), FIND_WR_ANY, &cfile);
+		rc = cifs_get_writable_file(CIFS_I(inode), FIND_WR_NO_DIRECT,
+					    &cfile);
+		if (rc)
+			rc = cifs_get_writable_file(CIFS_I(inode), FIND_WR_ANY,
+						    &cfile);
 
 		/* in case of an error store it to return later */
 		if (rc)
