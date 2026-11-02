@@ -924,9 +924,17 @@ static void mpam_ris_hw_probe(struct mpam_msc_ris *ris)
 		u16 partid_max = FIELD_GET(MPAMF_PARTID_NRW_IDR_INTPARTID_MAX, nrwidr);
 
 		mpam_set_feature(mpam_feat_partid_nrw, props);
-		msc->intpartid_max = min(msc->partid_max, partid_max);
+		msc->intpartid_max = min(msc->intpartid_max, partid_max);
 	} else {
-		msc->intpartid_max = msc->partid_max;
+		/*
+		 * Without narrowing every request PARTID needs its own
+		 * configuration, so the intPARTID space is the RIS's own
+		 * PARTID space. Take the minimum over all RIS instead of
+		 * overwriting: a previous RIS may have had a smaller limit.
+		 */
+		msc->intpartid_max = min(msc->intpartid_max,
+					 FIELD_GET(MPAMF_IDR_PARTID_MAX,
+						   ris->idr));
 	}
 }
 
@@ -958,6 +966,7 @@ static int mpam_msc_hw_probe(struct mpam_msc *msc)
 
 	/* Use these values so partid/pmg always starts with a valid value */
 	msc->partid_max = FIELD_GET(MPAMF_IDR_PARTID_MAX, idr);
+	msc->intpartid_max = msc->partid_max;
 	msc->pmg_max = FIELD_GET(MPAMF_IDR_PMG_MAX, idr);
 
 	if (mpam_has_quirk(HISI_SHRINK_PMG_MAX, msc))
