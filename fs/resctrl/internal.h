@@ -68,21 +68,22 @@ static inline struct rdt_fs_context *rdt_fc2context(struct fs_context *fc)
 }
 
 /**
- * union mon_data_bits - Monitoring details for each event file
- * @priv:              Used to store monitoring event data in @u
- *                     as kernfs private data
+ * struct mon_data - Monitoring details for each event file
+ * @list:              Member of the global @mon_data_kn_priv_list list
  * @rid:               Resource id associated with the event file
  * @evtid:             Event id associated with the event file
  * @domid:             The domain to which the event file belongs
- * @u:                 Name of the bit fields struct
+ *
+ * Stored as the kernfs kn->priv pointer. Allocated rather than packed into
+ * the pointer, so that @domid keeps the full width of the cache-id from the
+ * ACPI PPTT (MPAM platforms use sparse ids wider than the 14 bits a bitfield
+ * in the pointer has room for).
  */
-union mon_data_bits {
-	void *priv;
-	struct {
-		unsigned int rid		: 10;
-		enum resctrl_event_id evtid	: 8;
-		unsigned int domid		: 14;
-	} u;
+struct mon_data {
+	struct list_head	list;
+	enum resctrl_res_level	rid;
+	enum resctrl_event_id	evtid;
+	int			domid;
 };
 
 struct rmid_read {

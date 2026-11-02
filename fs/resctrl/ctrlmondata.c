@@ -503,7 +503,7 @@ int rdtgroup_mondata_show(struct seq_file *m, void *arg)
 	u32 resid, evtid, domid;
 	struct rdtgroup *rdtgrp;
 	struct rdt_resource *r;
-	union mon_data_bits md;
+	struct mon_data *md;
 	struct rdt_domain *d;
 	struct rmid_read rr;
 	int ret = 0;
@@ -514,10 +514,10 @@ int rdtgroup_mondata_show(struct seq_file *m, void *arg)
 		goto out;
 	}
 
-	md.priv = of->kn->priv;
-	resid = md.u.rid;
-	domid = md.u.domid;
-	evtid = md.u.evtid;
+	md = of->kn->priv;
+	resid = md->rid;
+	domid = md->domid;
+	evtid = md->evtid;
 
 	r = resctrl_arch_get_resource(resid);
 	d = resctrl_arch_find_domain(r, domid);

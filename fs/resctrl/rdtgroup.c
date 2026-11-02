@@ -43,6 +43,9 @@ LIST_HEAD(rdt_all_groups);
 /* list of entries for the schemata file */
 LIST_HEAD(resctrl_schema_all);
 
+/* List of allocated struct mon_data, one per monitoring event file */
+static LIST_HEAD(mon_data_kn_priv_list);
+
 /* The filesystem can only be mounted once. */
 bool resctrl_mounted;
 
@@ -66,6 +69,7 @@ static char last_cmd_status_buf[512];
 
 static int rdtgroup_setup_root(struct rdt_fs_context *ctx);
 static void rdtgroup_destroy_root(void);
+static void mon_put_kn_priv(void);
 
 struct dentry *debugfs_resctrl;
 
@@ -2787,8 +2791,10 @@ out_mondata:
 	if (resctrl_arch_mon_capable())
 		kernfs_remove(kn_mondata);
 out_mongrp:
-	if (resctrl_arch_mon_capable())
+	if (resctrl_arch_mon_capable()) {
+		mon_put_kn_priv();
 		kernfs_remove(kn_mongrp);
+	}
 out_info:
 	kernfs_remove(kn_info);
 out_closid:
@@ -3043,6 +3049,7 @@ static void rdt_kill_sb(struct super_block *sb)
 	rdtgroup_default.mode = RDT_MODE_SHAREABLE;
 	closid_exit();
 	schemata_list_destroy();
+	mon_put_kn_priv();
 	rdtgroup_destroy_root();
 	if (resctrl_arch_alloc_capable())
 		resctrl_arch_disable_alloc();
@@ -3101,12 +3108,54 @@ static void rmdir_mondata_subdir_allrdtgrp(struct rdt_resource *r,
 	}
 }
 
+static struct mon_data *mon_get_kn_priv(struct rdt_resource *r,
+					enum resctrl_event_id evtid, int domid)
+{
+	struct mon_data *priv;
+
+	lockdep_assert_held(&rdtgroup_mutex);
+
+	list_for_each_entry(priv, &mon_data_kn_priv_list, list) {
+		if (priv->rid == r->rid && priv->domid == domid &&
+		    priv->evtid == evtid)
+			return priv;
+	}
+
+	priv = kzalloc(sizeof(*priv), GFP_KERNEL);
+	if (!priv)
+		return NULL;
+
+	priv->rid = r->rid;
+	priv->domid = domid;
+	priv->evtid = evtid;
+	list_add_tail(&priv->list, &mon_data_kn_priv_list);
+
+	return priv;
+}
+
+/*
+ * Free all allocated mon_data structures. Called with rdtgroup_mutex held
+ * when the filesystem is unmounted: the kernfs files that point at them
+ * are gone by then.
+ */
+static void mon_put_kn_priv(void)
+{
+	struct mon_data *priv, *tmp;
+
+	lockdep_assert_held(&rdtgroup_mutex);
+
+	list_for_each_entry_safe(priv, tmp, &mon_data_kn_priv_list, list) {
+		list_del(&priv->list);
+		kfree(priv);
+	}
+}
+
 static int mkdir_mondata_subdir(struct kernfs_node *parent_kn,
 				struct rdt_domain *d,
 				struct rdt_resource *r, struct rdtgroup *prgrp)
 {
-	union mon_data_bits priv;
 	struct kernfs_node *kn;
+	struct mon_data *priv;
 	struct mon_evt *mevt;
 	struct rmid_read rr;
 	char name[32];
@@ -3127,11 +3176,14 @@ static int mkdir_mondata_subdir(struct kernfs_node *parent_kn,
 		goto out_destroy;
 	}
 
-	priv.u.rid = r->rid;
-	priv.u.domid = d->id;
 	list_for_each_entry(mevt, &r->evt_list, list) {
-		priv.u.evtid = mevt->evtid;
-		ret = mon_addfile(kn, mevt->name, priv.priv);
+		priv = mon_get_kn_priv(r, mevt->evtid, d->id);
+		if (WARN_ON_ONCE(!priv)) {
+			ret = -ENOMEM;
+			goto out_destroy;
+		}
+
+		ret = mon_addfile(kn, mevt->name, priv);
 		if (ret)
 			goto out_destroy;
 
