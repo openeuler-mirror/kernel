@@ -339,6 +339,15 @@ static void mpam_class_destroy(struct mpam_class *class)
 {
 	lockdep_assert_held(&mpam_list_lock);
 
+	/*
+	 * class.N is a sibling of msc.N in debugfs, so removing the MSC's
+	 * subtree does not remove it. The files below it point straight at
+	 * class->props and class->affinity: remove them, and wait for
+	 * readers to drain, before the class is freed.
+	 */
+	debugfs_remove_recursive(class->debugfs);
+	class->debugfs = NULL;
+
 	list_del_rcu(&class->classes_list);
 	synchronize_srcu(&mpam_srcu);
 	kfree(class);
@@ -349,6 +358,9 @@ static void mpam_comp_destroy(struct mpam_component *comp)
 	struct mpam_class *class = comp->class;
 
 	lockdep_assert_held(&mpam_list_lock);
+
+	debugfs_remove_recursive(comp->debugfs);
+	comp->debugfs = NULL;
 
 	list_del_rcu(&comp->class_list);
 	synchronize_srcu(&mpam_srcu);
