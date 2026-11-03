@@ -749,6 +749,7 @@ void ubmad_remove_tjetty(union ubcore_eid *seid,
 		jhash(seid, sizeof(union ubcore_eid), 0) % UBMAD_MAX_TJETTY_NUM;
 	struct ubmad_tjetty *tjetty;
 	struct hlist_node *next;
+	struct hlist_head rm_tjetty_list;
 	unsigned long flag;
 
 	ubcore_log_info_rl("Remove tjetty, leid: " EID_FMT ", reid: " EID_FMT ".\n",
@@ -760,10 +761,19 @@ void ubmad_remove_tjetty(union ubcore_eid *seid,
 		if (memcmp(&tjetty->tjetty->cfg.id.eid, seid,
 			   sizeof(union ubcore_eid)) == 0) {
 			hlist_del(&tjetty->node);
-			ubmad_unimport_jetty(tjetty);
+			hlist_add_head(&tjetty->node, &rm_tjetty_list);
 		}
 	}
 	spin_unlock_irqrestore(&rsrc->tjetty_hlist_lock, flag);
+
+	hlist_for_each_entry_safe(tjetty, next, &rm_tjetty_list, node) {
+		spin_lock_irqsave(&rsrc->tjetty_hlist_lock, flag);
+		hlist_del(&tjetty->node);
+		hlist_add_head(&tjetty->node, &rsrc->closed_tjetty_hlist);
+		spin_unlock_irqrestore(&rsrc->tjetty_hlist_lock, flag);
+
+		ubmad_uninit_msn_mgr(&tjetty->msn_mgr);
+	}
 }
 
 /* seg ops */
@@ -1052,6 +1062,12 @@ static void ubmad_uninit_jetty_rsrc(struct ubmad_jetty_resource *rsrc,
 			hlist_add_head(&tjetty->node, &rm_tjetty_list);
 		}
 	}
+	/* tjettys parked by close_req: unimport them here as the last owner */
+	hlist_for_each_entry_safe(tjetty, next, &rsrc->closed_tjetty_hlist,
+				  node) {
+		hlist_del(&tjetty->node);
+		hlist_add_head(&tjetty->node, &rm_tjetty_list);
+	}
 	spin_unlock_irqrestore(&rsrc->tjetty_hlist_lock, flag);
 
 	hlist_for_each_entry_safe(tjetty, next, &rm_tjetty_list, node) {
@@ -1090,6 +1106,7 @@ static int ubmad_create_device_priv_agent_resources(struct ubmad_agent_priv *age
 		return 0;
 	}
 
+	// todo: maybe eid list leak
 	eid_list = ubcore_get_eid_list(device, &cnt);
 	if (eid_list == NULL || cnt == 0) {
 		ubcore_log_warn_rl(
@@ -1490,7 +1507,6 @@ static int ubmad_check_agent_cfg(const struct ubmad_agent_cfg *cfg)
 				i, jetty_cfg->jetty_id, jetty_cfg->sge_size);
 			return -EINVAL;
 		}
-
 		if (jetty_cfg->send_sge_num <= 8 || jetty_cfg->recv_sge_num == 0) {
 			ubcore_log_err_rl(
 				"invalid jetty cfg, index: %u, send_sge_num: %u, recv_sge_num: %u.\n",
