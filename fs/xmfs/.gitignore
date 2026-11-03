@@ -1,0 +1,10 @@
+Makefile
+.*.cmd
+*.o
+*.ko
+*.mod.c
+*.mod.o
+*.mod
+modules.*
+.*.mod.o.cmd
+.*.o.cmd
