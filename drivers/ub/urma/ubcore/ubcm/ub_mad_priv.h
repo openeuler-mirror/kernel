@@ -87,6 +87,9 @@ struct ubmad_jetty_resource {
 	// key: ubcore_eid dst_eid, val: ubmad_tjetty tjetty
 	struct hlist_head tjetty_hlist[UBMAD_MAX_TJETTY_NUM];
 	spinlock_t tjetty_hlist_lock;
+	/*	close req is logical close: tjetty_hlist still alive,
+		unimported only in ubmad_uninit_jetty_rsrc */
+	struct hlist_head closed_tjetty_hlist;
 };
 
 struct ubmad_ini_rtbuffer {
