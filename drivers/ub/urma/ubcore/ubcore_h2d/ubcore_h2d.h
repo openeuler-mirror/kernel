@@ -19,6 +19,9 @@
 #include "ubcore_h2d_types.h"
 #include "ubcore_h2d_query.h"
 
+/* Keep 16-bit HDP types distinct from connection types in local sessions. */
+#define UBCORE_H2D_SESSION_TYPE(type) (BIT(16) | (type))
+
 /* ubcore_h2d_main.c */
 int ubcore_h2d_init(void);
 void ubcore_h2d_uninit(void);
