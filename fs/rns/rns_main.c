@@ -1586,7 +1586,7 @@ int rns_control_create(const struct rns_create *request)
 	}
 	for (i = 0; i < input.count; i++) {
 		/* Reentry supplies a fresh snapshot, including later native mounts. */
-		ret = rns_mount_register(&input.mounts[i], &root, true);
+		ret = rns_mount_register(&input.mounts[i], &root);
 		if (ret)
 			goto out_manager;
 	}
