@@ -1,0 +1,402 @@
+<!-- SPDX-License-Identifier: GPL-2.0 -->
+
+# RNS task-attributed file history
+
+RNS records supported filesystem changes made by explicitly attributed tasks
+and undoes those changes at application checkpoints. Applications define their
+workspace, session and work boundaries. The kernel does not infer requests
+from prompts, messages or filenames.
+
+The kernel module sources are in `fs/rns/`. The module
+builds as `rns.ko` and exposes
+`/dev/rns`. Matching BPF programs are in `tools/rns/bpf/`. The C SDK, loader and
+management tools are in `tools/rns/lib/` and `tools/rns/runtime/`,
+with packaging and deployment entry points in `tools/rns/`. The BPF programs, SDK and
+management tools are each delivered in a separate patch. The source
+baseline is <https://github.com/infer-os/agentns-main>.
+
+## Supported scope
+
+The supported deployment has one active workspace with concurrent sessions,
+using ext4 or XFS on x86-64 or arm64. Btrfs is outside this delivery's scope.
+RNS maintains file history; it does not checkpoint process memory, registers,
+application conversations, remote services or external databases.
+
+Supported operations include synchronous writes, appends, truncation including `O_TRUNC`,
+file and directory creation, named FIFO creation, unlink, rmdir, ordinary
+rename and replacement through rename. Native permissions remain effective.
+Linux AIO and io_uring execute normally. RNS does not capture or roll back their
+changes, and using these interfaces does not mark history incomplete. Applications
+must use supported operations for changes they expect RNS to restore.
+Managed `RENAME_EXCHANGE` and `RENAME_WHITEOUT` return `EOPNOTSUPP` before
+modification, subject to native validation order.
+
+Changes through mmap, independent chmod/chown or timestamp operations, and
+application-created hard links or symbolic links have no rollback coverage.
+These native operations are not universally blocked. Internal inode-retention
+hard links can change ctime and link counts; restoring every such transition
+is outside the interface. Recorded parent-directory timestamps are restored
+for supported operations.
+
+Procfs and sysfs are excluded by filesystem identity. An ext4 directory named
+`proc` or `sys` is not excluded by that name. Configured exclusions remain
+effective during restoration. Unmanaged writes and independent modifications
+to shared files do not acquire rollback isolation. The overlap diagnostic
+does not detect every external conflict.
+
+## Build and deployment contract
+
+`CONFIG_RNS` is module-only and selected as `m` by the x86-64 and arm64
+openEuler default configurations. Its dependencies include BPF LSM, module
+BTF, path security hooks and dynamic ftrace argument/register support.
+BPF LSM brings its BPF syscall, JIT and event dependencies.
+BPF LSM must also be active in the running kernel's LSM list.
+
+Build against the exact kernel that will run the module. The driver uses that
+source tree's native mount and BPF program definitions. A matching release string
+or vermagic alone does not establish compatibility. Source identity and required
+hook generation need Python 3, in addition to ordinary kernel build tools.
+Driver object compilation does not read `vmlinux` or require bpftool. Building
+the separate BPF programs under tools/rns still requires bpftool.
+
+For example, from the kernel source directory on an arm64 build host:
+
+```sh
+BUILD=/absolute/path/to/kernel-build
+make O="$BUILD" ARCH=arm64 openeuler_defconfig
+make O="$BUILD" ARCH=arm64 -j"$(nproc)"
+```
+
+For x86-64, use `ARCH=x86_64`. Confirm that `CONFIG_RNS=m` survives dependency
+resolution. Keep the full `vmlinux` with BTF in the output directory for the
+companion BPF build and packaging, and use the matching boot image and modules.
+
+The device ABI and BPF attribution structures are kept with the driver in
+`include/rns.h` and `include/rns_bpf.h`. They are not installed by the kernel's
+`headers_install` target. Direct userspace callers and the BPF build
+must use these exact headers. No ABI field or ioctl number is changed by the
+driver-local placement.
+
+The BPF source in `tools/rns/bpf/` defines the complete required
+attachment contract. The build derives the hook header from that source.
+The matching BPF object must supply every required program and
+attachment. SETUP/READY verifies the links before admitting managed work.
+
+`gen_build_id.py` hashes the module and companion sources collected from
+their fixed source directories, excluding generated headers and build outputs.
+Source-tree-relative names keep checkout and
+output paths out of the identity. The module exposes this identity through
+its version metadata. The bundle packager computes the same source identity
+and verifies the actual module version before publishing its manifest. The
+manifest also binds the module bytes, BPF object, tools, base BTF, release,
+machine architecture and page size. If signing is required, sign before
+hashing and packaging the final module. A loader refusal does not establish
+READY.
+
+Build the matching tools with Clang's BPF backend, libbpf development
+files, libelf, zlib, bpftool, a native C compiler and binutils:
+
+```sh
+TOOLS=/absolute/path/to/rns-tools-build
+make -C tools/rns KDIR="$BUILD" OUTPUT="$TOOLS" all bundle
+sudo make -C tools/rns KDIR="$BUILD" OUTPUT="$TOOLS" install
+```
+
+`DESTDIR` supports installation into a staging directory. Installation does
+not start the service or replace the kernel. Existing configuration is retained.
+The packager hashes the driver sources and verifies the actual module's version
+before creating the manifest, which binds each delivered binary and target BTF.
+
+Installed entry points include `rnsctl`, `rnsd` and `rns-probe`; applications
+include `rns_api.h` and link `librns` with pthread support. Management tools own
+configuration parsing, bundle verification, BPF loading and adoption. Their
+source stays outside the driver. An unaccompanied `insmod rns.ko` does not
+enable capture.
+
+After preparing the configured device group and storage permissions:
+
+```sh
+sudo rnsctl check-config
+sudo rnsctl start
+sudo rnsctl status
+sudo /usr/lib/rns/current/rns-probe
+```
+
+## Configuration and lifecycle
+
+The management tools use `/etc/rns/rns.conf`, for example:
+
+```ini
+config_version=1
+memory_limit_mb=2048
+storage_root=/var/lib/rns
+device_group=rns
+log_level=info
+# exclude_path=/absolute/path
+```
+
+Version 1 is required. The memory limit is a positive number of MiB; an empty
+device group selects root-only access. Levels are error, warn, info and debug.
+The management parser accepts `key=value`, blank lines and whole-line comments,
+without shell expansion. Unknown and repeated scalar keys are errors. The
+configuration is limited to 65536 bytes; at most 16 absolute exclusion paths
+and 8192 packed bytes including terminators are accepted.
+
+The runtime validates root ownership and mode 0600 for configuration, mode
+0700 for storage, and non-writable visible ancestors. Successful SETUP fixes
+an immutable configuration snapshot for the instance. Changes take effect
+after a successful stop/start; adoption and stop use the running snapshot.
+CREATE may extend exclusions but cannot cancel global exclusions.
+
+The runtime becomes EMPTY (0), CONFIGURED (1), then READY (2). SETUP must
+establish configuration, management ownership, attribution maps and the
+complete BPF link contract before READY. If the owner exits, retained history
+remains while new managed modifications are restricted. Adoption verifies the
+original generation and configuration; a PID file alone is insufficient.
+
+## Objects and task attribution
+
+A workspace identifies an area, a session identifies a chain, and an event
+identifies a turn of file changes. Checkpoints seal events. Restoration uses
+a separate caller-generated 128-bit request ID. The SDK derives identities
+from workspace/session strings; callers must keep their spelling stable.
+The workspace is an identity and preparation location, not a capture pathname
+boundary: attributed tasks may modify non-excluded files outside it.
+
+CREATE prepares an area/session and registers a lifecycle task. It does not
+attach business tasks. Lifecycle-task exit or explicit EXIT ends activity
+without deleting history. DEL is a separate administrative discard operation.
+
+Each actual TID has one effective attribution. Different threads of a process
+may belong to different sessions. Attaching one thread does not relabel its
+siblings or already admitted operations. A thread-group attach covers the
+threads existing at that time, not a recursive tree or future request queue.
+Per-thread attribution does not guarantee independent termination of live
+thread groups containing multiple sessions.
+
+The event selector has two meanings:
+
+- Nonzero fixes the task to that event.
+- Zero follows the chain's current event, for foreground work intentionally
+  managed across checkpoint changes.
+
+Background work must bind the actual worker TID to the nonzero event that
+produced it. Carry that event with queued work. Do not replace it with the
+event current when the worker eventually executes. A checkpoint does not
+move a fixed worker to a new event, and sealed events may receive late records.
+Fork propagation fixes children to the effective event at creation. Creation
+and restore draining share admission handoff so admitted children are counted.
+
+Existing thread-pool workers do not inherit merely because a listener or
+requester is attributed. Unix stream connect propagation is a connection
+boundary, not a per-message identity. Explicitly attach actual workers at
+queue, connection-reuse and service work boundaries. `target_tid=0` means the
+calling thread and is distinct from the event-zero convention.
+
+## Capture, checkpoints and persistence
+
+BPF consumes attribution requests and invokes the driver's kfuncs. File
+methods are wrapped where sleepable capture must obtain preimages. Permission
+checks alone do not establish that a filesystem operation completed.
+
+Writes retain old bytes and original size as needed. Unlink and replacement
+retain original inodes through private hard links on the source filesystem.
+Inode identity and old contents are separate recovery materials; this is not
+a full-file snapshot. Mandatory capture allocation failure rejects the
+managed modification. Short writes and failed operations with partial effects
+are recorded according to actual effects.
+
+CKPT seals the current event and prepares its successor, returning the sealed
+ID. Explicit empty checkpoints remain visible. CKPT is not a directory copy,
+a background-work completion barrier, or necessarily a disk save.
+
+The configured memory value is a checkpoint-time spill threshold, not a hard
+per-write quota. Exceeding it, or an earlier mandatory allocation failure,
+selects old stable records for synchronous spill. The target is approximately
+30 percent of initial resident log bytes; it does not chase later additions.
+History can continue growing between checkpoints.
+
+Storage contains an area manifest and per-chain event files:
+
+```text
+storage_root/area_id/manifest
+storage_root/area_id/events/chain_id/event_id.rns
+```
+
+Records have versioned fixed-width encoding, explicit byte order and integrity
+checks. Pointers and native structure padding are not the disk format. Readers
+validate identity, lengths, confirmed ranges and integrity independently of
+filenames. Cold history does not need permanently resident per-event objects.
+
+Spill confirms stable records before replacing resident materials with disk
+references. Late records append to their fixed event. Consumption and physical
+reclamation are separate: inverse operations require confirmed consumption
+before history disappears. Files and retention links are reclaimed after
+readers, producers and continuation references finish. Cleanup failures remain
+retryable while other reclaimable events proceed; unconsumed history is not
+automatically deleted to free space.
+
+Normal restart reads confirmed STOPPED storage. It does not restore old task
+identities or automatically roll back business files. Arbitrary power-loss
+recovery and cross-restart continuation of incomplete restores are outside
+this interface.
+
+## Application SDK
+
+Include `rns_api.h` and link with `-lrns -pthread`. Public functions return
+zero on success, or -1 with errno on failure. They prepare and validate ioctl
+inputs; their structures are not aliases of device structures.
+
+| Function | Purpose |
+| --- | --- |
+| `rns_create` | Prepare workspace/session and lifecycle registration |
+| `rns_attach` | Bind a TID or existing thread group to an event |
+| `rns_detach` | Remove attribution without discarding history |
+| `rns_cur_event` | Query the current event without creating or binding one |
+| `rns_ckpt` | Seal a turn and return its ID |
+| `rns_list` | Read one area or exact-session history view |
+| `rns_restore` | Start, query or continue an explicitly identified restore |
+| `rns_exit` | End session activity while retaining history |
+| `rns_del` | Administratively discard area history |
+
+For an immediately executed worker, query the current event and explicitly
+bind the actual TID before its managed I/O:
+
+```c
+#define _GNU_SOURCE
+#include <rns_api.h>
+#include <errno.h>
+#include <stdint.h>
+#include <unistd.h>
+
+int bind_worker(const char *workspace, const char *session)
+{
+	uint64_t event;
+
+	if (rns_cur_event(workspace, session, &event))
+		return -1;
+	if (!event) {
+		errno = ENOENT;
+		return -1;
+	}
+	return rns_attach(workspace, session, gettid(),
+			  RNS_API_TASK_THREAD, event);
+}
+```
+
+The lifecycle task must remain alive. For queued work, pass the originating
+event with the work item instead of querying the current event at execution.
+
+## Restoration
+
+Restoring to event E preserves E and undoes later selected changes. A baseline
+target of zero undoes selected retained history. The default scope cascades
+within an area; SESSION_ONLY selects one session and adds no shared-file
+isolation. Replay follows original global reverse operation order rather than
+grouping by session or disk-commit generation.
+
+Use an unmanaged restore controller. Registered background tasks of affected
+sessions are stopped even if their originating turn is retained. Independently
+registered unaffected processes remain outside that plan. Capture attribution
+and termination registration are distinct: ordinary following ATTACH does not
+itself register a background task for termination. The caller and its ancestors
+are protected.
+
+START establishes the request ID, original target and scope. QUERY observes
+without advancing. CONTINUE resumes the same ID with START-only fields cleared.
+The SDK does not silently retry or choose another request. Phases are:
+
+1. DRAIN: terminate registered tasks and drain admitted operations.
+2. REPLAY: execute inverses while retaining sub-operation progress.
+3. COMMIT: confirm consumption and publish history state.
+4. DONE: required confirmation and cleanup have completed.
+
+Termination and inflight draining share a five-second wait budget per call,
+not a replay timeout. Timeout preserves request, phase and materials. Later
+task exit does not resume automatically; explicit CONTINUE is required.
+
+After partial failure retain the ID and inspect only output groups marked in
+`valid_fields`. Successful QUERY means the query was answered, not that restore
+finished. Retained operation errors and transport/copy errors are separate.
+Task reports are cumulative: each successfully signalled and exited process is
+reported once; QUERY does not consume the report. Output capacity limits
+reporting, not processing.
+
+A failed area restore retains its workspace admission gate until DONE. QUERY
+or removal of the immediate fault does not reopen it. Excluded unrelated work
+retains native behavior. Consumed fixed events are not recreated or rebound
+by later writes.
+
+## Stop and diagnostics
+
+Stop workspace sessions and background work before stopping the service.
+The runtime saves history, releases resources and attempts ordinary
+module removal. Saving and unloading are independent confirmations. An idle
+wrapped descriptor can retain module references after saving; its final close
+releases those references so ordinary `rmmod rns` can succeed. Inflight I/O must
+drain first.
+
+An incomplete restore causes normal stop to return EBUSY with the instance
+and request retained. Continue it to DONE before retrying stop. Killing the
+controller is not cancellation. A save error is not successful saving. If the
+caller abandons saving and unloads, unsaved changes have no restoration
+guarantee, including later unsaved modifications of previously saved files.
+
+SAVE_AND_STOP reports idle, draining, saving, saved or failed, with retained
+error information. Kernel SAVED does not unload the module. The
+runtime performs module removal. Absence of a module does not prove a previous
+save succeeded; retain the original stop receipt. Runtime ownership denotes
+the management descriptor, not the querying caller's privileges.
+
+The deployment probe exercises managed write, checkpoint, restore
+and deletion, printing `RNS_M7_PROBE=0` on success. It is an operational
+diagnostic rather than a complete filesystem acceptance suite. Normal kernel
+signature and authorization rules remain effective.
+
+## Device ABI
+
+Use `fs/rns/include/rns.h`; do not duplicate structure layouts or
+command numbers. The ioctl magic is `0x52`, ABI version 1:
+
+| Command | Number | Purpose |
+| --- | --- | --- |
+| CREATE | 0x01 | Prepare area/session and lifecycle registration |
+| ATTACH | 0x02 | Attribute a TID or existing thread group |
+| DETACH | 0x03 | Remove attribution while retaining history |
+| CUREVENT | 0x04 | Query current event |
+| CKPT | 0x05 | Seal the current event |
+| LIST | 0x06 | Read consistent area or session history |
+| RESTORE | 0x07 | Start, query or continue inverse replay |
+| EXIT | 0x08 | End activity while retaining history |
+| DEL | 0x09 | Administratively discard area history |
+| SETUP | 0x0a | Configure, install map, ready, query or adopt |
+| SAVE_AND_STOP | 0x0b | Request, query, cancel or resume saving |
+
+Inputs use fixed-width integers and aligned 64-bit user addresses. Zero
+reserved and unused fields. SDK structures are not aliases of ioctl
+structures. An output-copy error does not prove absence of side effects.
+LIST, SETUP and SAVE_AND_STOP responses require `response_valid`; RESTORE
+uses its validity mask.
+
+LIST begins with zero version and offset. Continue with returned version and
+cursor, clearing `response_valid` before each request. Pages contain at most
+1024 entries. Concurrent history change returns EAGAIN and requires the caller
+to decide whether to start another view.
+
+SETUP actions are CONFIG (1), MAP (2), READY (3), QUERY (4), ADOPT (5). SETUP
+requires administrative privilege; management actions verify ownership and
+generation. SAVE_AND_STOP actions are REQUEST (1), QUERY (2), CANCEL (3).
+REQUEST explicitly continues an errored save; cancellation checks ownership,
+generation and state. Ordinary SDK descriptor close is neither EXIT nor DEL.
+
+## Driver structure
+
+`rns_main.c` validates requests and coordinates lifecycle. `rns_tcc.c` owns
+areas, chains, attribution and admission. `rns_capture.c` and `rns_runtime.c`
+own capture, completion and runtime hook validation. `rns_path.c` and
+`rns_budget.c` manage object identity and resident history accounting.
+`rns_cr.c` implements checkpoints and inverse replay; `rns_persist.c` handles
+confirmed disk records and reclamation. All link into the single `rns` module.
+
+Development test carriers, fault wrappers, machine-specific records and the
+userspace implementation are not driver runtime components.
