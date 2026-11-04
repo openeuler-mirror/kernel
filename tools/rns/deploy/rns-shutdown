@@ -1,0 +1,34 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0
+set -eu
+if [ "$#" -ne 1 ]; then
+    echo 'usage: rns-shutdown poweroff|reboot' >&2
+    exit 2
+fi
+case "$1" in
+    poweroff|reboot) ;;
+    *) echo 'unknown shutdown action' >&2; exit 2 ;;
+esac
+stop_result=$(/usr/sbin/rnsctl stop) || {
+    stop_error=$?
+    [ -z "$stop_result" ] || printf '%s\n' "$stop_result"
+    exit "$stop_error"
+}
+printf '%s\n' "$stop_result"
+# Require this invocation's complete save/unload receipt from the same package.
+stop_prefix='{"saved":1,"unloaded":1,"areas":'
+stop_suffix=',"error":0}'
+stop_areas=
+case "$stop_result" in
+    "$stop_prefix"*"$stop_suffix")
+        stop_areas=${stop_result#"$stop_prefix"}
+        stop_areas=${stop_areas%"$stop_suffix"}
+        ;;
+esac
+case "$stop_areas" in
+    ''|*[!0-9]*)
+        echo 'rns-shutdown: stop did not confirm saved=1 and unloaded=1' >&2
+        exit 1
+        ;;
+esac
+exec /usr/bin/systemctl "$1"
