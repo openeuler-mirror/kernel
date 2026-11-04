@@ -43,6 +43,11 @@ ubcore_dmac.o \
 ubcore_eid_trie.o \
 ubcore_host_trie.o \
 ubcore_host_info.o \
-ubcore_main_ue_eid.o
+ubcore_main_ue_eid.o \
+ubcore_h2d/ubcore_h2d_main.o \
+ubcore_h2d/ubcore_h2d_comm.o \
+ubcore_h2d/ubcore_h2d_agent.o \
+ubcore_h2d/ubcore_h2d_write.o \
+ubcore_h2d/ubcore_h2d_query.o
 
 obj-$(CONFIG_UB_URMA) += ubcore.o
