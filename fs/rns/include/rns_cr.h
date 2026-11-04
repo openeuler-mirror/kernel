@@ -1083,7 +1083,6 @@ struct rns_restore_result {
  * @cold: owned immutable area directory for disk-only members
  * @cold_count: fixed disk-only member count, without an event pointer array
  * @cold_records: original operation total of those disk-only members
- * @cold_incomplete: the fixed cold scope contains incomplete capture material
  * @session: true for only the selected chain, false for area-wide selection
  * @area: borrowed original scope identity, protected by the caller's chain
  * @chain_id: immutable original selected chain identity
@@ -1106,7 +1105,7 @@ struct rns_restore_selection {
 	size_t count;
 	struct rns_log_index *cold;
 	u64 cold_count, cold_records;
-	bool session, drained, cold_incomplete;
+	bool session, drained;
 	struct rns_area *area;
 	u64 chain_id;
 	struct rns_event *events[];
