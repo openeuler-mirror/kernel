@@ -18712,6 +18712,14 @@ L:	linux-block@vger.kernel.org
 S:	Maintained
 F:	drivers/block/rnbd/
 
+RNS TASK-ATTRIBUTED FILE HISTORY
+M:	Mingrui Liu <liumingrui@huawei.com>
+M:	Yubo Liu <liuyubo10@huawei.com>
+S:	Maintained
+F:	Documentation/admin-guide/rns.md
+F:	fs/rns/
+F:	tools/rns/
+
 ROCCAT DRIVERS
 M:	Stefan Achatz <erazor_de@users.sourceforge.net>
 S:	Maintained

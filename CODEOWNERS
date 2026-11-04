@@ -304,6 +304,7 @@
 /Documentation/admin-guide/bcache.rst @colyli
 /Documentation/admin-guide/ext4.rst @zhangyi089
 /Documentation/admin-guide/xfs.rst @zhangyi089
+/Documentation/admin-guide/rns.md @mingrui-liu @yubo-liu1
 /Documentation/admin-guide/mm/userfaultfd.rst @wkfxxx @mawupeng @sun_nanyong
 /Documentation/admin-guide/cifs/ @chenxiaosonggitcode @zhangguodong11
 /Documentation/admin-guide/sysctl/sunrpc.rst @chenxiaosonggitcode @zhangguodong11
@@ -909,6 +910,7 @@
 /fs/qnx4/ @UNMAINTAINED
 /fs/qnx6/ @UNMAINTAINED
 /fs/reiserfs/ @UNMAINTAINED
+/fs/rns/ @mingrui-liu @yubo-liu1
 /fs/romfs/ @UNMAINTAINED
 /fs/smbfs_common/ @UNMAINTAINED
 /fs/sysv/ @UNMAINTAINED
@@ -2241,6 +2243,7 @@
 /tools/perf/scripts/python/bin/intel-pt-events-re* @zeng_zhaorong @juntianlinux
 /tools/perf/scripts/python/intel-pt-events.py @zeng_zhaorong @juntianlinux
 /tools/perf/tests/shell/test_intel_pt.sh @zeng_zhaorong @juntianlinux
+/tools/rns/ @mingrui-liu @yubo-liu1
 /tools/testing/ @UNMAINTAINED
 /tools/testing/selftests/ @UNMAINTAINED
 /tools/testing/selftests/arm64/ @UNMAINTAINED
