@@ -66,7 +66,7 @@ int flush_cache_by_pa(phys_addr_t addr, size_t size, unsigned long cache_ops)
 	phys_addr_t curr_addr = addr;
 	size_t remain_size = size;
 	int ret = 0, round_to_resched = MAX_RESCHED_ROUND;
-	enum hisi_soc_cache_maint_type maint_type = hisi_maint_type[cache_ops];
+	enum hisi_soc_cache_maint_type maint_type;
 
 	if (skip_cache_maintain) {
 		pr_debug_ratelimited("cache maintenance request {cache_ops=%lu}.\n", cache_ops);
@@ -75,6 +75,8 @@ int flush_cache_by_pa(phys_addr_t addr, size_t size, unsigned long cache_ops)
 
 	if (!obmm_is_valid_cache_ops(cache_ops))
 		return -EINVAL;
+
+	maint_type = hisi_maint_type[cache_ops];
 
 	down(&sem);
 	while (remain_size != 0) {
