@@ -8,134 +8,85 @@
  * Note:
  * History: 2026-11-03: Create file
  * History: 2026-11-06: Implement opt dispatch, sync send and set_log_level
+ * History: 2026-11-06: Move set_log_level to ubcore_h2d_query.c
+ * History: 2026-11-06: Move init / uninit opt registration to ubcore_h2d_main.c
+ * History: 2026-11-06: Move the opt table and request / response handling to agent.c
+ * History: 2026-11-06: Host the static hdp post primitive (from the agent layer)
  */
 
 #include <linux/errno.h>
 #include <linux/gfp.h>
 #include <linux/kernel.h>
 #include <linux/slab.h>
-#include <linux/spinlock.h>
 #include <linux/string.h>
 #include <linux/types.h>
 
 #include "ubcore_log.h"
 #include "ubcore_connect_adapter.h"
 #include "net/ubcore_session.h"
+#include "ubcore_h2d.h"
 #include "ubcore_h2d_types.h"
 
-/* ---------- opt table ---------- */
+/* ---------- hdp post ---------- */
 
-static const struct ubcore_h2d_opt *
-	g_ubcore_h2d_opt_table[UBCORE_H2D_HDP_MSG_TYPE_MAX];
-static DEFINE_SPINLOCK(g_ubcore_h2d_opt_lock);
-
-int ubcore_h2d_register_opt(const struct ubcore_h2d_opt *opt)
+/*
+ * Post one hdp message on jetty 80: builds send_buf = hdp base header +
+ * data, posts it and frees the buffer (ubmad copies it on the first-import
+ * path via conn_wq, reads it directly once the tjetty is imported).
+ */
+static int ubcore_h2d_post_hdp(struct ubcore_h2d_context *ctx, const union ubcore_eid *dst_eid,
+				uint32_t ubmad_msg_type, uint16_t hdp_msg_type, uint32_t msn,
+				uint16_t cap, uint16_t flag, const void *data, uint32_t data_len)
 {
-	uint32_t msg_type;
-	int ret = 0;
+	struct ubcore_h2d_hdp_base_header *hdr;
+	struct ubmad_send_buf *send_buf;
+	struct ubmad_send_buf *bad_send_buf = NULL;
+	uint32_t payload_len;
+	int ret;
 
-	if (IS_ERR_OR_NULL(opt) || IS_ERR_OR_NULL(opt->handler) ||
-	    (uint32_t)opt->msg_type >= UBCORE_H2D_HDP_MSG_TYPE_MAX) {
-		ubcore_log_err_rl("Invalid h2d opt.\n");
-		return -EINVAL;
-	}
-	msg_type = (uint32_t)opt->msg_type;
-
-	spin_lock(&g_ubcore_h2d_opt_lock);
-	if (g_ubcore_h2d_opt_table[msg_type] != NULL) {
-		ubcore_log_err_rl("h2d opt msg_type %u already registered.\n",
-			       msg_type);
-		ret = -EEXIST;
-	} else {
-		g_ubcore_h2d_opt_table[msg_type] = opt;
-	}
-	spin_unlock(&g_ubcore_h2d_opt_lock);
-	return ret;
-}
-
-void ubcore_h2d_unregister_opt(enum ubcore_h2d_hdp_msg_type msg_type)
-{
-	if ((uint32_t)msg_type >= UBCORE_H2D_HDP_MSG_TYPE_MAX) {
-		ubcore_log_err_rl("Invalid h2d opt msg_type: %u.\n", (uint32_t)msg_type);
-		return;
-	}
-
-	spin_lock(&g_ubcore_h2d_opt_lock);
-	g_ubcore_h2d_opt_table[msg_type] = NULL;
-	spin_unlock(&g_ubcore_h2d_opt_lock);
-}
-
-static const struct ubcore_h2d_opt *ubcore_h2d_lookup_opt(uint32_t msg_type)
-{
-	const struct ubcore_h2d_opt *opt;
-
-	if (msg_type >= UBCORE_H2D_HDP_MSG_TYPE_MAX)
-		return NULL;
-
-	spin_lock(&g_ubcore_h2d_opt_lock);
-	opt = g_ubcore_h2d_opt_table[msg_type];
-	spin_unlock(&g_ubcore_h2d_opt_lock);
-	return opt;
-}
-
-/* ---------- hdp validation ---------- */
-
-static int ubcore_h2d_hdp_check(const void *payload, uint32_t payload_len,
-				const struct ubcore_h2d_hdp_base_header **hdr_out)
-{
-	const struct ubcore_h2d_hdp_base_header *hdr;
-
-	if (payload == NULL ||
-	    payload_len < (uint32_t)sizeof(struct ubcore_h2d_hdp_base_header)) {
-		ubcore_log_err_rl("Invalid hdp payload len: %u.\n", payload_len);
+	if (IS_ERR_OR_NULL(ctx) || IS_ERR_OR_NULL(dst_eid) ||
+	    IS_ERR_OR_NULL(ctx->agent) || (data == NULL && data_len != 0) ||
+	    data_len > UBCORE_H2D_HDP_MAX_DATA_LEN) {
+		ubcore_log_err_rl("Invalid parameter.\n");
 		return -EINVAL;
 	}
 
-	hdr = (const struct ubcore_h2d_hdp_base_header *)payload;
-	if (le16_to_cpu(hdr->msg_type) >= UBCORE_H2D_HDP_MSG_TYPE_MAX ||
-	    hdr->version != UBCORE_H2D_HDP_VERSION) {
-		ubcore_log_err_rl("Invalid hdp header, version: %u, msg_type: %u.\n",
-				  hdr->version, le16_to_cpu(hdr->msg_type));
-		return -EPROTO;
-	}
-	if (le32_to_cpu(hdr->length) !=
-	    payload_len - (uint32_t)sizeof(*hdr)) {
-		ubcore_log_err_rl("Hdp length mismatch, hdr: %u, payload: %u.\n",
-				  le32_to_cpu(hdr->length), payload_len);
-		return -EPROTO;
-	}
+	payload_len = (uint32_t)sizeof(*hdr) + data_len;
+	send_buf = kmalloc(sizeof(*send_buf) + payload_len, GFP_KERNEL);
+	if (send_buf == NULL)
+		return -ENOMEM;
 
-	*hdr_out = hdr;
+	memset(&send_buf->src_eid, 0, sizeof(send_buf->src_eid));
+	send_buf->dst_eid = *dst_eid;
+	send_buf->msg_type = ubmad_msg_type;
+	send_buf->payload_len = payload_len;
+	send_buf->session_id = msn;
+
+	hdr = (struct ubcore_h2d_hdp_base_header *)send_buf->payload;
+	hdr->version = UBCORE_H2D_HDP_VERSION;
+	hdr->reserved = 0;
+	hdr->msg_type = hdp_msg_type;
+	hdr->length = data_len;
+	hdr->msn = msn;
+	hdr->cap = cap;
+	hdr->flag = flag;
+	if (data_len != 0)
+		memcpy(hdr + 1, data, data_len);
+
+	ret = ubmad_post_send(ctx->agent, UBMAD_H2D_JETTY_ID_0, send_buf,
+			     &bad_send_buf);
+	kfree(send_buf);
+	if (ret != 0) {
+		ubcore_log_err_rl("Failed to post h2d hdp msg, type: %u, ret: %d.\n",
+			       hdp_msg_type, ret);
+		return ret;
+	}
 	return 0;
 }
 
 /* ---------- response helpers ---------- */
 
-uint32_t ubcore_h2d_errno_to_status(int err)
-{
-	switch (err) {
-	case 0:
-		return UBCORE_H2D_STATUS_OK;
-	case -EINVAL:
-		return UBCORE_H2D_STATUS_EINVAL;
-	case -ENODEV:
-		return UBCORE_H2D_STATUS_ENODEV;
-	case -ENOMEM:
-	case -ENOSPC:
-		return UBCORE_H2D_STATUS_ENOSPC;
-	case -EMSGSIZE:
-		return UBCORE_H2D_STATUS_EMSGSIZE;
-	case -EOPNOTSUPP:
-		return UBCORE_H2D_STATUS_ENOTSUP;
-	default:
-		return UBCORE_H2D_STATUS_EIO;
-	}
-}
-
-/*
- * Send the response of one request: ubmad GEN_RESP carrying
- * resp_meta + data (one contiguous area, data optional).
- */
+/* Send the response of one request: GEN_RESP with resp_meta + data */
 int ubcore_h2d_send_response(struct ubcore_h2d_context *ctx, const union ubcore_eid *dst_eid,
 			     uint16_t hdp_msg_type, uint32_t msn, uint16_t flag,
 			     uint32_t status, const void *data, uint32_t data_len)
@@ -156,7 +107,7 @@ int ubcore_h2d_send_response(struct ubcore_h2d_context *ctx, const union ubcore_
 	if (buf == NULL)
 		return -ENOMEM;
 
-	meta.status = cpu_to_le32(status);
+	meta.status = status;
 	(void)memcpy(buf, &meta, sizeof(meta));
 	if (data_len != 0)
 		(void)memcpy((uint8_t *)buf + sizeof(meta), data, data_len);
@@ -167,154 +118,10 @@ int ubcore_h2d_send_response(struct ubcore_h2d_context *ctx, const union ubcore_
 	return ret;
 }
 
-/* ---------- receive path ---------- */
-
-/*
- * Request from the peer: validate the hdp header, dispatch by msg_type to
- * the registered opt. The opt handler owns the response when it returns 0;
- * on every other path this function replies with an error response.
- */
-int ubcore_h2d_comm_handle_request(struct ubcore_h2d_context *ctx,
-				   const union ubcore_eid *src_eid,
-				   const void *payload, uint32_t payload_len)
-{
-	const struct ubcore_h2d_hdp_base_header *hdr;
-	const struct ubcore_h2d_opt *opt;
-	uint16_t msg_type;
-	uint16_t resp_type;
-	uint32_t data_len;
-	uint32_t msn;
-	int ret;
-
-	ret = ubcore_h2d_hdp_check(payload, payload_len, &hdr);
-	if (ret != 0)
-		return ret;
-
-	msg_type = le16_to_cpu(hdr->msg_type);
-	msn = le32_to_cpu(hdr->msn);
-	data_len = le32_to_cpu(hdr->length);
-
-	/* even msg types are requests, the response type is req | 1 */
-	if ((msg_type & 1U) != 0) {
-		ubcore_log_err_rl("Not a request hdp msg_type: %u.\n", msg_type);
-		return -EINVAL;
-	}
-	resp_type = (uint16_t)(msg_type | 1U);
-
-	opt = ubcore_h2d_lookup_opt(msg_type);
-	if (opt == NULL) {
-		ubcore_log_err_rl("No h2d opt for msg_type: %u.\n", msg_type);
-		(void)ubcore_h2d_send_response(ctx, src_eid, resp_type, msn, 0,
-			UBCORE_H2D_STATUS_ENOTSUP, NULL, 0);
-		return 0;
-	}
-
-	if (data_len < opt->min_len ||
-	    (opt->max_len != 0 && data_len > opt->max_len)) {
-		ubcore_log_err_rl("Hdp msg_type %u data len %u out of range [%u, %u].\n",
-				  msg_type, data_len, opt->min_len, opt->max_len);
-		(void)ubcore_h2d_send_response(ctx, src_eid, resp_type, msn, 0,
-			UBCORE_H2D_STATUS_EINVAL, NULL, 0);
-		return 0;
-	}
-
-	ret = opt->handler(ctx, hdr, src_eid, (const uint8_t *)hdr + sizeof(*hdr),
-			   data_len);
-	if (ret != 0) {
-		/* the handler failed and has not sent a response */
-		ubcore_log_err_rl("h2d opt handler failed, msg_type: %u, ret: %d.\n",
-			       msg_type, ret);
-		(void)ubcore_h2d_send_response(ctx, src_eid, resp_type, msn, 0,
-			ubcore_h2d_errno_to_status(ret), NULL, 0);
-	}
-	return ret;
-}
-
-/*
- * Response of an outstanding sync send: find the ubcore_session by msn,
- * save the result into its session data and wake the waiting sender.
- */
-int ubcore_h2d_comm_handle_response(struct ubcore_h2d_context *ctx,
-				    const void *payload, uint32_t payload_len)
-{
-	struct ubcore_h2d_session_data *sd;
-	const struct ubcore_h2d_hdp_resp_meta *meta;
-	const struct ubcore_h2d_hdp_base_header *hdr;
-	struct ubcore_session *session;
-	const uint8_t *data;
-	uint16_t msg_type;
-	uint32_t data_len;
-	uint32_t items_len;
-	uint32_t msn;
-	int ret;
-
-	ret = ubcore_h2d_hdp_check(payload, payload_len, &hdr);
-	if (ret != 0)
-		return ret;
-
-	msg_type = le16_to_cpu(hdr->msg_type);
-	msn = le32_to_cpu(hdr->msn);
-	if ((msg_type & 1U) == 0) {
-		ubcore_log_err_rl("Not a response hdp msg_type: %u.\n", msg_type);
-		return -EINVAL;
-	}
-
-	session = ubcore_session_find(msn);
-	if (session == NULL) {
-		/* duplicated or stale response, the session is already gone */
-		ubcore_log_info_rl("Stale h2d resp, msn: %u.\n", msn);
-		return 0;
-	}
-
-	sd = (struct ubcore_h2d_session_data *)ubcore_session_get_data(session);
-	if (sd->dev != ctx->ub_dev || sd->resp_msg_type != msg_type) {
-		/* msn collision or a misbehaving peer: fail the sender */
-		ubcore_log_err_rl("h2d resp mismatch, msg_type: %u, msn: %u.\n",
-			       msg_type, msn);
-		sd->status = UBCORE_H2D_STATUS_EPROTO;
-		sd->resp_len = 0;
-		goto complete;
-	}
-
-	data_len = le32_to_cpu(hdr->length);
-	if (data_len < (uint32_t)sizeof(*meta)) {
-		sd->status = UBCORE_H2D_STATUS_EPROTO;
-		sd->resp_len = 0;
-		goto complete;
-	}
-
-	meta = (const struct ubcore_h2d_hdp_resp_meta *)(hdr + 1);
-	data = (const uint8_t *)(hdr + 1) + sizeof(*meta);
-	items_len = data_len - (uint32_t)sizeof(*meta);
-	sd->status = le32_to_cpu(meta->status);
-
-	if (items_len > sd->resp_cap) {
-		/* the peer sent more than the caller can take: truncate */
-		ubcore_log_err_rl("h2d resp truncated, items: %u, cap: %u.\n",
-			       items_len, sd->resp_cap);
-		if (sd->resp != NULL && sd->resp_cap != 0)
-			(void)memcpy(sd->resp, data, sd->resp_cap);
-		sd->resp_len = sd->resp_cap;
-		sd->status = UBCORE_H2D_STATUS_EMSGSIZE;
-	} else {
-		if (items_len != 0 && sd->resp != NULL)
-			(void)memcpy(sd->resp, data, items_len);
-		sd->resp_len = items_len;
-	}
-
-complete:
-	ubcore_session_complete(session);
-	ubcore_session_ref_release(session);
-	return 0;
-}
-
 /* ---------- sync send ---------- */
 
-/*
- * Core of the h2d sync send: one ubcore_session per request, msn = session
- * id, request posted as GEN_DATA, response routed back by the recv handler
- * through the session xarray.
- */
+/* Core of the h2d sync send: one ubcore_session per request, msn = session id,
+ * response routed back by the recv handler through the session xarray. */
 int ubcore_h2d_sync_send(struct ubcore_h2d_context *ctx, uint16_t hdp_msg_type,
 			 uint16_t cap, uint16_t flag, const void *data, uint32_t data_len,
 			 void *resp, uint32_t resp_cap, uint32_t *resp_len)
@@ -324,7 +131,7 @@ int ubcore_h2d_sync_send(struct ubcore_h2d_context *ctx, uint16_t hdp_msg_type,
 	uint16_t resp_msg_type;
 	int ret;
 
-	if (IS_ERR_OR_NULL(ctx) || IS_ERR_OR_NULL(ctx->agent) || !ctx->peer_valid ||
+	if (IS_ERR_OR_NULL(ctx) || IS_ERR_OR_NULL(ctx->agent) ||
 	    (data == NULL && data_len != 0) || (resp == NULL && resp_cap != 0)) {
 		ubcore_log_err_rl("Invalid parameter.\n");
 		return -EINVAL;
@@ -362,7 +169,7 @@ int ubcore_h2d_sync_send(struct ubcore_h2d_context *ctx, uint16_t hdp_msg_type,
 	}
 	sd->msn = ubcore_session_get_id(session);
 
-	ret = ubcore_h2d_post_hdp(ctx, &ctx->peer_eid, UBMAD_GEN_DATA,
+	ret = ubcore_h2d_post_hdp(ctx, NULL, UBMAD_GEN_DATA,
 				  hdp_msg_type, sd->msn, cap, flag, data,
 				  data_len);
 	if (ret != 0) {
@@ -405,8 +212,8 @@ int ubcore_h2d_normal_sync_send(struct ubcore_h2d_context *ctx,
 		ubcore_log_err_rl("Invalid hdp version: %u.\n", hdr->version);
 		return -EPROTO;
 	}
-	msg_type = le16_to_cpu(hdr->msg_type);
-	flag = le16_to_cpu(hdr->flag);
+	msg_type = hdr->msg_type;
+	flag = hdr->flag;
 	/* cap: byte capacity of the response data area, clamped to u16 */
 	cap = min_t(uint32_t, resp_cap, (uint32_t)U16_MAX);
 
@@ -414,77 +221,4 @@ int ubcore_h2d_normal_sync_send(struct ubcore_h2d_context *ctx,
 				   (const uint8_t *)req + sizeof(*hdr),
 				   req_len - (uint32_t)sizeof(*hdr),
 				   resp, resp_cap, resp_len);
-}
-
-/* ---------- set_log_level ---------- */
-
-int ubcore_h2d_set_log_level(uint32_t npu_id, uint32_t level)
-{
-	struct ubcore_h2d_context *ctx;
-	struct ubcore_h2d_hdp_set_log_level_req req;
-	int ret;
-
-	ctx = ubcore_h2d_get_context_by_devid(npu_id);
-	if (ctx == NULL) {
-		ubcore_log_err_rl("Failed to find h2d ctx of npu: %u.\n", npu_id);
-		return -ENODEV;
-	}
-
-	req.level = cpu_to_le32(level);
-	ret = ubcore_h2d_sync_send(ctx, UBCORE_H2D_HDP_MSG_SET_LOG_LEVEL_REQ,
-				   0, 0, &req, (uint32_t)sizeof(req), NULL, 0,
-				   NULL);
-	ubcore_h2d_put_context(ctx);
-	return ret;
-}
-
-static int ubcore_h2d_set_log_level_handler(struct ubcore_h2d_context *ctx,
-	const struct ubcore_h2d_hdp_base_header *hdr,
-	const union ubcore_eid *src_eid, const void *payload, uint32_t payload_len)
-{
-	const struct ubcore_h2d_hdp_set_log_level_req *req = payload;
-
-	if (payload_len < (uint32_t)sizeof(*req))
-		return -EINVAL;
-
-	g_ubcore_log_level = le32_to_cpu(req->level);
-	ubcore_log_info_rl("h2d set log level to %u.\n", le32_to_cpu(req->level));
-
-	return ubcore_h2d_send_response(ctx, src_eid,
-		UBCORE_H2D_HDP_MSG_SET_LOG_LEVEL_RESP, le32_to_cpu(hdr->msn), 0,
-		UBCORE_H2D_STATUS_OK, NULL, 0);
-}
-
-static const struct ubcore_h2d_opt g_ubcore_h2d_set_log_level_opt = {
-	.msg_type = UBCORE_H2D_HDP_MSG_SET_LOG_LEVEL_REQ,
-	.min_len = sizeof(struct ubcore_h2d_hdp_set_log_level_req),
-	.max_len = sizeof(struct ubcore_h2d_hdp_set_log_level_req),
-	.handler = ubcore_h2d_set_log_level_handler,
-};
-
-/* ---------- init / uninit ---------- */
-
-int ubcore_h2d_comm_init(void)
-{
-	int ret;
-
-	ret = ubcore_h2d_register_opt(&g_ubcore_h2d_set_log_level_opt);
-	if (ret != 0) {
-		ubcore_log_err_rl("Failed to register set_log_level opt, ret: %d.\n", ret);
-		return ret;
-	}
-
-	ret = ubcore_h2d_query_register_opt();
-	if (ret != 0) {
-		ubcore_log_err_rl("Failed to register query opt, ret: %d.\n", ret);
-		ubcore_h2d_unregister_opt(g_ubcore_h2d_set_log_level_opt.msg_type);
-		return ret;
-	}
-	return 0;
-}
-
-void ubcore_h2d_comm_uninit(void)
-{
-	ubcore_h2d_query_unregister_opt();
-	ubcore_h2d_unregister_opt(g_ubcore_h2d_set_log_level_opt.msg_type);
 }

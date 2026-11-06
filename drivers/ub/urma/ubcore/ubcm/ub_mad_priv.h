@@ -219,6 +219,10 @@ struct ubmad_jetty_work {
 	union ubcore_eid dst_primary_eid;
 	struct ubmad_send_buf *send_buf;
 	uint64_t start;
+	bool do_write; // whether to execute write operation
+	struct ubcore_target_seg *write_src; // source target seg for write
+	struct ubcore_target_seg *write_dst; // destination target seg for write
+	int write_len; // transfer length for write
 };
 
 /** reliable communication **/
