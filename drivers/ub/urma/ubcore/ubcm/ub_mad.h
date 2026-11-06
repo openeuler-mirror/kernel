@@ -105,6 +105,11 @@ int ubmad_unregister_agent(struct ubmad_agent *agent);
 int ubmad_post_send(struct ubmad_agent *agent, uint32_t jetty_id,
 	struct ubmad_send_buf *send_buf,
 	struct ubmad_send_buf **bad_send_buf);
+int ubmad_post_write(struct ubmad_agent *agent, uint32_t jetty_id,
+	union ubcore_eid *dst_eid,
+	struct ubcore_target_seg *src_tseg,
+	struct ubcore_target_seg *dst_tseg,
+	int write_len);
 int ubmad_ubc_send(struct ubcore_device *device,
 	struct ubcore_cm_send_buf *send_buf);
 

@@ -989,6 +989,49 @@ put_id:
 	return ret;
 }
 
+// for write, src/dst seg and len are provided by caller directly
+static int ubmad_do_post_write(struct ubmad_jetty_resource *rsrc,
+			      struct ubmad_tjetty *tjetty,
+			      struct ubcore_target_seg *src_tseg,
+			      struct ubcore_target_seg *dst_tseg,
+			      int write_len)
+{
+	union ubcore_eid *dst_eid = &tjetty->tjetty->cfg.id.eid;
+	struct ubcore_jetty *jetty = rsrc->jetty;
+	struct ubcore_jfs_wr *jfs_bad_wr = NULL;
+	struct ubcore_sge src_sge = { 0 };
+	struct ubcore_sge dst_sge = { 0 };
+	struct ubcore_jfs_wr jfs_wr = { 0 };
+	int ret;
+
+	// prepare wr, fill src and dst tseg into wr directly
+	jfs_wr.opcode = UBCORE_OPC_WRITE;
+	jfs_wr.tjetty = tjetty->tjetty;
+	src_sge.addr = src_tseg->seg.ubva.va;
+	src_sge.len = (uint32_t)write_len;
+	src_sge.tseg = src_tseg;
+	dst_sge.addr = dst_tseg->seg.ubva.va;
+	dst_sge.len = (uint32_t)write_len;
+	dst_sge.tseg = dst_tseg;
+	jfs_wr.rw.src.sge = &src_sge;
+	jfs_wr.rw.src.num_sge = 1;
+	jfs_wr.rw.dst.sge = &dst_sge;
+	jfs_wr.rw.dst.num_sge = 1;
+	jfs_wr.flag.bs.complete_enable = 1;
+
+	/* post */
+	ret = ubcore_post_jetty_send_wr(jetty, &jfs_wr, &jfs_bad_wr);
+	if (ret != 0) {
+		ubcore_log_err_rl("ubcore post write failed. eid " EID_FMT "\n",
+			     EID_ARGS(*dst_eid));
+		return -1;
+	}
+
+	ubcore_log_info_rl("post write successfully. eid " EID_FMT "\n",
+		      EID_ARGS(*dst_eid));
+	return 0;
+}
+
 // for UBMAD_CONN_DATA, UBMAD_AUTHN_DATA
 static void ubmad_jetty_work_handler(struct work_struct *work)
 {
@@ -1016,13 +1059,23 @@ static void ubmad_jetty_work_handler(struct work_struct *work)
 			     EID_ARGS(jetty_work->dst_primary_eid));
 		goto put_agent_priv;
 	}
-	/* post send */
-	ret = ubmad_do_post_send(
-		jetty_work->rsrc, wk_tjetty, jetty_work->send_buf,
-		jetty_work->send_buf->session_id,
-		agent_priv->rt_wq);
-	if (ret != 0)
-		ubcore_log_err_rl("do post send failed, ret: %d\n", ret);
+	if (jetty_work->do_write) {
+		/* post write */
+		ret = ubmad_do_post_write(jetty_work->rsrc, wk_tjetty,
+					  jetty_work->write_src,
+					  jetty_work->write_dst,
+					  jetty_work->write_len);
+		if (ret != 0)
+			ubcore_log_err_rl("do post write failed, ret: %d\n", ret);
+	} else {
+		/* post send */
+		ret = ubmad_do_post_send(
+			jetty_work->rsrc, wk_tjetty, jetty_work->send_buf,
+			jetty_work->send_buf->session_id,
+			agent_priv->rt_wq);
+		if (ret != 0)
+			ubcore_log_err_rl("do post send failed, ret: %d\n", ret);
+	}
 
 	ubmad_put_tjetty(wk_tjetty);
 
@@ -1199,6 +1252,10 @@ int ubmad_post_send(struct ubmad_agent *agent,
 	jetty_work->dst_primary_eid = dst_primary_eid;
 	jetty_work->send_buf = jetty_send_buf;
 	jetty_work->start = ktime_get_ns();
+	jetty_work->do_write = false;
+	jetty_work->write_src = NULL;
+	jetty_work->write_dst = NULL;
+	jetty_work->write_len = 0;
 
 	INIT_WORK(&jetty_work->work, ubmad_jetty_work_handler);
 	ret = queue_work(agent_priv->conn_wq, &jetty_work->work);
@@ -1211,6 +1268,113 @@ int ubmad_post_send(struct ubmad_agent *agent,
 	}
 
 	/* jettty_work still hold a kref of agent_priv*/
+	return 0;
+
+put_agent_priv:
+	ubmad_put_agent_priv(agent_priv);
+	return ret;
+}
+
+int ubmad_post_write(struct ubmad_agent *agent, uint32_t jetty_id,
+		      union ubcore_eid *dst_eid,
+		      struct ubcore_target_seg *src_tseg,
+		      struct ubcore_target_seg *dst_tseg,
+		      int write_len)
+{
+	struct ubmad_agent_priv *agent_priv;
+	struct ubmad_jetty_resource *rsrc;
+	union ubcore_eid dst_primary_eid = { 0 };
+	struct ubmad_jetty_work *jetty_work;
+	unsigned long flag;
+	uint32_t hash;
+	struct ubmad_tjetty *tjetty = NULL;
+	int ret;
+
+	if (IS_ERR_OR_NULL(agent) || IS_ERR_OR_NULL(dst_eid) ||
+	    IS_ERR_OR_NULL(src_tseg) || IS_ERR_OR_NULL(dst_tseg)) {
+		ubcore_log_err_rl("Invalid parameter, agent, dst eid or seg is null.\n");
+		return -EINVAL;
+	}
+
+	/* get agent priv and hold a kref*/
+	agent_priv = container_of(agent, struct ubmad_agent_priv, agent);
+	ubmad_get_agent_priv(agent_priv);
+
+	/* check agent rsrc is inited */
+	if (!agent_priv->valid) {
+		ubcore_log_err_rl("agent rsrc not inited, jetty_id: %u.\n",
+			     jetty_id);
+		ret = -1;
+		goto put_agent_priv;
+	}
+
+	/* get rsrc of agent_priv by jetty_id */
+	rsrc = ubmad_agent_get_rsrc_by_jetty_id(agent_priv, jetty_id);
+	if (IS_ERR_OR_NULL(rsrc)) {
+		ubcore_log_err_rl("no rsrc found for jetty_id: %u.\n", jetty_id);
+		ret = -EINVAL;
+		goto put_agent_priv;
+	}
+
+	/* check jetty is inited */
+	if (IS_ERR_OR_NULL(rsrc->jetty)) {
+		ubcore_log_err_rl("rsrc jetty not inited, jetty_id: %u.\n", jetty_id);
+		ret = -EINVAL;
+		goto put_agent_priv;
+	}
+
+	/* import well-known jetty */
+	// unimport in ubmad_uninit_jetty_rsrc()
+	ret = ubcore_lookup_main_ue_eid(dst_eid, &dst_primary_eid);
+	if (ret != 0) {
+		ubcore_log_err_rl("get primary eid failed, ret = %d\n", ret);
+		goto put_agent_priv;
+	}
+	hash = jhash(&dst_primary_eid, sizeof(union ubcore_eid), 0) %
+		UBMAD_MAX_TJETTY_NUM;
+	spin_lock_irqsave(&rsrc->tjetty_hlist_lock, flag);
+	tjetty = ubmad_get_tjetty_lockless(rsrc, hash, &dst_primary_eid); // put by user
+	spin_unlock_irqrestore(&rsrc->tjetty_hlist_lock, flag);
+	if (!IS_ERR_OR_NULL(tjetty)) {
+		ubcore_log_info_rl("tjetty0 already imported. eid " EID_FMT "\n",
+			EID_ARGS(dst_primary_eid));
+
+		ubcore_log_info_rl("tjetty0 imported, vtpn: %u\n", tjetty->tjetty->vtpn->vtpn);
+		/* post write */
+		ret = ubmad_do_post_write(rsrc, tjetty, src_tseg, dst_tseg, write_len);
+		if (ret != 0)
+			ubcore_log_err_rl("do post write failed, ret: %d\n", ret);
+
+		ubmad_put_tjetty(tjetty);
+		ubmad_put_agent_priv(agent_priv);
+		return ret;
+	}
+
+	jetty_work = kcalloc(1, sizeof(struct ubmad_jetty_work), GFP_KERNEL);
+	if (IS_ERR_OR_NULL(jetty_work)) {
+		ret = -ENOMEM;
+		goto put_agent_priv;
+	}
+
+	jetty_work->agent_priv = agent_priv;
+	jetty_work->rsrc = rsrc;
+	jetty_work->dst_primary_eid = dst_primary_eid;
+	jetty_work->start = ktime_get_ns();
+	jetty_work->do_write = true;
+	jetty_work->write_src = src_tseg;
+	jetty_work->write_dst = dst_tseg;
+	jetty_work->write_len = write_len;
+
+	INIT_WORK(&jetty_work->work, ubmad_jetty_work_handler);
+	ret = queue_work(agent_priv->conn_wq, &jetty_work->work);
+	if (!ret) {
+		ubcore_log_err_rl("queue work failed. ret %d\n", ret);
+		kfree(jetty_work);
+		ret = -1;
+		goto put_agent_priv;
+	}
+
+	/* jetty_work still hold a kref of agent_priv*/
 	return 0;
 
 put_agent_priv:
@@ -1812,7 +1976,9 @@ static void ubmad_send_work_handler(struct ubmad_agent_priv *agent_priv,
 			break;
 
 		/* cr_cnt == 1 */
-		atomic_dec(&rsrc->tx_in_queue);
+		/* cr of write has no user_ctx in send seg, do not dec tx_in_queue */
+		if (cr.user_ctx >= rsrc->send_seg->seg.ubva.va)
+			atomic_dec(&rsrc->tx_in_queue);
 		if (cr.status == UBCORE_CR_SUCCESS) {
 			send_cr.cr = &cr;
 			if (agent_priv->agent.send_handler != NULL &&
@@ -1822,9 +1988,9 @@ static void ubmad_send_work_handler(struct ubmad_agent_priv *agent_priv,
 					     cr_cnt);
 		}
 
-		// put ack msg sge id
+		// put ack msg sge id, cr of write has no sge id to put
 		if (cr.user_ctx < rsrc->send_seg->seg.ubva.va) {
-			ubcore_log_err_rl(
+			ubcore_log_warn_rl(
 				"invalid cr.user_ctx. sge addr should not < seg addr\n");
 		} else {
 			msg = (struct ubmad_msg *)cr.user_ctx;
