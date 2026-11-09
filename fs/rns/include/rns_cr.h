@@ -20,6 +20,16 @@ struct rns_log_ref;
 struct rns_log_index;
 struct rns_catalog;
 struct rns_chain_key;
+struct rns_restore_storage;
+
+/* Sleepable control serialization; acquire before history/TCC/storage locks. */
+void rns_cr_reclaim_pause(void);
+void rns_cr_reclaim_resume(void);
+void rns_cr_reclaim_kick(void);
+bool rns_cr_reclaim_is_worker(void);
+/* Stop before TCC/persistence teardown; leaves the final-release queue alive. */
+void rns_cr_reclaim_stop(void);
+u64 rns_cr_capture_record_bytes(void);
 
 /**
  * struct rns_rebuild_info - saved baseline and allocation watermarks
@@ -456,74 +466,16 @@ rns_trash_reopen(struct vfsmount *mount, const struct rns_saved_identity *parent
 		 const char *name, u64 ino, u32 generation);
 
 /**
- * rns_cr_capture_alloc_failed - retain memory pressure for the next checkpoint
+ * rns_cr_capture_alloc_failed - notify the background reclaimer after failure
  * @chain: borrowed live chain identifying the affected area
  *
  * Context: Any capture context, including atomic and held filesystem locks.
- * M4 records a sticky indication without allocation, waiting or filesystem I/O.
- * It must not lose a concurrent failure when checkpoint processing consumes it.
+ * Wake the sole reclaim worker without allocating, waiting or filesystem I/O.
  * This does not create a GAP or authorize the rejected modification. The caller
- * retains its original errno and chain ownership. The indication is shared
- * across the instance; it does not impose a per-chain memory limit.
+ * retains its original errno and chain ownership. Reclaim remains subject to
+ * eligible completed material and the current global budget state.
  */
 void rns_cr_capture_alloc_failed(struct rns_chain *chain);
-
-/**
- * struct rns_cr_budget - immutable byte target for one finite CKPT attempt
- * @resident: all accounted M4 allocations still held at snapshot time
- * @logs: resident record/preimage bytes, including deferred final releases
- * @target: approximately 30 percent of logs, rounded up, or zero without work
- * @failure_generation: allocation failure observation for completion matching
- * @requested: threshold reached or an allocation failure remains unhandled
- *
- * The history owner also fixes its record selection boundary. This byte target
- * does not select records, authorize retirement or follow a growing log tail.
- */
-struct rns_cr_budget {
-	u64 resident, logs, target, failure_generation;
-	bool requested;
-};
-
-/**
- * rns_cr_memory_charge - account an owned allocation before publishing it
- * @bytes: actual allocation bytes, including object and payload storage
- * @log: include these bytes in the resident history/offload working set
- * Context: Atomic except NMI. No allocation, sleeping or filesystem calls.
- * Return: Zero or -EOVERFLOW with both counters unchanged. There is no quota;
- * failure requires the caller to release its unpublished allocation.
- */
-int rns_cr_memory_charge(u64 bytes, bool log);
-
-/**
- * rns_cr_memory_release - subtract bytes after their final physical release
- * @bytes: allocation bytes previously charged in this same category
- * @log: the original allocation's history classification
- * Context: Atomic except NMI. Persistence alone must not call this function.
- * Return: Zero or -EINVAL for an invalid debit, with both counters unchanged.
- */
-int rns_cr_memory_release(u64 bytes, bool log);
-
-/**
- * rns_cr_budget_snapshot - fix the byte target without changing capture policy
- * @threshold_mb: active configuration threshold in MiB, nonzero
- * @budget: required caller-owned output, cleared on error
- * Context: Atomic except NMI. A concurrent allocation remains in the ledger
- * but does not enlarge this snapshot. Callers separately protect/select the
- * finite stable record set and perform any required M5 handoff.
- * Return: Zero or -EINVAL for a missing output or unrepresentable threshold.
- */
-int rns_cr_budget_snapshot(u64 threshold_mb, struct rns_cr_budget *budget);
-
-/**
- * rns_cr_budget_complete - acknowledge a successfully handled finite attempt
- * @budget: unmodified snapshot used by that attempt, or NULL
- * Context: Atomic except NMI. Call only after successful handoff, or after
- * establishing that the finite selected range has no releasable records.
- * A failed attempt leaves its allocation-failure indication pending. A new
- * failure after the snapshot remains pending even if this attempt succeeds.
- * This neither subtracts bytes nor claims that usage is below the threshold.
- */
-void rns_cr_budget_complete(const struct rns_cr_budget *budget);
 
 /**
  * rns_cr_rename_prepare - reserve one native rename with both original names
@@ -1077,7 +1029,6 @@ struct rns_restore_result {
  * @survivor: retained checkpoint ID, zero for the original baseline
  * @boundary: monotonic boundary; all target turns use its original start,
  * explicit EVENT zero selects all history in scope, never wall-clock time
- * @allocated: charged allocation bytes, private to the owner
  * @target: separately held surviving checkpoint, or NULL for the baseline
  * @count: initialized owned entries in events
  * @cold: owned immutable area directory for disk-only members
@@ -1100,7 +1051,6 @@ struct rns_restore_result {
  */
 struct rns_restore_selection {
 	u64 survivor, boundary;
-	size_t allocated;
 	struct rns_event *target;
 	size_t count;
 	struct rns_log_index *cold;

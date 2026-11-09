@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
 #include <linux/crc32.h>
+#include <linux/bitmap.h>
 #include <linux/cred.h>
 #include <linux/file.h>
 #include <linux/fs.h>
@@ -16,11 +17,14 @@
 #include <linux/random.h>
 #include <linux/refcount.h>
 #include <linux/slab.h>
+#include <linux/sizes.h>
 #include <linux/sort.h>
 #include <linux/workqueue.h>
+#include <linux/vmalloc.h>
 #include <asm/unaligned.h>
 
 #include "rns_control.h"
+#include "rns_budget.h"
 #include "rns_cr.h"
 #include "rns_log.h"
 #include "rns_persist.h"
@@ -191,6 +195,122 @@ struct rns_log_ref {
 static const struct cred *rns_storage_cred;
 static struct workqueue_struct *rns_storage_wq;
 
+#define RNS_WORKSPACE_UNIT 64U
+#define RNS_WORKSPACE_BYTES SZ_256K
+#define RNS_WORKSPACE_UNITS (RNS_WORKSPACE_BYTES / RNS_WORKSPACE_UNIT)
+
+/* Only the sole reclaim task accesses these temporary allocation slots. */
+struct rns_reclaim_workspace {
+	DECLARE_BITMAP(used, RNS_WORKSPACE_UNITS);
+	u8 data[RNS_WORKSPACE_BYTES] __aligned(RNS_WORKSPACE_UNIT);
+};
+
+static struct rns_reclaim_workspace *rns_workspace;
+static struct rns_log_ref **rns_worker_ref;
+static struct rns_log_index **rns_worker_index;
+
+#define RNS_COMMIT_BLOCKS 8U
+struct rns_commit_workspace {
+	unsigned long used;
+	struct rns_disk_block blocks[RNS_COMMIT_BLOCKS];
+};
+
+static struct task_struct *rns_commit_owner;
+static struct rns_commit_workspace *rns_commit_workspace;
+
+u64 rns_persist_workspace_bytes(void)
+{
+	return PAGE_ALIGN(sizeof(struct rns_reclaim_workspace));
+}
+
+u64 rns_persist_handoff_bytes(void)
+{
+	return rns_budget_kvcharge(sizeof(struct rns_log_ref)) +
+		rns_budget_kvcharge(sizeof(struct rns_log_index));
+}
+
+static void *rns_store_owned_alloc(size_t bytes, gfp_t gfp)
+{
+	return rns_budget_kvzalloc(bytes, gfp);
+}
+
+static bool rns_workspace_contains(const void *pointer)
+{
+	return rns_workspace && (unsigned long)pointer >= (unsigned long)rns_workspace->data &&
+		(unsigned long)pointer < (unsigned long)rns_workspace->data + RNS_WORKSPACE_BYTES;
+}
+
+static void *rns_workspace_alloc(size_t bytes)
+{
+	unsigned long units, start;
+	void *pointer;
+
+	if (!rns_workspace || !bytes || bytes > RNS_WORKSPACE_BYTES)
+		return NULL;
+	units = DIV_ROUND_UP(bytes, RNS_WORKSPACE_UNIT);
+	start = bitmap_find_next_zero_area(rns_workspace->used, RNS_WORKSPACE_UNITS,
+					   0, units, 0);
+	if (start >= RNS_WORKSPACE_UNITS)
+		return NULL;
+	bitmap_set(rns_workspace->used, start, units);
+	pointer = rns_workspace->data + start * RNS_WORKSPACE_UNIT;
+	memset(pointer, 0, units * RNS_WORKSPACE_UNIT);
+	return pointer;
+}
+
+struct rns_log_ref *rns_persist_ref_prepare(gfp_t gfp)
+{
+	return rns_store_owned_alloc(sizeof(struct rns_log_ref), gfp);
+}
+
+struct rns_log_index *rns_persist_index_prepare(gfp_t gfp)
+{
+	return rns_store_owned_alloc(sizeof(struct rns_log_index), gfp);
+}
+
+void rns_persist_ref_cancel(struct rns_log_ref *ref)
+{
+	rns_budget_kvfree(ref);
+}
+
+void rns_persist_index_cancel(struct rns_log_index *index)
+{
+	rns_budget_kvfree(index);
+}
+
+void rns_persist_reclaim_begin(struct rns_log_ref **ref, struct rns_log_index **index)
+{
+	WARN_ON_ONCE(!rns_cr_reclaim_is_worker() || rns_worker_ref || rns_worker_index);
+	rns_worker_ref = ref;
+	rns_worker_index = index;
+}
+
+void rns_persist_reclaim_end(void)
+{
+	rns_worker_ref = NULL;
+	rns_worker_index = NULL;
+}
+
+static void rns_ref_retire(struct rns_log_ref *ref)
+{
+	if (rns_cr_reclaim_is_worker() && rns_worker_ref && !*rns_worker_ref) {
+		memset(ref, 0, sizeof(*ref));
+		*rns_worker_ref = ref;
+	} else {
+		rns_budget_kvfree(ref);
+	}
+}
+
+static void rns_index_retire(struct rns_log_index *index)
+{
+	if (rns_cr_reclaim_is_worker() && rns_worker_index && !*rns_worker_index) {
+		memset(index, 0, sizeof(*index));
+		*rns_worker_index = index;
+	} else {
+		rns_budget_kvfree(index);
+	}
+}
+
 static int rns_config_select(struct rns_area *area,
 			     const struct rns_catalog_event *event, u64 *identity);
 static int rns_config_event_load(struct rns_area *area, u64 identity,
@@ -201,20 +321,44 @@ static bool rns_member_has(const u64 *members, size_t count, u64 id);
 /* Metadata allocations are charged, including temporary recovery indices. */
 static void *rns_store_alloc(size_t bytes)
 {
-	void *p = kvzalloc(bytes, GFP_KERNEL);
+	if (current == READ_ONCE(rns_commit_owner)) {
+		unsigned int slot;
 
-	if (p && rns_cr_memory_charge(bytes, false)) {
-		kvfree(p);
-		p = NULL;
+		if (bytes > RNS_DISK_BLOCK)
+			return NULL;
+		slot = find_first_zero_bit(&rns_commit_workspace->used, RNS_COMMIT_BLOCKS);
+		if (slot >= RNS_COMMIT_BLOCKS)
+			return NULL;
+		__set_bit(slot, &rns_commit_workspace->used);
+		memset(&rns_commit_workspace->blocks[slot], 0, RNS_DISK_BLOCK);
+		return &rns_commit_workspace->blocks[slot];
 	}
-	return p;
+	if (rns_cr_reclaim_is_worker())
+		return rns_workspace_alloc(bytes);
+	return rns_store_owned_alloc(bytes, GFP_KERNEL);
 }
 
 static void rns_store_free(void *p, size_t bytes)
 {
 	if (p) {
-		kvfree(p);
-		rns_cr_memory_release(bytes, false);
+		if (rns_commit_workspace &&
+		    (unsigned long)p >= (unsigned long)rns_commit_workspace->blocks &&
+		    (unsigned long)p <
+		    (unsigned long)(rns_commit_workspace->blocks + RNS_COMMIT_BLOCKS)) {
+			unsigned int slot = ((u8 *)p -
+					     (u8 *)rns_commit_workspace->blocks) / RNS_DISK_BLOCK;
+
+			WARN_ON_ONCE(current != rns_commit_owner || bytes > RNS_DISK_BLOCK);
+			__clear_bit(slot, &rns_commit_workspace->used);
+		} else if (rns_workspace_contains(p)) {
+			unsigned long start = ((u8 *)p - rns_workspace->data) / RNS_WORKSPACE_UNIT;
+
+			WARN_ON_ONCE(!rns_cr_reclaim_is_worker());
+			bitmap_clear(rns_workspace->used, start,
+				     DIV_ROUND_UP(bytes, RNS_WORKSPACE_UNIT));
+		} else {
+			rns_budget_kvfree(p);
+		}
 	}
 }
 
@@ -1221,7 +1365,15 @@ static int rns_record_header(struct rns_persist_area *store, struct file *file,
 static struct rns_log_ref *rns_ref_new(struct rns_area *area, const struct rns_manifest_record *row)
 {
 	struct rns_persist_area *store = rns_area_storage(area);
-	struct rns_log_ref *ref = rns_store_alloc(sizeof(*ref));
+	struct rns_log_ref *ref;
+
+	if (rns_cr_reclaim_is_worker()) {
+		ref = rns_worker_ref ? *rns_worker_ref : NULL;
+		if (ref)
+			*rns_worker_ref = NULL;
+	} else {
+		ref = rns_persist_ref_prepare(GFP_KERNEL);
+	}
 
 	if (!ref)
 		return ERR_PTR(-ENOMEM);
@@ -1279,7 +1431,7 @@ void rns_log_put(struct rns_log_ref *ref)
 	list_del(&ref->node);
 	rns_gc_queue(area);
 	mutex_unlock(&store->lock);
-	rns_store_free(ref, sizeof(*ref));
+	rns_ref_retire(ref);
 	rns_area_put(area);
 }
 
@@ -1571,7 +1723,13 @@ struct rns_log_index *rns_persist_index_open(const struct rns_persist_reader *re
 
 	if (!store || !store->admitted)
 		return ERR_PTR(-ENODATA);
-	index = rns_store_alloc(sizeof(*index));
+	if (rns_cr_reclaim_is_worker()) {
+		index = rns_worker_index ? *rns_worker_index : NULL;
+		if (index)
+			*rns_worker_index = NULL;
+	} else {
+		index = rns_persist_index_prepare(GFP_KERNEL);
+	}
 	if (!index)
 		return ERR_PTR(-ENOMEM);
 	mutex_lock(&store->lock);
@@ -1601,7 +1759,7 @@ struct rns_log_index *rns_persist_index_open(const struct rns_persist_reader *re
 	mutex_unlock(&store->lock);
 	if (ret) {
 		rns_persist_index_put(index->parent);
-		rns_store_free(index, sizeof(*index));
+		rns_index_retire(index);
 		return ERR_PTR(ret);
 	}
 	return index;
@@ -1665,7 +1823,7 @@ void rns_persist_index_put(struct rns_log_index *index)
 	mutex_unlock(&store->lock);
 	rns_persist_index_put(index->parent);
 	rns_store_free(index->directories, index->directory_bytes);
-	rns_store_free(index, sizeof(*index));
+	rns_index_retire(index);
 	rns_area_put(area);
 }
 
@@ -2298,6 +2456,14 @@ struct rns_done {
 	struct rns_done_task tasks[];
 };
 
+struct rns_restore_storage {
+	struct rns_done *done;
+	u64 *members;
+	struct rns_consumption *pending;
+	struct rns_commit_workspace *workspace;
+	size_t member_capacity, task_capacity;
+};
+
 static void rns_done_free(struct rns_done *done)
 {
 	u32 i;
@@ -2307,6 +2473,60 @@ static void rns_done_free(struct rns_done *done)
 	for (i = 0; i < done->saved.result.killed_count; i++)
 		put_pid(done->tasks[i].pid);
 	rns_store_free(done, done->bytes);
+}
+
+void rns_persist_restore_free(struct rns_restore_storage *storage)
+{
+	if (!storage)
+		return;
+	rns_done_free(storage->done);
+	rns_budget_kvfree(storage->members);
+	rns_budget_kvfree(storage->pending);
+	rns_budget_kvfree(storage->workspace);
+	rns_budget_kvfree(storage);
+}
+
+struct rns_restore_storage *
+rns_persist_restore_prepare(const struct rns_restore_selection *selection,
+			    size_t chains, size_t tasks)
+{
+	struct rns_restore_storage *storage;
+	u64 capacity;
+	size_t bytes, members;
+
+	if (check_add_overflow((u64)selection->count, selection->cold_count, &capacity) ||
+	    check_add_overflow(capacity, (u64)chains, &capacity) ||
+	    capacity > SIZE_MAX / sizeof(u64))
+		return ERR_PTR(-EOVERFLOW);
+	members = capacity;
+	storage = rns_store_owned_alloc(sizeof(*storage), GFP_KERNEL);
+	if (!storage)
+		return ERR_PTR(-ENOMEM);
+	storage->member_capacity = members;
+	storage->task_capacity = tasks;
+	bytes = struct_size(storage->done, tasks, tasks);
+	if (bytes == SIZE_MAX)
+		goto overflow;
+	storage->done = rns_store_owned_alloc(bytes, GFP_KERNEL);
+	if (storage->done)
+		storage->done->bytes = bytes;
+	storage->members = rns_store_owned_alloc(array_size(members, sizeof(u64)), GFP_KERNEL);
+	storage->workspace = rns_store_owned_alloc(sizeof(*storage->workspace), GFP_KERNEL);
+	bytes = struct_size(storage->pending, members, (size_t)capacity);
+	if (bytes == SIZE_MAX)
+		goto overflow;
+	storage->pending = rns_store_owned_alloc(bytes, GFP_KERNEL);
+	if (storage->pending)
+		storage->pending->bytes = bytes;
+	if (!storage->done || (members && !storage->members) ||
+	    !storage->workspace || !storage->pending) {
+		rns_persist_restore_free(storage);
+		return ERR_PTR(-ENOMEM);
+	}
+	return storage;
+overflow:
+	rns_persist_restore_free(storage);
+	return ERR_PTR(-EOVERFLOW);
 }
 
 struct rns_disk_done {
@@ -2682,24 +2902,80 @@ out:
 	return ret;
 }
 
-static bool rns_config_equal(const struct rns_policy *left,
-			     const struct rns_exclusions *left_rules,
-			     const struct rns_policy *right,
-			     const struct rns_exclusions *right_rules)
+static int rns_config_matches(struct rns_persist_area *store, struct file *file,
+			      const struct rns_policy *policy,
+			      const struct rns_exclusions *rules)
 {
-	struct rns_exclusion_view a, b;
+	const struct rns_config *config = policy->config;
+	struct rns_disk_block *block = rns_store_alloc(sizeof(*block));
+	struct rns_exclusion_view rule;
+	struct rns_saved_identity saved;
+	struct rns_disk_identity disk;
+	u8 *expected = rns_config_encode(config);
+	size_t capacity = max_t(size_t, config->bytes, PATH_MAX);
+	u8 *actual = rns_store_alloc(capacity);
+	u64 position = 1, bytes, length;
 	u32 i;
+	int ret = -ENOMEM;
 
-	if (left->config->bytes != right->config->bytes ||
-	    memcmp(left->config, right->config, left->config->bytes))
-		return false;
-	for (i = 0; i < left->config->excl_count; i++)
-		if (rns_exclusions_export(left_rules, i, &a) != 1 ||
-		    rns_exclusions_export(right_rules, i, &b) != 1 ||
-		    !path_equal(a.view, b.view) || a.length != b.length ||
-		    memcmp(a.name, b.name, a.length + 1))
-			return false;
-	return true;
+	if (!block || !expected || !actual)
+		goto out;
+	ret = rns_store_block(store, file, block, RNS_DISK_CONFIG, 0, 0, 1, 8, false);
+	if (ret)
+		goto out;
+	bytes = get_unaligned_le64(block->data);
+	if (le32_to_cpu(block->bytes) != 8 || bytes < sizeof(*config) ||
+	    bytes > RNS_CONFIG_MAX_BYTES) {
+		ret = -EBADMSG;
+		goto out;
+	}
+	if (bytes != config->bytes) {
+		ret = 0;
+		goto out;
+	}
+	ret = rns_store_blob(store, file, block, RNS_DISK_CONFIG, 0, 1, position,
+			     actual, bytes, false);
+	if (ret)
+		goto out;
+	if (memcmp(actual, expected, bytes))
+		goto out;
+	position += DIV_ROUND_UP(bytes, RNS_DISK_DATA);
+	for (i = 0; i < config->excl_count; i++) {
+		ret = rns_exclusions_export(rules, i, &rule);
+		if (ret != 1) {
+			ret = ret < 0 ? ret : -ENODATA;
+			goto out;
+		}
+		ret = rns_store_block(store, file, block, RNS_DISK_RULE, 0, position++, 1,
+				      0, false);
+		if (ret)
+			goto out;
+		length = get_unaligned_le64(block->data + sizeof(disk));
+		if (le32_to_cpu(block->bytes) != sizeof(disk) + 8 ||
+		    length < 2 || length > PATH_MAX) {
+			ret = -EBADMSG;
+			goto out;
+		}
+		ret = rns_path_view_encode(rule.view->mnt, &saved);
+		if (ret)
+			goto out;
+		rns_identity_encode(&disk, &saved);
+		if (length != rule.length + 1 || memcmp(&disk, block->data, sizeof(disk)))
+			goto out;
+		ret = rns_store_blob(store, file, block, RNS_DISK_RULE, 0, 1, position,
+				     actual, length, false);
+		if (ret)
+			goto out;
+		if (memcmp(actual, rule.name, length))
+			goto out;
+		position += DIV_ROUND_UP(length, RNS_DISK_DATA);
+	}
+	ret = 1;
+out:
+	rns_store_free(actual, capacity);
+	rns_store_free(expected, config->bytes);
+	rns_store_free(block, sizeof(*block));
+	return ret;
 }
 
 static int rns_config_snapshot(struct rns_area *area, bool write)
@@ -2730,8 +3006,6 @@ static int rns_config_select(struct rns_area *area,
 	struct rns_exclusion_view rule;
 	struct rns_saved_identity view;
 	struct rns_disk_identity disk;
-	struct rns_policy *policy = NULL;
-	struct rns_exclusions *rules = NULL;
 	struct file *directory, *file;
 	u8 *data;
 	u64 id;
@@ -2743,15 +3017,13 @@ static int rns_config_select(struct rns_area *area,
 	file = rns_store_open(store->directory, "config", false, false, NULL);
 	if (IS_ERR(file))
 		return PTR_ERR(file);
-	ret = rns_config_read(area, file, 0, &policy, &rules);
+	ret = rns_config_matches(store, file, event->policy, event->rules);
 	rns_store_put(file);
-	if (!ret && rns_config_equal(event->policy, event->rules, policy, rules))
+	if (ret > 0) {
 		*identity = 0;
-	else if (!ret)
-		ret = 1;
-	rns_exclusions_put(rules);
-	rns_policy_put(policy);
-	if (ret != 1)
+		return 0;
+	}
+	if (ret < 0)
 		return ret;
 	data = rns_config_encode(event->policy->config);
 	if (!data)
@@ -2791,11 +3063,8 @@ static int rns_config_select(struct rns_area *area,
 				ret = cleanup ?: ret;
 			}
 		} else {
-			ret = rns_config_read(area, file, id, &policy, &rules);
-			if (!ret && !rns_config_equal(event->policy, event->rules, policy, rules))
-				ret = 1;
-			rns_exclusions_put(rules);
-			rns_policy_put(policy);
+			ret = rns_config_matches(store, file, event->policy, event->rules);
+			ret = ret < 0 ? ret : ret ? 0 : 1;
 		}
 		rns_store_put(file);
 		if (ret != 1)
@@ -2943,15 +3212,32 @@ void rns_persist_area_free(struct rns_persist_area *store)
 
 int rns_persist_init(void)
 {
+	int ret;
+
 	BUILD_BUG_ON(sizeof(struct rns_disk_block) != RNS_DISK_BLOCK);
 	BUILD_BUG_ON(sizeof(struct rns_disk_record) > RNS_DISK_DATA);
-	rns_storage_cred = prepare_kernel_cred(&init_task);
-	if (!rns_storage_cred)
+	ret = rns_budget_workspace_charge(rns_persist_workspace_bytes());
+	if (ret)
+		return ret;
+	rns_workspace = vzalloc(rns_persist_workspace_bytes());
+	if (!rns_workspace) {
+		rns_budget_workspace_release(rns_persist_workspace_bytes());
 		return -ENOMEM;
+	}
+	rns_storage_cred = prepare_kernel_cred(&init_task);
+	if (!rns_storage_cred) {
+		kvfree(rns_workspace);
+		rns_workspace = NULL;
+		rns_budget_workspace_release(rns_persist_workspace_bytes());
+		return -ENOMEM;
+	}
 	rns_storage_wq = alloc_workqueue("rns-round-gc", WQ_UNBOUND | WQ_MEM_RECLAIM, 1);
 	if (!rns_storage_wq) {
 		put_cred(rns_storage_cred);
 		rns_storage_cred = NULL;
+		kvfree(rns_workspace);
+		rns_workspace = NULL;
+		rns_budget_workspace_release(rns_persist_workspace_bytes());
 		return -ENOMEM;
 	}
 	return 0;
@@ -2971,6 +3257,12 @@ void rns_persist_fini(void)
 	if (rns_storage_cred)
 		put_cred(rns_storage_cred);
 	rns_storage_cred = NULL;
+	if (rns_workspace) {
+		WARN_ON_ONCE(!bitmap_empty(rns_workspace->used, RNS_WORKSPACE_UNITS));
+		kvfree(rns_workspace);
+		rns_workspace = NULL;
+		rns_budget_workspace_release(rns_persist_workspace_bytes());
+	}
 }
 
 static int rns_manifest_row(struct rns_persist_area *store, struct file *file,
@@ -3100,11 +3392,13 @@ static bool rns_member_has(const u64 *members, size_t count, u64 id)
  * @request: original request identity
  * @selection: fixed drained restore scope
  * @resident: sorted original resident event identities
+ * @storage: request-owned membership buffer prepared before native effects
  * Return: Store-owned membership, retained across errors, or an error pointer.
  */
 static struct rns_consumption *
 rns_consumption_prepare(struct rns_persist_area *store, const struct rns_restore *request,
-			const struct rns_restore_selection *selection, const u64 *resident)
+			const struct rns_restore_selection *selection, const u64 *resident,
+			struct rns_restore_storage *storage)
 {
 	struct rns_consumption *pending;
 	struct rns_event_cursor cursor = {};
@@ -3125,10 +3419,10 @@ rns_consumption_prepare(struct rns_persist_area *store, const struct rns_restore
 	    check_add_overflow((size_t)capacity * sizeof(pending->members[0]),
 			       sizeof(*pending), &bytes))
 		return ERR_PTR(-EOVERFLOW);
-	pending = rns_store_alloc(bytes);
-	if (!pending)
+	pending = storage->pending;
+	if (!pending || pending->bytes < bytes)
 		return ERR_PTR(-ENOMEM);
-	pending->bytes = bytes;
+	pending->count = 0;
 	pending->request_id[0] = request->request_id[0];
 	pending->request_id[1] = request->request_id[1];
 	pending->chain_id = request->chain_id;
@@ -3145,18 +3439,19 @@ rns_consumption_prepare(struct rns_persist_area *store, const struct rns_restore
 		pending->members[pending->count++] = le64_to_cpu(round.disk.event);
 	}
 	if (ret != -ENOENT) {
-		rns_store_free(pending, bytes);
 		return ERR_PTR(ret);
 	}
 	sort(pending->members, pending->count, sizeof(pending->members[0]),
 	     rns_identity_compare, NULL);
 	list_add_tail(&pending->node, &store->consumptions);
+	storage->pending = NULL;
 	return pending;
 }
 
 int rns_log_restore_commit(struct rns_area *area, const struct rns_restore *request,
 			   const struct rns_restore_selection *selection,
-			   const struct rns_log_completion *completion)
+			   const struct rns_log_completion *completion,
+			   struct rns_restore_storage *storage)
 {
 	struct rns_persist_area *store = rns_area_storage(area);
 	struct rns_event_cursor cursor = {};
@@ -3165,28 +3460,23 @@ int rns_log_restore_commit(struct rns_area *area, const struct rns_restore *requ
 	struct rns_consumption *pending;
 	struct file *parent, *file;
 	u64 *members, chain, baseline, i;
-	size_t bytes, member_bytes;
 	int ret;
 
-	if (check_mul_overflow(selection->count, sizeof(*members), &member_bytes) ||
-	    check_mul_overflow((size_t)completion->saved->result.killed_count,
-			       sizeof(done->tasks[0]), &bytes) ||
-	    check_add_overflow(bytes, sizeof(*done), &bytes))
-		return -EOVERFLOW;
-	done = rns_store_alloc(bytes);
-	if (done)
-		done->bytes = bytes;
-	members = member_bytes ? rns_store_alloc(member_bytes) : NULL;
-	if (!done || (member_bytes && !members)) {
-		ret = -ENOMEM;
-		goto free;
+	if (!storage || !storage->done || selection->count > storage->member_capacity ||
+	    completion->saved->result.killed_count > storage->task_capacity)
+		return -ENOMEM;
+	done = storage->done;
+	members = storage->members;
+	for (i = 0; i < done->saved.result.killed_count; i++) {
+		put_pid(done->tasks[i].pid);
+		done->tasks[i].pid = NULL;
 	}
 	done->saved = *completion->saved;
 	for (i = 0; i < selection->count; i++) {
 		ret = completion->member(completion->context, i, &members[i]);
 		if (ret != 1) {
 			ret = ret < 0 ? ret : -ESTALE;
-			goto free;
+			return ret;
 		}
 	}
 	for (i = 0; i < done->saved.result.killed_count; i++) {
@@ -3194,10 +3484,12 @@ int rns_log_restore_commit(struct rns_area *area, const struct rns_restore *requ
 					 &done->tasks[i].pid);
 		if (ret != 1) {
 			ret = ret < 0 ? ret : -ESTALE;
-			goto free;
+			return ret;
 		}
 	}
 	sort(members, selection->count, sizeof(*members), rns_identity_compare, NULL);
+	rns_commit_workspace = storage->workspace;
+	WRITE_ONCE(rns_commit_owner, current);
 	mutex_lock(&store->lock);
 	ret = store->generation == U64_MAX ? -EOVERFLOW : rns_round_confirm(store);
 	if (ret)
@@ -3215,7 +3507,7 @@ int rns_log_restore_commit(struct rns_area *area, const struct rns_restore *requ
 	ret = rns_inventory(store, NULL, NULL, NULL);
 	if (ret)
 		goto unlock;
-	pending = rns_consumption_prepare(store, request, selection, members);
+	pending = rns_consumption_prepare(store, request, selection, members, storage);
 	if (IS_ERR(pending)) {
 		ret = PTR_ERR(pending);
 		goto unlock;
@@ -3255,6 +3547,7 @@ int rns_log_restore_commit(struct rns_area *area, const struct rns_restore *requ
 	if (ret == -ENOENT) {
 		ret = 0;
 		list_add_tail(&done->node, &store->done);
+		storage->done = NULL;
 		done = NULL;
 		store->highwater.event_highwater = completion->event_highwater;
 		store->highwater.order_highwater = completion->order_highwater;
@@ -3267,9 +3560,9 @@ int rns_log_restore_commit(struct rns_area *area, const struct rns_restore *requ
 	}
 unlock:
 	mutex_unlock(&store->lock);
-free:
-	rns_done_free(done);
-	rns_store_free(members, member_bytes);
+	WARN_ON_ONCE(storage->workspace->used);
+	WRITE_ONCE(rns_commit_owner, NULL);
+	rns_commit_workspace = NULL;
 	return ret;
 }
 

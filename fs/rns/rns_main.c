@@ -30,6 +30,7 @@
 #include <linux/vmalloc.h>
 
 #include "rns.h"
+#include "rns_budget.h"
 #include "rns_capture.h"
 #include "rns_control.h"
 #include "rns_cr.h"
@@ -347,6 +348,7 @@ fail_lifecycle:
 		rns_task_hooks_initialized = false;
 	}
 fail_tcc:
+	rns_cr_reclaim_stop();
 	if (rns_history_initialized)
 		rns_cr_drain();
 	rns_persist_quiesce();
@@ -370,6 +372,7 @@ fail_tcc:
 static void __exit rns_exit(void)
 {
 	misc_deregister(&rns_device);
+	rns_cr_reclaim_stop();
 	if (rns_task_hooks_initialized) {
 		rns_lifecycle_fini();
 		rns_task_hooks_initialized = false;
@@ -412,6 +415,23 @@ static int rns_task_access(struct task_struct *task)
 	return 0;
 }
 
+static void *rns_user_copy(const void __user *source, size_t bytes, bool terminate)
+{
+	size_t capacity;
+	void *copy;
+
+	if (check_add_overflow(bytes, (size_t)terminate, &capacity))
+		return ERR_PTR(-EOVERFLOW);
+	copy = rns_budget_kvzalloc(capacity, GFP_KERNEL);
+	if (!copy)
+		return ERR_PTR(-ENOMEM);
+	if (copy_from_user(copy, source, bytes)) {
+		rns_budget_kvfree(copy);
+		return ERR_PTR(-EFAULT);
+	}
+	return copy;
+}
+
 /**
  * rns_task_set_alloc - allocate one overflow-checked snapshot buffer
  * @capacity: maximum number of held task references
@@ -426,7 +446,7 @@ static struct rns_task_set *rns_task_set_alloc(size_t capacity)
 
 	if (capacity > (SIZE_MAX - sizeof(*set)) / sizeof(*set->tasks))
 		return ERR_PTR(-EOVERFLOW);
-	set = kvmalloc(struct_size(set, tasks, capacity), GFP_KERNEL);
+	set = rns_budget_kvzalloc(struct_size(set, tasks, capacity), GFP_KERNEL);
 	return set ?: ERR_PTR(-ENOMEM);
 }
 
@@ -511,7 +531,7 @@ void rns_put_tasks(struct rns_task_set *set)
 		return;
 	for (i = 0; i < set->count; i++)
 		put_task_struct(set->tasks[i]);
-	kvfree(set);
+	rns_budget_kvfree(set);
 }
 
 void rns_create_input_put(struct rns_create_input *input)
@@ -519,8 +539,8 @@ void rns_create_input_put(struct rns_create_input *input)
 	u32 i;
 
 	for (i = 0; i < input->count; i++)
-		kfree(input->mounts[i].path);
-	kvfree(input->mounts);
+		rns_budget_kvfree(input->mounts[i].path);
+	rns_budget_kvfree(input->mounts);
 	if (input->workspace)
 		fput(input->workspace);
 	rns_policy_put(input->policy);
@@ -553,11 +573,11 @@ static int rns_create_mounts(const struct rns_create *request,
 	if (bytes > INT_MAX)
 		return -ENOMEM;
 
-	mounts = vmemdup_user(u64_to_user_ptr(request->mounts_ptr), bytes);
+	mounts = rns_user_copy(u64_to_user_ptr(request->mounts_ptr), bytes, false);
 	if (IS_ERR(mounts))
 		return PTR_ERR(mounts);
-	input->mounts = kvcalloc(request->mounts_count, sizeof(*input->mounts),
-				 GFP_KERNEL);
+	input->mounts = rns_budget_kvzalloc(array_size(request->mounts_count,
+						       sizeof(*input->mounts)), GFP_KERNEL);
 	if (!input->mounts) {
 		ret = -ENOMEM;
 		goto out;
@@ -572,13 +592,13 @@ static int rns_create_mounts(const struct rns_create *request,
 			ret = -EINVAL;
 			break;
 		}
-		path = memdup_user_nul(u64_to_user_ptr(mount->path_ptr), len);
+		path = rns_user_copy(u64_to_user_ptr(mount->path_ptr), len, true);
 		if (IS_ERR(path)) {
 			ret = PTR_ERR(path);
 			break;
 		}
 		if (path[0] != '/' || memchr(path, '\0', len)) {
-			kfree(path);
+			rns_budget_kvfree(path);
 			ret = -EINVAL;
 			break;
 		}
@@ -590,7 +610,7 @@ static int rns_create_mounts(const struct rns_create *request,
 		input->count++;
 	}
 out:
-	kvfree(mounts);
+	rns_budget_kvfree(mounts);
 	return ret;
 }
 
@@ -615,14 +635,14 @@ static int rns_create_policy(const struct rns_create *request,
 	    (request->excl_bytes && !request->excl_ptr))
 		return -EINVAL;
 	if (request->excl_bytes) {
-		list = memdup_user(u64_to_user_ptr(request->excl_ptr),
-				   request->excl_bytes);
+		list = rns_user_copy(u64_to_user_ptr(request->excl_ptr),
+				     request->excl_bytes, false);
 		if (IS_ERR(list))
 			return PTR_ERR(list);
 	}
 	policy = rns_policy_merge(base, list, request->excl_bytes,
 				  request->excl_count);
-	kfree(list);
+	rns_budget_kvfree(list);
 	if (IS_ERR(policy))
 		return PTR_ERR(policy);
 	input->policy = policy;
@@ -674,6 +694,7 @@ static void rns_manager_publish_admission(bool ready)
 	rns_manager_admission_generation = ready ? rns_manager_generation : 0;
 	WRITE_ONCE(rns_manager_admitting, ready);
 	spin_unlock_irqrestore(&rns_manager_admission_lock, flags);
+	rns_budget_set_admission(ready);
 }
 
 int rns_manager_prewrite_admit(u64 generation, int (*publish)(void *),
@@ -830,10 +851,13 @@ void rns_policy_put(struct rns_policy *policy)
 		return;
 	accounted = policy->accounted;
 	fput(policy->storage);
-	kfree(policy->config);
-	kfree(policy);
-	if (accounted)
-		rns_cr_memory_release(accounted, false);
+	if (accounted) {
+		rns_budget_kfree(policy->config);
+		rns_budget_kfree(policy);
+	} else {
+		kfree(policy->config);
+		kfree(policy);
+	}
 }
 
 /**
@@ -927,9 +951,10 @@ struct rns_policy *rns_policy_from_history(const struct rns_config *config, u32 
 	if (!config || bytes < sizeof(*config) || bytes > RNS_CONFIG_MAX_BYTES ||
 	    IS_ERR_OR_NULL(storage) || !S_ISDIR(file_inode(storage)->i_mode) || !identity)
 		return ERR_PTR(-EINVAL);
-	copy = kmemdup(config, bytes, GFP_KERNEL);
+	copy = rns_budget_kmalloc(bytes, GFP_KERNEL);
 	if (!copy)
 		return ERR_PTR(-ENOMEM);
+	memcpy(copy, config, bytes);
 	ret = -EPROTONOSUPPORT;
 	if (copy->version != RNS_ABI_VERSION)
 		goto free;
@@ -942,17 +967,12 @@ struct rns_policy *rns_policy_from_history(const struct rns_config *config, u32 
 	ret = rns_config_check(copy, &request, false);
 	if (ret)
 		goto free;
-	policy = kzalloc(sizeof(*policy), GFP_KERNEL);
+	policy = rns_budget_kzalloc(sizeof(*policy), GFP_KERNEL);
 	if (!policy) {
 		ret = -ENOMEM;
 		goto free;
 	}
-	accounted = sizeof(*policy) + bytes;
-	ret = rns_cr_memory_charge(accounted, false);
-	if (ret) {
-		kfree(policy);
-		goto free;
-	}
+	accounted = ksize(policy) + ksize(copy);
 	refcount_set(&policy->refs, 1);
 	policy->config = copy;
 	policy->storage = get_file(storage);
@@ -960,7 +980,7 @@ struct rns_policy *rns_policy_from_history(const struct rns_config *config, u32 
 	policy->accounted = accounted;
 	return policy;
 free:
-	kfree(copy);
+	rns_budget_kfree(copy);
 	return ERR_PTR(ret);
 }
 
@@ -1025,7 +1045,7 @@ struct rns_policy *rns_policy_merge(struct rns_policy *base, const char *list,
 		refcount_inc(&base->refs);
 		return base;
 	}
-	config = kmalloc(base->config->bytes + bytes, GFP_KERNEL);
+	config = rns_budget_kmalloc(base->config->bytes + bytes, GFP_KERNEL);
 	if (!config)
 		return ERR_PTR(-ENOMEM);
 	memcpy(config, base->config, base->config->bytes);
@@ -1039,7 +1059,7 @@ struct rns_policy *rns_policy_merge(struct rns_policy *base, const char *list,
 	ret = rns_config_check(config, &request, true);
 	if (ret)
 		goto fail;
-	policy = kmalloc(sizeof(*policy), GFP_KERNEL);
+	policy = rns_budget_kmalloc(sizeof(*policy), GFP_KERNEL);
 	if (!policy) {
 		ret = -ENOMEM;
 		goto fail;
@@ -1048,10 +1068,10 @@ struct rns_policy *rns_policy_merge(struct rns_policy *base, const char *list,
 	policy->config = config;
 	policy->storage = get_file(base->storage);
 	policy->generation = base->generation;
-	policy->accounted = 0;
+	policy->accounted = ksize(policy) + ksize(config);
 	return policy;
 fail:
-	kfree(config);
+	rns_budget_kfree(config);
 	return ERR_PTR(ret);
 }
 
@@ -1104,7 +1124,7 @@ static int rns_manager_ready(struct file *file, const struct rns_setup *request)
 		goto finish;
 	}
 	if (bytes) {
-		links = memdup_user(u64_to_user_ptr(request->links_ptr), bytes);
+		links = rns_user_copy(u64_to_user_ptr(request->links_ptr), bytes, false);
 		if (IS_ERR(links)) {
 			ret = PTR_ERR(links);
 			links = NULL;
@@ -1124,7 +1144,7 @@ finish:
 	}
 	rns_manager_preparing = false;
 	mutex_unlock(&rns_manager_lock);
-	kfree(links);
+	rns_budget_kvfree(links);
 	rns_manager_leave();
 	rns_policy_put(policy);
 	return ret;
@@ -1177,7 +1197,7 @@ static int rns_manager_adopt(struct file *file, const struct rns_setup *request)
 		goto finish;
 	}
 	if (bytes) {
-		links = memdup_user(u64_to_user_ptr(request->links_ptr), bytes);
+		links = rns_user_copy(u64_to_user_ptr(request->links_ptr), bytes, false);
 		if (IS_ERR(links)) {
 			ret = PTR_ERR(links);
 			links = NULL;
@@ -1197,7 +1217,7 @@ finish:
 	}
 	rns_manager_preparing = false;
 	mutex_unlock(&rns_manager_lock);
-	kfree(links);
+	rns_budget_kvfree(links);
 	rns_manager_leave();
 	rns_policy_put(policy);
 	return ret;
@@ -1265,6 +1285,29 @@ int rns_manager_stop(struct file *file,
 	return ret;
 }
 
+/* Preserve the existing total-byte ABI; reserve bounded reclaim scratch in M. */
+static int rns_manager_budget_configure(const struct rns_policy *policy,
+					u64 generation)
+{
+	u64 total = policy->config->memory_limit_mb * SZ_1M;
+	u64 meta = max_t(u64, total / 4,
+			 rns_persist_workspace_bytes() + SZ_128K);
+	u64 data, ordinary;
+	int ret;
+
+	if (meta >= total)
+		return -ENOMEM;
+	data = total - meta;
+	ordinary = meta - rns_persist_workspace_bytes();
+	ret = rns_budget_configure(data, meta, rns_persist_workspace_bytes(),
+				   generation);
+	if (ret)
+		return ret;
+	return rns_budget_set_watermarks(data - data / 10, data - data / 4,
+					 ordinary - ordinary / 10,
+					 ordinary - ordinary / 4);
+}
+
 int rns_manager_setup(struct file *file, struct rns_setup *request)
 {
 	struct rns_policy *candidate = NULL;
@@ -1283,11 +1326,14 @@ int rns_manager_setup(struct file *file, struct rns_setup *request)
 		goto status;
 	}
 	if (request->action == RNS_SETUP_CONFIG) {
-		config = memdup_user(u64_to_user_ptr(request->config_ptr),
-				     request->config_bytes);
-		if (IS_ERR(config)) {
-			ret = PTR_ERR(config);
-			config = NULL;
+		config = rns_budget_kmalloc(request->config_bytes, GFP_KERNEL);
+		if (!config) {
+			ret = -ENOMEM;
+			goto status;
+		}
+		if (copy_from_user(config, u64_to_user_ptr(request->config_ptr),
+				   request->config_bytes)) {
+			ret = -EFAULT;
 			goto status;
 		}
 		ret = rns_config_check(config, request, false);
@@ -1300,7 +1346,7 @@ int rns_manager_setup(struct file *file, struct rns_setup *request)
 			storage = NULL;
 			goto status;
 		}
-		candidate = kmalloc(sizeof(*candidate), GFP_KERNEL);
+		candidate = rns_budget_kmalloc(sizeof(*candidate), GFP_KERNEL);
 		if (!candidate) {
 			ret = -ENOMEM;
 			goto status;
@@ -1308,7 +1354,7 @@ int rns_manager_setup(struct file *file, struct rns_setup *request)
 		refcount_set(&candidate->refs, 1);
 		candidate->config = config;
 		candidate->storage = storage;
-		candidate->accounted = 0;
+		candidate->accounted = ksize(candidate) + ksize(config);
 		config = NULL;
 		storage = NULL;
 	}
@@ -1327,6 +1373,10 @@ status:
 				ret = -EOVERFLOW;
 				break;
 			}
+			ret = rns_manager_budget_configure(candidate,
+							   rns_manager_generation + 1);
+			if (ret)
+				break;
 			candidate->generation = ++rns_manager_generation;
 			rns_manager_policy = candidate;
 			candidate = NULL;
@@ -1383,7 +1433,7 @@ status:
 	rns_policy_put(queried);
 	if (storage)
 		fput(storage);
-	kfree(config);
+	rns_budget_kfree(config);
 	rns_policy_put(candidate);
 	return ret;
 }
@@ -1754,7 +1804,8 @@ int rns_control_list(struct rns_list *request, void __user *argument)
 		goto out_area;
 	entered = true;
 	if (capacity) {
-		entries = kvcalloc(capacity, sizeof(*entries), GFP_KERNEL);
+		entries = rns_budget_kvzalloc(array_size(capacity, sizeof(*entries)),
+					      GFP_KERNEL);
 		if (!entries) {
 			ret = -ENOMEM;
 			goto out_area;
@@ -1778,7 +1829,7 @@ int rns_control_list(struct rns_list *request, void __user *argument)
 		goto out_entries;
 	ret = 0;
 out_entries:
-	kvfree(entries);
+	rns_budget_kvfree(entries);
 out_area:
 	if (entered)
 		rns_manager_leave();
@@ -1838,7 +1889,7 @@ int rns_control_restore(const struct rns_restore *request, void __user *output)
 	if (ret)
 		goto out_area;
 	if (bytes) {
-		killed = kvzalloc(bytes, GFP_KERNEL);
+		killed = rns_budget_kvzalloc(bytes, GFP_KERNEL);
 		ret = -ENOMEM;
 		if (!killed)
 			goto out_chain;
@@ -1878,7 +1929,7 @@ int rns_control_restore(const struct rns_restore *request, void __user *output)
 	if (copy_to_user(output, &reply, sizeof(reply)))
 		ret = -EFAULT;
 out_buffer:
-	kvfree(killed);
+	rns_budget_kvfree(killed);
 out_chain:
 	rns_chain_put(chain);
 out_area:
@@ -1952,7 +2003,7 @@ int rns_control_stop(struct file *file,
 	if (!capable(CAP_SYS_ADMIN))
 		return -EPERM;
 	if (bytes) {
-		areas = kvzalloc(bytes, GFP_KERNEL);
+		areas = rns_budget_kvzalloc(bytes, GFP_KERNEL);
 		if (!areas)
 			return -ENOMEM;
 	}
@@ -1977,7 +2028,7 @@ int rns_control_stop(struct file *file,
 	if (copy_to_user(output, &reply, sizeof(reply)))
 		ret = -EFAULT;
 out:
-	kvfree(areas);
+	rns_budget_kvfree(areas);
 	return ret;
 }
 

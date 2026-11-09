@@ -859,6 +859,18 @@ int rns_tcc_prewrite_stop_wait(struct rns_area *area, ktime_t deadline);
 int rns_tcc_prewrite_cancel_begin(struct rns_area *area);
 void rns_tcc_prewrite_cancel_end(struct rns_area *area, bool success);
 int rns_tcc_prewrite_current_tag(struct rns_seed_value *tag);
+
+/**
+ * rns_tcc_prewrite_validate_current - revalidate before restarting admission
+ * @file: optional caller-held native file retained while waiting
+ * @tag: original coherent attribution retained before releasing the lease
+ *
+ * Context: Process context. Takes no prewrite, gate or event ownership and does
+ * not allocate or wait. A later begin still rechecks atomically at publication.
+ * Return: Zero for the same live, admitted tag or a negative errno.
+ */
+int rns_tcc_prewrite_validate_current(struct file *file,
+				      const struct rns_seed_value *tag);
 struct rns_prewrite *rns_tcc_prewrite_current_file(struct file *file,
 						   struct rns_seed_value *tag);
 struct rns_prewrite *rns_tcc_prewrite_begin(const struct rns_seed_value *tag,
@@ -932,6 +944,13 @@ rns_tcc_kill_prepare(struct rns_area *area, struct rns_chain *scope,
 		     struct rns_chain *const *chains, size_t count);
 
 /* Inspect and monotonically select from the same barrier-settled snapshot. */
+/**
+ * rns_tcc_kill_capacity - upper bound for a prepared termination report
+ * @plan: caller-owned prepared plan, retained until the corresponding put
+ * Return: Number of prepared process groups, including groups not yet killed.
+ */
+size_t rns_tcc_kill_capacity(const struct rns_kill_plan *plan);
+
 bool rns_tcc_kill_has_event(struct rns_kill_plan *plan, u64 chain_id, u64 event_id);
 int rns_tcc_kill_select(struct rns_kill_plan *plan, const bool *selected, size_t count);
 int rns_tcc_kill_run_begin(struct rns_kill_plan *plan, ktime_t *deadline);

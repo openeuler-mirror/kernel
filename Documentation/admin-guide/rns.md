@@ -48,8 +48,10 @@ does not detect every external conflict.
 
 `CONFIG_RNS` is module-only and selected as `m` by the x86-64 and arm64
 openEuler default configurations. Its dependencies include BPF LSM, module
-BTF, path security hooks and dynamic ftrace argument/register support.
-BPF LSM brings its BPF syscall, JIT and event dependencies.
+BTF, path security hooks, kprobes and dynamic ftrace argument/register support.
+BPF LSM brings its BPF syscall, JIT and event dependencies. Kprobes resolve the
+exact native truncate entry during hook initialization; capture uses a sleepable
+wrapper before the native inode lock.
 BPF LSM must also be active in the running kernel's LSM list.
 
 Build against the exact kernel that will run the module. The driver uses that
@@ -210,11 +212,41 @@ CKPT seals the current event and prepares its successor, returning the sealed
 ID. Explicit empty checkpoints remain visible. CKPT is not a directory copy,
 a background-work completion barrier, or necessarily a disk save.
 
-The configured memory value is a checkpoint-time spill threshold, not a hard
-per-write quota. Exceeding it, or an earlier mandatory allocation failure,
-selects old stable records for synchronous spill. The target is approximately
-30 percent of initial resident log bytes; it does not chase later additions.
-History can continue growing between checkpoints.
+`memory_limit_mb` bounds RNS-owned data and metadata allocations, including
+reservations and a fixed reclaim workspace. The existing configuration and disk
+format are unchanged. The default data share is three quarters of the total;
+metadata receives the remainder. Small configurations reserve at least the
+reclaim workspace plus 128 KiB for metadata, reducing the data share. The
+workspace is reserved within the metadata share and cannot be used by business
+allocations. Linux page cache, existing task objects and ordinary kernel I/O
+bookkeeping are outside this RNS allocation quota.
+
+A dedicated kernel thread selects completed records, saves and confirms them,
+installs their disk references, and frees their resident data. It also unloads
+eligible sealed metadata. The thread can save completed records in an open
+event; checkpointing is not required for data reclaim. Foreground CKPT and file
+operations do not perform active eviction. Permanent disk references and indexes
+remain ordinary metadata; their storage is prepared before publication rather
+than allocated from the reclaim workspace.
+
+Before a supported synchronous write or truncation, RNS reserves the complete
+required preimage charge. If that single request exceeds the entire data quota,
+it returns `ENOMEM` without performing the native modification. If the request
+fits but current free data quota is insufficient, the caller waits interruptibly
+for background reclaim. It retains no RNS prewrite reservation, event gate or
+capture lock while waiting and rechecks attribution and the required range before
+admission. A signal interrupts the wait; control-state changes invalidate old
+admission attempts. Metadata shortage and physical allocation failure return
+`ENOMEM` directly. Storage errors during reclaim remain storage errors and do
+not discard the original history.
+
+The read-only `/sys/module/rns/parameters/memory_status` reports DATA, META and
+workspace limits, actual charges, outstanding reservations, waiting writers,
+reclaim errors and progress. META used/reserved exclude the separately reported
+workspace; together they fit the metadata share. Allocation charges include
+allocator size classes or vmalloc pages, and quota is returned after physical
+release. A quota controls RNS allocations; it cannot guarantee that Linux has
+physical memory available for every admitted allocation.
 
 Storage contains an area manifest and per-chain event files:
 
