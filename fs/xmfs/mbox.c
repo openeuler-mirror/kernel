@@ -1,0 +1,375 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Shared-memory control mailbox for load/store mounts.
+ *
+ * URMA keeps its jetty SEND path. This file runs only when mode is
+ * XMFS_SHARED_MEM_MODE and the host published a non-zero slot count.
+ */
+
+#include "xmfs_i.h"
+
+#include <linux/delay.h>
+#include <linux/kthread.h>
+#include <linux/slab.h>
+#include <linux/wait.h>
+
+static struct xmfs_mbox_hdr *xmfs_mbox_hdr(struct xmfs_sb_info *sbi)
+{
+	return (struct xmfs_mbox_hdr *)(sbi->kaddr + MSG_RING_OFFSET);
+}
+
+static struct xmfs_mbox_slot *xmfs_mbox_body(struct xmfs_sb_info *sbi, u32 idx)
+{
+	return (struct xmfs_mbox_slot *)((char *)xmfs_mbox_hdr(sbi) +
+					 XMFS_MBOX_HDR_RESERVE +
+					 (size_t)idx * XMFS_MBOX_STRIDE);
+}
+
+static int xmfs_mbox_get_quota(struct xmfs_mbox_hdr *hdr, u32 id, u32 cap)
+{
+	u32 held;
+
+	if (id >= XMFS_MAX_NODES)
+		return -EINVAL;
+	for (;;) {
+		held = READ_ONCE(hdr->held[id]);
+		if (held >= cap)
+			return -EAGAIN;
+		if (cmpxchg(&hdr->held[id], held, held + 1) == held)
+			return 0;
+	}
+}
+
+static void xmfs_mbox_put_quota(struct xmfs_mbox_hdr *hdr, u32 id)
+{
+	u32 held;
+
+	if (id >= XMFS_MAX_NODES)
+		return;
+	do {
+		held = READ_ONCE(hdr->held[id]);
+		if (!held)
+			return;
+	} while (cmpxchg(&hdr->held[id], held, held - 1) != held);
+}
+
+static void xmfs_mbox_drop_slot(struct xmfs_sb_info *sbi, u32 idx,
+				bool already_empty)
+{
+	struct xmfs_mbox_hdr *hdr = sbi->mbox_hdr;
+
+	if (!already_empty) {
+		/* Free the slot after the reply is read. */
+		smp_store_release(&hdr->state[idx], XMFS_MBOX_EMPTY);
+	}
+	spin_lock(&sbi->mbox_lock);
+	clear_bit(idx, sbi->mbox_owned);
+	spin_unlock(&sbi->mbox_lock);
+	xmfs_mbox_put_quota(hdr, sbi->id);
+	WRITE_ONCE(sbi->mbox_epoch, sbi->mbox_epoch + 1);
+	wake_up_all(&sbi->mbox_wq);
+}
+
+static int xmfs_mbox_claim(struct xmfs_sb_info *sbi, u32 *slot)
+{
+	struct xmfs_mbox_hdr *hdr = sbi->mbox_hdr;
+	u32 n = hdr->slot_count;
+	u32 start, i, idx;
+	int err;
+
+	err = xmfs_mbox_get_quota(hdr, sbi->id, sbi->mbox_per_node);
+	if (err)
+		return err;
+
+	start = READ_ONCE(sbi->mbox_cursor);
+	for (i = 0; i < n; i++) {
+		idx = (start + i) % n;
+		if (cmpxchg(&hdr->state[idx], XMFS_MBOX_EMPTY,
+			    XMFS_MBOX_CLAIMED) != XMFS_MBOX_EMPTY)
+			continue;
+		WRITE_ONCE(sbi->mbox_cursor, (idx + 1) % n);
+		spin_lock(&sbi->mbox_lock);
+		set_bit(idx, sbi->mbox_owned);
+		spin_unlock(&sbi->mbox_lock);
+		*slot = idx;
+		return 0;
+	}
+
+	xmfs_mbox_put_quota(hdr, sbi->id);
+	return -EAGAIN;
+}
+
+static bool xmfs_mbox_slot_ready(struct xmfs_mbox_hdr *hdr, u32 idx)
+{
+	/* See the state the peer published. */
+	u32 st = smp_load_acquire(&hdr->state[idx]);
+
+	return st == XMFS_MBOX_DONE || st == XMFS_MBOX_ERROR;
+}
+
+static bool xmfs_mbox_local_done(struct xmfs_sb_info *sbi)
+{
+	struct xmfs_mbox_hdr *hdr = sbi->mbox_hdr;
+	unsigned int idx;
+
+	for_each_set_bit(idx, sbi->mbox_owned, sbi->mbox_slots) {
+		if (xmfs_mbox_slot_ready(hdr, idx))
+			return true;
+	}
+	return false;
+}
+
+static bool xmfs_mbox_host_once(struct xmfs_sb_info *sbi)
+{
+	struct xmfs_mbox_hdr *hdr = sbi->mbox_hdr;
+	u32 n = READ_ONCE(hdr->slot_count);
+	u32 start = READ_ONCE(hdr->cursor);
+	u32 i;
+
+	for (i = 0; i < n; i++) {
+		struct xmfs_mbox_slot *body;
+		struct xmfs_rw_msg req, grant;
+		u32 idx = (start + i) % n;
+		u32 st;
+
+		/* See the state the peer published. */
+		st = smp_load_acquire(&hdr->state[idx]);
+		if (st != XMFS_MBOX_READY)
+			continue;
+		if (cmpxchg(&hdr->state[idx], XMFS_MBOX_READY,
+			    XMFS_MBOX_PROCESSING) != XMFS_MBOX_READY)
+			continue;
+
+		WRITE_ONCE(hdr->cursor, (idx + 1) % n);
+		body = xmfs_mbox_body(sbi, idx);
+		memcpy(&req, &body->msg, sizeof(req));
+		memset(&grant, 0, sizeof(grant));
+		xmfs_host_handle_urma_request(sbi, req.slave_id, &req, &grant);
+		if (!grant.request_id)
+			grant.request_id = req.request_id;
+		grant.slave_id = req.slave_id;
+		grant.ops = req.ops;
+		memcpy(&body->msg, &grant, sizeof(grant));
+		/* Payload is visible before the flag. */
+		smp_wmb();
+		/* Publish the state after the payload. */
+		smp_store_release(&hdr->state[idx],
+				  grant.type == MSG_RW_ERROR ?
+				  XMFS_MBOX_ERROR : XMFS_MBOX_DONE);
+		return true;
+	}
+	return false;
+}
+
+static int xmfs_mbox_thread(void *data)
+{
+	struct xmfs_sb_info *sbi = data;
+	unsigned int delay = 0;
+
+	while (!kthread_should_stop()) {
+		bool busy = false;
+
+		if (!sbi->id && xmfs_mbox_host_once(sbi))
+			busy = true;
+		if (xmfs_mbox_local_done(sbi)) {
+			wake_up_all(&sbi->mbox_wq);
+			busy = true;
+		}
+		if (busy) {
+			delay = 0;
+			cond_resched();
+			continue;
+		}
+		delay = delay ? min(delay * 2, 1000U) : 4U;
+		usleep_range(delay, delay + 4);
+	}
+	wake_up_all(&sbi->mbox_wq);
+	return 0;
+}
+
+static int xmfs_mbox_wait_slot(struct xmfs_sb_info *sbi, u32 idx)
+{
+	struct xmfs_mbox_hdr *hdr = sbi->mbox_hdr;
+	long left = msecs_to_jiffies(20000);
+
+	left = wait_event_timeout(sbi->mbox_wq,
+				  xmfs_mbox_slot_ready(hdr, idx) ||
+				  READ_ONCE(sbi->mbox_dead), left);
+	if (xmfs_mbox_slot_ready(hdr, idx))
+		return 0;
+	if (READ_ONCE(sbi->mbox_dead))
+		return -EIO;
+
+	if (cmpxchg(&hdr->state[idx], XMFS_MBOX_READY,
+		    XMFS_MBOX_EMPTY) == XMFS_MBOX_READY) {
+		xmfs_mbox_drop_slot(sbi, idx, true);
+		return -ETIMEDOUT;
+	}
+
+	/* Host already owns the slot and will publish DONE or ERROR. */
+	wait_event(sbi->mbox_wq, xmfs_mbox_slot_ready(hdr, idx) ||
+		   READ_ONCE(sbi->mbox_dead));
+	if (xmfs_mbox_slot_ready(hdr, idx))
+		return 0;
+	return -EIO;
+}
+
+int xmfs_mbox_send_request(struct xmfs_sb_info *sbi, struct xmfs_rw_msg *req,
+			   struct xmfs_grant_wait *gw, int id)
+{
+	struct xmfs_mbox_slot *body;
+	unsigned long deadline;
+	u32 slot;
+	int err;
+
+	if (!sbi || sbi->mode != XMFS_SHARED_MEM_MODE || !sbi->mbox_slots)
+		return -EOPNOTSUPP;
+	if (req->ops == XMFS_GC) {
+		xa_erase(&sbi->urma_cfg.grant_waits, req->request_id);
+		return 0;
+	}
+
+	(void)id;
+	deadline = jiffies + msecs_to_jiffies(20000);
+	for (;;) {
+		u32 seen = READ_ONCE(sbi->mbox_epoch);
+
+		err = xmfs_mbox_claim(sbi, &slot);
+		if (!err)
+			break;
+		if (err != -EAGAIN)
+			goto out;
+		if (time_after(jiffies, deadline) || READ_ONCE(sbi->mbox_dead)) {
+			err = READ_ONCE(sbi->mbox_dead) ? -EIO : -ETIMEDOUT;
+			goto out;
+		}
+		wait_event_timeout(sbi->mbox_wq,
+				   READ_ONCE(sbi->mbox_dead) ||
+				   READ_ONCE(sbi->mbox_epoch) != seen, 1);
+	}
+
+	body = xmfs_mbox_body(sbi, slot);
+	body->writer_id = sbi->id;
+	body->request_id = req->request_id;
+	memcpy(&body->msg, req, sizeof(*req));
+	/* Payload is visible before the flag. */
+	smp_wmb();
+	/* Publish READY after the body stores. */
+	smp_store_release(&sbi->mbox_hdr->state[slot], XMFS_MBOX_READY);
+
+	err = xmfs_mbox_wait_slot(sbi, slot);
+	if (err == -ETIMEDOUT)
+		goto out;
+	if (err) {
+		/* See the state the peer published. */
+		u32 st = smp_load_acquire(&sbi->mbox_hdr->state[slot]);
+
+		if (st == XMFS_MBOX_DONE || st == XMFS_MBOX_ERROR ||
+		    st == XMFS_MBOX_READY || st == XMFS_MBOX_CLAIMED)
+			xmfs_mbox_drop_slot(sbi, slot, false);
+		goto out;
+	}
+
+	if (gw)
+		memcpy(&gw->grant, &body->msg, sizeof(gw->grant));
+	xmfs_mbox_drop_slot(sbi, slot, false);
+
+	if (gw && gw->grant.type != MSG_RW_GRANT &&
+	    gw->grant.type != MSG_RW_ALLOC_GRANT)
+		err = -EINVAL;
+	else
+		err = 0;
+out:
+	xa_erase(&sbi->urma_cfg.grant_waits, req->request_id);
+	return err;
+}
+
+int xmfs_mbox_publish(struct xmfs_sb_info *sbi)
+{
+	struct xmfs_mbox_hdr *hdr;
+	u32 slots, per_node;
+
+	BUILD_BUG_ON(sizeof(struct xmfs_mbox_hdr) > XMFS_MBOX_HDR_RESERVE);
+	BUILD_BUG_ON(sizeof(struct xmfs_mbox_slot) > XMFS_MBOX_STRIDE);
+	BUILD_BUG_ON(XMFS_MBOX_USABLE > XMFS_MBOX_MAX);
+
+	if (!sbi || sbi->id || sbi->mode != XMFS_SHARED_MEM_MODE ||
+	    !sbi->mbox_slots)
+		return 0;
+
+	slots = sbi->mbox_slots;
+	if (slots > XMFS_MBOX_USABLE)
+		return -EINVAL;
+	per_node = max_t(u32, 1, slots / 4);
+
+	hdr = xmfs_mbox_hdr(sbi);
+	memset(hdr, 0, XMFS_MBOX_HDR_RESERVE);
+	hdr->version = XMFS_MBOX_VERSION;
+	hdr->slot_count = slots;
+	hdr->per_node = per_node;
+	hdr->stride = XMFS_MBOX_STRIDE;
+	/* Payload is visible before the flag. */
+	smp_wmb();
+	/* Publish the header after its fields. */
+	smp_store_release(&hdr->magic, XMFS_MBOX_MAGIC);
+
+	sbi->mbox_hdr = hdr;
+	sbi->mbox_per_node = per_node;
+	return 0;
+}
+
+static int xmfs_mbox_attach(struct xmfs_sb_info *sbi)
+{
+	struct xmfs_mbox_hdr *hdr = xmfs_mbox_hdr(sbi);
+	u32 slots, per_node;
+
+	/* See the header the host published. */
+	if (smp_load_acquire(&hdr->magic) != XMFS_MBOX_MAGIC)
+		return 0;
+	if (hdr->version != XMFS_MBOX_VERSION)
+		return -EINVAL;
+	slots = READ_ONCE(hdr->slot_count);
+	per_node = READ_ONCE(hdr->per_node);
+	if (!slots || slots > XMFS_MBOX_USABLE || !per_node ||
+	    per_node > slots)
+		return -EINVAL;
+
+	sbi->mbox_hdr = hdr;
+	sbi->mbox_slots = slots;
+	sbi->mbox_per_node = per_node;
+	return 0;
+}
+
+int xmfs_mbox_start(struct xmfs_sb_info *sbi)
+{
+	struct task_struct *thread;
+	int err = 0;
+
+	if (!sbi || sbi->mode != XMFS_SHARED_MEM_MODE)
+		return 0;
+	if (sbi->id)
+		err = xmfs_mbox_attach(sbi);
+	if (err || !sbi->mbox_slots)
+		return err;
+
+	if (!sbi->mbox_hdr)
+		sbi->mbox_hdr = xmfs_mbox_hdr(sbi);
+	init_waitqueue_head(&sbi->mbox_wq);
+	spin_lock_init(&sbi->mbox_lock);
+	xa_init(&sbi->urma_cfg.grant_waits);
+	thread = kthread_run(xmfs_mbox_thread, sbi, "xmfs_mbox/%d", sbi->id);
+	if (IS_ERR(thread))
+		return PTR_ERR(thread);
+	sbi->mbox_thread = thread;
+	return 0;
+}
+
+void xmfs_mbox_stop(struct xmfs_sb_info *sbi)
+{
+	if (!sbi || !sbi->mbox_thread)
+		return;
+	WRITE_ONCE(sbi->mbox_dead, true);
+	wake_up_all(&sbi->mbox_wq);
+	kthread_stop(sbi->mbox_thread);
+	sbi->mbox_thread = NULL;
+}

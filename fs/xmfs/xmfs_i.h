@@ -60,6 +60,28 @@
 #define MSG_RING_OFFSET (MOUNT_MSG_OFFSET + MOUNT_MSG_SIZE)
 #define MSG_RING_SIZE (1 << 21)
 
+/*
+ * Load/store control mailbox. Lives in the reserved message ring and is
+ * unused by URMA mounts. Slot state is a compact array so the host scan
+ * does not touch the message bodies.
+ */
+#define XMFS_MBOX_MAGIC 0x584D424Fu
+#define XMFS_MBOX_VERSION 1
+#define XMFS_MBOX_STRIDE 1024
+#define XMFS_MBOX_HDR_RESERVE 16384
+#define XMFS_MBOX_MAX 2048
+#define XMFS_MBOX_USABLE \
+	((MSG_RING_SIZE - XMFS_MBOX_HDR_RESERVE) / XMFS_MBOX_STRIDE)
+
+enum xmfs_mbox_state {
+	XMFS_MBOX_EMPTY = 0,
+	XMFS_MBOX_CLAIMED,
+	XMFS_MBOX_READY,
+	XMFS_MBOX_PROCESSING,
+	XMFS_MBOX_DONE,
+	XMFS_MBOX_ERROR,
+};
+
 #define INODE_TABLE_OFFSET (MSG_RING_OFFSET + MSG_RING_SIZE)
 #define INODE_TABLE_SIZE (2UL << 21)
 #define XMFS_INODE_TABLE_MAGIC 0x494E4F44UL
@@ -225,6 +247,24 @@ struct xmfs_rw_msg {
 	unsigned long version;
 };
 
+struct xmfs_mbox_hdr {
+	u32 magic;
+	u32 version;
+	u32 slot_count;
+	u32 per_node;
+	u32 stride;
+	u32 cursor;
+	u32 held[XMFS_MAX_NODES];
+	u32 state[XMFS_MBOX_MAX];
+};
+
+struct xmfs_mbox_slot {
+	u32 writer_id;
+	u32 pad;
+	u64 request_id;
+	struct xmfs_rw_msg msg;
+};
+
 struct xmfs_notify_msg {
 	int slave_id;
 	unsigned long request_id;
@@ -257,6 +297,7 @@ enum xmfs_param {
 	Opt_always_hot,
 	Opt_fallocate,
 	Opt_mode,
+	Opt_slots,
 	Opt_cto,
 #ifdef CONFIG_XMFS_FS_URMA
 	Opt_urma_va,
@@ -285,6 +326,7 @@ struct xmfs_fs_context {
 	int freq;
 	int log_size;
 	int mode;
+	int slots;
 	bool debug;
 	bool always_hot;
 	bool cto;
@@ -630,11 +672,33 @@ struct xmfs_sb_info {
 
 	struct workqueue_struct *prefetch_wq;
 	struct workqueue_struct *send_wq;
+
+	/* Load/store mailbox. Idle unless mode is shared memory and slots > 0. */
+	struct xmfs_mbox_hdr *mbox_hdr;
+	struct task_struct *mbox_thread;
+	wait_queue_head_t mbox_wq;
+	spinlock_t mbox_lock; /* protects mbox_owned */
+	DECLARE_BITMAP(mbox_owned, XMFS_MBOX_MAX);
+	u32 mbox_slots;
+	u32 mbox_per_node;
+	u32 mbox_cursor;
+	u32 mbox_epoch;
+	bool mbox_dead;
 };
 
 static inline struct xmfs_sb_info *XMFS_SB(struct super_block *sb)
 {
 	return sb->s_fs_info;
+}
+
+/* Slave writes are allowed on URMA, and on load/store once the mailbox is up. */
+static inline bool xmfs_remote_writer(struct xmfs_sb_info *sbi)
+{
+	if (!sbi->id)
+		return true;
+	if (sbi->mode == XMFS_SHARED_MEM_MODE)
+		return sbi->mbox_slots != 0;
+	return IS_ENABLED(CONFIG_XMFS_FS_URMA);
 }
 
 /*
@@ -955,6 +1019,11 @@ int xmfs_request_remote_alloc(struct xmfs_sb_info *sbi, u32 target,
 			      unsigned long pages, struct xmfs_rw_msg *grant);
 int xmfs_send_request(struct xmfs_sb_info *sbi, struct xmfs_rw_msg *req,
 		      struct xmfs_grant_wait *gw, int id);
+int xmfs_mbox_send_request(struct xmfs_sb_info *sbi, struct xmfs_rw_msg *req,
+			   struct xmfs_grant_wait *gw, int id);
+int xmfs_mbox_publish(struct xmfs_sb_info *sbi);
+int xmfs_mbox_start(struct xmfs_sb_info *sbi);
+void xmfs_mbox_stop(struct xmfs_sb_info *sbi);
 #ifdef CONFIG_XMFS_FS_URMA
 int xmfs_urma_send_write_pages(struct xmfs_sb_info *sbi,
 			       struct ubcore_jfs_wr *wr);

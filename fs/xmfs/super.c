@@ -434,6 +434,8 @@ static int xmfs_show_options(struct seq_file *seq, struct dentry *root)
 			   sbi->id, sbi->len, sbi->start, sbi->mode,
 			   sbi->cto ? "" : "no");
 #endif
+	if (sbi->mbox_slots)
+		seq_printf(seq, ",slots=%u", sbi->mbox_slots);
 	return 0;
 }
 
@@ -704,6 +706,7 @@ static void xmfs_stop_threads(struct xmfs_sb_info *sbi)
 		kthread_stop(sbi->gc_thread);
 		sbi->gc_thread = NULL;
 	}
+	xmfs_mbox_stop(sbi);
 }
 
 static void xmfs_destroy_workqueue(struct workqueue_struct **workqueue)
@@ -763,6 +766,9 @@ static int xmfs_ctx_validate(struct fs_context *fc)
 		errorf(fc, "xmfs: mode %d requires URMA support", ctx->mode);
 		return -EOPNOTSUPP;
 	}
+	if (ctx->mode == XMFS_SHARED_MEM_MODE &&
+	    (ctx->slots < 0 || ctx->slots > XMFS_MBOX_USABLE))
+		return invalf(fc, "xmfs: slots %d out of range", ctx->slots);
 	return 0;
 }
 
@@ -1513,6 +1519,8 @@ static int xmfs_start_workers(struct xmfs_sb_info *sbi)
 	int err;
 
 	err = xmfs_init_msg_queue(sbi);
+	if (!err)
+		err = xmfs_mbox_start(sbi);
 	if (sbi->id == 0) {
 		sbi->gc_thread = kthread_run(xmfs_gc_thread_fn, sbi, "xmfs_gc");
 		if (IS_ERR(sbi->gc_thread))
@@ -1583,6 +1591,14 @@ static int xmfs_finalize_host_mount(struct super_block *sb,
 		xmfs_error(NULL, "get_xmsi failed in finalize_host_mount");
 		return -EINVAL;
 	}
+	/*
+	 * Publish the mailbox before magic. A slave waits on magic, and
+	 * must observe the slot count once that wait succeeds.
+	 */
+	if (xmfs_mbox_publish(sbi)) {
+		put_xmsi(sbi, xmsi_real);
+		return -EINVAL;
+	}
 	xmsi_real->magic = XMFS_MAGIC;
 	xmsi_real->log_size = sbi->log_size;
 	xmsi_real->len = ctx->size;
@@ -1627,6 +1643,8 @@ static int xmfs_fill_super(struct super_block *sb, struct fs_context *fc)
 	sb->s_fs_info = sbi;
 	xmfs_init_log_ratelimits(sbi);
 	sbi->mode = ctx->mode;
+	if (ctx->host && ctx->mode == XMFS_SHARED_MEM_MODE)
+		sbi->mbox_slots = ctx->slots;
 	sbi->magic = XMFS_MAGIC;
 	/*
 	 * Slave URMA import runs before map_backing and needs the Host pool
@@ -1777,6 +1795,7 @@ static const struct fs_parameter_spec xmfs_param_specs[] = {
 	fsparam_s32("freq", Opt_freq),
 	fsparam_s32("log", Opt_log),
 	fsparam_s32("mode", Opt_mode),
+	fsparam_s32("slots", Opt_slots),
 	fsparam_flag_no("cto", Opt_cto),
 #ifdef CONFIG_XMFS_FS_URMA
 	fsparam_string("urma_dev_name", Opt_urma_dev),
@@ -1829,6 +1848,9 @@ static int xmfs_parse_param(struct fs_context *fc, struct fs_parameter *param)
 		break;
 	case Opt_mode:
 		ctx->mode = result.int_32;
+		break;
+	case Opt_slots:
+		ctx->slots = result.int_32;
 		break;
 	case Opt_cto:
 		ctx->cto = !result.negated;

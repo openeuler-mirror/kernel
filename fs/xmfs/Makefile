@@ -16,3 +16,4 @@ xmfs-y += symlink.o
 xmfs-y += xattr.o
 xmfs-y += urma.o
 xmfs-y += gc.o
+xmfs-y += mbox.o

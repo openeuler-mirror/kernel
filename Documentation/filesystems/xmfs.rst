@@ -115,8 +115,12 @@ target of 255 bytes or less is stored in the log record. A longer target
 is stored in a data page and named by that record. The target must fit
 in one page.
 
-A slave can look up, readdir, read, readlink, and follow symlinks. It
-cannot create, unlink, link, mkdir, rename, symlink, truncate, or write.
+A slave can look up, readdir, read, readlink, and follow symlinks.
+Without ``slots=`` it cannot create, unlink, link, mkdir, rename,
+symlink, truncate, or write. ``slots=N`` on the host mount publishes N
+shared-memory request slots (default off, maximum 2032). Each node may
+hold at most ``N/4`` of them. Slave mounts inherit N. This path is
+selected by ``mode=0`` and does not change a ``mode=1`` URMA mount.
 Those calls return ``-EOPNOTSUPP`` before any log record is written.
 Positive dentries are revalidated against the host log tip, so a later
 lookup sees a host rename.

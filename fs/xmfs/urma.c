@@ -2419,6 +2419,9 @@ int xmfs_send_request(struct xmfs_sb_info *sbi, struct xmfs_rw_msg *req,
 
 	int timeout;
 
+	if (sbi->mode == XMFS_SHARED_MEM_MODE)
+		return xmfs_mbox_send_request(sbi, req, gw, id);
+
 	if (sbi->debug)
 		timeout = msecs_to_jiffies(20000);
 	else
@@ -3251,6 +3254,8 @@ int xmfs_request_remote_alloc(struct xmfs_sb_info *sbi, u32 target,
 int xmfs_send_request(struct xmfs_sb_info *sbi, struct xmfs_rw_msg *req,
 		      struct xmfs_grant_wait *gw, int id)
 {
+	if (sbi->mode == XMFS_SHARED_MEM_MODE)
+		return xmfs_mbox_send_request(sbi, req, gw, id);
 	return -EOPNOTSUPP;
 }
 

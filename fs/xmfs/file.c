@@ -612,10 +612,10 @@ static ssize_t xmfs_file_write_iter(struct kiocb *iocb, struct iov_iter *from)
 	bool gc_retry = false;
 
 	/*
-	 * URMA off is single-writer. Slave writes stay out of the page cache
-	 * so close/fsync cannot reach ->writepages and ask Host for a grant.
+	 * URMA off without a mailbox is single-writer. Slave writes stay out
+	 * of the page cache so close/fsync cannot reach ->writepages.
 	 */
-	if (!IS_ENABLED(CONFIG_XMFS_FS_URMA) && sbi->id != 0)
+	if (!xmfs_remote_writer(sbi))
 		return -EOPNOTSUPP;
 
 	if (xmfs_cto_enabled(sbi) && !XMFS_I(inode)->fallocate) {
@@ -1884,7 +1884,7 @@ static int xmfs_writepage(struct page *page, struct writeback_control *wbc)
 	char *kaddr;
 	int err;
 
-	if (!IS_ENABLED(CONFIG_XMFS_FS_URMA) && sbi->id != 0) {
+	if (!xmfs_remote_writer(sbi)) {
 		unlock_page(page);
 		return -EOPNOTSUPP;
 	}
@@ -2349,7 +2349,7 @@ static int xmfs_writepages(struct address_space *mapping,
 	pgoff_t index, end;
 	int err = 0;
 
-	if (!IS_ENABLED(CONFIG_XMFS_FS_URMA) && sbi->id != 0)
+	if (!xmfs_remote_writer(sbi))
 		return -EOPNOTSUPP;
 
 	if (!xmfs_cto_enabled(sbi))
@@ -2574,7 +2574,6 @@ static const struct address_space_operations xmfs_aops = {
 static int xmfs_fsync(struct file *file, loff_t start, loff_t end,
 		      int datasync)
 {
-	struct inode *inode = file_inode(file);
 	int err;
 
 	/*
