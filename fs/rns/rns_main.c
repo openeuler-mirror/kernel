@@ -15,6 +15,7 @@
 #include <linux/namei.h>
 #include <linux/overflow.h>
 #include <linux/ptrace.h>
+#include <linux/ratelimit.h>
 #include <linux/rcupdate.h>
 #include <linux/sched.h>
 #include <linux/sched/mm.h>
@@ -1227,6 +1228,9 @@ int rns_manager_stop(struct file *file,
 		ret = -EBUSY;
 	} else if (request->action == RNS_STOP_REQUEST && rns_cr_restore_pending()) {
 		/* Failed restores must retain access to QUERY and CONTINUE. */
+		ret = -EBUSY;
+	} else if (request->action == RNS_STOP_REQUEST && rns_tcc_has_active_sessions()) {
+		pr_info_ratelimited("active sessions remain; call EXIT before stop\n");
 		ret = -EBUSY;
 	} else if (rns_manager_users == U64_MAX) {
 		ret = -EOVERFLOW;

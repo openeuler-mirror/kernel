@@ -3644,6 +3644,23 @@ int rns_restore_gate_wait(struct rns_area *area, struct rns_chain *chain,
 	return rns_gate_wait_common(area, chain, deadline, true);
 }
 
+bool rns_tcc_has_active_sessions(void)
+{
+	struct rns_chain *chain;
+	unsigned long flags, id, previous;
+	bool active = false;
+
+	spin_lock_irqsave(&rns_tcc_lock, flags);
+	idr_for_each_entry_ul(&rns_chain_ids, chain, previous, id) {
+		if (chain->main) {
+			active = true;
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&rns_tcc_lock, flags);
+	return active;
+}
+
 int rns_tcc_area_fill_chains(struct rns_area *area, struct rns_chain **out,
 			     size_t capacity, struct rns_chain_count *count)
 {
