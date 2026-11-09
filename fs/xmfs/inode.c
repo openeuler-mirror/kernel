@@ -41,10 +41,12 @@ int xmfs_inode_set(struct inode *inode, void *_ino)
 	XMFS_I(inode)->die = false;
 	XMFS_I(inode)->fallocate = false;
 	XMFS_I(inode)->pinned = false;
+	XMFS_I(inode)->size_pending = false;
 	XMFS_I(inode)->write_extent_count = 0;
 	XMFS_I(inode)->write_extent_cursor = 0;
 	XMFS_I(inode)->write_page_in_extent = 0;
 	xa_init(&XMFS_I(inode)->shared_pages);
+	xa_init(&XMFS_I(inode)->local_pages);
 	xmfs_simple_xattrs_init(&XMFS_I(inode)->xattrs);
 	XMFS_I(inode)->write_wq = NULL;
 
@@ -479,9 +481,13 @@ void xmfs_inode_refresh_size_from_table(struct xmfs_sb_info *sbi,
 	 * still using that size, makes the next read a short read and the
 	 * next fault a SIGBUS.
 	 */
-	if (sz > i_size_read(inode) ||
-	    (!mapping_tagged(inode->i_mapping, PAGECACHE_TAG_DIRTY) &&
-	     !mapping_writably_mapped(inode->i_mapping)))
+	if (XMFS_I(inode)->size_pending &&
+	    sz < XMFS_I(inode)->pending_size) {
+		if (sz > i_size_read(inode))
+			i_size_write(inode, sz);
+	} else if (sz > i_size_read(inode) ||
+		   (!mapping_tagged(inode->i_mapping, PAGECACHE_TAG_DIRTY) &&
+		    !mapping_writably_mapped(inode->i_mapping)))
 		i_size_write(inode, sz);
 	inode_unlock(inode);
 }

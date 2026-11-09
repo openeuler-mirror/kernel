@@ -1545,8 +1545,12 @@ static struct dentry *xmfs_lookup(struct inode *dir, struct dentry *dentry,
 			 * Close-to-open: while dirty, do not shrink to a
 			 * stale published size.
 			 */
-			if (mapping_tagged(inode->i_mapping,
-					   PAGECACHE_TAG_DIRTY)) {
+			if (XMFS_I(inode)->size_pending &&
+			    ent.size < XMFS_I(inode)->pending_size) {
+				if (ent.size > i_size_read(inode))
+					i_size_write(inode, ent.size);
+			} else if (mapping_tagged(inode->i_mapping,
+						  PAGECACHE_TAG_DIRTY)) {
 				if (ent.size > i_size_read(inode))
 					i_size_write(inode, ent.size);
 			} else {

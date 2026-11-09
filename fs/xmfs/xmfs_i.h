@@ -935,6 +935,11 @@ struct xmfs_inode_info {
 	/* Symlink name address. */
 	unsigned long symname;
 	struct xarray shared_pages;
+	/*
+	 * Latest extent this mount stored for an index, ahead of the log.
+	 * Replay of our own older UPDATE must not put the page back.
+	 */
+	struct xarray local_pages;
 	struct simple_xattrs xattrs;
 	struct timespec64 btime;
 #ifdef CONFIG_XMFS_FS_URMA
@@ -961,6 +966,9 @@ struct xmfs_inode_info {
 	bool die;
 	bool fallocate;
 	bool pinned;
+	/* Size posted to the log and not yet visible in the inode table. */
+	bool size_pending;
+	loff_t pending_size;
 	unsigned long inode_table_slot;
 	struct workqueue_struct *write_wq;
 };
@@ -1192,6 +1200,15 @@ int xmfs_urma_write_ubuf_extents(struct xmfs_sb_info *sbi, void __user *buf,
 static inline struct xmfs_inode_info *XMFS_I(struct inode *inode)
 {
 	return container_of(inode, struct xmfs_inode_info, vfs_inode);
+}
+
+/* Remember an extent this mount published before its log is visible. */
+static inline void xmfs_note_local_page(struct inode *inode, unsigned long index,
+					unsigned long addr)
+{
+	if (!inode || !addr)
+		return;
+	xa_store(&XMFS_I(inode)->local_pages, index, (void *)addr, GFP_KERNEL);
 }
 
 static inline int local_update_log_and_data(struct xmfs_sb_info *sbi,

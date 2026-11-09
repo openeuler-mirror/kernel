@@ -332,6 +332,7 @@ static void xmfs_destroy_inode(struct inode *inode)
 			xmfs_mark_page_dead(sbi, (unsigned long)entry);
 	}
 	xa_destroy(&xmfs_inode->shared_pages);
+	xa_destroy(&xmfs_inode->local_pages);
 
 	if (sbi->always_hot || sbi->freq == 0)
 		return;

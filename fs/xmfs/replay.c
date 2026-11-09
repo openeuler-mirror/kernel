@@ -397,24 +397,42 @@ static int xmfs_replay_update(struct inode *dir, struct dentry *pdentry,
 	int err = 0;
 	unsigned long i = 0;
 	unsigned long page_off;
-	/*
-	 * Close-to-open: another node published this range, so our clean cache
-	 * for it is stale and has to go, otherwise a later open()/read() would
-	 * keep serving the old contents. Dirty and under-writeback folios are
-	 * skipped by design - those are our own writes on the way out.
-	 * See design/phase3/close_to_open.md §5.4.
-	 */
-	if (end_index > index)
-		invalidate_mapping_pages(inode->i_mapping, index,
-					 end_index - 1);
+	bool own = log.writer_id == (unsigned long)sbi->id;
+
+	if (own && xmfs_inode->size_pending &&
+	    log.size >= xmfs_inode->pending_size)
+		xmfs_inode->size_pending = false;
+
 	/*
 	 * Extents are contiguous data pages (D6 header table). Do not skip a
 	 * page at each 2MB boundary - that old in-trunk header layout made
 	 * every trunk-aligned UPDATE map one page ahead and Slave read the
 	 * wrong contents after Host publish.
+	 *
+	 * Our own publish stores the new extent before Host's log is visible.
+	 * Replaying an older record of ours would point shared_pages back at
+	 * the previous page and drop the cache the next write still needs.
+	 * Another node's record still replaces the cache.
 	 */
 	for (i = index; i < end_index; i++) {
+		unsigned long held = 0;
+
 		page_off = offset + (i - index) * PAGE_SIZE;
+		if (own)
+			held = (unsigned long)xa_load(&xmfs_inode->local_pages,
+						      i);
+		/*
+		 * held is the extent this mount already stored. The log,
+		 * older or the same one, must not replace it or drop the
+		 * cache that still has those bytes.
+		 */
+		if (own && held)
+			continue;
+		/*
+		 * Close-to-open: a record from another node makes our clean
+		 * cache stale. Dirty and under-writeback folios stay.
+		 */
+		invalidate_mapping_pages(inode->i_mapping, i, i);
 		ret = xa_store(&xmfs_inode->shared_pages, i, (void *)page_off,
 			       GFP_KERNEL);
 		if (!xa_err(ret)) {

@@ -224,6 +224,7 @@ static void xmfs_write_worker(struct work_struct *work)
 			old = xa_store(&(XMFS_I(inode)->shared_pages), i,
 				       (void *)mapped_offset, GFP_KERNEL);
 			if (!xa_err(old)) {
+				xmfs_note_local_page(inode, i, mapped_offset);
 				xmfs_mark_page_dead(sbi, (unsigned long)old);
 				xmfs_mark_page_live(sbi, mapped_offset);
 				xmfs_maybe_seal_trunk(sbi, mapped_offset,
@@ -524,6 +525,8 @@ static int xmfs_write_end(struct file *file, struct address_space *mapping,
 	if (xa_err(old_ret)) {
 		xmfs_error(sbi->sb, "cannot store shared pages for page %ld",
 			   folio->index);
+	} else {
+		xmfs_note_local_page(inode, folio->index, offset);
 	}
 	xmfs_mark_page_dead(sbi, (unsigned long)old_ret);
 	xmfs_mark_page_live(sbi, offset);
@@ -1453,6 +1456,9 @@ static ssize_t xmfs_file_write_ubuf_slave(struct kiocb *iocb,
 							    (void *)packed, GFP_KERNEL);
 
 				if (!xa_err(old)) {
+					xmfs_note_local_page(inode,
+							     logical_page_cursor + p,
+							     packed);
 					xmfs_mark_page_dead(sbi, (unsigned long)old);
 					xmfs_mark_page_live(sbi, packed);
 				}
@@ -1894,6 +1900,7 @@ static int xmfs_slave_writepage(struct page *page,
 			   "slave writepage cannot store shared pages for page %ld",
 			   page->index);
 	else {
+		xmfs_note_local_page(inode, page->index, mapped_offset);
 		xmfs_mark_page_dead(sbi, (unsigned long)old_ret);
 		xmfs_mark_page_live(sbi, mapped_offset);
 	}
@@ -1988,6 +1995,8 @@ static int xmfs_writepage(struct page *page, struct writeback_control *wbc)
 	if (xa_err(old_ret))
 		xmfs_error(sbi->sb, "wb cannot store shared pages for page %ld",
 			   page->index);
+	else
+		xmfs_note_local_page(inode, page->index, data_offset);
 	xmfs_mark_page_dead(sbi, (unsigned long)old_ret);
 	xmfs_mark_page_live(sbi, data_offset);
 
@@ -2028,6 +2037,9 @@ static int xmfs_publish_commit_logs(struct inode *inode,
 
 	if (!grant->extent_count)
 		return 0;
+
+	XMFS_I(inode)->pending_size = size;
+	XMFS_I(inode)->size_pending = true;
 
 	req.ops = XMFS_UPDATE;
 	req.commit = 1;
@@ -2166,6 +2178,8 @@ static int xmfs_publish_run(struct inode *inode, struct folio **folios,
 					       batch_start + p, (void *)addr,
 					       GFP_KERNEL);
 				if (!xa_err(old)) {
+					xmfs_note_local_page(inode, batch_start + p,
+							     addr);
 					xmfs_mark_page_dead(sbi,
 							    (unsigned long)old);
 					xmfs_mark_page_live(sbi, addr);
@@ -2233,6 +2247,7 @@ static int xmfs_publish_run(struct inode *inode, struct folio **folios,
 				       batch_start + p, (void *)addr,
 				       GFP_KERNEL);
 			if (!xa_err(old)) {
+				xmfs_note_local_page(inode, batch_start + p, addr);
 				xmfs_mark_page_dead(sbi, (unsigned long)old);
 				xmfs_mark_page_live(sbi, addr);
 				xmfs_maybe_seal_trunk(
