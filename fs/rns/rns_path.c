@@ -16,6 +16,7 @@
 #include <linux/workqueue.h>
 
 #include "mount.h"
+#include "rns_budget.h"
 #include "rns_control.h"
 #include "rns_cr.h"
 #include "rns_tcc.h"
@@ -95,14 +96,9 @@ int rns_path_identity_missing(struct vfsmount *mount,
 	*identity = (struct rns_file_identity) {};
 	if (!mount || !saved || !object_id || saved->mode != S_IFDIR)
 		return -EINVAL;
-	descriptor = kmalloc(sizeof(*descriptor), GFP_KERNEL);
+	descriptor = rns_budget_kmalloc(sizeof(*descriptor), GFP_KERNEL);
 	if (!descriptor)
 		return -ENOMEM;
-	ret = rns_cr_memory_charge(sizeof(*descriptor), false);
-	if (ret) {
-		kfree(descriptor);
-		return ret;
-	}
 	refcount_set(&descriptor->refs, 1);
 	descriptor->value = *saved;
 	*identity = (struct rns_file_identity) {
@@ -176,8 +172,7 @@ void rns_path_file_put(struct rns_file_identity *identity)
 	if (identity->path.mnt)
 		path_put(&identity->path);
 	if (identity->saved && refcount_dec_and_test(&identity->saved->refs)) {
-		kfree(identity->saved);
-		rns_cr_memory_release(sizeof(struct rns_identity_saved), false);
+		rns_budget_kfree(identity->saved);
 	}
 	if (identity->route)
 		rns_mount_free(identity->route);
@@ -228,13 +223,11 @@ static void rns_mount_free(struct rns_mount_entry *entry)
 	list_for_each_entry_safe(anchor, next, &entry->anchors, node) {
 		path_put(&anchor->lower);
 		path_put(&anchor->upper);
-		kfree(anchor);
-		rns_cr_memory_release(sizeof(*anchor), false);
+		rns_budget_kfree(anchor);
 	}
 	path_put(&entry->root);
 	path_put(&entry->mount);
-	kfree(entry);
-	rns_cr_memory_release(sizeof(*entry), false);
+	rns_budget_kfree(entry);
 }
 
 /**
@@ -247,19 +240,13 @@ static int rns_mount_route_prepare(struct rns_mount_entry *entry)
 	struct path cursor = entry->mount;
 	struct rns_mount_anchor *anchor;
 	unsigned int steps = 0;
-	int ret;
 
 	while (cursor.mnt != entry->root.mnt) {
 		if (++steps > PATH_MAX)
 			return -EAGAIN;
-		anchor = kzalloc(sizeof(*anchor), GFP_KERNEL);
+		anchor = rns_budget_kzalloc(sizeof(*anchor), GFP_KERNEL);
 		if (!anchor)
 			return -ENOMEM;
-		ret = rns_cr_memory_charge(sizeof(*anchor), false);
-		if (ret) {
-			kfree(anchor);
-			return ret;
-		}
 		anchor->lower = (struct path) {
 			.mnt = cursor.mnt,
 			.dentry = cursor.mnt->mnt_root,
@@ -378,14 +365,9 @@ int rns_mount_register(const struct rns_mount_input *input,
 		ret = -ESTALE;
 		goto put;
 	}
-	candidate = kzalloc(sizeof(*candidate), GFP_KERNEL);
+	candidate = rns_budget_kzalloc(sizeof(*candidate), GFP_KERNEL);
 	if (!candidate) {
 		ret = -ENOMEM;
-		goto put;
-	}
-	ret = rns_cr_memory_charge(sizeof(*candidate), false);
-	if (ret) {
-		kfree(candidate);
 		goto put;
 	}
 	candidate->root = *root;
@@ -676,8 +658,7 @@ static void rns_path_temporary_release(struct work_struct *work)
 	temporary = container_of(work, struct rns_path_temporary, release);
 	if (temporary->stale.mnt)
 		path_put(&temporary->stale);
-	kfree(temporary);
-	rns_cr_memory_release(sizeof(*temporary), false);
+	rns_budget_kfree(temporary);
 }
 
 int rns_path_excluded_capture(const struct rns_exclusions *rules,
@@ -706,28 +687,23 @@ int rns_path_excluded_capture(const struct rns_exclusions *rules,
 	root = rns_exclusions_root(rules);
 	if (!root)
 		return 0;
-	temporary = kzalloc(sizeof(*temporary), gfp);
+	temporary = rns_budget_kzalloc(sizeof(*temporary), gfp);
 	if (!temporary)
 		return -ENOMEM;
-	ret = rns_cr_memory_charge(sizeof(*temporary), false);
-	if (!ret) {
-		INIT_WORK(&temporary->release, rns_path_temporary_release);
-		ret = rns_path_capture_name(path, root, temporary->name, PATH_MAX,
-					    &temporary->stale);
-		if (!ret)
-			*excluded = rns_exclusions_match(rules, root, temporary->name);
-		if (!ret && !*excluded)
-			ret = rns_path_excluded_aliases(rules, path, root,
-							temporary->name,
-							PATH_MAX,
-							&temporary->stale,
-							excluded);
-		else if (ret == -EXDEV)
-			ret = 0;
-		rns_cr_queue_release(&temporary->release);
-	} else {
-		kfree(temporary);
-	}
+	INIT_WORK(&temporary->release, rns_path_temporary_release);
+	ret = rns_path_capture_name(path, root, temporary->name, PATH_MAX,
+				    &temporary->stale);
+	if (!ret)
+		*excluded = rns_exclusions_match(rules, root, temporary->name);
+	if (!ret && !*excluded)
+		ret = rns_path_excluded_aliases(rules, path, root,
+						temporary->name,
+						PATH_MAX,
+						&temporary->stale,
+						excluded);
+	else if (ret == -EXDEV)
+		ret = 0;
+	rns_cr_queue_release(&temporary->release);
 	return ret;
 }
 
@@ -1094,19 +1070,15 @@ int rns_path_route_resolve(const struct path *root, const struct rns_saved_view 
 		if (ret)
 			goto put;
 	}
-	checked = kmalloc(PATH_MAX, GFP_KERNEL);
+	checked = rns_budget_kmalloc(PATH_MAX, GFP_KERNEL);
 	if (!checked) {
 		ret = -ENOMEM;
 		goto put;
 	}
-	ret = rns_cr_memory_charge(PATH_MAX, false);
-	if (!ret) {
-		ret = rns_path_name_locked(&candidate, root, checked, PATH_MAX);
-		if (!ret && strcmp(checked, name))
-			ret = -ESTALE;
-		rns_cr_memory_release(PATH_MAX, false);
-	}
-	kfree(checked);
+	ret = rns_path_name_locked(&candidate, root, checked, PATH_MAX);
+	if (!ret && strcmp(checked, name))
+		ret = -ESTALE;
+	rns_budget_kfree(checked);
 	if (!ret)
 		*mount = mntget(candidate.mnt);
 put:

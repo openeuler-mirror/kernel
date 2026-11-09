@@ -28,6 +28,7 @@
 #include <linux/workqueue.h>
 #include <linux/xarray.h>
 
+#include "rns_budget.h"
 #include "rns_capture.h"
 #include "rns_cr.h"
 #include "rns_control.h"
@@ -330,7 +331,7 @@ static void *rns_tcc_alloc(size_t bytes, gfp_t gfp)
 {
 	void *object;
 
-	object = kzalloc(bytes, gfp);
+	object = rns_budget_kzalloc(bytes, gfp);
 
 	if (object)
 		atomic64_add(ksize(object), &rns_owned_bytes);
@@ -342,7 +343,7 @@ static void rns_tcc_free(void *object)
 	if (!object)
 		return;
 	atomic64_sub(ksize(object), &rns_owned_bytes);
-	kfree(object);
+	rns_budget_kfree(object);
 }
 
 /**
@@ -352,7 +353,8 @@ static void rns_tcc_free(void *object)
  * @charged: receives payload bytes only on successful allocation
  *
  * Context: Sleepable. The caller retains the charge even if a later snapshot
- * changes its filled or total count. Allocator-private overhead is excluded.
+ * changes its filled or total count. The allocation charge includes the
+ * allocator size class or vmalloc pages and the budget header.
  * Return: Zeroed array or NULL, with no charge on failure or size overflow.
  */
 static void *rns_tcc_array_alloc(size_t count, size_t size, size_t *charged)
@@ -363,10 +365,10 @@ static void *rns_tcc_array_alloc(size_t count, size_t size, size_t *charged)
 	*charged = 0;
 	if (bytes == SIZE_MAX)
 		return NULL;
-	array = kvcalloc(count, size, GFP_KERNEL);
+	array = rns_budget_kvzalloc(bytes, GFP_KERNEL);
 	if (array) {
-		*charged = bytes;
-		atomic64_add(bytes, &rns_owned_bytes);
+		*charged = rns_budget_kvsize(array);
+		atomic64_add(*charged, &rns_owned_bytes);
 	}
 	return array;
 }
@@ -374,11 +376,11 @@ static void *rns_tcc_array_alloc(size_t count, size_t size, size_t *charged)
 /**
  * rns_tcc_array_free - return one array's original allocation charge
  * @array: owned array, or NULL after a failed allocation
- * @charged: successful allocation's payload bytes, zero after failure
+ * @charged: successful allocation's original charge, zero after failure
  */
 static void rns_tcc_array_free(void *array, size_t charged)
 {
-	kvfree(array);
+	rns_budget_kvfree(array);
 	atomic64_sub(charged, &rns_owned_bytes);
 }
 
@@ -2520,6 +2522,7 @@ void rns_area_freeze(struct rns_area *area)
 	area->prewrite_stopping = false;
 	area->gate.frozen = true;
 	spin_unlock_irqrestore(&rns_tcc_lock, flags);
+	rns_budget_cancel_waiters(-EAGAIN);
 }
 
 /* STOP-only freeze: pre-existing reservations may still be promoted. */
@@ -2533,6 +2536,7 @@ void rns_area_prewrite_stop_freeze(struct rns_area *area)
 	area->prewrite_stopping = true;
 	area->gate.frozen = true;
 	spin_unlock_irqrestore(&rns_tcc_lock, flags);
+	rns_budget_cancel_waiters(-EAGAIN);
 }
 
 void rns_area_unfreeze(struct rns_area *area)
@@ -2559,6 +2563,7 @@ void rns_chain_freeze(struct rns_chain *chain)
 	spin_lock_irqsave(&rns_tcc_lock, flags);
 	chain->gate.frozen = true;
 	spin_unlock_irqrestore(&rns_tcc_lock, flags);
+	rns_budget_cancel_waiters(-EAGAIN);
 }
 
 void rns_chain_unfreeze(struct rns_chain *chain)
@@ -2647,42 +2652,81 @@ void rns_gate_exit(struct rns_chain *chain)
 	wake_up_all(&chain->area->gate.wait);
 }
 
+/* Manager admission and TCC locks protect the same tag and frozen scope. */
+static int rns_tcc_prewrite_check_locked(const struct rns_prewrite *prewrite)
+{
+	struct rns_chain *chain = prewrite->chain;
+	struct rns_main *main;
+	struct rns_relation *relation;
+
+	if (!chain->handle || chain->retired || chain->area->retired)
+		return -ESRCH;
+	if (chain->area->deleting || chain->area->loader ||
+	    chain->area->gate.frozen || chain->gate.frozen)
+		return -EAGAIN;
+	main = xa_load(&rns_main_index, (unsigned long)prewrite->task);
+	relation = main ? rns_relation_find(main, chain) : NULL;
+	if (!main || main->task != prewrite->task || main->has_pending ||
+	    main->ipc_busy || !relation || !(relation->roles & RNS_TASK_BOUND) ||
+	    !rns_request_equal(&main->last, &prewrite->tag) ||
+	    !rns_request_equal(&relation->tag, &prewrite->tag))
+		return -EAGAIN;
+	return rns_chain_selector_check(chain, prewrite->tag.event_id);
+}
+
 /* Caller has allocated everything and manager READY is locked by M1. */
 static int rns_tcc_prewrite_publish(void *arg)
 {
 	struct rns_prewrite *prewrite = arg;
 	struct rns_chain *chain = prewrite->chain;
-	struct rns_main *main;
-	struct rns_relation *relation;
 	unsigned long flags;
 	int ret;
 
 	spin_lock_irqsave(&rns_tcc_lock, flags);
-	if (!chain->handle || chain->retired || chain->area->retired) {
-		ret = -ESRCH;
-	} else if (chain->area->deleting || chain->area->loader ||
-		   chain->area->gate.frozen || chain->gate.frozen) {
-		ret = -EAGAIN;
-	} else if (chain->area->prewrites == U64_MAX) {
+	ret = rns_tcc_prewrite_check_locked(prewrite);
+	if (!ret && chain->area->prewrites == U64_MAX)
 		ret = -EOVERFLOW;
-	} else {
-		main = xa_load(&rns_main_index, (unsigned long)prewrite->task);
-		relation = main ? rns_relation_find(main, chain) : NULL;
-		if (!main || main->task != prewrite->task ||
-		    main->has_pending || main->ipc_busy || !relation ||
-		    !(relation->roles & RNS_TASK_BOUND) ||
-		    !rns_request_equal(&main->last, &prewrite->tag) ||
-		    !rns_request_equal(&relation->tag, &prewrite->tag))
-			ret = -EAGAIN;
-		else
-			ret = rns_chain_selector_check(chain,
-						       prewrite->tag.event_id);
-		if (!ret) {
-			chain->area->prewrites++;
-			list_add_tail(&prewrite->node, &chain->prewrite_list);
-		}
+	if (!ret) {
+		chain->area->prewrites++;
+		list_add_tail(&prewrite->node, &chain->prewrite_list);
 	}
 	spin_unlock_irqrestore(&rns_tcc_lock, flags);
+	return ret;
+}
+
+static int rns_tcc_prewrite_validate(void *arg)
+{
+	unsigned long flags;
+	int ret;
+
+	spin_lock_irqsave(&rns_tcc_lock, flags);
+	ret = rns_tcc_prewrite_check_locked(arg);
+	spin_unlock_irqrestore(&rns_tcc_lock, flags);
+	return ret;
+}
+
+int rns_tcc_prewrite_validate_current(struct file *file,
+				      const struct rns_seed_value *tag)
+{
+	struct rns_prewrite snapshot = {};
+	struct rns_chain *chain;
+	int ret;
+
+	if (!tag || !tag->handle)
+		return -EINVAL;
+	ret = rns_request_validate(current, tag);
+	if (ret)
+		return ret;
+	chain = rns_tcc_resolve(tag);
+	if (IS_ERR_OR_NULL(chain))
+		return chain ? PTR_ERR(chain) : -EAGAIN;
+	snapshot.chain = chain;
+	snapshot.task = current;
+	snapshot.file = file;
+	snapshot.tag = *tag;
+	ret = rns_manager_prewrite_admit(tag->manager_generation,
+					 rns_tcc_prewrite_validate, &snapshot);
+	rns_chain_put(chain);
 	return ret;
 }
 
@@ -3807,6 +3851,8 @@ struct rns_kill_group {
  * @group_count: initialized group entries with owned PID references
  * @items_bytes: charged task snapshot allocation
  * @groups_bytes: charged process allocation
+ * @signal_members: prepared scratch reused by synchronous group submission
+ * @signal_bytes: original scratch allocation charge
  * @filtered: explicit selection has been applied, preserving prior progress
  */
 struct rns_kill_plan {
@@ -3816,7 +3862,8 @@ struct rns_kill_plan {
 	size_t count;
 	struct rns_registered_task *items;
 	struct rns_kill_group *groups;
-	size_t members, group_count, items_bytes, groups_bytes;
+	struct task_struct **signal_members;
+	size_t members, group_count, items_bytes, groups_bytes, signal_bytes;
 	bool filtered;
 };
 
@@ -3987,6 +4034,7 @@ void rns_tcc_kill_put(struct rns_kill_plan *plan)
 	for (i = 0; i < plan->group_count; i++)
 		put_pid(plan->groups[i].pid);
 	rns_tcc_put_registered(plan->items, plan->members);
+	rns_tcc_array_free(plan->signal_members, plan->signal_bytes);
 	rns_tcc_array_free(plan->groups, plan->groups_bytes);
 	rns_tcc_array_free(plan->items, plan->items_bytes);
 	rns_tcc_free(plan);
@@ -4025,7 +4073,10 @@ rns_tcc_kill_prepare(struct rns_area *area, struct rns_chain *scope,
 						  &plan->items_bytes);
 		plan->groups = rns_tcc_array_alloc(expected, sizeof(*plan->groups),
 						   &plan->groups_bytes);
-		if (!plan->items || !plan->groups) {
+		plan->signal_members = rns_tcc_array_alloc(expected,
+							   sizeof(*plan->signal_members),
+							   &plan->signal_bytes);
+		if (!plan->items || !plan->groups || !plan->signal_members) {
 			ret = -ENOMEM;
 			goto out;
 		}
@@ -4167,7 +4218,8 @@ static int rns_tcc_kill_execute(struct rns_kill_plan *plan, ktime_t *deadline,
 		if (!group->selected || group->protected || group->sent ||
 		    rns_kill_group_done(group->leader))
 			continue;
-		ret = rns_tracing_kill_group(group->leader, plan->items, plan->members);
+		ret = rns_tracing_kill_group(group->leader, plan->items, plan->members,
+					     plan->signal_members, plan->members);
 		if (ret) {
 			if (ret == -ESRCH && rns_kill_group_done(group->leader))
 				continue;
@@ -4207,6 +4259,11 @@ int rns_tcc_kill_run_begin(struct rns_kill_plan *plan, ktime_t *deadline)
 int rns_tcc_kill_run_until(struct rns_kill_plan *plan, ktime_t deadline)
 {
 	return rns_tcc_kill_execute(plan, &deadline, false);
+}
+
+size_t rns_tcc_kill_capacity(const struct rns_kill_plan *plan)
+{
+	return plan ? plan->group_count : 0;
 }
 
 int rns_tcc_kill_report_range(struct rns_kill_plan *plan, size_t offset,

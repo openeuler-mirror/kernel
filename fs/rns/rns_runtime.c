@@ -11,6 +11,7 @@
 #include <linux/slab.h>
 #include <linux/string.h>
 #include <linux/workqueue.h>
+#include "rns_budget.h"
 #include "rns_control.h"
 #include "rns_capture.h"
 #include "rns_cr.h"
@@ -623,9 +624,9 @@ static int rns_runtime_collect_areas(void)
 			rns_runtime_enumerated = true;
 			break;
 		}
-		entry = kzalloc(sizeof(*entry), GFP_KERNEL);
+		entry = rns_budget_kzalloc(sizeof(*entry), GFP_KERNEL);
 		if (!entry || rns_runtime_count == U32_MAX) {
-			kfree(entry);
+			rns_budget_kfree(entry);
 			rns_area_put(area);
 			return entry ? -EOVERFLOW : -ENOMEM;
 		}
@@ -648,7 +649,7 @@ static void rns_runtime_area_retired(struct rns_runtime_area *entry)
 	rns_runtime_count--;
 	mutex_unlock(&rns_runtime_lock);
 	rns_area_put(entry->area);
-	kfree(entry);
+	rns_budget_kfree(entry);
 }
 
 static int rns_runtime_save(void)
@@ -656,11 +657,12 @@ static int rns_runtime_save(void)
 	struct rns_runtime_area *entry, *next;
 	ktime_t deadline;
 	u64 pending;
+	bool paused = false;
 	int ret;
 
 	ret = rns_runtime_collect_areas();
 	if (ret)
-		return ret;
+		goto out;
 	list_for_each_entry_safe(entry, next, &rns_runtime_areas, node) {
 		/* Admission is closed and the area frozen before this snapshot. */
 		ret = rns_tcc_prewrite_count(entry->area, &pending);
@@ -673,8 +675,14 @@ static int rns_runtime_save(void)
 			rns_runtime_area_retired(entry);
 			continue;
 		}
-		if (!ret)
-			ret = rns_cr_stop_seal(entry->area);
+		if (ret)
+			goto failed;
+	}
+	/* Never stop reclaim while a foreground writer still needs its progress. */
+	rns_cr_reclaim_pause();
+	paused = true;
+	list_for_each_entry(entry, &rns_runtime_areas, node) {
+		ret = rns_cr_stop_seal(entry->area);
 		if (ret)
 			goto failed;
 	}
@@ -718,13 +726,13 @@ static int rns_runtime_save(void)
 	}
 	ret = rns_cr_drain();
 	if (ret)
-		return ret;
+		goto out;
 	ret = rns_tcc_gc_drain();
 	if (ret)
-		return ret;
+		goto out;
 	ret = rns_capture_stop();
 	if (ret)
-		return ret;
+		goto out;
 	mutex_lock(&rns_runtime_lock);
 	rns_runtime_state = RNS_STOP_SAVED;
 	rns_runtime_capture_release();
@@ -732,12 +740,16 @@ static int rns_runtime_save(void)
 		bpf_map_put(rns_runtime_map);
 	rns_runtime_map = NULL;
 	mutex_unlock(&rns_runtime_lock);
-	return 0;
+	ret = 0;
+	goto out;
 failed:
 	mutex_lock(&rns_runtime_lock);
 	entry->error = ret;
 	mutex_unlock(&rns_runtime_lock);
 	rns_runtime_catalogs_close();
+out:
+	if (paused)
+		rns_cr_reclaim_resume();
 	return ret;
 }
 
@@ -748,7 +760,7 @@ static void rns_runtime_areas_put(void)
 	list_for_each_entry_safe(entry, next, &rns_runtime_areas, node) {
 		list_del(&entry->node);
 		rns_area_put(entry->area);
-		kfree(entry);
+		rns_budget_kfree(entry);
 	}
 	rns_runtime_count = 0;
 	rns_runtime_cursor = 1;
@@ -780,7 +792,8 @@ static int rns_runtime_cancel(void)
 		}
 		if (ret)
 			goto cancel_abort;
-		chains = kvcalloc(count.total, sizeof(*chains), GFP_KERNEL);
+		chains = rns_budget_kvzalloc(array_size(count.total, sizeof(*chains)),
+					     GFP_KERNEL);
 		if (count.total && !chains) {
 			ret = -ENOMEM;
 			goto cancel_abort;
@@ -789,7 +802,7 @@ static int rns_runtime_cancel(void)
 		for (i = 0; !ret && i < count.active; i++)
 			ret = rns_cr_stop_resume(chains[i], rns_area_policy(entry->area));
 		rns_tcc_snapshot_put(chains, count.filled);
-		kvfree(chains);
+		rns_budget_kvfree(chains);
 		if (!ret)
 			ret = rns_log_mark_active(entry->area);
 		if (ret)

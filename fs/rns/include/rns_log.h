@@ -216,6 +216,7 @@ int rns_log_collect(struct rns_area *area, u32 budget, u32 *removed, bool *done)
  * @request: immutable original request identity and selector
  * @selection: complete held suffix and its original boundary
  * @completion: stable prospective result and original scope/report exporters
+ * @storage: receipt, membership and scratch prepared before restore effects
  * Context: Sleepable under M4 history control; must not reenter that mutex.
  * M5 confirms persistent consumption and required identity/progress state.
  * Repeating the same request after an error is idempotent. Failure retains
@@ -225,7 +226,8 @@ int rns_log_collect(struct rns_area *area, u32 budget, u32 *removed, bool *done)
 int rns_log_restore_commit(struct rns_area *area,
 			   const struct rns_restore *request,
 			   const struct rns_restore_selection *selection,
-			   const struct rns_log_completion *completion);
+			   const struct rns_log_completion *completion,
+			   struct rns_restore_storage *storage);
 
 /**
  * rns_log_abort_create - undo this open's empty initial storage after CREATE fails

@@ -6,6 +6,7 @@
 #include <linux/vmalloc.h>
 #include <linux/compat.h>
 #include <linux/kallsyms.h>
+#include <linux/kprobes.h>
 #include <asm/syscall.h>
 #include <uapi/asm/unistd.h>
 #include <linux/btf_ids.h>
@@ -21,6 +22,7 @@
 #include <linux/highmem.h>
 #include <linux/interrupt.h>
 #include <linux/magic.h>
+#include <linux/math64.h>
 #include <linux/module.h>
 #include <linux/mount.h>
 #include <linux/overflow.h>
@@ -48,6 +50,7 @@
 #include "rns_kfuncs.h"
 #include "rns_tcc.h"
 #include "rns_cr.h"
+#include "rns_budget.h"
 
 /* Use the target header's native kfunc set layout, including its flag tag. */
 #ifdef BTF_KFUNCS_START
@@ -247,21 +250,21 @@ static void rns_signal_unregister(void)
 }
 
 int rns_tracing_kill_group(struct task_struct *leader,
-			   const struct rns_registered_task *items, size_t count)
+			   const struct rns_registered_task *items, size_t count,
+			   struct task_struct **members, size_t capacity)
 {
-	struct rns_signal_guard guard = { .sender = current, .leader = leader };
+	struct rns_signal_guard guard = {
+		.sender = current, .leader = leader, .members = members,
+	};
 	struct task_struct *target = NULL;
 	unsigned long flags;
 	size_t i;
 	int ret = -ESRCH;
 
-	if (!leader || !items || !count)
+	if (!leader || !items || !count || !members || capacity < count)
 		return -EINVAL;
 	if (!READ_ONCE(rns_signal_ready))
 		return -EOPNOTSUPP;
-	guard.members = kvmalloc_array(count, sizeof(*guard.members), GFP_KERNEL);
-	if (!guard.members)
-		return -ENOMEM;
 	for (i = 0; i < count; i++) {
 		if (items[i].leader != leader)
 			continue;
@@ -295,7 +298,6 @@ int rns_tracing_kill_group(struct task_struct *leader,
 	if (!ret && !guard.checked)
 		ret = -EOPNOTSUPP;
 out:
-	kvfree(guard.members);
 	return ret;
 }
 
@@ -520,7 +522,7 @@ static void rns_serial_put(struct rns_inode_serial *serial)
 	spin_unlock_irqrestore(&rns_serial_lock, flags);
 	if (last) {
 		iput(serial->inode);
-		kfree(serial);
+		rns_budget_kfree(serial);
 	}
 }
 
@@ -538,12 +540,12 @@ static struct rns_inode_serial *rns_serial_get(struct inode *inode, bool try_onl
 	unsigned long flags;
 	int ret;
 
-	candidate = kzalloc(sizeof(*candidate), gfp);
+	candidate = rns_budget_kzalloc(sizeof(*candidate), gfp);
 	if (!candidate)
 		return ERR_PTR(-ENOMEM);
 	candidate->inode = igrab(inode);
 	if (!candidate->inode) {
-		kfree(candidate);
+		rns_budget_kfree(candidate);
 		return ERR_PTR(-ESTALE);
 	}
 	sema_init(&candidate->semaphore, 1);
@@ -556,7 +558,7 @@ static struct rns_inode_serial *rns_serial_get(struct inode *inode, bool try_onl
 		serial->users++;
 		spin_unlock_irqrestore(&rns_serial_lock, flags);
 		iput(candidate->inode);
-		kfree(candidate);
+		rns_budget_kfree(candidate);
 		goto acquire;
 	}
 	serial = candidate;
@@ -616,7 +618,10 @@ static bool rns_write_nested(void)
 	return found;
 }
 
-/* Native synchronous pwrite admission, owned until task syscall exit. */
+/* Native IO observation window, owned until task syscall exit.
+ * Only pwrite's pending member is a formal prewrite lease. Truncate/open
+ * windows hold module lifetime without admitting a producer during DATA wait.
+ */
 struct rns_pwrite_window {
 	struct hlist_node node;
 	struct rns_prewrite *pending;
@@ -630,11 +635,14 @@ struct rns_pwrite_window {
 	struct cpumask possible_mask;
 	unsigned int miss_capacity;
 	u64 *misses;
+	struct rns_budget_ticket truncate_data;
+	struct rns_inode_serial *truncate_serial;
+	struct inode *truncate_inode;
 	int early_error, tag_error;
 	atomic_t vfs_entries;
 	atomic_t ambiguous;
 	bool confirmed, matched, tag_changed, tag_rebound, sys_armed,
-		permission_seen, consumed;
+		permission_seen, consumed, truncate_syscall, truncate_native;
 };
 
 static DEFINE_HASHTABLE(rns_pwrite_windows, 8);
@@ -644,7 +652,7 @@ static struct tracepoint *rns_pwrite_sys_enter_tp, *rns_pwrite_sys_exit_tp;
 static bool rns_pwrite_sys_trace_registered;
 
 /* The current task owns its frame until its syscall/exit callback. */
-static struct rns_pwrite_window *rns_pwrite_window_current(void)
+static struct rns_pwrite_window *rns_io_window_current(void)
 {
 	struct rns_pwrite_window *w;
 	unsigned long flags;
@@ -658,6 +666,13 @@ static struct rns_pwrite_window *rns_pwrite_window_current(void)
 		}
 	spin_unlock_irqrestore(&rns_pwrite_window_lock, flags);
 	return NULL;
+}
+
+static struct rns_pwrite_window *rns_pwrite_window_current(void)
+{
+	struct rns_pwrite_window *window = rns_io_window_current();
+
+	return window && !window->truncate_syscall ? window : NULL;
 }
 
 static bool rns_pwrite_window_failed(void)
@@ -696,9 +711,12 @@ static bool rns_pwrite_snapshot_misses(struct rns_pwrite_window *w)
 	w->miss_capacity = READ_ONCE(nr_cpu_ids);
 	if (!w->miss_capacity)
 		return false;
-	w->misses = kcalloc(w->miss_capacity, sizeof(*w->misses), GFP_ATOMIC);
-	if (!w->misses)
+	w->misses = rns_budget_kzalloc(array_size(w->miss_capacity,
+						  sizeof(*w->misses)), GFP_ATOMIC);
+	if (!w->misses) {
+		w->early_error = -ENOMEM;
 		return false;
+	}
 	cpumask_copy(&w->possible_mask, cpu_possible_mask);
 	for_each_cpu(cpu, &w->possible_mask) {
 		if (cpu >= w->miss_capacity)
@@ -743,7 +761,7 @@ static void rns_pwrite_window_disarm(struct rns_pwrite_window *w, bool final)
 		rns_tcc_prewrite_finish(w->pending);
 	w->pending = NULL;
 	w->sys_armed = false;
-	kfree(w->misses);
+	rns_budget_kfree(w->misses);
 	w->misses = NULL;
 	/* Native last-put schedules deferred release. */
 	if (w->miss_link)
@@ -887,58 +905,94 @@ static void rns_pwrite_find_tracepoint(struct tracepoint *tp, void *unused)
 		rns_pwrite_sys_exit_tp = tp;
 }
 
+static bool rns_is_truncate_syscall(long nr)
+{
+	switch (nr) {
+#ifdef __NR_truncate
+	case __NR_truncate:
+#endif
+#ifdef __NR_ftruncate
+	case __NR_ftruncate:
+#endif
+#ifdef __NR_open
+	case __NR_open:
+#endif
+#ifdef __NR_creat
+	case __NR_creat:
+#endif
+	case __NR_openat:
+	case __NR_openat2:
+		return true;
+	default:
+		return false;
+	}
+}
+
 static void rns_pwrite_sys_enter(void *unused, struct pt_regs *regs, long nr)
 {
 	struct rns_pwrite_window *w;
 	struct rns_prewrite *pending;
 	struct rns_seed_value confirmed;
 	unsigned long args[6] = {}, flags;
-	struct file *file;
+	struct file *file = NULL;
 	pid_t pid = task_pid_nr(current);
+	bool truncate = rns_is_truncate_syscall(nr);
 
-	if (nr != __NR_pwrite64 || in_compat_syscall() || pid <= 0 ||
+	if ((nr != __NR_pwrite64 && !truncate) || in_compat_syscall() || pid <= 0 ||
 	    pid >= PID_MAX_LIMIT || READ_ONCE(current->flags) & PF_EXITING)
 		return;
-	if (rns_tcc_prewrite_current_tag(&confirmed) != 1)
-		return;
-	syscall_get_arguments(current, regs, args);
-	file = fget_raw((unsigned int)args[0]);
-	if (!file)
-		return;
-	if (!S_ISREG(file_inode(file)->i_mode)) {
-		fput(file);
-		return;
+	if (rns_tcc_prewrite_current_tag(&confirmed) != 1) {
+		if (!truncate || rns_capture_task_tag(current, &confirmed) ||
+		    !confirmed.handle)
+			return;
 	}
-	w = kzalloc(sizeof(*w), GFP_ATOMIC);
+	syscall_get_arguments(current, regs, args);
+	if (!truncate) {
+		file = fget_raw((unsigned int)args[0]);
+		if (!file)
+			return;
+		if (!S_ISREG(file_inode(file)->i_mode)) {
+			fput(file);
+			return;
+		}
+	}
+	w = rns_budget_kzalloc(sizeof(*w), GFP_ATOMIC);
 	spin_lock_irqsave(&rns_pwrite_window_lock, flags);
 	if (test_bit(pid, rns_pwrite_active_bits)) {
 		set_bit(pid, rns_pwrite_failure_bits);
 		spin_unlock_irqrestore(&rns_pwrite_window_lock, flags);
-		kfree(w);
-		fput(file);
+		rns_budget_kfree(w);
+		if (file)
+			fput(file);
 		return;
 	}
 	if (!try_module_get(THIS_MODULE)) {
 		spin_unlock_irqrestore(&rns_pwrite_window_lock, flags);
-		kfree(w);
-		fput(file);
+		rns_budget_kfree(w);
+		if (file)
+			fput(file);
 		return;
 	}
 	set_bit(pid, rns_pwrite_active_bits);
 	if (!w) {
 		set_bit(pid, rns_pwrite_failure_bits);
 		spin_unlock_irqrestore(&rns_pwrite_window_lock, flags);
-		fput(file);
+		if (file)
+			fput(file);
 		return;
 	}
 	w->task = get_task_struct(current);
 	w->file = file;
+	w->truncate_syscall = truncate;
+	w->tag = confirmed;
 	w->fd = args[0];
 	w->buffer = args[1];
 	w->count = args[2];
 	w->offset = (loff_t)args[3];
 	hash_add(rns_pwrite_windows, &w->node, (unsigned long)current);
 	spin_unlock_irqrestore(&rns_pwrite_window_lock, flags);
+	if (truncate)
+		return;
 	pending = rns_tcc_prewrite_current_file(file, &w->tag);
 	if (IS_ERR(pending)) {
 		w->early_error = PTR_ERR(pending);
@@ -971,9 +1025,15 @@ static void rns_pwrite_window_end(struct task_struct *task)
 	spin_unlock_irqrestore(&rns_pwrite_window_lock, flags);
 	if (w) {
 		rns_pwrite_window_disarm(w, true);
-		fput(w->file);
+		rns_budget_ticket_cancel(&w->truncate_data);
+		if (w->truncate_serial) {
+			up(&w->truncate_serial->semaphore);
+			rns_serial_put(w->truncate_serial);
+		}
+		if (w->file)
+			fput(w->file);
 		put_task_struct(w->task);
-		kfree(w);
+		rns_budget_kfree(w);
 	}
 	if (owned) {
 		spin_lock_irqsave(&rns_pwrite_window_lock, flags);
@@ -992,12 +1052,11 @@ static void rns_pwrite_sys_exit(void *unused, struct pt_regs *regs, long ret)
 
 static int rns_pwrite_trace_init(void)
 {
+	size_t bytes = array_size(BITS_TO_LONGS(PID_MAX_LIMIT), sizeof(long));
 	int ret;
 
-	rns_pwrite_active_bits = kvcalloc(BITS_TO_LONGS(PID_MAX_LIMIT),
-					  sizeof(long), GFP_KERNEL);
-	rns_pwrite_failure_bits = kvcalloc(BITS_TO_LONGS(PID_MAX_LIMIT),
-					   sizeof(long), GFP_KERNEL);
+	rns_pwrite_active_bits = rns_budget_kvzalloc(bytes, GFP_KERNEL);
+	rns_pwrite_failure_bits = rns_budget_kvzalloc(bytes, GFP_KERNEL);
 	if (!rns_pwrite_active_bits || !rns_pwrite_failure_bits) {
 		ret = -ENOMEM;
 		goto free_bits;
@@ -1022,8 +1081,8 @@ static int rns_pwrite_trace_init(void)
 	rns_pwrite_sys_trace_registered = true;
 	return 0;
 free_bits:
-	kvfree(rns_pwrite_failure_bits);
-	kvfree(rns_pwrite_active_bits);
+	rns_budget_kvfree(rns_pwrite_failure_bits);
+	rns_budget_kvfree(rns_pwrite_active_bits);
 	rns_pwrite_active_bits = NULL;
 	rns_pwrite_failure_bits = NULL;
 	return ret;
@@ -1044,8 +1103,8 @@ static void rns_pwrite_trace_fini(void)
 /* Only after the independent task-exit callback has also been synchronized. */
 static void rns_pwrite_bits_fini(void)
 {
-	kvfree(rns_pwrite_failure_bits);
-	kvfree(rns_pwrite_active_bits);
+	rns_budget_kvfree(rns_pwrite_failure_bits);
+	rns_budget_kvfree(rns_pwrite_active_bits);
 	rns_pwrite_active_bits = NULL;
 	rns_pwrite_failure_bits = NULL;
 }
@@ -1094,7 +1153,7 @@ static void rns_write_finish(void *data, struct kiocb *iocb, long result)
 		rns_serial_put(state->serial);
 	}
 	rns_capture_scope_leave(&state->scope);
-	kfree(state);
+	rns_budget_kfree(state);
 }
 
 /**
@@ -1122,36 +1181,52 @@ static ssize_t rns_write_invoke(struct rns_write_state *state,
 	return result;
 }
 
+static int rns_preimage_bytes(u64 length, u64 *bytes)
+{
+	u64 blocks, rounded;
+	u64 payload = PAGE_SIZE - sizeof(struct rns_preimage_block);
+
+	if (check_add_overflow(length, payload - 1, &rounded))
+		return -EOVERFLOW;
+	blocks = div64_u64(rounded, payload);
+	return check_mul_overflow(blocks, (u64)PAGE_SIZE, bytes) ? -EOVERFLOW : 0;
+}
+
+static int rns_preimage_capture(struct inode *source, struct file *file,
+				loff_t position, u64 length,
+				struct rns_preimage *image, bool nowait,
+				struct rns_budget_ticket *reserved, u64 *required);
+
 /**
- * rns_write_prepare - share admission and preimage preparation across methods
+ * rns_write_prepare_once - prepare an admitted write with owned DATA reservation
  * @iocb: native request, or synchronous stack description for legacy write
  * @position: original method's starting position
  * @length: original method's requested byte count
- * @tagged: validated synchronous-method attribution, or NULL for native kiocb
+ * @tag: previously validated write attribution
  * @range: original range arguments, or NULL for a byte-write method
- * @borrowed: optional synchronous frame scope, retained through completion
+ * @ticket: complete DATA reservation, consumed only by physical image blocks
+ * @required: actual image bytes, for a pre-execution retry when EOF has changed
  * Return: Owned state, NULL for bypass/exclusion, or a pre-execution error.
  */
 static struct rns_write_state *
-rns_write_prepare(struct kiocb *iocb, loff_t position, size_t length,
-		  const struct rns_seed_value *tagged,
-		  const struct rns_range_request *range,
-		  const struct rns_capture_scope *borrowed)
+rns_write_prepare_once(struct kiocb *iocb, loff_t position, size_t length,
+		       const struct rns_seed_value *tag,
+		       const struct rns_range_request *range,
+		       struct rns_budget_ticket *ticket, u64 *required)
 {
 	struct rns_capture_scope scope = {};
-	const struct rns_capture_scope *held = borrowed;
+	const struct rns_capture_scope *borrowed = NULL, *held;
 	struct rns_write_state *state;
 	struct rns_write_record *record;
-	struct rns_seed_value tag;
 	struct inode *inode;
 	loff_t capture;
 	bool nowait = iocb->ki_flags & IOCB_NOWAIT;
 	gfp_t gfp = nowait ? GFP_NOWAIT : GFP_NOFS;
 	ssize_t ret;
-	int pwrite_ret = 0;
 
-	if (!borrowed && !range && is_sync_kiocb(iocb)) {
+	if (!range && is_sync_kiocb(iocb)) {
 		struct rns_pwrite_window *window = rns_pwrite_window_current();
+		int pwrite_ret;
 
 		/* A DEL interlock can sleep; NOWAIT must keep the lease for exit. */
 		if (nowait && window && window->pending && !window->consumed)
@@ -1164,21 +1239,13 @@ rns_write_prepare(struct kiocb *iocb, loff_t position, size_t length,
 		if (pwrite_ret == 1)
 			borrowed = &rns_pwrite_window_current()->scope;
 	}
-	if (borrowed && (!is_sync_kiocb(iocb) || range || !borrowed->chain ||
+	if (borrowed && (!borrowed->chain ||
 			 !borrowed->event || !borrowed->event_id))
 		return ERR_PTR(-EINVAL);
 	if (!borrowed) {
-		if (tagged) {
-			tag = *tagged;
-			ret = 0;
-		} else {
-			ret = rns_capture_write_tag(iocb, &tag);
-		}
-		if (ret)
-			return ERR_PTR(ret);
-		if (!tag.handle)
+		if (!tag->handle)
 			return NULL;
-		ret = rns_capture_path_enter(&tag, &iocb->ki_filp->f_path,
+		ret = rns_capture_path_enter(tag, &iocb->ki_filp->f_path,
 					     NULL, gfp, &scope);
 		if (ret)
 			return ERR_PTR(ret);
@@ -1186,7 +1253,7 @@ rns_write_prepare(struct kiocb *iocb, loff_t position, size_t length,
 			return NULL;
 	}
 	ret = -ENOMEM;
-	state = kzalloc(sizeof(*state), gfp);
+	state = rns_budget_kzalloc(sizeof(*state), gfp);
 	if (!state)
 		goto leave;
 	state->scope = scope;
@@ -1223,13 +1290,9 @@ rns_write_prepare(struct kiocb *iocb, loff_t position, size_t length,
 	if (range && range->method == RNS_RANGE_CLONE && !length &&
 	    record->position >= 0)
 		capture = max_t(loff_t, 0, i_size_read(inode) - record->position);
-	if (nowait)
-		ret = rns_capture_preimage_nowait(inode, record->position, capture,
-						  &record->before);
-	else
-		ret = rns_capture_preimage_file(inode, iocb->ki_filp,
-						record->position, capture,
-						&record->before);
+	ret = rns_preimage_capture(inode, nowait ? NULL : iocb->ki_filp,
+				   record->position, capture, &record->before,
+				   nowait, ticket, required);
 	if (ret)
 		goto cancel;
 	return state;
@@ -1241,6 +1304,154 @@ leave:
 		rns_cr_capture_alloc_failed(borrowed ? borrowed->chain : scope.chain);
 	rns_capture_scope_leave(&scope);
 	return ERR_PTR(ret);
+}
+
+/* No scope, serial semaphore or promoted prewrite may span a DATA wait. */
+static int rns_write_data_park(bool *resume)
+{
+	struct rns_pwrite_window *window = rns_pwrite_window_current();
+	int ret;
+
+	if (!window || !window->pending)
+		return 0;
+	*resume = true;
+	if (window->consumed) {
+		rns_pwrite_window_disarm(window, true);
+		window->consumed = false;
+		return 0;
+	}
+	ret = rns_pwrite_window_abandon(window);
+	return ret;
+}
+
+static int rns_write_data_resume(struct file *file,
+				 const struct rns_seed_value *tag, bool resume,
+				 bool revalidate)
+{
+	struct rns_pwrite_window *window;
+	struct rns_prewrite *pending;
+	int ret;
+
+	if (!resume && !revalidate)
+		return 0;
+	ret = rns_tcc_prewrite_validate_current(file, tag);
+	if (ret || !resume)
+		return ret;
+	window = rns_pwrite_window_current();
+	if (!window || window->file != file || window->pending)
+		return -EAGAIN;
+	pending = rns_tcc_prewrite_begin(tag, file);
+	if (IS_ERR(pending))
+		return PTR_ERR(pending);
+	if (!pending)
+		return -EAGAIN;
+	window->pending = pending;
+	window->tag = *tag;
+	window->sys_armed = true;
+	window->consumed = false;
+	if (!rns_pwrite_snapshot_misses(window))
+		atomic_set_release(&window->ambiguous, 1);
+	return window->early_error == -ENOMEM ? -ENOMEM : 0;
+}
+
+static struct rns_write_state *
+rns_write_prepare(struct kiocb *iocb, loff_t position, size_t length,
+		  const struct rns_seed_value *tagged,
+		  const struct rns_range_request *range)
+{
+	struct rns_budget_ticket ticket = {}, meta = {};
+	struct rns_write_state *state;
+	struct rns_seed_value tag;
+	struct rns_chain *chain;
+	struct inode *inode = file_inode(iocb->ki_filp);
+	loff_t start, size;
+	u64 required, actual, clipped, epoch, metadata;
+	bool excluded, resume = false, revalidate = false, may_wait;
+	int ret;
+
+	if (tagged) {
+		tag = *tagged;
+		ret = 0;
+	} else {
+		ret = rns_capture_write_tag(iocb, &tag);
+	}
+	if (ret || !tag.handle)
+		return ret ? ERR_PTR(ret) : NULL;
+	if (rns_pwrite_window_failed() ||
+	    (rns_pwrite_window_current() &&
+	     rns_pwrite_window_current()->early_error == -ENOMEM))
+		return ERR_PTR(-ENOMEM);
+	chain = rns_tcc_resolve(&tag);
+	if (IS_ERR_OR_NULL(chain))
+		return IS_ERR(chain) ? ERR_CAST(chain) : NULL;
+	ret = rns_cr_capture_excluded_snapshot(chain, tag.event_id,
+					       &iocb->ki_filp->f_path,
+					       iocb->ki_flags & IOCB_NOWAIT ?
+					       GFP_NOWAIT : GFP_NOFS, &excluded);
+	rns_chain_put(chain);
+	if (ret || excluded)
+		return ret ? ERR_PTR(ret) : NULL;
+	may_wait = !range && is_sync_kiocb(iocb) &&
+		   !(iocb->ki_flags & (IOCB_NOWAIT | IOCB_DIRECT));
+	for (;;) {
+		size = i_size_read(inode);
+		start = iocb->ki_flags & IOCB_APPEND ? size : position;
+		if (start < 0 || size < 0)
+			return ERR_PTR(-EINVAL);
+		clipped = start < size ? min_t(u64, length, size - start) : 0;
+		if (range && range->method == RNS_RANGE_CLONE && !length)
+			clipped = start < size ? size - start : 0;
+		ret = rns_preimage_bytes(clipped, &required);
+		if (ret)
+			return ERR_PTR(ret);
+		metadata = rns_cr_capture_record_bytes();
+		if (check_add_overflow(metadata,
+				       rns_budget_kvcharge(sizeof(*state)), &metadata) ||
+		    check_add_overflow(metadata,
+				       rns_budget_kvcharge(sizeof(struct rns_inode_serial)),
+				       &metadata))
+			return ERR_PTR(-EOVERFLOW);
+		ret = rns_budget_meta_try_reserve(metadata, &meta);
+		if (ret)
+			return ERR_PTR(ret);
+		epoch = rns_budget_epoch();
+		ret = rns_budget_data_try_reserve(required, &ticket);
+		rns_budget_ticket_cancel(&meta);
+		if (ret == -EAGAIN && may_wait) {
+			ret = rns_write_data_park(&resume);
+			if (ret)
+				return ret == 1 ? NULL : ERR_PTR(ret);
+			ret = rns_tcc_prewrite_validate_current(iocb->ki_filp, &tag);
+			if (!ret)
+				ret = rns_budget_data_wait(required, epoch);
+			if (ret)
+				return ERR_PTR(ret);
+			revalidate = true;
+			continue;
+		}
+		if (ret)
+			return ERR_PTR(ret);
+		ret = rns_write_data_resume(iocb->ki_filp, &tag, resume, revalidate);
+		if (ret) {
+			rns_budget_ticket_cancel(&ticket);
+			return ERR_PTR(ret);
+		}
+		resume = false;
+		revalidate = false;
+		actual = 0;
+		state = rns_write_prepare_once(iocb, position, length, &tag, range,
+					       &ticket, &actual);
+		rns_budget_ticket_cancel(&ticket);
+		/* Only this private pre-execution shortage authorizes a retry. */
+		if (!IS_ERR(state) || PTR_ERR(state) != -EAGAIN || actual <= required)
+			return state;
+		if (!may_wait)
+			return state;
+		ret = rns_write_data_park(&resume);
+		if (ret)
+			return ret == 1 ? NULL : ERR_PTR(ret);
+		revalidate = true;
+	}
 }
 
 /**
@@ -1282,7 +1493,7 @@ ssize_t rns_capture_write(struct file *file, const char __user *buffer,
 		return original->write(file, buffer, count, position);
 	init_sync_kiocb(&sync, file);
 	sync.ki_pos = position ? *position : 0;
-	state = rns_write_prepare(iocb, sync.ki_pos, count, NULL, NULL, NULL);
+	state = rns_write_prepare(iocb, sync.ki_pos, count, NULL, NULL);
 	if (IS_ERR(state))
 		return PTR_ERR(state);
 	if (!state)
@@ -1353,7 +1564,7 @@ ssize_t rns_capture_write_iter(struct kiocb *iocb, struct iov_iter *iter)
 		}
 	}
 	state = rns_write_prepare(iocb, iocb->ki_pos, iov_iter_count(iter),
-				  NULL, NULL, NULL);
+				  NULL, NULL);
 	if (IS_ERR(state))
 		return PTR_ERR(state);
 	if (!state)
@@ -1387,7 +1598,7 @@ ssize_t rns_capture_splice_write(struct pipe_inode_info *pipe, struct file *file
 		return -EOPNOTSUPP;
 	init_sync_kiocb(&iocb, file);
 	iocb.ki_pos = *position;
-	state = rns_write_prepare(&iocb, iocb.ki_pos, length, &tag, NULL, NULL);
+	state = rns_write_prepare(&iocb, iocb.ki_pos, length, &tag, NULL);
 	if (IS_ERR(state))
 		return PTR_ERR(state);
 	if (!state)
@@ -1556,7 +1767,7 @@ static loff_t rns_capture_range(enum rns_range_method method,
 	iocb.ki_pos = to;
 	if (length < 0 || (u64)length > SIZE_MAX)
 		return -EOVERFLOW;
-	state = rns_write_prepare(&iocb, to, length, &tag, &request, NULL);
+	state = rns_write_prepare(&iocb, to, length, &tag, &request);
 	if (IS_ERR(state))
 		return PTR_ERR(state);
 	if (!state)
@@ -1799,12 +2010,14 @@ static void rns_preimage_empty(struct rns_preimage *image)
 }
 
 /**
- * rns_preimage_allocate - reserve every payload block before reading
+ * rns_preimage_allocate - consume a complete DATA ticket before reading
  * @image: initialized private image with its final byte length
  * @nowait: allocate without reclaim or I/O
+ * @ticket: complete byte reservation retained through partial-copy cleanup
  * Return: Zero or allocation/accounting error; caller frees partial blocks.
  */
-static int rns_preimage_allocate(struct rns_preimage *image, bool nowait)
+static int rns_preimage_allocate(struct rns_preimage *image, bool nowait,
+				 struct rns_budget_ticket *ticket)
 {
 	struct rns_preimage_block *block;
 	u64 remaining = image->length, allocated;
@@ -1816,9 +2029,11 @@ static int rns_preimage_allocate(struct rns_preimage *image, bool nowait)
 		if (check_add_overflow(image->allocated, (u64)PAGE_SIZE, &allocated))
 			return -EOVERFLOW;
 		block = kmalloc(PAGE_SIZE, gfp | __GFP_NOWARN);
-		if (!block)
+		if (!block) {
+			rns_budget_allocator_failed(RNS_BUDGET_DATA);
 			return -ENOMEM;
-		ret = rns_cr_memory_charge(PAGE_SIZE, true);
+		}
+		ret = rns_budget_ticket_consume(ticket, PAGE_SIZE);
 		if (ret) {
 			kfree(block);
 			return ret;
@@ -1963,15 +2178,20 @@ out:
  * @length: requested length before EOF clipping
  * @image: initialized owned output, empty on failure
  * @nowait: do not wait for locks, cache population or memory reclaim
+ * @reserved: optional outer DATA ticket; never wait when taking a local ticket
+ * @required: optional actual DATA bytes for an outer pre-execution retry
  * Return: Zero for a complete copy, otherwise the original error or EAGAIN.
  */
 static int rns_preimage_capture(struct inode *source, struct file *file,
 				loff_t position, u64 length,
-				struct rns_preimage *image, bool nowait)
+				struct rns_preimage *image, bool nowait,
+				struct rns_budget_ticket *reserved, u64 *required)
 {
+	struct rns_budget_ticket local = {};
+	struct rns_budget_ticket *ticket = reserved ? reserved : &local;
 	struct address_space *mapping;
 	unsigned int nofs;
-	u64 end;
+	u64 end, bytes;
 	int ret;
 
 	if (!image)
@@ -1998,13 +2218,29 @@ static int rns_preimage_capture(struct inode *source, struct file *file,
 		goto out;
 	if (position < image->old_size)
 		image->length = min_t(u64, length, image->old_size - position);
-	ret = rns_preimage_allocate(image, nowait);
+	ret = rns_preimage_bytes(image->length, &bytes);
+	if (ret)
+		goto out;
+	if (required)
+		*required = bytes;
+	if (!reserved) {
+		ret = rns_budget_data_try_reserve(bytes, ticket);
+		if (ret)
+			goto out;
+	} else if (ticket->remaining < bytes) {
+		/* No allocation and no native IO happened; retry outside every lock. */
+		ret = -EAGAIN;
+		goto out;
+	}
+	ret = rns_preimage_allocate(image, nowait, ticket);
 	if (!ret)
 		ret = rns_preimage_read(mapping, file, image, nowait);
 out:
 	filemap_invalidate_unlock_shared(mapping);
 restore:
 	memalloc_nofs_restore(nofs);
+	if (!reserved)
+		rns_budget_ticket_cancel(ticket);
 	if (ret)
 		rns_capture_preimage_release(image);
 	return ret;
@@ -2013,7 +2249,8 @@ restore:
 int rns_capture_preimage(struct inode *source, loff_t position, u64 length,
 			 struct rns_preimage *image)
 {
-	return rns_preimage_capture(source, NULL, position, length, image, false);
+	return rns_preimage_capture(source, NULL, position, length, image, false,
+				    NULL, NULL);
 }
 
 /**
@@ -2029,13 +2266,15 @@ int rns_capture_preimage_file(struct inode *source, struct file *file,
 			      loff_t position, u64 length,
 			      struct rns_preimage *image)
 {
-	return rns_preimage_capture(source, file, position, length, image, false);
+	return rns_preimage_capture(source, file, position, length, image, false,
+				    NULL, NULL);
 }
 
 int rns_capture_preimage_nowait(struct inode *source, loff_t position, u64 length,
 				struct rns_preimage *image)
 {
-	return rns_preimage_capture(source, NULL, position, length, image, true);
+	return rns_preimage_capture(source, NULL, position, length, image, true,
+				    NULL, NULL);
 }
 
 /**
@@ -2109,7 +2348,7 @@ int rns_capture_wrap_file(struct file *file,
 	if (ret != 1)
 		return ret;
 	BUILD_BUG_ON(__alignof__(*wrapper) < __alignof__(*wrapper->ops));
-	wrapper = kzalloc(sizeof(*wrapper) + sizeof(*wrapper->ops), GFP_ATOMIC);
+	wrapper = rns_budget_kzalloc(sizeof(*wrapper) + sizeof(*wrapper->ops), GFP_ATOMIC);
 	if (!wrapper)
 		return -ENOMEM;
 	spin_lock_irqsave(&rns_files_lock, flags);
@@ -2143,7 +2382,7 @@ int rns_capture_wrap_file(struct file *file,
 	wrapper = NULL;
 unlock:
 	spin_unlock_irqrestore(&rns_files_lock, flags);
-	kfree(wrapper);
+	rns_budget_kfree(wrapper);
 	return ret;
 }
 
@@ -2352,7 +2591,7 @@ static void rns_metadata_cleanup(struct work_struct *work)
 		path_put(&context->parent_view);
 	if (context->rename_target_view.mnt)
 		path_put(&context->rename_target_view);
-	kfree(context);
+	rns_budget_kfree(context);
 	wake_up_all(&rns_metadata_wait);
 	/* Exit drains this queue past the callback return after the last put. */
 	module_put(THIS_MODULE);
@@ -2370,7 +2609,7 @@ static int rns_create_frame(struct file *file)
 {
 	struct rns_metadata_context *context;
 
-	context = kzalloc(sizeof(*context), GFP_ATOMIC);
+	context = rns_budget_kzalloc(sizeof(*context), GFP_ATOMIC);
 	if (!context)
 		return -ENOMEM;
 	context->task = current;
@@ -2564,7 +2803,7 @@ static int rns_metadata_view(const struct path *parent, struct dentry *child,
 			return context->view_child == child &&
 				path_equal(&context->parent_view, parent) ? 0 : -ESTALE;
 	} else {
-		context = kzalloc(sizeof(*context), GFP_ATOMIC);
+		context = rns_budget_kzalloc(sizeof(*context), GFP_ATOMIC);
 		if (!context)
 			return -ENOMEM;
 		context->task = current;
@@ -3024,9 +3263,14 @@ __bpf_kfunc int rns_kf_truncate_frame(const struct path *path)
 {
 	struct rns_metadata_context *context;
 
-	context = kzalloc(sizeof(*context), GFP_ATOMIC);
-	if (!context)
+	context = rns_budget_kzalloc(sizeof(*context), GFP_ATOMIC);
+	if (!context) {
+		struct rns_pwrite_window *window = rns_io_window_current();
+
+		if (window && window->truncate_syscall)
+			window->early_error = -ENOMEM;
 		return -ENOMEM;
+	}
 	context->task = current;
 	context->truncate_path = path;
 	INIT_WORK(&context->cleanup, rns_metadata_cleanup);
@@ -3098,7 +3342,7 @@ __bpf_kfunc int rns_kf_rename_path(const struct path *source, struct dentry *old
 	spin_unlock_irqrestore(&rns_metadata_lock, irqflags);
 	if (context)
 		return -EAGAIN;
-	context = kzalloc(sizeof(*context), GFP_ATOMIC);
+	context = rns_budget_kzalloc(sizeof(*context), GFP_ATOMIC);
 	if (!context)
 		return -ENOMEM;
 	context->task = current;
@@ -3148,7 +3392,7 @@ __bpf_kfunc int rns_kf_rename_frame(struct renamedata *rd)
 {
 	struct rns_metadata_context *context;
 
-	context = kzalloc(sizeof(*context), GFP_ATOMIC);
+	context = rns_budget_kzalloc(sizeof(*context), GFP_ATOMIC);
 	if (!context)
 		return -ENOMEM;
 	context->task = current;
@@ -3289,6 +3533,202 @@ unlock:
 	spin_unlock_irqrestore(&rns_metadata_lock, flags);
 }
 
+static int (*rns_truncate_original)(struct mnt_idmap *, struct dentry *, loff_t,
+				    unsigned int, struct file *);
+static struct ftrace_ops rns_truncate_wait_ops;
+static bool rns_truncate_wait_ready;
+
+/* A syscall window owns the module until the independent syscall-exit hook. */
+static int rns_truncate_invoke(struct rns_pwrite_window *window,
+			       struct mnt_idmap *idmap, struct dentry *dentry,
+			       loff_t size, unsigned int attrs, struct file *file)
+{
+	int ret;
+
+	window->truncate_native = true;
+	ret = rns_truncate_original(idmap, dentry, size, attrs, file);
+	window->truncate_native = false;
+	return ret;
+}
+
+static int rns_truncate_wait(struct mnt_idmap *idmap, struct dentry *dentry,
+			     loff_t size, unsigned int attrs, struct file *file)
+{
+	struct rns_pwrite_window *window = rns_io_window_current();
+	struct rns_metadata_context *context;
+	struct rns_budget_ticket meta = {};
+	struct rns_inode_serial *serial;
+	struct rns_chain *chain;
+	struct inode *inode = d_inode(dentry);
+	const struct path *path = file ? &file->f_path : NULL;
+	u64 bytes, actual, metadata, epoch;
+	unsigned long flags;
+	loff_t old_size;
+	bool excluded;
+	int ret;
+
+	if (size < 0 || !inode || !S_ISREG(inode->i_mode))
+		return rns_truncate_invoke(window, idmap, dentry, size, attrs, file);
+	if (window->early_error)
+		return window->early_error;
+	spin_lock_irqsave(&rns_metadata_lock, flags);
+	context = rns_metadata_current();
+	if (!path && context)
+		path = context->truncate_path;
+	spin_unlock_irqrestore(&rns_metadata_lock, flags);
+	if (!path || path->dentry != dentry)
+		return -EAGAIN;
+	chain = rns_tcc_resolve(&window->tag);
+	if (IS_ERR(chain))
+		return PTR_ERR(chain);
+	if (!chain)
+		return rns_truncate_invoke(window, idmap, dentry, size, attrs, file);
+	ret = rns_cr_capture_excluded_snapshot(chain, window->tag.event_id,
+					       path, GFP_NOFS, &excluded);
+	rns_chain_put(chain);
+	if (ret)
+		return ret;
+	if (excluded)
+		return rns_truncate_invoke(window, idmap, dentry, size, attrs, file);
+	for (;;) {
+		ret = rns_tcc_prewrite_validate_current(file, &window->tag);
+		if (ret)
+			return ret;
+		metadata = rns_cr_capture_record_bytes();
+		if (check_add_overflow(metadata,
+				       rns_budget_kvcharge(sizeof(*serial)), &metadata) ||
+		    (!context && check_add_overflow(metadata,
+				 rns_budget_kvcharge(sizeof(*context)), &metadata)))
+			return -EOVERFLOW;
+		ret = rns_budget_meta_try_reserve(metadata, &meta);
+		if (ret)
+			return ret;
+		old_size = i_size_read(inode);
+		ret = rns_preimage_bytes(size < old_size ? old_size - size : 0, &bytes);
+		if (ret) {
+			rns_budget_ticket_cancel(&meta);
+			return ret;
+		}
+		epoch = rns_budget_epoch();
+		ret = rns_budget_data_try_reserve(bytes, &window->truncate_data);
+		rns_budget_ticket_cancel(&meta);
+		if (ret == -EAGAIN) {
+			ret = rns_tcc_prewrite_validate_current(file, &window->tag);
+			if (!ret)
+				ret = rns_budget_data_wait(bytes, epoch);
+			if (ret)
+				return ret;
+			continue;
+		}
+		if (ret)
+			return ret;
+		serial = rns_serial_get(inode, false, GFP_NOFS);
+		if (IS_ERR(serial)) {
+			rns_budget_ticket_cancel(&window->truncate_data);
+			return PTR_ERR(serial);
+		}
+		old_size = i_size_read(inode);
+		ret = rns_preimage_bytes(size < old_size ? old_size - size : 0, &actual);
+		if (!ret && actual > window->truncate_data.remaining) {
+			up(&serial->semaphore);
+			rns_serial_put(serial);
+			rns_budget_ticket_cancel(&window->truncate_data);
+			continue;
+		}
+		if (!ret)
+			ret = rns_tcc_prewrite_validate_current(file, &window->tag);
+		if (!ret) {
+			window->truncate_serial = serial;
+			window->truncate_inode = inode;
+			ret = rns_truncate_invoke(window, idmap, dentry, size, attrs, file);
+			window->truncate_serial = NULL;
+			window->truncate_inode = NULL;
+		}
+		up(&serial->semaphore);
+		rns_serial_put(serial);
+		rns_budget_ticket_cancel(&window->truncate_data);
+		return ret;
+	}
+}
+
+static void notrace rns_truncate_wait_redirect(unsigned long ip, unsigned long parent,
+					       struct ftrace_ops *ops,
+					       struct ftrace_regs *regs)
+{
+	struct rns_pwrite_window *window;
+	long nr;
+
+	if (!READ_ONCE(rns_truncate_wait_ready) ||
+	    !READ_ONCE(rns_pwrite_active_bits) || rns_task_is_replayer() ||
+	    rns_write_nested() || current->flags & PF_IO_WORKER)
+		return;
+	window = rns_io_window_current();
+	if (window && (!window->truncate_syscall || window->truncate_native))
+		return;
+	if (rns_pwrite_window_failed()) {
+		if (!window) {
+			if (!current->mm)
+				return;
+			nr = syscall_get_nr(current, task_pt_regs(current));
+			if (!rns_is_truncate_syscall(nr))
+				return;
+		}
+		ftrace_regs_set_return_value(regs, -ENOMEM);
+		rns_ftrace_override_return(regs);
+		return;
+	}
+	if (!window)
+		return;
+	ftrace_regs_set_instruction_pointer(regs, (unsigned long)rns_truncate_wait);
+}
+
+static void rns_truncate_wait_unregister(void)
+{
+	if (!rns_truncate_wait_ready)
+		return;
+	WRITE_ONCE(rns_truncate_wait_ready, false);
+	unregister_ftrace_function(&rns_truncate_wait_ops);
+	ftrace_free_filter(&rns_truncate_wait_ops);
+}
+
+static int rns_truncate_wait_register(void)
+{
+	struct kprobe probe = { .symbol_name = "do_truncate" };
+	char symbol[KSYM_SYMBOL_LEN], name[] = "do_truncate";
+	char *plus, *slash;
+	unsigned long address, offset;
+	int ret;
+
+	ret = register_kprobe(&probe);
+	if (ret)
+		return ret;
+	address = (unsigned long)probe.addr;
+	sprint_symbol(symbol, address);
+	unregister_kprobe(&probe);
+	plus = strchr(symbol, '+');
+	slash = plus ? strchr(plus, '/') : NULL;
+	if (!plus || !slash)
+		return -EOPNOTSUPP;
+	*plus = 0;
+	*slash = 0;
+	if (strcmp(symbol, name) || kstrtoul(plus + 1, 0, &offset) || offset > address)
+		return -EOPNOTSUPP;
+	/* kprobe may skip an architecture landing pad; call the native entry. */
+	rns_truncate_original = (void *)(address - offset);
+	rns_truncate_wait_ops = (struct ftrace_ops) {
+		.func = rns_truncate_wait_redirect,
+		.flags = FTRACE_OPS_FL_SAVE_ARGS | FTRACE_OPS_FL_IPMODIFY,
+	};
+	ret = ftrace_set_filter(&rns_truncate_wait_ops, name, strlen(name), 1);
+	if (!ret)
+		ret = register_ftrace_function(&rns_truncate_wait_ops);
+	if (ret)
+		ftrace_free_filter(&rns_truncate_wait_ops);
+	else
+		WRITE_ONCE(rns_truncate_wait_ready, true);
+	return ret;
+}
+
 __bpf_kfunc int rns_kf_truncate_prepare(struct dentry *dentry, struct iattr *attr,
 					const void *value, u32 value__sz)
 {
@@ -3301,6 +3741,8 @@ __bpf_kfunc int rns_kf_truncate_prepare(struct dentry *dentry, struct iattr *att
 	unsigned int nofs;
 	loff_t old_size, size;
 	bool framed;
+	struct rns_pwrite_window *window = rns_io_window_current();
+	bool reserved;
 	int ret;
 
 	if (value__sz != sizeof(tag) || !attr || !(attr->ia_valid & ATTR_SIZE) ||
@@ -3326,7 +3768,7 @@ __bpf_kfunc int rns_kf_truncate_prepare(struct dentry *dentry, struct iattr *att
 	memcpy(&tag, value, sizeof(tag));
 	nofs = memalloc_nofs_save();
 	if (!framed)
-		context = kzalloc(sizeof(*context), GFP_KERNEL);
+		context = rns_budget_kzalloc(sizeof(*context), GFP_KERNEL);
 	if (!context) {
 		ret = -ENOMEM;
 		goto restore;
@@ -3334,7 +3776,7 @@ __bpf_kfunc int rns_kf_truncate_prepare(struct dentry *dentry, struct iattr *att
 	ret = rns_capture_path_enter(&tag, path, NULL, GFP_NOFS, &context->scope);
 	if (ret || !context->scope.chain) {
 		if (!framed)
-			kfree(context);
+			rns_budget_kfree(context);
 		goto restore;
 	}
 	context->task = current;
@@ -3361,19 +3803,24 @@ __bpf_kfunc int rns_kf_truncate_prepare(struct dentry *dentry, struct iattr *att
 	ret = -EIO;
 	if (!inode || !S_ISREG(inode->i_mode))
 		goto cancel;
-	context->serial = rns_serial_get(inode, true, GFP_NOFS);
-	if (IS_ERR(context->serial)) {
-		ret = PTR_ERR(context->serial);
-		context->serial = NULL;
-		goto cancel;
+	reserved = window && window->truncate_syscall && window->truncate_native &&
+		   window->truncate_inode == inode && window->truncate_serial;
+	if (!reserved) {
+		context->serial = rns_serial_get(inode, true, GFP_NOFS);
+		if (IS_ERR(context->serial)) {
+			ret = PTR_ERR(context->serial);
+			context->serial = NULL;
+			goto cancel;
+		}
 	}
 	old_size = i_size_read(inode);
 	record->requested = size;
 	record->atime = inode_get_atime(inode);
 	record->mtime = inode_get_mtime(inode);
-	ret = rns_capture_preimage(inode, size,
+	ret = rns_preimage_capture(inode, NULL, size,
 				   size < old_size ? old_size - size : 0,
-				   &record->before);
+				   &record->before, false,
+				   reserved ? &window->truncate_data : NULL, NULL);
 	if (!ret)
 		goto restore;
 cancel:
@@ -3559,7 +4006,7 @@ __bpf_kfunc int rns_kf_fput_exit(void)
 	if (!wrapper)
 		return 0;
 	fops_put(wrapper->original);
-	kfree(wrapper);
+	rns_budget_kfree(wrapper);
 	rns_runtime_file_closed();
 	module_put(THIS_MODULE);
 	return 1;
@@ -3599,7 +4046,7 @@ rns_kf_fork_prepare(struct task_struct *child, const void *request,
 	if (request__sz != sizeof(snapshot))
 		return NULL;
 	memcpy(&snapshot, request, sizeof(snapshot));
-	context = kmalloc(sizeof(*context), GFP_ATOMIC);
+	context = rns_budget_kmalloc(sizeof(*context), GFP_ATOMIC);
 	if (!context) {
 		*error = -ENOMEM;
 		return NULL;
@@ -3612,13 +4059,13 @@ rns_kf_fork_prepare(struct task_struct *child, const void *request,
 		ret = rns_tcc_fork_wait(&snapshot);
 		if (ret) {
 			*error = ret;
-			kfree(context);
+			rns_budget_kfree(context);
 			return NULL;
 		}
 	}
 	if (IS_ERR_OR_NULL(context->reservation)) {
 		*error = PTR_ERR_OR_ZERO(context->reservation);
-		kfree(context);
+		rns_budget_kfree(context);
 		return NULL;
 	}
 	*error = 0;
@@ -3642,7 +4089,7 @@ __bpf_kfunc int rns_kf_fork_commit(struct rns_fork_context *context,
 __bpf_kfunc void rns_kf_fork_release(struct rns_fork_context *context)
 {
 	rns_tcc_fork_release(context->reservation);
-	kfree(context);
+	rns_budget_kfree(context);
 }
 
 __bpf_kfunc struct rns_ipc_context *
@@ -3657,7 +4104,7 @@ rns_kf_ipc_begin(struct task_struct *peer, void *request,
 		return NULL;
 	memcpy(&snapshot, request, sizeof(snapshot));
 	memset(&snapshot.result, 0, sizeof(snapshot.result));
-	context = kmalloc(sizeof(*context), GFP_ATOMIC);
+	context = rns_budget_kmalloc(sizeof(*context), GFP_ATOMIC);
 	if (!context) {
 		*error = -ENOMEM;
 		goto copy_result;
@@ -3666,7 +4113,7 @@ rns_kf_ipc_begin(struct task_struct *peer, void *request,
 						 &snapshot.expected, &snapshot.result);
 	if (IS_ERR_OR_NULL(context->publication)) {
 		*error = PTR_ERR_OR_ZERO(context->publication);
-		kfree(context);
+		rns_budget_kfree(context);
 		context = NULL;
 	} else {
 		*error = 0;
@@ -3679,7 +4126,7 @@ copy_result:
 __bpf_kfunc void rns_kf_ipc_end(struct rns_ipc_context *context)
 {
 	rns_tcc_ipc_end(context->publication);
-	kfree(context);
+	rns_budget_kfree(context);
 }
 
 __bpf_kfunc struct task_struct *rns_kf_peer_task(struct sock *listener)
@@ -4136,6 +4583,11 @@ int rns_lifecycle_init(void)
 		rns_lifecycle_fini();
 		return ret;
 	}
+	ret = rns_truncate_wait_register();
+	if (ret) {
+		rns_lifecycle_fini();
+		return ret;
+	}
 	return 0;
 destroy:
 	destroy_workqueue(rns_completion_wq);
@@ -4147,6 +4599,7 @@ void rns_lifecycle_fini(void)
 {
 	if (!rns_exit_tracepoint)
 		return;
+	rns_truncate_wait_unregister();
 	rns_pwrite_trace_fini();
 	rns_unlink_unregister();
 	rns_signal_unregister();

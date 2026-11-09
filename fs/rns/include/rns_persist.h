@@ -3,10 +3,25 @@
 #define _RNS_PERSIST_H
 
 #include "rns_cr.h"
+#include <linux/gfp_types.h>
 
 struct file;
 struct rns_persist_area;
 struct rns_log_index;
+struct rns_restore_storage;
+
+u64 rns_persist_workspace_bytes(void);
+u64 rns_persist_handoff_bytes(void);
+struct rns_log_ref *rns_persist_ref_prepare(gfp_t gfp);
+struct rns_log_index *rns_persist_index_prepare(gfp_t gfp);
+void rns_persist_ref_cancel(struct rns_log_ref *ref);
+void rns_persist_index_cancel(struct rns_log_index *index);
+void rns_persist_reclaim_begin(struct rns_log_ref **ref, struct rns_log_index **index);
+void rns_persist_reclaim_end(void);
+struct rns_restore_storage *
+rns_persist_restore_prepare(const struct rns_restore_selection *selection,
+			    size_t chains, size_t tasks);
+void rns_persist_restore_free(struct rns_restore_storage *storage);
 
 /* A reader pins the area, not every file or an obsolete directory version. */
 struct rns_manifest_header {
