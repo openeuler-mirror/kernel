@@ -570,6 +570,8 @@ int xmfs_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
 		return err;
 	setattr_copy(idmap, d_inode(dentry), attr);
 	mark_inode_dirty(inode);
+	if (!(ia_valid & ATTR_SIZE))
+		xmfs_inode_table_update_times(sbi, inode);
 
 	if (ia_valid & ATTR_SIZE) {
 		new_size = attr->ia_size;

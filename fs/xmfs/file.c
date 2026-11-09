@@ -787,9 +787,15 @@ reserve_space:
 			iov_iter_advance(from, batch_ret);
 			total_written += batch_ret;
 
+			/*
+			 * i_size after write_end is the file size. The
+			 * pre-write end of this segment would shrink a
+			 * pwrite or an append that lands inside a longer
+			 * file.
+			 */
 			if (xmfs_publish_commit_logs(inode, &grant,
 						     logical_page_cursor,
-						     req.size)) {
+						     i_size_read(inode))) {
 				if (total_written == 0)
 					total_written = -EINVAL;
 				break;

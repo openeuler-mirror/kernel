@@ -1552,6 +1552,8 @@ static struct dentry *xmfs_lookup(struct inode *dir, struct dentry *dentry,
 			} else {
 				i_size_write(inode, ent.size);
 			}
+			if (ent.mode)
+				inode->i_mode = ent.mode;
 			inode->__i_ctime.tv_sec = ent.ctime.tv_sec;
 			inode->__i_ctime.tv_nsec = ent.ctime.tv_nsec;
 			inode->i_mtime.tv_sec = ent.mtime.tv_sec;

@@ -507,8 +507,10 @@ int xmfs_mbox_send_request(struct xmfs_sb_info *sbi, struct xmfs_rw_msg *req,
 		memcpy(&gw->grant, &body->msg, sizeof(gw->grant));
 	xmfs_mbox_drop_slot(sbi, slot, false);
 
-	if (gw && gw->grant.type != MSG_RW_GRANT &&
-	    gw->grant.type != MSG_RW_ALLOC_GRANT)
+	if (gw && gw->grant.type == MSG_RW_ERROR)
+		err = gw->grant.status < 0 ? gw->grant.status : -ENOSPC;
+	else if (gw && gw->grant.type != MSG_RW_GRANT &&
+		 gw->grant.type != MSG_RW_ALLOC_GRANT)
 		err = -EINVAL;
 	else
 		err = 0;

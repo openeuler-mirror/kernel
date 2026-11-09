@@ -1599,7 +1599,6 @@ void xmfs_host_handle_urma_request(struct xmfs_sb_info *sbi, int slave_i,
 
 	if (req->ops == XMFS_SETATTR) {
 		struct iattr *attr = (struct iattr *)req->name;
-		time64_t ts_sec = ktime_get_real_seconds();
 		struct xmfs_inode_table *tbl;
 		unsigned long ci;
 
@@ -1633,9 +1632,14 @@ void xmfs_host_handle_urma_request(struct xmfs_sb_info *sbi, int slave_i,
 			if (tbl->entries[ci].i_ino == req->i_ino) {
 				if (attr->ia_valid & ATTR_SIZE)
 					tbl->entries[ci].size = attr->ia_size;
-				tbl->entries[ci].ctime.tv_sec = ts_sec;
-				tbl->entries[ci].mtime.tv_sec = ts_sec;
-				tbl->entries[ci].atime.tv_sec = ts_sec;
+				if (attr->ia_valid & ATTR_MODE)
+					tbl->entries[ci].mode = attr->ia_mode;
+				if (attr->ia_valid & ATTR_ATIME)
+					tbl->entries[ci].atime = attr->ia_atime;
+				if (attr->ia_valid & ATTR_MTIME)
+					tbl->entries[ci].mtime = attr->ia_mtime;
+				if (attr->ia_valid & ATTR_CTIME)
+					tbl->entries[ci].ctime = attr->ia_ctime;
 				xmfs_itable_note(tbl, ci);
 				break;
 			}
@@ -1685,7 +1689,13 @@ void xmfs_host_handle_urma_request(struct xmfs_sb_info *sbi, int slave_i,
 	 * is refreshed once at the end of this handler after any Host
 	 * data/log reserve — do not write node 0 twice.
 	 */
-	if (req->ops == XMFS_UPDATE && req->slave_id > 0 &&
+	/*
+	 * commit=1 reuses the same message and does not refill
+	 * local_free_pages. Storing that zero wipes the counter the
+	 * address request just published, and spill then skips a node
+	 * that still has room.
+	 */
+	if (req->ops == XMFS_UPDATE && !req->commit && req->slave_id > 0 &&
 	    req->slave_id < XMFS_MAX_NODES) {
 		sbi->peer_free_pages[req->slave_id] = req->local_free_pages;
 		xmfs_host_set_node_free_pages(sbi, req->slave_id,
@@ -1726,6 +1736,7 @@ void xmfs_host_handle_urma_request(struct xmfs_sb_info *sbi, int slave_i,
 			memcpy(grant->extents, dr.extents,
 			       sizeof(grant->extents));
 		} else {
+			struct xmfs_sb_index *xmsi_free;
 			int t;
 
 			data_err = 0;
@@ -1733,10 +1744,11 @@ void xmfs_host_handle_urma_request(struct xmfs_sb_info *sbi, int slave_i,
 			grant->allocated_pages = 0;
 			grant->remaining_pages = req->data_pages;
 			grant->target_node = 0;
-			for (t = 1; t < XMFS_MAX_NODES; t++) {
+			xmsi_free = (void *)(sbi->kaddr + SB_OFFSET);
+			for (t = 1; t < XMFS_ALLOC_NODES; t++) {
 				if (t == req->slave_id)
 					continue;
-				if (sbi->peer_free_pages[t] < req->data_pages)
+				if (xmsi_free->node_free_pages[t] < req->data_pages)
 					continue;
 				grant->target_node = t;
 				break;

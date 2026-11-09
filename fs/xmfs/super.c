@@ -1505,8 +1505,14 @@ static int xmfs_configure_super(struct super_block *sb,
 			return -ENOMEM;
 		memset(sbi->local_bitmap, 'u', sbi->max_chunk);
 	}
-	if (sbi->id && sbi->mode == XMFS_SHARED_MEM_MODE)
-		return xmfs_claim_data_slice(sbi);
+	if (sbi->id && sbi->mode == XMFS_SHARED_MEM_MODE) {
+		int cerr;
+
+		cerr = xmfs_claim_data_slice(sbi);
+		if (cerr)
+			return cerr;
+		return xmfs_publish_local_free_pages(sbi);
+	}
 
 	return 0;
 }
