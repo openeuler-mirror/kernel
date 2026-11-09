@@ -66,12 +66,23 @@
  * does not touch the message bodies.
  */
 #define XMFS_MBOX_MAGIC 0x584D424Fu
-#define XMFS_MBOX_VERSION 1
+#define XMFS_MBOX_VERSION 2
 #define XMFS_MBOX_STRIDE 1024
 #define XMFS_MBOX_HDR_RESERVE 16384
 #define XMFS_MBOX_MAX 2048
+/*
+ * Nodes 0..7. Each node has one slot for every other node in this range,
+ * used only for a remote data allocation. The area sits at the end of the
+ * message ring so it does not move when slots= changes.
+ */
+#define XMFS_ALLOC_NODES 8
+#define XMFS_ALLOC_STRIDE 512
+#define XMFS_ALLOC_PER_NODE (XMFS_ALLOC_NODES - 1)
+#define XMFS_ALLOC_SLOTS (XMFS_ALLOC_NODES * XMFS_ALLOC_PER_NODE)
+#define XMFS_ALLOC_AREA (XMFS_ALLOC_SLOTS * XMFS_ALLOC_STRIDE)
 #define XMFS_MBOX_USABLE \
-	((MSG_RING_SIZE - XMFS_MBOX_HDR_RESERVE) / XMFS_MBOX_STRIDE)
+	((MSG_RING_SIZE - XMFS_MBOX_HDR_RESERVE - XMFS_ALLOC_AREA) / \
+	 XMFS_MBOX_STRIDE)
 
 enum xmfs_mbox_state {
 	XMFS_MBOX_EMPTY = 0,
@@ -273,6 +284,18 @@ struct xmfs_mbox_slot {
 	u32 pad;
 	u64 request_id;
 	struct xmfs_rw_msg msg;
+};
+
+/* One incoming allocation from exactly one other node. */
+struct xmfs_alloc_slot {
+	u32 state;
+	u32 from_id;
+	u32 pages;
+	u32 extent_count;
+	u32 allocated_pages;
+	u32 remaining_pages;
+	u32 result;
+	struct xmfs_data_extent extents[XMFS_MAX_DATA_EXTENTS];
 };
 
 struct xmfs_notify_msg {
@@ -1048,6 +1071,8 @@ int xmfs_send_request(struct xmfs_sb_info *sbi, struct xmfs_rw_msg *req,
 int xmfs_mbox_send_request(struct xmfs_sb_info *sbi, struct xmfs_rw_msg *req,
 			   struct xmfs_grant_wait *gw, int id);
 int xmfs_mbox_post_commit(struct xmfs_sb_info *sbi, struct xmfs_rw_msg *req);
+int xmfs_mbox_request_alloc(struct xmfs_sb_info *sbi, u32 target,
+			    unsigned long pages, struct xmfs_rw_msg *grant);
 int xmfs_mbox_publish(struct xmfs_sb_info *sbi);
 int xmfs_mbox_start(struct xmfs_sb_info *sbi);
 void xmfs_mbox_stop(struct xmfs_sb_info *sbi);

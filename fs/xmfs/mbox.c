@@ -25,6 +25,58 @@ static struct xmfs_mbox_slot *xmfs_mbox_body(struct xmfs_sb_info *sbi, u32 idx)
 					 (size_t)idx * XMFS_MBOX_STRIDE);
 }
 
+static struct xmfs_alloc_slot *xmfs_alloc_slot(struct xmfs_sb_info *sbi,
+					       u32 receiver, u32 sender)
+{
+	u32 col = sender > receiver ? sender - 1 : sender;
+	u32 idx = receiver * XMFS_ALLOC_PER_NODE + col;
+
+	return (struct xmfs_alloc_slot *)(sbi->kaddr + MSG_RING_OFFSET +
+					  MSG_RING_SIZE - XMFS_ALLOC_AREA +
+					  (size_t)idx * XMFS_ALLOC_STRIDE);
+}
+
+static void xmfs_alloc_serve(struct xmfs_sb_info *sbi)
+{
+	u32 peer;
+
+	if (sbi->id < 0 || sbi->id >= XMFS_ALLOC_NODES)
+		return;
+	for (peer = 0; peer < XMFS_ALLOC_NODES; peer++) {
+		struct xmfs_alloc_slot *slot;
+		struct xmfs_data_reserve_result dr = {};
+		int err;
+
+		if (peer == (u32)sbi->id)
+			continue;
+		slot = xmfs_alloc_slot(sbi, sbi->id, peer);
+		/* Serve the slot only after READY. */
+		if (smp_load_acquire(&slot->state) != XMFS_MBOX_READY)
+			continue;
+		if (cmpxchg(&slot->state, XMFS_MBOX_READY,
+			    XMFS_MBOX_PROCESSING) != XMFS_MBOX_READY)
+			continue;
+		err = xmfs_reserve_local_data(sbi, slot->pages, &dr);
+		if (err) {
+			slot->result = err;
+			slot->extent_count = 0;
+			/* Publish ERROR after the result stores. */
+			smp_store_release(&slot->state, XMFS_MBOX_ERROR);
+			continue;
+		}
+		slot->result = 0;
+		slot->extent_count = dr.extent_count;
+		slot->allocated_pages = dr.allocated_pages;
+		slot->remaining_pages = dr.remaining_pages;
+		memcpy(slot->extents, dr.extents, sizeof(slot->extents));
+		/* Payload is visible before the flag. */
+		smp_wmb();
+		/* Publish DONE after the extent stores. */
+		smp_store_release(&slot->state, XMFS_MBOX_DONE);
+		wake_up_all(&sbi->mbox_wq);
+	}
+}
+
 static int xmfs_mbox_get_quota(struct xmfs_mbox_hdr *hdr, u32 id, u32 cap)
 {
 	u32 held;
@@ -229,6 +281,7 @@ static int xmfs_mbox_thread(void *data)
 		}
 		if (!sbi->id && xmfs_mbox_host_once(sbi))
 			busy = true;
+		xmfs_alloc_serve(sbi);
 		xmfs_mbox_reap_background(sbi);
 		if (xmfs_mbox_local_done(sbi)) {
 			wake_up_all(&sbi->mbox_wq);
@@ -283,6 +336,86 @@ int xmfs_mbox_post_commit(struct xmfs_sb_info *sbi, struct xmfs_rw_msg *req)
 	smp_wmb();
 	/* Publish READY after the body stores. */
 	smp_store_release(&sbi->mbox_hdr->state[slot], XMFS_MBOX_READY);
+	wake_up_all(&sbi->mbox_wq);
+	return 0;
+}
+
+int xmfs_mbox_request_alloc(struct xmfs_sb_info *sbi, u32 target,
+			    unsigned long pages, struct xmfs_rw_msg *grant)
+{
+	struct xmfs_alloc_slot *slot;
+	unsigned long deadline;
+	u32 state;
+
+	if (!sbi || sbi->mode != XMFS_SHARED_MEM_MODE || !grant || !pages)
+		return -EINVAL;
+	if (!target || target == (u32)sbi->id || target >= XMFS_ALLOC_NODES ||
+	    sbi->id < 0 || sbi->id >= XMFS_ALLOC_NODES)
+		return -EINVAL;
+
+	slot = xmfs_alloc_slot(sbi, target, sbi->id);
+	deadline = jiffies + msecs_to_jiffies(20000);
+	for (;;) {
+		state = cmpxchg(&slot->state, XMFS_MBOX_EMPTY,
+				XMFS_MBOX_CLAIMED);
+		if (state == XMFS_MBOX_EMPTY)
+			break;
+		if (time_after(jiffies, deadline) || READ_ONCE(sbi->mbox_dead))
+			return READ_ONCE(sbi->mbox_dead) ? -EIO : -ETIMEDOUT;
+		wait_event_timeout(sbi->mbox_wq,
+				   READ_ONCE(slot->state) == XMFS_MBOX_EMPTY ||
+				   READ_ONCE(sbi->mbox_dead), 1);
+	}
+
+	slot->from_id = sbi->id;
+	slot->pages = pages;
+	slot->extent_count = 0;
+	slot->allocated_pages = 0;
+	slot->remaining_pages = pages;
+	slot->result = 0;
+	/* Payload is visible before the flag. */
+	smp_wmb();
+	/* Publish READY after the body stores. */
+	smp_store_release(&slot->state, XMFS_MBOX_READY);
+	wake_up_all(&sbi->mbox_wq);
+
+	deadline = jiffies + msecs_to_jiffies(20000);
+	for (;;) {
+		/* See the state the peer published. */
+		state = smp_load_acquire(&slot->state);
+		if (state == XMFS_MBOX_DONE || state == XMFS_MBOX_ERROR)
+			break;
+		if (time_after(jiffies, deadline) || READ_ONCE(sbi->mbox_dead)) {
+			if (cmpxchg(&slot->state, XMFS_MBOX_READY,
+				    XMFS_MBOX_EMPTY) == XMFS_MBOX_READY)
+				return READ_ONCE(sbi->mbox_dead) ? -EIO :
+								   -ETIMEDOUT;
+			continue;
+		}
+		wait_event_timeout(sbi->mbox_wq,
+				   /* See the state the peer published. */
+				   smp_load_acquire(&slot->state) ==
+					   XMFS_MBOX_DONE ||
+				   /* See the state the peer published. */
+				   smp_load_acquire(&slot->state) ==
+					   XMFS_MBOX_ERROR ||
+				   READ_ONCE(sbi->mbox_dead), 1);
+	}
+
+	if (slot->state == XMFS_MBOX_ERROR || !slot->extent_count) {
+		int err = slot->result ? slot->result : -ENOSPC;
+
+		/* Free the slot after the reply is read. */
+		smp_store_release(&slot->state, XMFS_MBOX_EMPTY);
+		return err;
+	}
+	grant->extent_count = slot->extent_count;
+	grant->allocated_pages = slot->allocated_pages;
+	grant->remaining_pages = slot->remaining_pages;
+	grant->target_node = target;
+	memcpy(grant->extents, slot->extents, sizeof(grant->extents));
+	/* Free the slot after the reply is read. */
+	smp_store_release(&slot->state, XMFS_MBOX_EMPTY);
 	wake_up_all(&sbi->mbox_wq);
 	return 0;
 }
@@ -391,6 +524,7 @@ int xmfs_mbox_publish(struct xmfs_sb_info *sbi)
 
 	BUILD_BUG_ON(sizeof(struct xmfs_mbox_hdr) > XMFS_MBOX_HDR_RESERVE);
 	BUILD_BUG_ON(sizeof(struct xmfs_mbox_slot) > XMFS_MBOX_STRIDE);
+	BUILD_BUG_ON(sizeof(struct xmfs_alloc_slot) > XMFS_ALLOC_STRIDE);
 	BUILD_BUG_ON(XMFS_MBOX_USABLE > XMFS_MBOX_MAX);
 
 	if (!sbi || sbi->id || sbi->mode != XMFS_SHARED_MEM_MODE ||
@@ -404,6 +538,8 @@ int xmfs_mbox_publish(struct xmfs_sb_info *sbi)
 
 	hdr = xmfs_mbox_hdr(sbi);
 	memset(hdr, 0, XMFS_MBOX_HDR_RESERVE);
+	memset(sbi->kaddr + MSG_RING_OFFSET + MSG_RING_SIZE - XMFS_ALLOC_AREA,
+	       0, XMFS_ALLOC_AREA);
 	hdr->version = XMFS_MBOX_VERSION;
 	hdr->slot_count = slots;
 	hdr->per_node = per_node;

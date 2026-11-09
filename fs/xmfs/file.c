@@ -600,7 +600,11 @@ static ssize_t xmfs_file_write_iter(struct kiocb *iocb, struct iov_iter *from)
 		return xmfs_file_write_iter_cto(iocb, from);
 	}
 
-	if (sbi->id != 0) {
+	/*
+	 * Shared-memory slaves use the same write loop as the host. The
+	 * commit goes through the mailbox. URMA slaves keep their own path.
+	 */
+	if (sbi->id != 0 && sbi->mode != XMFS_SHARED_MEM_MODE) {
 #ifdef CONFIG_XMFS_FS_URMA
 		if (iter_is_ubuf(from))
 			return xmfs_file_write_ubuf_slave(iocb, from);
@@ -707,13 +711,31 @@ reserve_space:
 				grant.target_node = sbi->id;
 				memcpy(grant.extents, req.extents,
 				       sizeof(grant.extents));
-			} else {
+			} else if (!sbi->id) {
 				xmfs_host_handle_urma_request(sbi, sbi->id, &req,
 							      &grant);
 				if (grant.type != MSG_RW_ERROR &&
 				    !grant.extent_count &&
 				    xmfs_finish_data_grant(sbi, &req, &grant))
 					grant.type = MSG_RW_ERROR;
+			} else {
+				struct xmfs_grant_wait gw = {};
+				int err;
+
+				init_completion(&gw.done);
+				xa_store(&sbi->urma_cfg.grant_waits,
+					 req.request_id, &gw, GFP_KERNEL);
+				err = xmfs_send_request(sbi, &req, &gw, 0);
+				if (err) {
+					grant.type = MSG_RW_ERROR;
+				} else {
+					grant = gw.grant;
+					if (grant.type != MSG_RW_ERROR &&
+					    !grant.extent_count &&
+					    xmfs_finish_data_grant(sbi, &req,
+								   &grant))
+						grant.type = MSG_RW_ERROR;
+				}
 			}
 			if (grant.type == MSG_RW_ERROR) {
 				if (gc_retry) {

@@ -1502,6 +1502,8 @@ int xmfs_request_remote_alloc(struct xmfs_sb_info *sbi, u32 target,
 	struct xmfs_grant_wait gw;
 	int err;
 
+	if (sbi && sbi->mode == XMFS_SHARED_MEM_MODE)
+		return xmfs_mbox_request_alloc(sbi, target, pages, grant);
 	if (!sbi || !grant || !pages)
 		return -EINVAL;
 	if (!target || target == (u32)sbi->id || target >= XMFS_MAX_NODES)
@@ -3248,6 +3250,8 @@ void xmfs_fill_pool_pub(struct xmfs_sb_info *sbi, struct xmfs_pool_pub *pub)
 int xmfs_request_remote_alloc(struct xmfs_sb_info *sbi, u32 target,
 			      unsigned long pages, struct xmfs_rw_msg *grant)
 {
+	if (sbi && sbi->mode == XMFS_SHARED_MEM_MODE)
+		return xmfs_mbox_request_alloc(sbi, target, pages, grant);
 	return -EOPNOTSUPP;
 }
 
