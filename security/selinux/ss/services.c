@@ -465,7 +465,7 @@ static void security_dump_masked_av(struct policydb *policydb,
 	char *tclass_name;
 	char *scontext_name = NULL;
 	char *tcontext_name = NULL;
-	char *permission_names[32];
+	char *permission_names[32] = {};
 	int index;
 	u32 length;
 	bool need_comma = false;
