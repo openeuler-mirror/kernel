@@ -19,6 +19,7 @@
 #include <linux/filter.h>
 #include <linux/hashtable.h>
 #include <linux/highmem.h>
+#include <linux/interrupt.h>
 #include <linux/magic.h>
 #include <linux/module.h>
 #include <linux/mount.h>
@@ -84,9 +85,10 @@ static void rns_ftrace_override_return(struct ftrace_regs *regs)
 
 /**
  * struct rns_signal_guard - one synchronous, explicitly selected group signal
- * @node: indexed by the unique address of info during the native call
- * @info: private native signal identity, never exposed to another sender
+ * @node: indexed by the sender during the native call
+ * @info: native signal payload, which the kernel may copy before the hook
  * @sender: task executing the synchronous call
+ * @target: exact held member selected for this native signal
  * @leader: held original leader identifying the selected native group
  * @members: sorted held task pointers from the caller's frozen snapshot
  * @count: initialized members
@@ -95,7 +97,7 @@ static void rns_ftrace_override_return(struct ftrace_regs *regs)
 struct rns_signal_guard {
 	struct hlist_node node;
 	struct kernel_siginfo info;
-	struct task_struct *sender, *leader;
+	struct task_struct *sender, *target, *leader;
 	struct task_struct **members;
 	size_t count;
 	bool checked;
@@ -151,7 +153,8 @@ static bool rns_signal_member(const struct rns_signal_guard *guard,
  * @ops: registered permanent hook
  * @regs: native arguments and return state
  *
- * Only a private siginfo belonging to this synchronous sender is considered.
+ * Only this synchronous sender's exact selected target is considered. The
+ * native path may copy siginfo, so its address is not a signal identity.
  * copy_process() holds the same siglock across its fatal-signal check and
  * thread publication. A new member is therefore either seen here or prevented
  * by the native fatal-signal check after this SIGKILL commits.
@@ -160,19 +163,18 @@ static void notrace rns_signal_check(unsigned long ip, unsigned long parent,
 				     struct ftrace_ops *ops,
 				     struct ftrace_regs *regs)
 {
-	struct kernel_siginfo *info = (void *)ftrace_regs_get_argument(regs, 1);
 	struct task_struct *target = (void *)ftrace_regs_get_argument(regs, 2);
 	struct rns_signal_guard *entry, *guard = NULL;
 	struct task_struct *task;
 	unsigned long flags;
 	int ret = 0;
 
-	if (ftrace_regs_get_argument(regs, 0) != SIGKILL)
+	if (ftrace_regs_get_argument(regs, 0) != SIGKILL || !in_task())
 		return;
 	spin_lock_irqsave(&rns_signal_lock, flags);
 	hash_for_each_possible(rns_signal_guards, entry, node,
-			       (unsigned long)info) {
-		if (&entry->info == info && entry->sender == current) {
+			       (unsigned long)current) {
+		if (entry->sender == current && entry->target == target) {
 			guard = entry;
 			break;
 		}
@@ -282,8 +284,9 @@ int rns_tracing_kill_group(struct task_struct *leader,
 	clear_siginfo(&guard.info);
 	guard.info.si_signo = SIGKILL;
 	guard.info.si_code = SI_KERNEL;
+	guard.target = target;
 	spin_lock_irqsave(&rns_signal_lock, flags);
-	hash_add(rns_signal_guards, &guard.node, (unsigned long)&guard.info);
+	hash_add(rns_signal_guards, &guard.node, (unsigned long)guard.sender);
 	spin_unlock_irqrestore(&rns_signal_lock, flags);
 	ret = send_sig_info(SIGKILL, &guard.info, target);
 	spin_lock_irqsave(&rns_signal_lock, flags);
