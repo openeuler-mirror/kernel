@@ -1570,9 +1570,10 @@ static struct dentry *xmfs_lookup(struct inode *dir, struct dentry *dentry,
 	struct xmfs_sb_index *xmsi;
 	struct dentry *p_dentry, *res = NULL;
 	struct xmfs_inode_table *tbl;
+	struct xmfs_inode_entry ent;
 	unsigned long max_entries, i;
 	struct inode *inode;
-	bool found = false;
+	bool found = false, have_ent = false;
 
 	if (dentry->d_name.len > NAME_MAX)
 		return ERR_PTR(-ENAMETOOLONG);
@@ -1605,14 +1606,7 @@ static struct dentry *xmfs_lookup(struct inode *dir, struct dentry *dentry,
 		}
 	}
 
-	if (sbi->mode == XMFS_SHARED_MEM_MODE || sbi->mode == XMFS_HYBRID_MODE) {
-		tbl = (struct xmfs_inode_table *)(sbi->kaddr +
-						  INODE_TABLE_OFFSET);
-	} else {
-		tbl = (struct xmfs_inode_table *)get_meta(sbi,
-							  INODE_TABLE_OFFSET,
-							  INODE_TABLE_SIZE);
-	}
+	tbl = xmfs_inode_table_get(sbi);
 
 	if (tbl && tbl->magic == XMFS_INODE_TABLE_MAGIC) {
 		max_entries = (INODE_TABLE_SIZE - 4096) /
@@ -1623,73 +1617,79 @@ static struct dentry *xmfs_lookup(struct inode *dir, struct dentry *dentry,
 			if (e->p_ino != dir->i_ino ||
 			    strcmp(e->name, dentry->d_name.name) != 0)
 				continue;
-			inode = ilookup5(sbi->sb, e->i_ino, xmfs_inode_eq,
-					 &e->i_ino);
-			if (!inode)
-				inode = iget5_locked(sbi->sb, e->i_ino,
-						     xmfs_inode_eq,
-						     xmfs_inode_set, &e->i_ino);
-			if (inode && (inode->i_state & I_NEW)) {
-				struct xmfs_inode_info *xmfs_inode =
-					XMFS_I(inode);
-				xmfs_inode->leaf = (e->i_ino != 0);
-				inode->i_ino = e->i_ino;
-				inode->i_mode = e->mode;
-				if (S_ISREG(e->mode)) {
-					xmfs_init_file_inode(inode);
-				} else if (S_ISDIR(e->mode)) {
-					xmfs_init_dir_inode(inode,
-							    sbi->id == 0);
-				} else if (S_ISLNK(e->mode)) {
-					xmfs_init_symlink_operations(inode);
-					xmfs_init_symlink_mapping(inode);
-				} else {
-					init_special_inode(inode, e->mode, 0);
-				}
-				unlock_new_inode(inode);
-				ihold(inode);
-				xa_store(&sbi->pinned_inodes, inode->i_ino,
-					 inode, GFP_KERNEL);
-				XMFS_I(inode)->pinned = true;
-			}
-
-			if (inode) {
-				xmfs_info(sbi->sb,
-					  "posix lookup %.*s table nlink %u size %lld",
-					  (int)dentry->d_name.len,
-					  (const char *)dentry->d_name.name,
-					  e->nlink, (long long)e->size);
-				inode_lock(inode);
-				set_nlink(inode, e->nlink);
-				/*
-				 * Already holding e from this table walk —
-				 * apply size here; do not call the helper
-				 * (that would scan the table again).
-				 * Close-to-open: while dirty, do not shrink
-				 * to a stale published size.
-				 */
-				if (mapping_tagged(inode->i_mapping,
-						   PAGECACHE_TAG_DIRTY)) {
-					if (e->size > i_size_read(inode))
-						i_size_write(inode, e->size);
-				} else {
-					i_size_write(inode, e->size);
-				}
-				inode->__i_ctime.tv_sec = e->ctime.tv_sec;
-				inode->__i_ctime.tv_nsec = e->ctime.tv_nsec;
-				inode->i_mtime.tv_sec = e->mtime.tv_sec;
-				inode->i_mtime.tv_nsec = e->mtime.tv_nsec;
-				inode->i_atime.tv_sec = e->atime.tv_sec;
-				inode->i_atime.tv_nsec = e->atime.tv_nsec;
-				inode_unlock(inode);
-				res = d_splice_alias(inode, dentry);
-				found = true;
-			}
+			/*
+			 * VFS already holds the parent inode lock. Drop the
+			 * table lock before iget / inode_lock, or a second
+			 * lookup of that parent waits here forever.
+			 */
+			ent = *e;
+			have_ent = true;
 			break;
 		}
 	}
-	if (tbl && sbi->mode == XMFS_URMA_MODE)
-		put_meta(sbi, tbl);
+	xmfs_inode_table_put(sbi);
+
+	if (have_ent) {
+		inode = ilookup5(sbi->sb, ent.i_ino, xmfs_inode_eq,
+				 &ent.i_ino);
+		if (!inode)
+			inode = iget5_locked(sbi->sb, ent.i_ino,
+					     xmfs_inode_eq, xmfs_inode_set,
+					     &ent.i_ino);
+		if (inode && (inode->i_state & I_NEW)) {
+			struct xmfs_inode_info *xmfs_inode = XMFS_I(inode);
+
+			xmfs_inode->leaf = (ent.i_ino != 0);
+			inode->i_ino = ent.i_ino;
+			inode->i_mode = ent.mode;
+			if (S_ISREG(ent.mode)) {
+				xmfs_init_file_inode(inode);
+			} else if (S_ISDIR(ent.mode)) {
+				xmfs_init_dir_inode(inode, sbi->id == 0);
+			} else if (S_ISLNK(ent.mode)) {
+				xmfs_init_symlink_operations(inode);
+				xmfs_init_symlink_mapping(inode);
+			} else {
+				init_special_inode(inode, ent.mode, 0);
+			}
+			unlock_new_inode(inode);
+			ihold(inode);
+			xa_store(&sbi->pinned_inodes, inode->i_ino, inode,
+				 GFP_KERNEL);
+			XMFS_I(inode)->pinned = true;
+		}
+
+		if (inode) {
+			xmfs_info(sbi->sb,
+				  "posix lookup %.*s table nlink %u size %lld",
+				  (int)dentry->d_name.len,
+				  (const char *)dentry->d_name.name,
+				  ent.nlink, (long long)ent.size);
+			inode_lock(inode);
+			set_nlink(inode, ent.nlink);
+			/*
+			 * Copied out of the table before dropping its lock.
+			 * Close-to-open: while dirty, do not shrink to a
+			 * stale published size.
+			 */
+			if (mapping_tagged(inode->i_mapping,
+					   PAGECACHE_TAG_DIRTY)) {
+				if (ent.size > i_size_read(inode))
+					i_size_write(inode, ent.size);
+			} else {
+				i_size_write(inode, ent.size);
+			}
+			inode->__i_ctime.tv_sec = ent.ctime.tv_sec;
+			inode->__i_ctime.tv_nsec = ent.ctime.tv_nsec;
+			inode->i_mtime.tv_sec = ent.mtime.tv_sec;
+			inode->i_mtime.tv_nsec = ent.mtime.tv_nsec;
+			inode->i_atime.tv_sec = ent.atime.tv_sec;
+			inode->i_atime.tv_nsec = ent.atime.tv_nsec;
+			inode_unlock(inode);
+			res = d_splice_alias(inode, dentry);
+			found = true;
+		}
+	}
 
 	sbi->stop_cnt--;
 	/*

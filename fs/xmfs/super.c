@@ -1385,6 +1385,7 @@ static void xmfs_init_runtime_state(struct xmfs_sb_info *sbi,
 	init_rwsem(&sbi->chain_rwsem);
 	spin_lock_init(&sbi->version_lock);
 	mutex_init(&sbi->replay_lock);
+	mutex_init(&sbi->itable_lock);
 	atomic_long_set(&sbi->rw_request_id, 0);
 	xa_init(&sbi->pinned_inodes);
 #ifdef CONFIG_XMFS_FS_URMA
@@ -1522,6 +1523,7 @@ static int xmfs_start_workers(struct xmfs_sb_info *sbi)
 						     INODE_TABLE_OFFSET,
 						     INODE_TABLE_SIZE);
 		tbl->magic = XMFS_INODE_TABLE_MAGIC;
+		xmfs_itable_note(tbl, 0);
 	} else {
 		sbi->gc_thread = kthread_run(xmfs_gc_thread_slave_fn, sbi,
 					     "xmfs_slave_gc");
@@ -1747,6 +1749,7 @@ free_sbi:
 	xmfs_restore_anon_dev(sb, sbi);
 	if (sb->s_fs_info == sbi)
 		sb->s_fs_info = NULL;
+	vfree(sbi->itable_cache);
 	kfree(sbi);
 	kfree(xmsi);
 	return err;
@@ -1921,9 +1924,14 @@ static void xmfs_shutdown_sb(struct super_block *sb,
 static void xmfs_release_sb_info(struct xmfs_sb_info *sbi)
 {
 	xmfs_release_backing_resources(sbi);
+	if (sbi->itable_full || sbi->itable_delta || sbi->itable_hit)
+		pr_info("xmfs: inode table cache hit %lu delta %lu full %lu copied %lu bytes\n",
+			sbi->itable_hit, sbi->itable_delta, sbi->itable_full,
+			sbi->itable_bytes);
 	if (sbi->kaddr != sbi)
 		vfree(sbi->kaddr);
 	sbi->kaddr = NULL;
+	vfree(sbi->itable_cache);
 	xmfs_urma_unimport(sbi);
 	xmfs_urma_unregister(sbi);
 	kfree(sbi);

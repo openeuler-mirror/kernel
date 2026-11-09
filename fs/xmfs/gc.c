@@ -1324,6 +1324,7 @@ void xmfs_host_handle_urma_request(struct xmfs_sb_info *sbi, int slave_i,
 				tbl->entries[ci].ctime.tv_sec = ts_sec;
 				tbl->entries[ci].mtime.tv_sec = ts_sec;
 				tbl->entries[ci].atime.tv_sec = ts_sec;
+				xmfs_itable_note(tbl, ci);
 				break;
 			}
 		}
@@ -1560,6 +1561,7 @@ void xmfs_host_handle_urma_request(struct xmfs_sb_info *sbi, int slave_i,
 		e->mtime = ts;
 		e->atime = ts;
 		tbl->count++;
+		xmfs_itable_note(tbl, tbl->count - 1);
 		if (req->ops == XMFS_LINK) {
 			nlink = xmfs_inode_table_sync_nlink(tbl, req->i_ino);
 			if (nlink == 1)
@@ -1634,6 +1636,7 @@ void xmfs_host_handle_urma_request(struct xmfs_sb_info *sbi, int slave_i,
 			if (ctbl->entries[ci].i_ino != req->i_ino)
 				continue;
 			ctbl->entries[ci].size = req->size;
+			xmfs_itable_note(ctbl, ci);
 			found = true;
 			break;
 		}

@@ -14,6 +14,7 @@
 #include <linux/kernel.h>
 #include <linux/namei.h>
 #include <linux/pagemap.h>
+#include <linux/processor.h>
 #include <linux/slab.h>
 #include <linux/timekeeping.h>
 
@@ -65,8 +66,10 @@ unsigned int xmfs_inode_table_sync_nlink(struct xmfs_inode_table *tbl,
 			nlink++;
 	}
 	for (i = 0; i < tbl->count; i++) {
-		if (tbl->entries[i].i_ino == ino)
-			tbl->entries[i].nlink = nlink;
+		if (tbl->entries[i].i_ino != ino)
+			continue;
+		tbl->entries[i].nlink = nlink;
+		xmfs_itable_note(tbl, i);
 	}
 
 	return nlink;
@@ -89,6 +92,7 @@ bool xmfs_inode_table_remove(struct xmfs_inode_table *tbl, unsigned long ino,
 			tbl->entries[i] = tbl->entries[tbl->count];
 		memset(&tbl->entries[tbl->count], 0,
 		       sizeof(struct xmfs_inode_entry));
+		xmfs_itable_note(tbl, i);
 		return true;
 	}
 
@@ -225,6 +229,209 @@ void xmfs_inode_table_add_entry(struct xmfs_inode_table *tbl,
 	memcpy(e->name, dentry->d_name.name, dentry->d_name.len);
 	if (dentry->d_name.len < 256)
 		e->name[dentry->d_name.len] = '\0';
+	xmfs_itable_note(tbl, slot);
+}
+
+void xmfs_itable_note(struct xmfs_inode_table *tbl, unsigned long idx)
+{
+	unsigned long seq;
+
+	while (cmpxchg(&tbl->note_lock, 0U, 1U) != 0U)
+		cpu_relax();
+	seq = tbl->change_seq;
+	tbl->change_ring[seq % XMFS_ITABLE_RING] = idx;
+	/* Entry bytes and the ring slot land before change_seq moves. */
+	smp_wmb();
+	tbl->change_seq = seq + 1;
+	/* Publisher lock drops after change_seq is visible. */
+	smp_store_release(&tbl->note_lock, 0U);
+}
+
+static int xmfs_itable_read(struct xmfs_sb_info *sbi, unsigned long off,
+			    void *dst, unsigned long len)
+{
+	if (!len)
+		return 0;
+	return get_meta_and_copy(sbi, INODE_TABLE_OFFSET + off, dst, len,
+				 NULL, 0);
+}
+
+static int xmfs_itable_apply(struct xmfs_sb_info *sbi,
+			     struct xmfs_inode_table *snap, bool *full_out,
+			     unsigned long *bytes)
+{
+	struct xmfs_inode_table *cache = sbi->itable_cache;
+	unsigned long max_entries, count, k, idx;
+	unsigned long idxs[XMFS_ITABLE_RING];
+	bool full;
+	int n = 0, j, err;
+
+	max_entries = (INODE_TABLE_SIZE - 4096) /
+		      sizeof(struct xmfs_inode_entry);
+	count = snap->count;
+	if (count > max_entries)
+		count = max_entries;
+
+	full = !sbi->itable_valid ||
+	       snap->change_seq < sbi->itable_seen_seq ||
+	       snap->change_seq - sbi->itable_seen_seq > XMFS_ITABLE_RING;
+
+	cache->magic = snap->magic;
+	cache->count = count;
+	cache->change_seq = snap->change_seq;
+	memcpy(cache->change_ring, snap->change_ring,
+	       sizeof(snap->change_ring));
+
+	if (full) {
+		if (count) {
+			err = xmfs_itable_read(sbi,
+				offsetof(struct xmfs_inode_table, entries),
+				cache->entries,
+				count * sizeof(struct xmfs_inode_entry));
+			if (err)
+				return err;
+			*bytes += count * sizeof(struct xmfs_inode_entry);
+		}
+		*full_out = true;
+		return 0;
+	}
+
+	for (k = sbi->itable_seen_seq + 1; k <= snap->change_seq; k++) {
+		idx = snap->change_ring[(k - 1) % XMFS_ITABLE_RING];
+		if (idx >= count)
+			continue;
+		for (j = 0; j < n; j++) {
+			if (idxs[j] == idx)
+				break;
+		}
+		if (j == n && n < XMFS_ITABLE_RING)
+			idxs[n++] = idx;
+	}
+	for (j = 0; j < n; j++) {
+		err = xmfs_itable_read(sbi,
+			offsetof(struct xmfs_inode_table, entries) +
+			idxs[j] * sizeof(struct xmfs_inode_entry),
+			&cache->entries[idxs[j]],
+			sizeof(struct xmfs_inode_entry));
+		if (err)
+			return err;
+		*bytes += sizeof(struct xmfs_inode_entry);
+	}
+	*full_out = false;
+	return 0;
+}
+
+static int xmfs_itable_refresh(struct xmfs_sb_info *sbi)
+{
+	struct xmfs_inode_table *snap;
+	unsigned long seq, seq2, bytes = 0;
+	bool full = false, published = false;
+	int err, attempt;
+
+	if (!sbi->itable_cache) {
+		sbi->itable_cache = vzalloc(INODE_TABLE_SIZE);
+		if (!sbi->itable_cache)
+			return -ENOMEM;
+	}
+
+	err = xmfs_itable_read(sbi,
+			       offsetof(struct xmfs_inode_table, change_seq),
+			       &seq, sizeof(seq));
+	if (err)
+		return err;
+	bytes += sizeof(seq);
+	if (sbi->itable_valid && seq == sbi->itable_seen_seq) {
+		sbi->itable_hit++;
+		sbi->itable_bytes += bytes;
+		return 0;
+	}
+
+	snap = kmalloc(XMFS_ITABLE_HDR, GFP_KERNEL);
+	if (!snap)
+		return -ENOMEM;
+
+	err = -EAGAIN;
+	for (attempt = 0; attempt < 8; attempt++) {
+		err = xmfs_itable_read(sbi, 0, snap, XMFS_ITABLE_HDR);
+		if (err)
+			break;
+		bytes += XMFS_ITABLE_HDR;
+		/* Seq sample is ordered against the header copy above. */
+		smp_rmb();
+		err = xmfs_itable_read(sbi,
+				offsetof(struct xmfs_inode_table, change_seq),
+				&seq2, sizeof(seq2));
+		if (err)
+			break;
+		if (seq2 != snap->change_seq)
+			continue;
+
+		err = xmfs_itable_apply(sbi, snap, &full, &bytes);
+		if (err)
+			break;
+
+		err = xmfs_itable_read(sbi,
+				offsetof(struct xmfs_inode_table, change_seq),
+				&seq2, sizeof(seq2));
+		if (err)
+			break;
+		if (seq2 != snap->change_seq)
+			continue;
+
+		sbi->itable_seen_seq = snap->change_seq;
+		sbi->itable_valid = true;
+		published = true;
+		if (full)
+			sbi->itable_full++;
+		else
+			sbi->itable_delta++;
+		sbi->itable_bytes += bytes;
+		err = 0;
+		break;
+	}
+	/*
+	 * A racing publisher kept moving seq. Keep the last copy for this
+	 * call and force the next one to rebuild, so a missed slot cannot
+	 * hide behind itable_seen_seq.
+	 */
+	if (!published) {
+		sbi->itable_valid = false;
+		if (!err || err == -EAGAIN) {
+			sbi->itable_bytes += bytes;
+			err = 0;
+		}
+	}
+	kfree(snap);
+	return err;
+}
+
+struct xmfs_inode_table *xmfs_inode_table_get(struct xmfs_sb_info *sbi)
+{
+	int err;
+
+	if (sbi->itable_owner == current) {
+		sbi->itable_depth++;
+		return sbi->itable_cache;
+	}
+	mutex_lock(&sbi->itable_lock);
+	err = xmfs_itable_refresh(sbi);
+	if (err) {
+		mutex_unlock(&sbi->itable_lock);
+		return NULL;
+	}
+	sbi->itable_owner = current;
+	sbi->itable_depth = 1;
+	return sbi->itable_cache;
+}
+
+void xmfs_inode_table_put(struct xmfs_sb_info *sbi)
+{
+	if (!sbi || sbi->itable_owner != current)
+		return;
+	if (--sbi->itable_depth)
+		return;
+	sbi->itable_owner = NULL;
+	mutex_unlock(&sbi->itable_lock);
 }
 
 /*
@@ -242,48 +449,41 @@ void xmfs_inode_refresh_size_from_table(struct xmfs_sb_info *sbi,
 {
 	struct xmfs_inode_table *tbl;
 	unsigned long i, max_entries;
-	bool need_put = false;
+	loff_t sz = 0;
+	bool found = false;
 
 	if (!inode || !inode->i_ino)
 		return;
 
-	if (sbi->mode == XMFS_SHARED_MEM_MODE || sbi->mode == XMFS_HYBRID_MODE) {
-		tbl = (struct xmfs_inode_table *)(sbi->kaddr +
-						  INODE_TABLE_OFFSET);
-	} else {
-		tbl = (struct xmfs_inode_table *)get_meta(sbi,
-							  INODE_TABLE_OFFSET,
-							  INODE_TABLE_SIZE);
-		need_put = true;
+	tbl = xmfs_inode_table_get(sbi);
+	if (tbl && tbl->magic == XMFS_INODE_TABLE_MAGIC) {
+		max_entries = (INODE_TABLE_SIZE - 4096) /
+			      sizeof(struct xmfs_inode_entry);
+		for (i = 0; i < tbl->count && i < max_entries; i++) {
+			if (tbl->entries[i].i_ino != inode->i_ino)
+				continue;
+			sz = tbl->entries[i].size;
+			found = true;
+			break;
+		}
 	}
-	if (!tbl || tbl->magic != XMFS_INODE_TABLE_MAGIC)
-		goto out;
+	xmfs_inode_table_put(sbi);
+	if (!found)
+		return;
 
-	max_entries =
-		(INODE_TABLE_SIZE - 4096) / sizeof(struct xmfs_inode_entry);
-	for (i = 0; i < tbl->count && i < max_entries; i++) {
-		struct xmfs_inode_entry *e = &tbl->entries[i];
-
-		if (e->i_ino != inode->i_ino)
-			continue;
-		inode_lock(inode);
-		/*
-		 * A local extend (write or mmap of a WAL -shm file) is not
-		 * in the inode table until publish. Shrinking back to the
-		 * stale table size while the page is dirty, or while a
-		 * shared writable mapping is still using that size, makes
-		 * the next read a short read and the next fault a SIGBUS.
-		 */
-		if (e->size > i_size_read(inode) ||
-		    (!mapping_tagged(inode->i_mapping, PAGECACHE_TAG_DIRTY) &&
-		     !mapping_writably_mapped(inode->i_mapping)))
-			i_size_write(inode, e->size);
-		inode_unlock(inode);
-		break;
-	}
-out:
-	if (need_put && tbl)
-		put_meta(sbi, tbl);
+	inode_lock(inode);
+	/*
+	 * A local extend (write or mmap of a WAL -shm file) is not in the
+	 * inode table until publish. Shrinking back to the stale table size
+	 * while the page is dirty, or while a shared writable mapping is
+	 * still using that size, makes the next read a short read and the
+	 * next fault a SIGBUS.
+	 */
+	if (sz > i_size_read(inode) ||
+	    (!mapping_tagged(inode->i_mapping, PAGECACHE_TAG_DIRTY) &&
+	     !mapping_writably_mapped(inode->i_mapping)))
+		i_size_write(inode, sz);
+	inode_unlock(inode);
 }
 
 /*
@@ -300,6 +500,9 @@ static void xmfs_inode_table_update_times(struct xmfs_sb_info *sbi,
 		(void *)(sbi->kaddr + INODE_TABLE_OFFSET);
 	unsigned long ci;
 
+	if (!sbi->kaddr)
+		return;
+	spin_lock(&sbi->space_lock);
 	for (ci = 0; ci < tbl->count; ci++) {
 		if (tbl->entries[ci].i_ino != inode->i_ino)
 			continue;
@@ -308,8 +511,10 @@ static void xmfs_inode_table_update_times(struct xmfs_sb_info *sbi,
 		tbl->entries[ci].ctime = inode_get_ctime(inode);
 		tbl->entries[ci].mtime = inode->i_mtime;
 		tbl->entries[ci].atime = inode->i_atime;
+		xmfs_itable_note(tbl, ci);
 		break;
 	}
+	spin_unlock(&sbi->space_lock);
 }
 
 /*

@@ -20,7 +20,7 @@ static struct inode *xmfs_get_inode_from_table(struct xmfs_sb_info *sbi,
 					       unsigned long ino)
 {
 	struct xmfs_inode_table *tbl;
-	struct xmfs_inode_entry *e;
+	struct xmfs_inode_entry ent, *e = NULL;
 	struct inode *inode;
 	unsigned long max_entries, i;
 
@@ -28,67 +28,50 @@ static struct inode *xmfs_get_inode_from_table(struct xmfs_sb_info *sbi,
 	if (inode)
 		return inode;
 
-	if (sbi->mode == XMFS_SHARED_MEM_MODE || sbi->mode == XMFS_HYBRID_MODE) {
-		tbl = (struct xmfs_inode_table *)(sbi->kaddr +
-						  INODE_TABLE_OFFSET);
-	} else {
-		tbl = (struct xmfs_inode_table *)get_meta(sbi,
-							  INODE_TABLE_OFFSET,
-							  INODE_TABLE_SIZE);
-	}
-
-	if (!tbl || tbl->magic != XMFS_INODE_TABLE_MAGIC) {
-		if (tbl && sbi->mode == XMFS_URMA_MODE)
-			put_meta(sbi, tbl);
-		return NULL;
-	}
-
-	max_entries =
-		(INODE_TABLE_SIZE - 4096) / sizeof(struct xmfs_inode_entry);
-	e = NULL;
-	for (i = 0; i < tbl->count && i < max_entries; i++) {
-		if (tbl->entries[i].i_ino == ino) {
-			e = &tbl->entries[i];
-			break;
+	tbl = xmfs_inode_table_get(sbi);
+	if (tbl && tbl->magic == XMFS_INODE_TABLE_MAGIC) {
+		max_entries = (INODE_TABLE_SIZE - 4096) /
+			      sizeof(struct xmfs_inode_entry);
+		for (i = 0; i < tbl->count && i < max_entries; i++) {
+			if (tbl->entries[i].i_ino == ino) {
+				e = &tbl->entries[i];
+				break;
+			}
 		}
+		if (e)
+			ent = *e;
 	}
-
-	if (!e) {
-		if (sbi->mode == XMFS_URMA_MODE)
-			put_meta(sbi, tbl);
+	xmfs_inode_table_put(sbi);
+	if (!e)
 		return NULL;
-	}
 
 	inode = iget5_locked(sbi->sb, ino, xmfs_inode_eq, xmfs_inode_set, &ino);
-	if (!inode) {
-		if (sbi->mode == XMFS_URMA_MODE)
-			put_meta(sbi, tbl);
+	if (!inode)
 		return NULL;
-	}
 
 	if (inode->i_state & I_NEW) {
 		struct xmfs_inode_info *xmfs_inode = XMFS_I(inode);
 
-		xmfs_inode->leaf = (e->i_ino != 0);
-		inode->i_ino = e->i_ino;
-		inode->i_mode = e->mode;
-		set_nlink(inode, e->nlink);
-		i_size_write(inode, e->size);
-		inode->__i_ctime.tv_sec = e->ctime.tv_sec;
-		inode->__i_ctime.tv_nsec = e->ctime.tv_nsec;
-		inode->i_mtime.tv_sec = e->mtime.tv_sec;
-		inode->i_mtime.tv_nsec = e->mtime.tv_nsec;
-		inode->i_atime.tv_sec = e->atime.tv_sec;
-		inode->i_atime.tv_nsec = e->atime.tv_nsec;
-		if (S_ISREG(e->mode)) {
+		xmfs_inode->leaf = (ent.i_ino != 0);
+		inode->i_ino = ent.i_ino;
+		inode->i_mode = ent.mode;
+		set_nlink(inode, ent.nlink);
+		i_size_write(inode, ent.size);
+		inode->__i_ctime.tv_sec = ent.ctime.tv_sec;
+		inode->__i_ctime.tv_nsec = ent.ctime.tv_nsec;
+		inode->i_mtime.tv_sec = ent.mtime.tv_sec;
+		inode->i_mtime.tv_nsec = ent.mtime.tv_nsec;
+		inode->i_atime.tv_sec = ent.atime.tv_sec;
+		inode->i_atime.tv_nsec = ent.atime.tv_nsec;
+		if (S_ISREG(ent.mode)) {
 			xmfs_init_file_inode(inode);
-		} else if (S_ISDIR(e->mode)) {
+		} else if (S_ISDIR(ent.mode)) {
 			xmfs_init_dir_inode(inode, sbi->id == 0);
-		} else if (S_ISLNK(e->mode)) {
+		} else if (S_ISLNK(ent.mode)) {
 			xmfs_init_symlink_operations(inode);
 			xmfs_init_symlink_mapping(inode);
 		} else {
-			init_special_inode(inode, e->mode, 0);
+			init_special_inode(inode, ent.mode, 0);
 		}
 		unlock_new_inode(inode);
 		ihold(inode);
@@ -96,8 +79,6 @@ static struct inode *xmfs_get_inode_from_table(struct xmfs_sb_info *sbi,
 		XMFS_I(inode)->pinned = true;
 	}
 
-	if (sbi->mode == XMFS_URMA_MODE)
-		put_meta(sbi, tbl);
 	return inode;
 }
 

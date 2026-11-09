@@ -64,35 +64,37 @@ static int xmfs_iterate(struct file *file, struct dir_context *ctx)
 		put_xmsi(sbi, xmsi);
 	}
 
-	if (sbi->mode == XMFS_SHARED_MEM_MODE || sbi->mode == XMFS_HYBRID_MODE) {
-		tbl = (struct xmfs_inode_table *)(sbi->kaddr +
-						  INODE_TABLE_OFFSET);
-	} else {
-		tbl = (struct xmfs_inode_table *)get_meta(sbi,
-							  INODE_TABLE_OFFSET,
-							  INODE_TABLE_SIZE);
-	}
-
+	tbl = xmfs_inode_table_get(sbi);
 	if (!tbl || tbl->magic != XMFS_INODE_TABLE_MAGIC) {
 		xmfs_info(sbi->sb, "posix readdir err ino %lu tbl %p",
 			  dir->i_ino, tbl);
-		if (tbl && sbi->mode == XMFS_URMA_MODE)
-			put_meta(sbi, tbl);
+		xmfs_inode_table_put(sbi);
 		return 0;
 	}
 
-	if (ctx->pos - 2 >= tbl->count)
-		return 0;
 	max_entries =
 		(INODE_TABLE_SIZE - 4096) / sizeof(struct xmfs_inode_entry);
-	for (; ctx->pos - 2 < tbl->count && ctx->pos - 2 < max_entries;
-	     ctx->pos++) {
-		struct xmfs_inode_entry *e = &tbl->entries[ctx->pos - 2];
+	for (;;) {
+		struct xmfs_inode_entry *e;
 		unsigned char d_type;
+		char name[256];
+		size_t len;
+		u64 ino;
 
+		if (ctx->pos < 2 || ctx->pos - 2 >= tbl->count ||
+		    ctx->pos - 2 >= max_entries) {
+			xmfs_inode_table_put(sbi);
+			return 0;
+		}
+		e = &tbl->entries[ctx->pos - 2];
+		ctx->pos++;
 		if (e->i_ino == 0 || e->p_ino != dir->i_ino)
 			continue;
 
+		len = strnlen(e->name, sizeof(name) - 1);
+		memcpy(name, e->name, len);
+		name[len] = '\0';
+		ino = e->i_ino;
 		if (S_ISREG(e->mode))
 			d_type = DT_REG;
 		else if (S_ISDIR(e->mode))
@@ -109,14 +111,19 @@ static int xmfs_iterate(struct file *file, struct dir_context *ctx)
 			d_type = DT_SOCK;
 		else
 			d_type = DT_UNKNOWN;
-
-		if (!dir_emit(ctx, e->name, strlen(e->name), e->i_ino, d_type))
-			break;
+		/*
+		 * dir_emit copies to userspace and can re-enter the
+		 * filesystem. Do not hold the table lock across it.
+		 */
+		xmfs_inode_table_put(sbi);
+		if (!dir_emit(ctx, name, len, ino, d_type))
+			return 0;
+		tbl = xmfs_inode_table_get(sbi);
+		if (!tbl || tbl->magic != XMFS_INODE_TABLE_MAGIC) {
+			xmfs_inode_table_put(sbi);
+			return 0;
+		}
 	}
-
-	if (sbi->mode == XMFS_URMA_MODE)
-		put_meta(sbi, tbl);
-	return 0;
 }
 
 static const struct file_operations xmfs_dir_operations = {

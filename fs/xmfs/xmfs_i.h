@@ -524,11 +524,26 @@ struct xmfs_inode_entry {
 	char name[256];
 };
 
+/*
+ * change_seq counts table mutations. change_ring[seq % XMFS_ITABLE_RING]
+ * is the entry index that mutation wrote. A reader keeps a local copy and
+ * refetches only those slots. note_lock serializes the publishers; the
+ * table is shared by every mount of this pool, so a per-mount spinlock
+ * cannot cover it.
+ */
+#define XMFS_ITABLE_RING 32
+
 struct xmfs_inode_table {
 	unsigned long magic;
 	unsigned long count;
+	unsigned long change_seq;
+	unsigned int note_lock;
+	unsigned int note_pad;
+	unsigned long change_ring[XMFS_ITABLE_RING];
 	struct xmfs_inode_entry entries[];
 };
+
+#define XMFS_ITABLE_HDR offsetof(struct xmfs_inode_table, entries)
 
 struct xmfs_sb_info {
 	int magic;
@@ -577,6 +592,16 @@ struct xmfs_sb_info {
 	struct rw_semaphore chain_rwsem;
 	spinlock_t version_lock; /* protects last_update */
 	struct mutex replay_lock; /* serializes xmfs_replay_new_entries() */
+	struct mutex itable_lock; /* serializes itable_cache refresh */
+	struct task_struct *itable_owner;
+	int itable_depth;
+	struct xmfs_inode_table *itable_cache;
+	unsigned long itable_seen_seq;
+	bool itable_valid;
+	unsigned long itable_full;
+	unsigned long itable_delta;
+	unsigned long itable_hit;
+	unsigned long itable_bytes;
 	bool full;
 	unsigned long log_current;
 	unsigned long fallocate_size;
@@ -992,6 +1017,9 @@ void xmfs_inode_table_add_entry(struct xmfs_inode_table *tbl,
 				struct inode *inode, struct inode *dir,
 				struct dentry *dentry, umode_t mode,
 				unsigned int nlink, loff_t size);
+void xmfs_itable_note(struct xmfs_inode_table *tbl, unsigned long idx);
+struct xmfs_inode_table *xmfs_inode_table_get(struct xmfs_sb_info *sbi);
+void xmfs_inode_table_put(struct xmfs_sb_info *sbi);
 void xmfs_replay_plays_gc(struct xmfs_sb_info *sbi);
 void xmfs_clear_inode_bits(struct xmfs_sb_info *sbi, unsigned long ino);
 ssize_t xmfs_listxattr(struct dentry *dentry, char *buffer, size_t size);
