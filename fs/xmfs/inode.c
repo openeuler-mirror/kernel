@@ -119,8 +119,8 @@ xmfs_inode_table_lookup(struct xmfs_inode_table *tbl, unsigned long ino,
 	return NULL;
 }
 
-static bool xmfs_inode_table_dir_empty(struct xmfs_inode_table *tbl,
-				       unsigned long ino)
+bool xmfs_inode_table_dir_empty(struct xmfs_inode_table *tbl,
+				unsigned long ino)
 {
 	unsigned long i;
 
@@ -818,25 +818,10 @@ int xmfs_slave_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
 		if (new_size > sbi->len)
 			return -EFBIG;
 
-		if (grant.type == MSG_RW_ERROR || grant.log_trunk_addr == 0) {
+		if (grant.type == MSG_RW_ERROR || grant.log_trunk_addr == 0)
 			xmfs_warning(inode->i_sb,
 				     "slave setattr: host did not grant a log slot for ino %lu, size change not logged",
 				     inode->i_ino);
-		} else {
-			struct xmfs_log xm_log = {};
-			unsigned long log_off =
-				grant.log_trunk_addr +
-				offsetof(struct xmfs_log_trunk, log[0]) +
-				grant.log_slot_start * sizeof(struct xmfs_log);
-
-			xm_log.ops = XMFS_SETATTR;
-			xm_log.i_ino = inode->i_ino;
-			xm_log.size = new_size;
-			xm_log.version = grant.version;
-			xm_log.writer_id = sbi->id;
-			xmfs_data_write(sbi, log_off, &xm_log,
-					sizeof(xm_log));
-		}
 
 		/*
 		 * Owner-side retire is gated inside mark_page_dead() via

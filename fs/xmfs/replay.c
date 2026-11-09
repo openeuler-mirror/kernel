@@ -376,34 +376,12 @@ static int xmfs_replay_update(struct inode *dir, struct dentry *pdentry,
 
 	struct xmfs_sb_info *sbi = XMFS_SB(dir->i_sb);
 
-	if (log.writer_id == sbi->id) {
-		struct inode *inode = xmfs_get_inode_from_table(sbi, ino);
-		unsigned long i, page_off;
-
-		/*
-		 * Writer already installed shared_pages during publish.
-		 * Still apply size: own UPDATE is skipped for mappings, but
-		 * i_size must catch up if a stale lookup wiped it before
-		 * close and the shared table already has the published size.
-		 */
-		if (inode) {
-			if (log.size > i_size_read(inode))
-				i_size_write(inode, log.size);
-			iput(inode);
-		}
-		/*
-		 * Host seals in xmfs_add_log_v3(). Slave publishes logs over
-		 * URMA and skips remapping here — without sealing, HEADER_TABLE
-		 * last_modify_version stays 0 and GC refuses every data trunk
-		 * (see gc_scan_local_data_trunks / gc_scan_data_trunks).
-		 */
-		for (i = log.index; i < log.end_index; i++) {
-			page_off = offset + (i - log.index) * PAGE_SIZE;
-			xmfs_maybe_seal_trunk(sbi, page_off, log.version);
-		}
-		return 0;
-	}
-
+	/*
+	 * The publishing mount already mapped these pages. Every other
+	 * mount, including Host when the record says writer 0, still has
+	 * an empty shared_pages and has to install the same extent.
+	 * Storing the address again replaces the old one.
+	 */
 	struct inode *inode = xmfs_get_inode_from_table(sbi, ino);
 
 	if (!inode) {
@@ -605,8 +583,12 @@ int xmfs_replay_new_entries(struct xmfs_sb_info *sbi, struct dentry *dentry,
 	/* Last successfully replayed version in this call; hole must not advance past it. */
 	unsigned long progressed;
 
-	if (!mutex_trylock(&sbi->replay_lock))
-		return 0;
+	/*
+	 * Wait. A trylock miss used to return success, and lookup would
+	 * still copy the inode-table size onto an inode whose shared_pages
+	 * had never been filled.
+	 */
+	mutex_lock(&sbi->replay_lock);
 
 	xmsi = get_xmsi(sbi);
 	if (!xmsi) {
@@ -820,8 +802,9 @@ retry_slot:
 						*replay_log = xmlt->log[i];
 						goto retry_slot;
 					}
-					put_log_trunk(sbi, xmlt);
-					goto done;
+					xmfs_info(sbi->sb,
+						  "replay skips empty log slot %lu",
+						  i);
 				}
 
 				sbi->skip_no_ops = 0;

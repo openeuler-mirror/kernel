@@ -510,10 +510,8 @@ static int xmfs_xattr_set_slave(const struct xattr_handler *handler,
 	struct xmfs_xattr_slave_meta *meta;
 	struct xmfs_rw_msg *req, *grant;
 	struct xmfs_grant_wait *gw;
-	struct xmfs_log *xm_log;
 	const char *full_name;
 	struct simple_xattr *old_xattr;
-	unsigned long log_off;
 	unsigned long pages;
 	int err;
 
@@ -525,7 +523,6 @@ static int xmfs_xattr_set_slave(const struct xattr_handler *handler,
 		return -ENOMEM;
 	req = &meta->req;
 	gw = &meta->gw;
-	xm_log = &meta->log;
 
 	if (value && size > 0)
 		pages = (size + PAGE_SIZE - 1) / PAGE_SIZE;
@@ -535,7 +532,8 @@ static int xmfs_xattr_set_slave(const struct xattr_handler *handler,
 	req->ops = XMFS_XATTR;
 	req->i_ino = inode->i_ino;
 	req->data_pages = pages;
-	req->log_entries = 1;
+	req->log_entries = pages ? 0 : 1;
+	req->commit = pages ? 0 : 1;
 	req->size = size;
 	req->mode = flags;
 	snprintf(req->name, 256, "%s%s", handler->prefix, name);
@@ -550,11 +548,14 @@ static int xmfs_xattr_set_slave(const struct xattr_handler *handler,
 	if (err)
 		goto out;
 	grant = &gw->grant;
+	if (grant->type == MSG_RW_ERROR) {
+		err = -EIO;
+		goto out;
+	}
 
 	/*
-	 * xattr values are usually small; when they do span more than one
-	 * extent, write each extent's byte range and log it separately (no
-	 * "second segment" merging, see design/phase1/alloc_noncontig.md).
+	 * Value bytes land before the log. The second request asks Host to
+	 * publish the XATTR record.
 	 */
 	if (value && size > 0 && grant->extent_count > 0) {
 		size_t byte_cursor = 0;
@@ -572,28 +573,24 @@ static int xmfs_xattr_set_slave(const struct xattr_handler *handler,
 					write_len);
 			byte_cursor += write_len;
 		}
+		req->commit = 1;
+		req->data_pages = 0;
+		req->log_entries = 1;
+		req->extent_count = grant->extent_count;
+		req->allocated_pages = grant->allocated_pages;
+		memcpy(req->extents, grant->extents, sizeof(req->extents));
+		req->request_id = xmfs_next_request_id(sbi);
+		reinit_completion(&gw->done);
+		xa_store(&sbi->urma_cfg.grant_waits, req->request_id, gw,
+			 GFP_KERNEL);
+		err = xmfs_send_request(sbi, req, gw, 0);
+		if (err)
+			goto out;
+		if (gw->grant.type == MSG_RW_ERROR) {
+			err = -EIO;
+			goto out;
+		}
 	}
-
-	log_off = grant->log_trunk_addr +
-		  offsetof(struct xmfs_log_trunk, log[0]) +
-		  grant->log_slot_start * sizeof(struct xmfs_log);
-	xm_log->ops = XMFS_XATTR;
-	xm_log->i_ino = inode->i_ino;
-	xm_log->version = grant->version;
-	xm_log->data_offset = grant->extent_count > 0 ?
-			      grant->extents[0].addr : 0;
-	xm_log->writer_id = sbi->id;
-	snprintf(xm_log->name, 256, "%s%s", handler->prefix, name);
-	/*
-	 * Field layout must match xmfs_xattr_set_log()'s host-local
-	 * convention, since xmfs_replay_xattr() parses both the same way:
-	 * index = value size, end_index = full prefixed name length,
-	 * size = flags. (data_offset == 0 means "no value", see above.)
-	 */
-	xm_log->index = size;
-	xm_log->end_index = strlen(xm_log->name);
-	xm_log->size = flags;
-	xmfs_data_write(sbi, log_off, xm_log, sizeof(*xm_log));
 
 	full_name = xattr_full_name(handler, name);
 	old_xattr = xmfs_simple_xattr_set(&XMFS_I(inode)->xattrs, full_name,

@@ -143,6 +143,8 @@ static bool xmfs_mbox_host_once(struct xmfs_sb_info *sbi)
 		WRITE_ONCE(hdr->cursor, (idx + 1) % n);
 		body = xmfs_mbox_body(sbi, idx);
 		memcpy(&req, &body->msg, sizeof(req));
+		if (!req.slave_id && body->writer_id)
+			req.slave_id = body->writer_id;
 		memset(&grant, 0, sizeof(grant));
 		xmfs_host_handle_urma_request(sbi, req.slave_id, &req, &grant);
 		if (!grant.request_id)
@@ -161,16 +163,73 @@ static bool xmfs_mbox_host_once(struct xmfs_sb_info *sbi)
 	return false;
 }
 
+static void xmfs_mbox_reap_background(struct xmfs_sb_info *sbi)
+{
+	struct xmfs_mbox_hdr *hdr = sbi->mbox_hdr;
+	unsigned int idx = 0;
+
+	if (!hdr || !sbi->mbox_slots)
+		return;
+
+	for (;;) {
+		struct xmfs_mbox_slot *body;
+		struct xmfs_rw_msg grant;
+		struct inode *inode;
+		unsigned int e, p;
+
+		idx = find_next_bit(sbi->mbox_owned, sbi->mbox_slots, idx);
+		if (idx >= sbi->mbox_slots)
+			break;
+		body = xmfs_mbox_body(sbi, idx);
+		if (!READ_ONCE(body->pad) || !xmfs_mbox_slot_ready(hdr, idx)) {
+			idx++;
+			continue;
+		}
+		memcpy(&grant, &body->msg, sizeof(grant));
+		body->pad = 0;
+		xmfs_mbox_drop_slot(sbi, idx, false);
+		if (grant.type == MSG_RW_ERROR) {
+			inode = ilookup(sbi->sb, grant.i_ino);
+			if (inode) {
+				XMFS_I(inode)->die = true;
+				iput(inode);
+			}
+		} else if (grant.version) {
+			for (e = 0; e < grant.extent_count; e++) {
+				for (p = 0; p < grant.extents[e].pages; p++)
+					xmfs_maybe_seal_trunk(
+						sbi,
+						xmfs_pack_addr(
+							grant.extents[e].node_id,
+							grant.extents[e].addr +
+							(unsigned long)p * PAGE_SIZE),
+						grant.version + e);
+			}
+		}
+		atomic_dec(&sbi->mbox_bg);
+		wake_up_all(&sbi->mbox_wq);
+		idx++;
+	}
+}
+
 static int xmfs_mbox_thread(void *data)
 {
 	struct xmfs_sb_info *sbi = data;
 	unsigned int delay = 0;
+	unsigned long drain_deadline = 0;
 
-	while (!kthread_should_stop()) {
+	while (!kthread_should_stop() || atomic_read(&sbi->mbox_bg)) {
 		bool busy = false;
 
+		if (kthread_should_stop()) {
+			if (!drain_deadline)
+				drain_deadline = jiffies + msecs_to_jiffies(2000);
+			if (time_after(jiffies, drain_deadline))
+				break;
+		}
 		if (!sbi->id && xmfs_mbox_host_once(sbi))
 			busy = true;
+		xmfs_mbox_reap_background(sbi);
 		if (xmfs_mbox_local_done(sbi)) {
 			wake_up_all(&sbi->mbox_wq);
 			busy = true;
@@ -183,6 +242,47 @@ static int xmfs_mbox_thread(void *data)
 		delay = delay ? min(delay * 2, 1000U) : 4U;
 		usleep_range(delay, delay + 4);
 	}
+	xmfs_mbox_reap_background(sbi);
+	wake_up_all(&sbi->mbox_wq);
+	return 0;
+}
+
+int xmfs_mbox_post_commit(struct xmfs_sb_info *sbi, struct xmfs_rw_msg *req)
+{
+	struct xmfs_mbox_slot *body;
+	unsigned long deadline;
+	u32 slot;
+	int err;
+
+	if (!sbi || sbi->mode != XMFS_SHARED_MEM_MODE || !sbi->mbox_slots)
+		return -EOPNOTSUPP;
+
+	deadline = jiffies + msecs_to_jiffies(20000);
+	for (;;) {
+		u32 seen = READ_ONCE(sbi->mbox_epoch);
+
+		err = xmfs_mbox_claim(sbi, &slot);
+		if (!err)
+			break;
+		if (err != -EAGAIN)
+			return err;
+		if (time_after(jiffies, deadline) || READ_ONCE(sbi->mbox_dead))
+			return READ_ONCE(sbi->mbox_dead) ? -EIO : -ETIMEDOUT;
+		wait_event_timeout(sbi->mbox_wq,
+				   READ_ONCE(sbi->mbox_dead) ||
+				   READ_ONCE(sbi->mbox_epoch) != seen, 1);
+	}
+
+	atomic_inc(&sbi->mbox_bg);
+	body = xmfs_mbox_body(sbi, slot);
+	body->writer_id = sbi->id;
+	body->request_id = req->request_id;
+	body->pad = 1;
+	memcpy(&body->msg, req, sizeof(*req));
+	/* Payload is visible before the flag. */
+	smp_wmb();
+	/* Publish READY after the body stores. */
+	smp_store_release(&sbi->mbox_hdr->state[slot], XMFS_MBOX_READY);
 	wake_up_all(&sbi->mbox_wq);
 	return 0;
 }
@@ -356,6 +456,7 @@ int xmfs_mbox_start(struct xmfs_sb_info *sbi)
 		sbi->mbox_hdr = xmfs_mbox_hdr(sbi);
 	init_waitqueue_head(&sbi->mbox_wq);
 	spin_lock_init(&sbi->mbox_lock);
+	atomic_set(&sbi->mbox_bg, 0);
 	xa_init(&sbi->urma_cfg.grant_waits);
 	thread = kthread_run(xmfs_mbox_thread, sbi, "xmfs_mbox/%d", sbi->id);
 	if (IS_ERR(thread))

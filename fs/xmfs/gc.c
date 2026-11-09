@@ -8,6 +8,7 @@
 #include <linux/ktime.h>
 #include <linux/cacheflush.h>
 #include <linux/pagemap.h>
+#include <linux/vmalloc.h>
 
 /*
  * xmfs_mark_page_dead()/xmfs_mark_page_live() update the live_page_count
@@ -298,27 +299,51 @@ long xmfs_find_free_slot(struct xmfs_sb_index *xmsi, struct xmfs_sb_info *sbi)
 long xmfs_alloc_and_mark_slot(struct xmfs_sb_index *xmsi,
 			      struct xmfs_sb_info *sbi, char type)
 {
-	long slot = xmfs_find_free_slot(xmsi, sbi);
+	unsigned long limit = min_t(unsigned long, XMFS_BITMAP_CAPACITY,
+				     sbi->max_chunk);
+	unsigned long i, c, used;
+	long slot = -1;
+	bool reused = false;
 
-	if (slot < 0 || slot >= XMFS_BITMAP_CAPACITY ||
-		slot >= sbi->max_chunk)
-		return -1;
-	if (slot < (long)xmsi->count)
+	/*
+	 * One pool, many nodes. A private scan of bitmap[] races: two
+	 * mounts both see 'u' or the same count and write the same trunk.
+	 * Claim with cmpxchg so Host and Slave each get a distinct slot.
+	 */
+	for (i = 0; i < limit; i++) {
+		if (cmpxchg((u8 *)&xmsi->bitmap[i], (u8)'u', (u8)type) ==
+		    (u8)'u') {
+			slot = i;
+			reused = true;
+			break;
+		}
+	}
+	if (slot < 0) {
+		do {
+			c = READ_ONCE(xmsi->count);
+			if (c >= limit)
+				return -1;
+		} while (cmpxchg(&xmsi->count, c, c + 1) != c);
+		slot = c;
+		WRITE_ONCE(xmsi->bitmap[slot], type);
+	}
+	if (reused)
 		memset(sbi->kaddr + sbi->data_area_offset +
 			       slot * sbi->trunk_size,
 		       0, sbi->trunk_size);
-	xmsi->bitmap[slot] = type;
 	if (type == 'd') {
 		struct xmfs_data_trunk_header *hdr;
 
 		hdr = xmfs_trunk_header(sbi, slot);
-		hdr->magic = XMFS_DATA_TRUNK_MAGIC;
-		hdr->last_modify_version = 0;
-		atomic_long_set(&hdr->live_page_count, 0);
+		if (hdr) {
+			hdr->magic = XMFS_DATA_TRUNK_MAGIC;
+			hdr->last_modify_version = 0;
+			atomic_long_set(&hdr->live_page_count, 0);
+		}
 	}
-	if (slot == (long)xmsi->count)
-		xmsi->count = slot + 1;
-	xmsi->used_trunk_count++;
+	do {
+		used = READ_ONCE(xmsi->used_trunk_count);
+	} while (cmpxchg(&xmsi->used_trunk_count, used, used + 1) != used);
 	return slot;
 }
 
@@ -342,6 +367,39 @@ static void write_log_entry_fields(struct xmfs_log_trunk *xmlt,
 		memcpy(xmlt->log[slot].name, xm_log->name, namelen);
 		xmlt->log[slot].name[namelen] = '\0';
 		xmlt->log[slot].p_ino = xm_log->p_ino;
+	}
+}
+
+/*
+ * Replay starts at log_start and follows next_trunk. A current trunk
+ * that is not on that chain is invisible, so host keeps the inode size
+ * and never installs shared_pages.
+ */
+static void xmfs_ensure_log_chain(struct xmfs_sb_info *sbi,
+				  struct xmfs_sb_index *xmsi)
+{
+	unsigned long off;
+	unsigned int guard = 0;
+	struct xmfs_log_trunk *t;
+
+	if (!xmsi->log_current)
+		return;
+	if (!xmsi->log_start) {
+		xmsi->log_start = xmsi->log_current;
+		return;
+	}
+	off = xmsi->log_start;
+	while (off && off != xmsi->log_current && guard++ < 64) {
+		t = get_log_trunk(sbi, off);
+		if (!t)
+			return;
+		if (!t->next_trunk) {
+			t->next_trunk = xmsi->log_current;
+			put_log_trunk(sbi, t);
+			return;
+		}
+		off = t->next_trunk;
+		put_log_trunk(sbi, t);
 	}
 }
 
@@ -374,14 +432,22 @@ unsigned long xmfs_add_log_v3(struct xmfs_log *xm_log, struct xmfs_sb_info *sbi,
 	version = xmsi->last_update + 1;
 	xmsi->last_update = version;
 
+	/*
+	 * Only consume this record when replay is already sitting on the
+	 * previous one. Jumping sbi->last_update to the tip would hide
+	 * slave records that are in the log but not yet applied, and Host
+	 * would keep the inode size from the table with no page mapping.
+	 */
 	spin_lock(&sbi->version_lock);
-	if (version > sbi->last_update)
+	if (sbi->last_update + 1 == version)
 		sbi->last_update = version;
 	spin_unlock(&sbi->version_lock);
 
 	xm_log->writer_id = 0;
 
-	if (xmsi->log_current == 0 || xmsi->count == 0) {
+	if (xmsi->log_current == 0)
+		xmsi->log_current = xmsi->log_start;
+	if (xmsi->log_current == 0) {
 		slot = xmfs_alloc_and_mark_slot(xmsi, sbi, 'l');
 		if (slot < 0) {
 			put_xmsi(sbi, xmsi);
@@ -437,6 +503,7 @@ unsigned long xmfs_add_log_v3(struct xmfs_log *xm_log, struct xmfs_sb_info *sbi,
 		 xm_log->end_index >= sbi->data_area_offset)
 		xmfs_maybe_seal_trunk(sbi, xm_log->end_index, version);
 
+	xmfs_ensure_log_chain(sbi, xmsi);
 	put_log_trunk(sbi, xmlt);
 	put_xmsi(sbi, xmsi);
 	spin_unlock(&sbi->space_lock);
@@ -482,14 +549,14 @@ static unsigned long gc_reclaim_log_trunks(struct xmfs_sb_info *sbi,
 		if (!xmlt)
 			break;
 
-		if (trunk_offset == xmsi->log_current && xmlt->version_max == 0) {
-			if (first_surviving_trunk == 0)
-				first_surviving_trunk = trunk_offset;
-			put_log_trunk(sbi, xmlt);
-			break;
-		}
-
-		if (xmlt->version_max > safe_version) {
+		/*
+		 * version_max stays 0 until the trunk is sealed. That is
+		 * not "older than every reader": the records are still the
+		 * only copy, and the host replay cursor may not have
+		 * reached them yet.
+		 */
+		if (xmlt->version_max == 0 ||
+		    xmlt->version_max > safe_version) {
 			if (first_surviving_trunk == 0)
 				first_surviving_trunk = trunk_offset;
 			put_log_trunk(sbi, xmlt);
@@ -599,10 +666,21 @@ static void gc_scan_data_trunks(struct xmfs_sb_info *sbi,
 		 * the slot is reused.
 		 */
 		memset(header, 0, sizeof(*header));
+		/*
+		 * Drop the occupancy count before publishing 'u'. A Slave
+		 * claims with cmpxchg(u -> d) and then increments the count;
+		 * the other order lets that claim observe a count that was
+		 * never decremented.
+		 */
+		if (xmsi->used_trunk_count > 0) {
+			unsigned long used = READ_ONCE(xmsi->used_trunk_count);
+
+			if (used)
+				cmpxchg(&xmsi->used_trunk_count, used,
+					used - 1);
+		}
 		if (trunk_index < XMFS_BITMAP_CAPACITY)
-			xmsi->bitmap[trunk_index] = 'u';
-		if (xmsi->used_trunk_count > 0)
-			xmsi->used_trunk_count--;
+			WRITE_ONCE(xmsi->bitmap[trunk_index], 'u');
 		sbi->full = false;
 		batch_count++;
 		spin_unlock(&sbi->space_lock);
@@ -658,7 +736,16 @@ static void gc_scan_local_data_trunks(struct xmfs_sb_info *sbi)
 			skip_live++;
 			continue;
 		}
-		if (header->last_modify_version &&
+		/*
+		 * Shared-memory portions stay with the node. A full trunk
+		 * whose pages are all dead can be reused by that node
+		 * without waiting for every peer's replay cursor: the
+		 * bytes are no longer named by an inode on the owner.
+		 * URMA still waits, so a slow peer does not read a trunk
+		 * this node has already given back to its private pool.
+		 */
+		if (sbi->mode != XMFS_SHARED_MEM_MODE &&
+		    header->last_modify_version &&
 		    header->last_modify_version > safe_version) {
 			skip_ver++;
 			continue;
@@ -667,6 +754,13 @@ static void gc_scan_local_data_trunks(struct xmfs_sb_info *sbi)
 		memset(sbi->kaddr + trunk_offset, 0, sbi->trunk_size);
 		memset(header, 0, sizeof(*header));
 		sbi->local_bitmap[trunk_index] = 'u';
+		if (sbi->local_data_current &&
+		    xmfs_trunk_index(sbi, sbi->local_data_current &
+					     ~(sbi->trunk_size - 1)) ==
+			    trunk_index) {
+			sbi->local_data_current = 0;
+			sbi->local_data_count = 0;
+		}
 		if (sbi->local_used_trunks)
 			sbi->local_used_trunks--;
 		reclaimed++;
@@ -860,11 +954,30 @@ int xmfs_gc_thread_fn(void *data)
 				      XMFS_GC_INTERVAL_DEFAULT;
 
 	while (!kthread_should_stop()) {
+		bool slice_busy = false;
+
 		xmsi = get_xmsi(sbi);
-		if (xmsi &&
-		    (xmsi->used_trunk_count >= sbi->max_chunk * 80 / 100 ||
-		     sbi->full))
+		/*
+		 * Shared memory splits the device into per-node portions.
+		 * used_trunk_count only tracks log trunks, so the 80% mark
+		 * of the whole device never trips after a node fills its
+		 * own portion. Reclaim inside that portion instead.
+		 */
+		if (sbi->mode == XMFS_SHARED_MEM_MODE && sbi->local_bitmap &&
+		    sbi->slice_nr &&
+		    (sbi->full ||
+		     sbi->local_used_trunks >= sbi->slice_nr * 80 / 100))
+			slice_busy = true;
+		if (slice_busy) {
+			gc_scan_local_data_trunks(sbi);
+			if (sbi->local_used_trunks < sbi->slice_nr)
+				sbi->full = false;
+		} else if (xmsi &&
+			   (xmsi->used_trunk_count >=
+				    sbi->max_chunk * 80 / 100 ||
+			    sbi->full)) {
 			xmfs_gc_run(sbi);
+		}
 		if (xmsi)
 			put_xmsi(sbi, xmsi);
 		schedule_timeout_interruptible(interval * HZ);
@@ -889,10 +1002,15 @@ int xmfs_gc_thread_slave_fn(void *data)
 			sbi->gc_ctl.need_replay = false;
 		}
 		if (sbi->local_bitmap &&
-		    (sbi->local_used_trunks >= sbi->max_chunk * 80 / 100 ||
+		    (sbi->local_used_trunks >=
+			     (sbi->slice_nr ? sbi->slice_nr : sbi->max_chunk) *
+				     80 / 100 ||
 		     sbi->full)) {
 			WRITE_ONCE(sbi->gc_ctl.gc_running, true);
 			gc_scan_local_data_trunks(sbi);
+			if (!sbi->slice_nr ||
+			    sbi->local_used_trunks < sbi->slice_nr)
+				sbi->full = false;
 			WRITE_ONCE(sbi->gc_ctl.gc_running, false);
 			wake_up_all(&sbi->gc_ctl.wait);
 		}
@@ -931,6 +1049,74 @@ static void xmfs_extent_add(struct xmfs_data_reserve_result *result,
 	result->extent_count++;
 }
 
+static long xmfs_alloc_local_slot(struct xmfs_sb_info *sbi);
+
+/*
+ * Allocate from this node's portion. Caller holds space_lock.
+ * No sleeping: the mailbox thread calls this with the lock held.
+ */
+static int xmfs_slice_reserve_locked(struct xmfs_sb_info *sbi,
+				     unsigned long page_count,
+				     struct xmfs_data_reserve_result *result)
+{
+	unsigned long data_current, data_count, remaining, use;
+	unsigned long requested = page_count;
+	unsigned long allocated = 0;
+	struct xmfs_data_trunk_header *hdr;
+	long slot;
+
+	memset(result, 0, sizeof(*result));
+	data_current = sbi->local_data_current;
+	data_count = sbi->local_data_count;
+	remaining = XMFS_TRUNK_DATA_PAGES - data_count;
+
+	if (data_current && remaining) {
+		use = min(page_count, remaining);
+		hdr = xmfs_trunk_header(sbi, xmfs_trunk_index(sbi,
+				data_current & ~(sbi->trunk_size - 1)));
+		xmfs_extent_add(result, data_current, use, sbi->id);
+		sbi->local_data_current = data_current + use * PAGE_SIZE;
+		sbi->local_data_count = data_count + use;
+		if (hdr)
+			hdr->total_page_count = data_count + use;
+		page_count -= use;
+		allocated += use;
+	}
+
+	while (page_count && result->extent_count < XMFS_MAX_DATA_EXTENTS) {
+		slot = xmfs_alloc_local_slot(sbi);
+		if (slot < 0)
+			break;
+		data_current = sbi->data_area_offset + slot * sbi->trunk_size;
+		hdr = xmfs_trunk_header(sbi, slot);
+		if (hdr) {
+			hdr->magic = XMFS_DATA_TRUNK_MAGIC;
+			hdr->last_modify_version = 0;
+			atomic_long_set(&hdr->live_page_count, 0);
+		}
+		use = min_t(unsigned long, page_count, XMFS_TRUNK_DATA_PAGES);
+		xmfs_extent_add(result, data_current, use, sbi->id);
+		if (hdr)
+			hdr->total_page_count = use;
+		if (use < XMFS_TRUNK_DATA_PAGES) {
+			sbi->local_data_current = data_current +
+						  use * PAGE_SIZE;
+			sbi->local_data_count = use;
+		} else {
+			sbi->local_data_current = 0;
+			sbi->local_data_count = XMFS_TRUNK_DATA_PAGES;
+		}
+		page_count -= use;
+		allocated += use;
+	}
+
+	if (!allocated)
+		return -ENOSPC;
+	result->allocated_pages = allocated;
+	result->remaining_pages = requested - allocated;
+	return 0;
+}
+
 /*
  * Reserve up to page_count data pages. After GC, free data trunks need not
  * be adjacent, so the result is an explicit extent list rather than a
@@ -944,7 +1130,7 @@ static int xmfs_host_reserve_data_space(struct xmfs_sb_info *sbi,
 					unsigned long page_count,
 					struct xmfs_data_reserve_result *result)
 {
-	struct xmfs_sb_index *xmsi = get_xmsi(sbi);
+	struct xmfs_sb_index *xmsi;
 	unsigned long data_current, data_count;
 	long slot;
 	struct xmfs_data_trunk_header *hdr;
@@ -953,6 +1139,15 @@ static int xmfs_host_reserve_data_space(struct xmfs_sb_info *sbi,
 	unsigned long requested_pages = page_count;
 	unsigned long allocated_pages = 0;
 
+	/*
+	 * Shared memory is one pmem split into per-node portions. Host
+	 * data comes out of Host's portion. Caller already holds
+	 * space_lock; do not take it again and do not sleep.
+	 */
+	if (sbi->mode == XMFS_SHARED_MEM_MODE)
+		return xmfs_slice_reserve_locked(sbi, page_count, result);
+
+	xmsi = get_xmsi(sbi);
 	if (!xmsi)
 		return -ENOSPC;
 
@@ -1061,6 +1256,15 @@ unsigned long xmfs_local_free_pages(struct xmfs_sb_info *sbi)
 	 * trunks would leave df stuck until compact — Host looks like it
 	 * is "floating" while Slave churns Host log trunks.
 	 */
+	if (sbi->mode == XMFS_SHARED_MEM_MODE && sbi->slice_nr) {
+		if (sbi->local_data_current)
+			remaining = XMFS_TRUNK_DATA_PAGES - sbi->local_data_count;
+		used = sbi->local_used_trunks;
+		if (used > sbi->slice_nr)
+			return remaining;
+		return remaining +
+		       XMFS_TRUNK_DATA_PAGES * (sbi->slice_nr - used);
+	}
 	if (sbi->id == 0) {
 		xmsi = get_xmsi(sbi);
 		if (!xmsi)
@@ -1136,6 +1340,92 @@ bool xmfs_should_spill(struct xmfs_sb_info *sbi, unsigned long need)
 	return false;
 }
 
+int xmfs_claim_data_slice(struct xmfs_sb_info *sbi)
+{
+	struct xmfs_sb_index *xmsi;
+	unsigned long c, base, left, take, i, parts, owned;
+	int id;
+
+	if (!sbi || sbi->mode != XMFS_SHARED_MEM_MODE)
+		return 0;
+	if (sbi->id < 0 || sbi->id >= XMFS_MAX_NODES)
+		return -EINVAL;
+	if (sbi->max_chunk <= XMFS_LOG_RESERVE_TRUNKS)
+		return -ENOSPC;
+
+	id = sbi->id;
+	xmsi = get_xmsi(sbi);
+	if (!xmsi)
+		return -EIO;
+
+	for (;;) {
+		c = READ_ONCE(xmsi->slice_cursor);
+		if (c == 0) {
+			if (cmpxchg(&xmsi->slice_cursor, 0UL,
+				    (unsigned long)XMFS_LOG_RESERVE_TRUNKS) != 0)
+				continue;
+			c = XMFS_LOG_RESERVE_TRUNKS;
+		}
+		if (c >= sbi->max_chunk) {
+			put_xmsi(sbi, xmsi);
+			return -ENOSPC;
+		}
+		left = sbi->max_chunk - c;
+		owned = 0;
+		for (i = 0; i < XMFS_MAX_NODES; i++) {
+			if (READ_ONCE(xmsi->slice_len[i]))
+				owned++;
+		}
+		parts = 4;
+		if (owned + 1 >= parts)
+			take = left;
+		else
+			take = left / (parts - owned);
+		if (!take || take > left)
+			take = left;
+		if (cmpxchg(&xmsi->slice_cursor, c, c + take) == c) {
+			base = c;
+			break;
+		}
+	}
+
+	if (!sbi->local_bitmap) {
+		sbi->local_bitmap = vzalloc(sbi->max_chunk);
+		if (!sbi->local_bitmap) {
+			put_xmsi(sbi, xmsi);
+			return -ENOMEM;
+		}
+	}
+	memset(sbi->local_bitmap, 'x', sbi->max_chunk);
+	for (i = base; i < base + take && i < sbi->max_chunk; i++) {
+		u8 cur = READ_ONCE(xmsi->bitmap[i]);
+
+		if (cur == 'u' &&
+		    cmpxchg((u8 *)&xmsi->bitmap[i], (u8)'u', (u8)'s') ==
+		    (u8)'u')
+			sbi->local_bitmap[i] = 'u';
+		else if (!cur) {
+			WRITE_ONCE(xmsi->bitmap[i], (char)'s');
+			sbi->local_bitmap[i] = 'u';
+		}
+	}
+	sbi->slice_base = base;
+	sbi->slice_nr = take;
+	sbi->slice_off = sbi->data_area_offset + base * sbi->trunk_size;
+	sbi->slice_len = take * sbi->trunk_size;
+	WRITE_ONCE(xmsi->slice_off[id], sbi->slice_off);
+	WRITE_ONCE(xmsi->slice_len[id], sbi->slice_len);
+	sbi->members[id].node_id = id;
+	sbi->members[id].flags = XMFS_POOL_LOCAL;
+	sbi->members[id].data_area_offset = sbi->slice_off;
+	sbi->members[id].size = sbi->slice_off + sbi->slice_len;
+	sbi->members[id].kaddr = sbi->kaddr;
+	put_xmsi(sbi, xmsi);
+	xmfs_info(sbi->sb, "node %d owns trunks %lu + %lu at %lu",
+		  id, base, take, sbi->slice_off);
+	return 0;
+}
+
 static long xmfs_alloc_local_slot(struct xmfs_sb_info *sbi)
 {
 	unsigned long i;
@@ -1155,69 +1445,82 @@ static long xmfs_alloc_local_slot(struct xmfs_sb_info *sbi)
 int xmfs_reserve_local_data(struct xmfs_sb_info *sbi, unsigned long page_count,
 			    struct xmfs_data_reserve_result *result)
 {
-	unsigned long data_current, data_count, remaining, use;
-	unsigned long requested = page_count;
-	unsigned long allocated = 0;
-	struct xmfs_data_trunk_header *hdr;
-	long slot;
+	int ret;
 
-	if (sbi->id == 0)
+	if (sbi->id == 0 && sbi->mode != XMFS_SHARED_MEM_MODE)
 		return xmfs_host_reserve_data_space(sbi, page_count, result);
 
 	if (xmfs_quiesce_wait(sbi))
 		return -EINTR;
 
-	memset(result, 0, sizeof(*result));
 	spin_lock(&sbi->space_lock);
-	data_current = sbi->local_data_current;
-	data_count = sbi->local_data_count;
-	remaining = XMFS_TRUNK_DATA_PAGES - data_count;
-
-	if (data_current && remaining) {
-		use = min(page_count, remaining);
-		hdr = xmfs_trunk_header(sbi, xmfs_trunk_index(sbi,
-				data_current & ~(sbi->trunk_size - 1)));
-		xmfs_extent_add(result, data_current, use, sbi->id);
-		sbi->local_data_current = data_current + use * PAGE_SIZE;
-		sbi->local_data_count = data_count + use;
-		if (hdr)
-			hdr->total_page_count = data_count + use;
-		page_count -= use;
-		allocated += use;
-	}
-
-	while (page_count && result->extent_count < XMFS_MAX_DATA_EXTENTS) {
-		slot = xmfs_alloc_local_slot(sbi);
-		if (slot < 0)
-			break;
-		data_current = sbi->data_area_offset + slot * sbi->trunk_size;
-		hdr = xmfs_trunk_header(sbi, slot);
-		if (hdr) {
-			hdr->magic = XMFS_DATA_TRUNK_MAGIC;
-			hdr->last_modify_version = 0;
-			atomic_long_set(&hdr->live_page_count, 0);
-		}
-		use = min_t(unsigned long, page_count, XMFS_TRUNK_DATA_PAGES);
-		xmfs_extent_add(result, data_current, use, sbi->id);
-		if (hdr)
-			hdr->total_page_count = use;
-		if (use < XMFS_TRUNK_DATA_PAGES) {
-			sbi->local_data_current = data_current +
-						  use * PAGE_SIZE;
-			sbi->local_data_count = use;
-		} else {
-			sbi->local_data_current = 0;
-			sbi->local_data_count = XMFS_TRUNK_DATA_PAGES;
-		}
-		page_count -= use;
-		allocated += use;
-	}
+	ret = xmfs_slice_reserve_locked(sbi, page_count, result);
 	spin_unlock(&sbi->space_lock);
+	if (ret == -ENOSPC && sbi->mode == XMFS_SHARED_MEM_MODE)
+		sbi->full = true;
+	return ret;
+}
 
-	if (!allocated)
+static unsigned long xmfs_host_reserve_log_space(struct xmfs_sb_info *sbi,
+						 unsigned long ino,
+						 int entry_count);
+
+/*
+ * Publish n complete log records. Bytes are stored before used and
+ * last_update move, so a replay that observes the new tip never sees an
+ * empty slot. Caller holds space_lock. versions are assigned here.
+ */
+static int xmfs_host_emit_logs(struct xmfs_sb_info *sbi, struct xmfs_log *logs,
+			       int n, struct xmfs_rw_msg *grant, int slave_i)
+{
+	struct xmfs_log_trunk *xmlt;
+	struct xmfs_sb_index *xmsi;
+	unsigned long log_addr, version;
+	int i;
+
+	if (n <= 0)
+		return 0;
+
+	log_addr = xmfs_host_reserve_log_space(sbi, grant->i_ino, n);
+	if (!log_addr)
 		return -ENOSPC;
-	result->allocated_pages = allocated;
-	result->remaining_pages = requested - allocated;
+
+	xmsi = get_xmsi(sbi);
+	xmlt = get_log_trunk(sbi, log_addr);
+	if (!xmsi || !xmlt) {
+		if (xmsi)
+			put_xmsi(sbi, xmsi);
+		if (xmlt)
+			put_log_trunk(sbi, xmlt);
+		return -EIO;
+	}
+
+	version = xmsi->last_update + 1;
+	for (i = 0; i < n; i++) {
+		logs[i].version = version + i;
+		memcpy(&xmlt->log[xmlt->used + i], &logs[i], sizeof(logs[i]));
+	}
+	/* Log bytes land before last_update moves. */
+	smp_wmb();
+	grant->log_trunk_addr = log_addr;
+	grant->log_slot_start = xmlt->used;
+	grant->log_slot_count = n;
+	grant->version = version;
+	xmlt->used += n;
+	xmsi->last_update += n;
+	if (slave_i == 0) {
+		spin_lock(&sbi->version_lock);
+		/*
+		 * This emit is the next record only when replay has already
+		 * consumed everything before it. Otherwise leave the cursor
+		 * so the gap, including slave UPDATEs, is applied on lookup.
+		 */
+		if (sbi->last_update + 1 == version)
+			sbi->last_update = xmsi->last_update;
+		spin_unlock(&sbi->version_lock);
+	}
+	put_log_trunk(sbi, xmlt);
+	put_xmsi(sbi, xmsi);
 	return 0;
 }
 
@@ -1227,16 +1530,19 @@ static unsigned long xmfs_host_reserve_log_space(struct xmfs_sb_info *sbi,
 {
 	struct xmfs_sb_index *xmsi = get_xmsi(sbi);
 	struct xmfs_log_trunk *xmlt;
+	struct xmfs_log_trunk *old;
 	unsigned long addr;
 	long slot;
 
 	if (!xmsi)
 		return 0;
 
-	xmlt = get_log_trunk(sbi, xmsi->log_current);
+	if (!xmsi->log_current)
+		xmsi->log_current = xmsi->log_start;
+	xmlt = xmsi->log_current ? get_log_trunk(sbi, xmsi->log_current) : NULL;
 	if (!xmlt || xmlt->used + entry_count > MAX_LOG_PER_TRUNK) {
 		if (xmlt) {
-			xmlt->version_max = sbi->last_update;
+			xmlt->version_max = xmsi->last_update;
 			put_log_trunk(sbi, xmlt);
 		}
 		slot = xmfs_alloc_and_mark_slot(xmsi, sbi, 'l');
@@ -1252,16 +1558,18 @@ static unsigned long xmfs_host_reserve_log_space(struct xmfs_sb_info *sbi,
 		memset(xmlt, 0, sbi->trunk_size);
 		xmlt->used = 0;
 		xmlt->next_trunk = 0;
-		xmlt->version_base = sbi->last_update + 1;
+		xmlt->version_base = xmsi->last_update + 1;
 		xmlt->version_max = 0;
 		put_log_trunk(sbi, xmlt);
 
-		struct xmfs_log_trunk *old =
-			get_log_trunk(sbi, xmsi->log_current);
-		if (old) {
+		old = xmsi->log_current ?
+			get_log_trunk(sbi, xmsi->log_current) : NULL;
+		if (old && xmsi->log_current != addr) {
 			old->next_trunk = addr;
 			put_log_trunk(sbi, old);
 		}
+		if (!xmsi->log_start)
+			xmsi->log_start = addr;
 		xmsi->log_current = addr;
 		sbi->log_current =
 			addr + offsetof(struct xmfs_log_trunk, log[0]);
@@ -1269,6 +1577,7 @@ static unsigned long xmfs_host_reserve_log_space(struct xmfs_sb_info *sbi,
 	}
 
 	addr = xmsi->log_current;
+	xmfs_ensure_log_chain(sbi, xmsi);
 	put_log_trunk(sbi, xmlt);
 	put_xmsi(sbi, xmsi);
 	return addr;
@@ -1278,12 +1587,15 @@ void xmfs_host_handle_urma_request(struct xmfs_sb_info *sbi, int slave_i,
 				   struct xmfs_rw_msg *req,
 				   struct xmfs_rw_msg *grant)
 {
-	struct xmfs_log_trunk *xmlt;
 	struct xmfs_data_reserve_result dr;
-	struct xmfs_sb_index *xmsi;
-	unsigned long log_addr;
-	int log_needed;
+	struct xmfs_log xm_log = {};
 	int data_err;
+	int err = 0;
+	int n = 0;
+	unsigned int e;
+	unsigned long index;
+	const char *link_name;
+	const char *extra;
 
 	if (req->ops == XMFS_SETATTR) {
 		struct iattr *attr = (struct iattr *)req->name;
@@ -1334,41 +1646,29 @@ void xmfs_host_handle_urma_request(struct xmfs_sb_info *sbi, int slave_i,
 			return;
 		}
 
-		log_addr = xmfs_host_reserve_log_space(sbi, req->i_ino, 1);
-		if (log_addr == 0) {
+		/*
+		 * Size change is fully described by the request. Write the
+		 * SETATTR record before last_update moves; the caller does
+		 * not come back to fill the slot.
+		 */
+		grant->type = MSG_RW_GRANT;
+		grant->request_id = req->request_id;
+		grant->slave_id = req->slave_id;
+		grant->ops = req->ops;
+		grant->i_ino = req->i_ino;
+		grant->size = attr->ia_size;
+		memset(&xm_log, 0, sizeof(xm_log));
+		xm_log.ops = XMFS_SETATTR;
+		xm_log.i_ino = req->i_ino;
+		xm_log.size = attr->ia_size;
+		xm_log.writer_id = req->slave_id;
+		err = xmfs_host_emit_logs(sbi, &xm_log, 1, grant, slave_i);
+		if (err) {
 			spin_unlock(&sbi->space_lock);
 			grant->type = MSG_RW_ERROR;
 			return;
 		}
-
-		xmlt = get_log_trunk(sbi, log_addr);
-		if (xmlt) {
-			grant->type = MSG_RW_GRANT;
-			grant->request_id = req->request_id;
-			grant->slave_id = req->slave_id;
-			grant->ops = req->ops;
-			grant->log_trunk_addr = log_addr;
-			grant->log_slot_start = xmlt->used;
-			grant->log_slot_count = 1;
-			memset(&xmlt->log[xmlt->used], 0, sizeof(struct xmfs_log));
-			xmlt->used++;
-			put_log_trunk(sbi, xmlt);
-		} else {
-			grant->type = MSG_RW_ERROR;
-		}
-
-		xmsi = get_xmsi(sbi);
-		if (xmsi) {
-			grant->version = xmsi->last_update + 1;
-			xmsi->last_update += 1;
-			put_xmsi(sbi, xmsi);
-		} else {
-			grant->version = 1;
-		}
-		grant->i_ino = req->i_ino;
-		grant->size = req->size;
 		spin_unlock(&sbi->space_lock);
-		xmfs_pending_grant_add(sbi, grant);
 		xmfs_host_set_node_free_pages(sbi, 0, xmfs_local_free_pages(sbi));
 		return;
 	}
@@ -1460,75 +1760,37 @@ void xmfs_host_handle_urma_request(struct xmfs_sb_info *sbi, int slave_i,
 		grant->remaining_pages = 0;
 	}
 
-	log_needed = req->log_entries;
+	if ((req->ops == XMFS_SYMLINK || req->ops == XMFS_XATTR) &&
+	    req->extent_count > 0 && grant->extent_count == 0) {
+		grant->extent_count = req->extent_count;
+		grant->allocated_pages = req->allocated_pages;
+		grant->remaining_pages = req->remaining_pages;
+		memcpy(grant->extents, req->extents, sizeof(grant->extents));
+	}
+
 	/*
-	 * One log slot per UPDATE extent that will actually be written.
-	 * Do not guess min(data_pages, MAX_EXTENTS) — that over-reserves
-	 * empty holes. Slave-local UPDATE should pre-fill req->extent_count
-	 * before the grant so Host can reserve exactly.
+	 * Address-only: the caller still has to store bytes. Do not publish
+	 * a log record or move last_update. A later commit=1 request writes
+	 * the record after those bytes are in place.
 	 */
-	if (req->ops == XMFS_UPDATE && grant->extent_count > 0)
-		log_needed = max_t(int, log_needed, (int)grant->extent_count);
-	else if (req->ops == XMFS_UPDATE && req->extent_count > 0)
-		log_needed = max_t(int, log_needed, (int)req->extent_count);
-	if (req->ops == XMFS_RENAME)
-		log_needed = max(log_needed, 2);
-	if (req->ops == XMFS_SYMLINK)
-		log_needed = max(log_needed, 2);
-
-	if (log_needed > 0) {
-		log_addr = xmfs_host_reserve_log_space(sbi, req->i_ino,
-						       log_needed);
-		if (log_addr == 0) {
-			spin_unlock(&sbi->space_lock);
-			grant->type = MSG_RW_ERROR;
-			return;
-		}
-
-		xmlt = get_log_trunk(sbi, log_addr);
-		if (xmlt) {
-			grant->log_trunk_addr = log_addr;
-			grant->log_slot_start = xmlt->used;
-			grant->log_slot_count = log_needed;
-			/*
-			 * Zero reserved slots so replay does not treat
-			 * leftover garbage as a valid ops and skip ahead
-			 * to a later empty hole (e.g. jump to slot 53).
-			 */
-			memset(&xmlt->log[xmlt->used], 0,
-			       log_needed * sizeof(struct xmfs_log));
-			xmlt->used += log_needed;
-			put_log_trunk(sbi, xmlt);
-		}
-	} else {
+	if ((req->ops == XMFS_UPDATE && !req->commit) ||
+	    (req->ops == XMFS_XATTR && req->data_pages > 0 && !req->commit) ||
+	    (req->ops == XMFS_SYMLINK && req->data_pages > 0 && !req->commit &&
+	     req->extent_count == 0)) {
 		grant->log_trunk_addr = 0;
-		grant->log_slot_start = 0;
-		grant->log_slot_count = log_needed;
+		grant->log_slot_count = 0;
+		grant->i_ino = req->i_ino;
+		grant->size = req->size;
+		spin_unlock(&sbi->space_lock);
+		xmfs_host_set_node_free_pages(sbi, 0,
+					      xmfs_local_free_pages(sbi));
+		return;
 	}
 
 	if (req->i_ino == 0)
 		grant->assigned_ino = get_next_ino();
 	else
 		grant->assigned_ino = req->i_ino;
-
-	xmsi = get_xmsi(sbi);
-	if (xmsi) {
-		grant->version = xmsi->last_update + 1;
-		xmsi->last_update += max(log_needed, 1);
-		/*
-		 * Host fills these slots in this syscall; keep last_update
-		 * in lockstep so lookup does not replay our own grant.
-		 */
-		if (slave_i == 0) {
-			spin_lock(&sbi->version_lock);
-			if (xmsi->last_update > sbi->last_update)
-				sbi->last_update = xmsi->last_update;
-			spin_unlock(&sbi->version_lock);
-		}
-		put_xmsi(sbi, xmsi);
-	} else {
-		grant->version = 1;
-	}
 
 	if (req->ops == XMFS_CREATE || req->ops == XMFS_MKDIR ||
 	    req->ops == XMFS_SYMLINK || req->ops == XMFS_LINK) {
@@ -1626,7 +1888,7 @@ void xmfs_host_handle_urma_request(struct xmfs_sb_info *sbi, int slave_i,
 			grant->assigned_ino = victim_ino;
 	}
 
-	if (req->ops == XMFS_UPDATE) {
+	if (req->ops == XMFS_UPDATE && req->commit) {
 		struct xmfs_inode_table *ctbl =
 			(void *)(sbi->kaddr + INODE_TABLE_OFFSET);
 		unsigned long ci;
@@ -1648,8 +1910,185 @@ void xmfs_host_handle_urma_request(struct xmfs_sb_info *sbi, int slave_i,
 
 	grant->i_ino = req->i_ino;
 	grant->size = req->size;
+
+	memset(&xm_log, 0, sizeof(xm_log));
+	n = 0;
+	err = 0;
+	index = req->file_index;
+	link_name = req->name;
+	extra = NULL;
+	xm_log.writer_id = req->slave_id;
+	xm_log.i_ino = grant->assigned_ino ? grant->assigned_ino :
+					     req->i_ino;
+	xm_log.p_ino = req->p_ino;
+	xm_log.mode = req->mode;
+	xm_log.size = req->size;
+
+	switch (req->ops) {
+	case XMFS_CREATE:
+		xm_log.ops = XMFS_CREATE;
+		xm_log.data_offset = ktime_get_real_seconds();
+		xm_log.offset = ktime_get_real_ns() % NSEC_PER_SEC;
+		if (!S_ISREG(req->mode) && !S_ISDIR(req->mode) &&
+		    !S_ISLNK(req->mode)) {
+			xm_log.index = 1;
+			xm_log.end_index = req->file_index;
+		}
+		memcpy(xm_log.name, req->name, strnlen(req->name, 255));
+		n = 1;
+		break;
+	case XMFS_MKDIR:
+		xm_log.ops = XMFS_MKDIR;
+		xm_log.data_offset = ktime_get_real_seconds();
+		xm_log.offset = ktime_get_real_ns() % NSEC_PER_SEC;
+		xm_log.size = req->size ? req->size : 4096;
+		memcpy(xm_log.name, req->name, strnlen(req->name, 255));
+		n = 1;
+		break;
+	case XMFS_LINK:
+		xm_log.ops = XMFS_LINK;
+		xm_log.end_index = req->i_ino;
+		xm_log.i_ino = req->i_ino;
+		xm_log.data_offset = ktime_get_real_seconds();
+		xm_log.offset = ktime_get_real_ns() % NSEC_PER_SEC;
+		memcpy(xm_log.name, req->name, strnlen(req->name, 255));
+		n = 1;
+		break;
+	case XMFS_DELETE:
+		xm_log.ops = XMFS_DELETE;
+		xm_log.i_ino = req->i_ino;
+		memcpy(xm_log.name, req->name, strnlen(req->name, 255));
+		n = 1;
+		break;
+	case XMFS_XATTR:
+		xm_log.ops = XMFS_XATTR;
+		xm_log.i_ino = req->i_ino;
+		xm_log.index = req->size;
+		xm_log.size = req->mode;
+		memcpy(xm_log.name, req->name, strnlen(req->name, 255));
+		xm_log.end_index = strnlen(xm_log.name, 255);
+		if (grant->extent_count > 0)
+			xm_log.data_offset = grant->extents[0].addr;
+		n = 1;
+		break;
+	case XMFS_UPDATE: {
+		int slot0 = -1;
+		unsigned long ver0 = 0;
+
+		if (!grant->extent_count) {
+			err = -EINVAL;
+			break;
+		}
+		for (e = 0; e < grant->extent_count; e++) {
+			struct xmfs_log one = {};
+
+			one.ops = XMFS_UPDATE;
+			one.i_ino = req->i_ino;
+			one.writer_id = req->slave_id;
+			one.index = index;
+			one.end_index = index + grant->extents[e].pages;
+			one.data_offset = xmfs_pack_addr(
+				grant->extents[e].node_id,
+				grant->extents[e].addr);
+			one.size = req->size;
+			index = one.end_index;
+			err = xmfs_host_emit_logs(sbi, &one, 1, grant,
+						 slave_i);
+			if (err)
+				break;
+			if (slot0 < 0) {
+				slot0 = grant->log_slot_start;
+				ver0 = grant->version;
+			}
+		}
+		if (!err && slot0 >= 0) {
+			grant->log_slot_start = slot0;
+			grant->log_slot_count = grant->extent_count;
+			grant->version = ver0;
+		}
+		n = 0;
+		break;
+	}
+	case XMFS_SYMLINK:
+		xm_log.ops = XMFS_SYMLINK;
+		xm_log.data_offset = ktime_get_real_seconds();
+		memcpy(xm_log.name, link_name,
+		       strnlen(link_name, 255));
+		err = xmfs_host_emit_logs(sbi, &xm_log, 1, grant,
+					  slave_i);
+		if (!err) {
+			struct xmfs_log xm_log1 = {};
+			size_t link_len = strnlen(link_name, 255);
+
+			extra = link_name + link_len + 1;
+			xm_log1.ops = XMFS_SYMLINK;
+			xm_log1.i_ino = grant->assigned_ino;
+			xm_log1.p_ino = req->p_ino;
+			xm_log1.writer_id = req->slave_id;
+			if (grant->extent_count > 0) {
+				xm_log1.index = req->size + 1;
+				xm_log1.end_index = xmfs_pack_addr(
+					grant->extents[0].node_id,
+					grant->extents[0].addr);
+			} else if (extra < req->name + sizeof(req->name)) {
+				/*
+				 * end_index 0 means the target is
+				 * inline in name[]. index must be
+				 * non-zero or readers skip the record.
+				 */
+				xm_log1.index = req->size ? req->size : 1;
+				xm_log1.end_index = 0;
+				memcpy(xm_log1.name, extra,
+				       strnlen(extra, 255));
+			}
+			err = xmfs_host_emit_logs(sbi, &xm_log1, 1,
+						  grant, slave_i);
+			/*
+			 * First record's slot is log_slot_start - 1
+			 * after the second emit advanced it. Callers
+			 * that read the target use slot_start of the
+			 * second record. Keep the second slot.
+			 */
+		}
+		n = 0;
+		break;
+	case XMFS_RENAME: {
+		struct xmfs_log xm_log1 = {};
+		size_t old_len = strnlen(req->name, 255);
+		const char *new_name = req->name + old_len + 1;
+
+		xm_log.ops = XMFS_RENAME;
+		xm_log.i_ino = req->i_ino;
+		xm_log.p_ino = req->p_ino;
+		xm_log.end_index = -1;
+		memcpy(xm_log.name, req->name, old_len);
+		err = xmfs_host_emit_logs(sbi, &xm_log, 1, grant,
+					  slave_i);
+		if (err)
+			break;
+		xm_log1.ops = XMFS_RENAME;
+		xm_log1.i_ino = req->i_ino;
+		xm_log1.p_ino = req->assigned_ino;
+		xm_log1.writer_id = req->slave_id;
+		memcpy(xm_log1.name, new_name, strnlen(new_name, 255));
+		err = xmfs_host_emit_logs(sbi, &xm_log1, 1, grant,
+					  slave_i);
+		n = 0;
+		break;
+	}
+	default:
+		n = 0;
+		break;
+	}
+	if (n == 1)
+		err = xmfs_host_emit_logs(sbi, &xm_log, 1, grant,
+					  slave_i);
+	if (err) {
+		spin_unlock(&sbi->space_lock);
+		grant->type = MSG_RW_ERROR;
+		return;
+	}
+
 	spin_unlock(&sbi->space_lock);
-	/* Host pool may have changed (data/log reserve); refresh node 0. */
 	xmfs_host_set_node_free_pages(sbi, 0, xmfs_local_free_pages(sbi));
-	xmfs_pending_grant_add(sbi, grant);
 }

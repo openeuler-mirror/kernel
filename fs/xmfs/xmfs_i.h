@@ -102,6 +102,8 @@ enum xmfs_mbox_state {
 
 /* Every page of a trunk is data now that headers live in HEADER_TABLE. */
 #define XMFS_TRUNK_DATA_PAGES 512
+/* Trunks kept for the host log; the rest is split into per-node portions. */
+#define XMFS_LOG_RESERVE_TRUNKS 2
 
 /* XMFS data align is 64KB */
 #define XMFS_DATA_SHIFT 16
@@ -241,6 +243,14 @@ struct xmfs_rw_msg {
 	unsigned int spill;
 	unsigned int target_node;
 	unsigned int local_free_pages;
+	/*
+	 * commit=1: data bytes are already stored in extents[]. Host writes
+	 * the log records and only then publishes used/last_update.
+	 * commit=0 on UPDATE/XATTR/long symlink: hand out addresses only.
+	 * file_index is the first file page covered by extents[0].
+	 */
+	unsigned int commit;
+	unsigned long file_index;
 	struct xmfs_data_extent extents[XMFS_MAX_DATA_EXTENTS];
 	unsigned long assigned_ino;
 	int status;
@@ -399,6 +409,15 @@ struct xmfs_sb_index {
 	int bitmap_size;
 	/* Authoritative free data pages reported by each pool owner. */
 	unsigned long node_free_pages[XMFS_MAX_NODES];
+	/*
+	 * Shared-memory portions of the one pmem. Trunks below
+	 * XMFS_LOG_RESERVE_TRUNKS stay with the host log. slice_cursor is
+	 * the next data trunk not yet handed to a node. slice_off/len are
+	 * that node's absolute range inside the unified mapping.
+	 */
+	unsigned long slice_cursor;
+	unsigned long slice_off[XMFS_MAX_NODES];
+	unsigned long slice_len[XMFS_MAX_NODES];
 	char bitmap[];
 };
 
@@ -609,6 +628,10 @@ struct xmfs_sb_info {
 	unsigned long local_data_count;
 	unsigned long local_used_trunks;
 	char *local_bitmap;
+	unsigned long slice_base;
+	unsigned long slice_nr;
+	unsigned long slice_off;
+	unsigned long slice_len;
 	unsigned long peer_free_pages[XMFS_MAX_NODES];
 	dev_t dev;
 	int freq;
@@ -684,6 +707,8 @@ struct xmfs_sb_info {
 	u32 mbox_cursor;
 	u32 mbox_epoch;
 	bool mbox_dead;
+	/* UPDATE commits posted by a slave and not yet reaped. */
+	atomic_t mbox_bg;
 };
 
 static inline struct xmfs_sb_info *XMFS_SB(struct super_block *sb)
@@ -1008,6 +1033,7 @@ int xmfs_import_jetty(struct xmfs_sb_info *sbi, struct urma_info info,
 int xmfs_import_peer(struct xmfs_sb_info *sbi, const struct xmfs_pool_pub *pub);
 int xmfs_urma_register_pool_seg(struct xmfs_sb_info *sbi);
 void xmfs_fill_pool_pub(struct xmfs_sb_info *sbi, struct xmfs_pool_pub *pub);
+int xmfs_claim_data_slice(struct xmfs_sb_info *sbi);
 int xmfs_reserve_local_data(struct xmfs_sb_info *sbi, unsigned long page_count,
 			    struct xmfs_data_reserve_result *result);
 unsigned long xmfs_local_free_pages(struct xmfs_sb_info *sbi);
@@ -1021,6 +1047,7 @@ int xmfs_send_request(struct xmfs_sb_info *sbi, struct xmfs_rw_msg *req,
 		      struct xmfs_grant_wait *gw, int id);
 int xmfs_mbox_send_request(struct xmfs_sb_info *sbi, struct xmfs_rw_msg *req,
 			   struct xmfs_grant_wait *gw, int id);
+int xmfs_mbox_post_commit(struct xmfs_sb_info *sbi, struct xmfs_rw_msg *req);
 int xmfs_mbox_publish(struct xmfs_sb_info *sbi);
 int xmfs_mbox_start(struct xmfs_sb_info *sbi);
 void xmfs_mbox_stop(struct xmfs_sb_info *sbi);
@@ -1075,6 +1102,8 @@ int xmfs_inode_eq(struct inode *inode, void *_ino);
 int xmfs_inode_set(struct inode *inode, void *_ino);
 unsigned int xmfs_inode_table_sync_nlink(struct xmfs_inode_table *tbl,
 					 unsigned long ino);
+bool xmfs_inode_table_dir_empty(struct xmfs_inode_table *tbl,
+				unsigned long ino);
 bool xmfs_inode_table_remove(struct xmfs_inode_table *tbl, unsigned long ino,
 			     unsigned long p_ino, const char *name);
 int xmfs_inode_table_rename(struct xmfs_inode_table *tbl, unsigned long ino,

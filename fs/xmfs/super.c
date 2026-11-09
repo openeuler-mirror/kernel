@@ -379,16 +379,30 @@ static int xmfs_statfs(struct dentry *dentry, struct kstatfs *buf)
 	buf->f_bsize = sbi->trunk_size;
 	buf->f_namelen = NAME_MAX;
 	bfree = 0;
-	for (i = 0; i < XMFS_MAX_NODES; i++) {
-		if (!sbi->members[i].size)
-			continue;
-		if (sbi->members[i].size <= sbi->members[i].data_area_offset)
-			continue;
-		blocks += (sbi->members[i].size -
-			   sbi->members[i].data_area_offset) /
-			  sbi->trunk_size;
-		bfree += READ_ONCE(xmsi->node_free_pages[i]) /
-			 XMFS_TRUNK_DATA_PAGES;
+	if (sbi->mode == XMFS_SHARED_MEM_MODE) {
+		for (i = 0; i < XMFS_MAX_NODES; i++) {
+			unsigned long len = READ_ONCE(xmsi->slice_len[i]);
+
+			if (!len)
+				continue;
+			blocks += len / sbi->trunk_size;
+			bfree += READ_ONCE(xmsi->node_free_pages[i]) /
+				 XMFS_TRUNK_DATA_PAGES;
+		}
+	}
+	if (!blocks) {
+		for (i = 0; i < XMFS_MAX_NODES; i++) {
+			if (!sbi->members[i].size)
+				continue;
+			if (sbi->members[i].size <=
+			    sbi->members[i].data_area_offset)
+				continue;
+			blocks += (sbi->members[i].size -
+				   sbi->members[i].data_area_offset) /
+				  sbi->trunk_size;
+			bfree += READ_ONCE(xmsi->node_free_pages[i]) /
+				 XMFS_TRUNK_DATA_PAGES;
+		}
 	}
 	if (!blocks)
 		blocks = sbi->max_chunk +
@@ -1460,7 +1474,14 @@ static int xmfs_configure_super(struct super_block *sb,
 		sbi->log_size = xmsi->log_size;
 		ctx->log_size = sbi->log_size;
 		xmfs_init_log_geometry(sbi, ctx->log_size);
-		xmfs_configure_header_table(sbi, ctx->size, sbi->id == 0);
+		/*
+		 * Shared memory is the host pool. A slave that lays its
+		 * data area out at offset 0 writes through the mailbox and
+		 * the inode table. URMA slaves keep a private pool.
+		 */
+		xmfs_configure_header_table(sbi, ctx->size,
+					    sbi->id == 0 ||
+					    sbi->mode == XMFS_SHARED_MEM_MODE);
 	}
 
 	sbi->max_chunk =
@@ -1480,9 +1501,12 @@ static int xmfs_configure_super(struct super_block *sb,
 		sbi->nr_members = sbi->id + 1;
 	if (sbi->id && !sbi->local_bitmap && sbi->max_chunk) {
 		sbi->local_bitmap = vzalloc(sbi->max_chunk);
-		if (sbi->local_bitmap)
-			memset(sbi->local_bitmap, 'u', sbi->max_chunk);
+		if (!sbi->local_bitmap)
+			return -ENOMEM;
+		memset(sbi->local_bitmap, 'u', sbi->max_chunk);
 	}
+	if (sbi->id && sbi->mode == XMFS_SHARED_MEM_MODE)
+		return xmfs_claim_data_slice(sbi);
 
 	return 0;
 }
@@ -1725,6 +1749,9 @@ static int xmfs_fill_super(struct super_block *sb, struct fs_context *fc)
 	 */
 	if (ctx->host) {
 		err = xmfs_finalize_host_mount(sb, ctx, xmsi);
+		if (err)
+			goto release_root;
+		err = xmfs_claim_data_slice(sbi);
 		if (err)
 			goto release_root;
 		/*

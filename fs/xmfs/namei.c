@@ -379,18 +379,15 @@ static int xmfs_do_create_slave(struct xmfs_sb_info *sbi, struct inode *dir,
 	struct xmfs_slave_meta *meta;
 	struct xmfs_rw_msg *req, *grant;
 	struct xmfs_grant_wait *gw;
-	struct xmfs_log *xm_log;
 	struct inode *inode;
 	struct xmfs_inode_info *xmfs_inode;
 	int err;
-	unsigned long log_off;
 
 	meta = kzalloc(sizeof(*meta), GFP_KERNEL);
 	if (!meta)
 		return -ENOMEM;
 	req = &meta->req;
 	gw = &meta->gw;
-	xm_log = &meta->log;
 
 	req->ops = XMFS_CREATE;
 	req->mode = mode | S_IFREG;
@@ -413,39 +410,11 @@ static int xmfs_do_create_slave(struct xmfs_sb_info *sbi, struct inode *dir,
 		goto out;
 	}
 	grant = &gw->grant;
-	if (!grant->log_trunk_addr) {
+	if (grant->type == MSG_RW_ERROR || !grant->log_trunk_addr) {
 		xmfs_error(sbi->sb,
 			   "create grant empty log trunk id=%d name=%s type=%d",
 			   sbi->id, dentry->d_name.name, grant->type);
 		err = -EIO;
-		goto out;
-	}
-
-	log_off = grant->log_trunk_addr +
-		  offsetof(struct xmfs_log_trunk, log[0]) +
-		  grant->log_slot_start * sizeof(struct xmfs_log);
-	xm_log->index = 0;
-	xm_log->end_index = 0;
-	xm_log->ops = XMFS_CREATE;
-	xm_log->data_offset = ktime_get_real_seconds();
-	xm_log->mode = mode | S_IFREG;
-	xm_log->offset = ktime_get_real_ns() % NSEC_PER_SEC;
-	xm_log->version = grant->version;
-	memcpy(xm_log->name, dentry->d_name.name,
-	       min(dentry->d_name.len, 255UL));
-	if (dentry->d_name.len < 256)
-		xm_log->name[dentry->d_name.len] = '\0';
-	xm_log->p_ino = dir->i_ino;
-	xm_log->i_ino = grant->assigned_ino;
-	xm_log->writer_id = sbi->id;
-	xm_log->size = 0;
-	err = xmfs_data_write(sbi, log_off, xm_log, sizeof(*xm_log));
-	if (err) {
-		xmfs_error(sbi->sb,
-			   "create log write fail id=%d err=%d name=%s trunk=%lu slot=%u ver=%lu ino=%lu off=%lu",
-			   sbi->id, err, xm_log->name, grant->log_trunk_addr,
-			   grant->log_slot_start, grant->version,
-			   grant->assigned_ino, log_off);
 		goto out;
 	}
 
@@ -489,18 +458,15 @@ static int xmfs_do_mkdir_slave(struct xmfs_sb_info *sbi, struct inode *dir,
 	struct xmfs_slave_meta *meta;
 	struct xmfs_rw_msg *req, *grant;
 	struct xmfs_grant_wait *gw;
-	struct xmfs_log *xm_log;
 	struct inode *inode;
 	struct xmfs_inode_info *xmfs_inode;
 	int err;
-	unsigned long log_off;
 
 	meta = kzalloc(sizeof(*meta), GFP_KERNEL);
 	if (!meta)
 		return -ENOMEM;
 	req = &meta->req;
 	gw = &meta->gw;
-	xm_log = &meta->log;
 
 	req->ops = XMFS_MKDIR;
 	req->mode = mode | S_IFDIR;
@@ -525,38 +491,11 @@ static int xmfs_do_mkdir_slave(struct xmfs_sb_info *sbi, struct inode *dir,
 		goto out;
 	}
 	grant = &gw->grant;
-	if (!grant->log_trunk_addr) {
+	if (grant->type == MSG_RW_ERROR || !grant->log_trunk_addr) {
 		xmfs_error(sbi->sb,
 			   "mkdir grant empty log trunk id=%d name=%s",
 			   sbi->id, dentry->d_name.name);
 		err = -EIO;
-		goto out;
-	}
-
-	log_off = grant->log_trunk_addr +
-		  offsetof(struct xmfs_log_trunk, log[0]) +
-		  grant->log_slot_start * sizeof(struct xmfs_log);
-	xm_log->index = 0;
-	xm_log->end_index = 0;
-	xm_log->ops = XMFS_MKDIR;
-	xm_log->data_offset = ktime_get_real_seconds();
-	xm_log->mode = mode | S_IFDIR;
-	xm_log->offset = ktime_get_real_ns() % NSEC_PER_SEC;
-	xm_log->version = grant->version;
-	memcpy(xm_log->name, dentry->d_name.name,
-	       min(dentry->d_name.len, 255UL));
-	if (dentry->d_name.len < 256)
-		xm_log->name[dentry->d_name.len] = '\0';
-	xm_log->p_ino = dir->i_ino;
-	xm_log->i_ino = grant->assigned_ino;
-	xm_log->writer_id = sbi->id;
-	xm_log->size = 4096;
-	err = xmfs_data_write(sbi, log_off, xm_log, sizeof(*xm_log));
-	if (err) {
-		xmfs_error(sbi->sb,
-			   "mkdir log write fail id=%d err=%d name=%s trunk=%lu slot=%u",
-			   sbi->id, err, xm_log->name, grant->log_trunk_addr,
-			   grant->log_slot_start);
 		goto out;
 	}
 
@@ -599,8 +538,6 @@ static int xmfs_do_unlink_slave(struct xmfs_sb_info *sbi, struct inode *dir,
 {
 	struct xmfs_rw_msg req = {}, grant = {};
 	int err;
-	struct xmfs_log xm_log;
-	unsigned long log_off;
 
 	req.ops = XMFS_DELETE;
 	req.p_ino = dir->i_ino;
@@ -620,20 +557,8 @@ static int xmfs_do_unlink_slave(struct xmfs_sb_info *sbi, struct inode *dir,
 	if (err)
 		return err;
 	grant = gw.grant;
-
-	log_off = grant.log_trunk_addr +
-		  offsetof(struct xmfs_log_trunk, log[0]) +
-		  grant.log_slot_start * sizeof(struct xmfs_log);
-	xm_log.ops = XMFS_DELETE;
-	xm_log.i_ino = dentry->d_inode->i_ino;
-	xm_log.p_ino = dir->i_ino;
-	xm_log.version = grant.version;
-	memcpy(xm_log.name, dentry->d_name.name,
-	       min(dentry->d_name.len, 255UL));
-	if (dentry->d_name.len < 256)
-		xm_log.name[dentry->d_name.len] = '\0';
-	xm_log.writer_id = sbi->id;
-	xmfs_data_write(sbi, log_off, &xm_log, sizeof(xm_log));
+	if (grant.type == MSG_RW_ERROR || !grant.log_trunk_addr)
+		return -EIO;
 
 	if (d_inode(dentry)->i_nlink > 0)
 		drop_nlink(d_inode(dentry));
@@ -648,11 +573,9 @@ static int xmfs_do_symlink_slave(struct xmfs_sb_info *sbi, struct inode *dir,
 	struct xmfs_slave_meta *meta;
 	struct xmfs_rw_msg *req;
 	struct xmfs_grant_wait *gw;
-	struct xmfs_log *xm_log, *xm_log1;
 	struct inode *inode;
 	struct xmfs_inode_info *xmfs_inode;
 	unsigned int len = strlen(symname) + 1;
-	unsigned long log_off;
 	int err;
 
 	if (len > PAGE_SIZE)
@@ -663,20 +586,31 @@ static int xmfs_do_symlink_slave(struct xmfs_sb_info *sbi, struct inode *dir,
 		return -ENOMEM;
 	req = &meta->req;
 	gw = &meta->gw;
-	xm_log = &meta->log;
-	xm_log1 = &meta->log2;
 
 	req->ops = XMFS_SYMLINK;
 	req->mode = S_IFLNK | 0777;
 	req->p_ino = dir->i_ino;
 	req->i_ino = 0;
-	req->data_pages = (len > 255) ? 1 : 0;
-	req->log_entries = 2;
 	req->size = strlen(symname);
-	memcpy(req->name, dentry->d_name.name, dentry->d_name.len + 1);
-
 	req->type = MSG_RW_REQUEST;
 	req->slave_id = sbi->id;
+	memcpy(req->name, dentry->d_name.name, dentry->d_name.len + 1);
+
+	/*
+	 * Short target rides in the message after the link name. A longer
+	 * target is stored in a data page first; Host writes the log only
+	 * on the second request.
+	 */
+	if (dentry->d_name.len + 1 + len <= sizeof(req->name)) {
+		memcpy(req->name + dentry->d_name.len + 1, symname, len);
+		req->commit = 1;
+		req->data_pages = 0;
+		req->log_entries = 2;
+	} else {
+		req->commit = 0;
+		req->data_pages = 1;
+		req->log_entries = 0;
+	}
 	req->request_id = xmfs_next_request_id(sbi);
 
 	init_completion(&gw->done);
@@ -684,6 +618,38 @@ static int xmfs_do_symlink_slave(struct xmfs_sb_info *sbi, struct inode *dir,
 	err = xmfs_send_request(sbi, req, gw, 0);
 	if (err)
 		goto out;
+	if (gw->grant.type == MSG_RW_ERROR) {
+		err = -EIO;
+		goto out;
+	}
+
+	if (!req->commit) {
+		if (!gw->grant.extent_count) {
+			err = -EIO;
+			goto out;
+		}
+		xmfs_data_write(sbi,
+				xmfs_pack_addr(gw->grant.extents[0].node_id,
+					       gw->grant.extents[0].addr),
+				symname, min_t(size_t, len, PAGE_SIZE));
+		req->commit = 1;
+		req->data_pages = 0;
+		req->log_entries = 2;
+		req->extent_count = gw->grant.extent_count;
+		req->allocated_pages = gw->grant.allocated_pages;
+		memcpy(req->extents, gw->grant.extents, sizeof(req->extents));
+		req->request_id = xmfs_next_request_id(sbi);
+		reinit_completion(&gw->done);
+		xa_store(&sbi->urma_cfg.grant_waits, req->request_id, gw,
+			 GFP_KERNEL);
+		err = xmfs_send_request(sbi, req, gw, 0);
+		if (err)
+			goto out;
+		if (gw->grant.type == MSG_RW_ERROR) {
+			err = -EIO;
+			goto out;
+		}
+	}
 
 	inode = iget5_locked(dir->i_sb, gw->grant.assigned_ino, xmfs_inode_eq,
 			     xmfs_inode_set, &gw->grant.assigned_ino);
@@ -713,54 +679,10 @@ static int xmfs_do_symlink_slave(struct xmfs_sb_info *sbi, struct inode *dir,
 	xa_store(&sbi->pinned_inodes, inode->i_ino, inode, GFP_KERNEL);
 	XMFS_I(inode)->pinned = true;
 
-	log_off = gw->grant.log_trunk_addr +
-		  offsetof(struct xmfs_log_trunk, log[0]) +
-		  gw->grant.log_slot_start * sizeof(struct xmfs_log);
-	xm_log->index = 0;
-	xm_log->end_index = 0;
-	xm_log->ops = XMFS_SYMLINK;
-	xm_log->data_offset = ktime_get_real_seconds();
-	xm_log->mode = S_IFLNK | 0777;
-	xm_log->version = gw->grant.version;
-	memcpy(xm_log->name, dentry->d_name.name,
-	       min(dentry->d_name.len, 255UL));
-	if (dentry->d_name.len < 256)
-		xm_log->name[dentry->d_name.len] = '\0';
-	xm_log->p_ino = dir->i_ino;
-	xm_log->i_ino = gw->grant.assigned_ino;
-	xm_log->writer_id = sbi->id;
-	xmfs_data_write(sbi, log_off, xm_log, sizeof(*xm_log));
-
-	if (gw->grant.log_slot_count >= 2) {
-		xm_log1->index = 1;
-		xm_log1->ops = XMFS_SYMLINK;
-		xm_log1->version = gw->grant.version + 1;
-		xm_log1->i_ino = gw->grant.assigned_ino;
-		xm_log1->p_ino = dir->i_ino;
-		xm_log1->writer_id = sbi->id;
-		if (len <= 255) {
-			memcpy(xm_log1->name, symname, min(len, 255UL));
-			xm_log1->name[min(len - 1, 254UL)] = '\0';
-			xm_log1->end_index = 0;
-		} else {
-			xm_log1->end_index = xmfs_pack_addr(
-				gw->grant.extents[0].node_id,
-				gw->grant.extents[0].addr);
-			xm_log1->index = len;
-		}
-		log_off = gw->grant.log_trunk_addr +
-			  offsetof(struct xmfs_log_trunk, log[0]) +
-			  (gw->grant.log_slot_start + 1) *
-			  sizeof(struct xmfs_log);
-		xmfs_inode->symname = log_off;
-		xmfs_data_write(sbi, log_off, xm_log1, sizeof(*xm_log1));
-	}
-
-	if (len > 255 && gw->grant.extent_count > 0) {
-		xmfs_data_write(sbi,
-				xmfs_pack_addr(gw->grant.extents[0].node_id,
-					       gw->grant.extents[0].addr),
-				symname, min_t(size_t, len, PAGE_SIZE));
+	if (gw->grant.log_trunk_addr) {
+		xmfs_inode->symname = gw->grant.log_trunk_addr +
+			offsetof(struct xmfs_log_trunk, log[0]) +
+			gw->grant.log_slot_start * sizeof(struct xmfs_log);
 	}
 
 	err = page_symlink(inode, symname, len);
@@ -784,8 +706,6 @@ static int xmfs_do_link_slave(struct xmfs_sb_info *sbi,
 	struct xmfs_rw_msg req = {}, grant = {};
 	struct inode *inode = d_inode(old_dentry);
 	int err;
-	struct xmfs_log xm_log;
-	unsigned long log_off;
 
 	req.ops = XMFS_LINK;
 	req.p_ino = dir->i_ino;
@@ -806,25 +726,8 @@ static int xmfs_do_link_slave(struct xmfs_sb_info *sbi,
 	if (err)
 		return err;
 	grant = gw.grant;
-
-	log_off = grant.log_trunk_addr +
-		  offsetof(struct xmfs_log_trunk, log[0]) +
-		  grant.log_slot_start * sizeof(struct xmfs_log);
-	xm_log.index = 0;
-	xm_log.end_index = inode->i_ino;
-	xm_log.ops = XMFS_LINK;
-	xm_log.data_offset = ktime_get_real_seconds();
-	xm_log.mode = inode->i_mode;
-	xm_log.offset = ktime_get_real_ns() % NSEC_PER_SEC;
-	xm_log.version = grant.version;
-	memcpy(xm_log.name, dentry->d_name.name,
-	       min(dentry->d_name.len, 255UL));
-	if (dentry->d_name.len < 256)
-		xm_log.name[dentry->d_name.len] = '\0';
-	xm_log.p_ino = dir->i_ino;
-	xm_log.i_ino = inode->i_ino;
-	xm_log.writer_id = sbi->id;
-	xmfs_data_write(sbi, log_off, &xm_log, sizeof(xm_log));
+	if (grant.type == MSG_RW_ERROR || !grant.log_trunk_addr)
+		return -EIO;
 
 	inc_nlink(inode);
 	ihold(inode);
@@ -946,18 +849,15 @@ static int xmfs_do_mknod_slave(struct xmfs_sb_info *sbi, struct inode *dir,
 	struct xmfs_slave_meta *meta;
 	struct xmfs_rw_msg *req, *grant;
 	struct xmfs_grant_wait *gw;
-	struct xmfs_log *xm_log;
 	struct inode *inode;
 	struct xmfs_inode_info *xmfs_inode;
 	int err;
-	unsigned long log_off;
 
 	meta = kzalloc(sizeof(*meta), GFP_KERNEL);
 	if (!meta)
 		return -ENOMEM;
 	req = &meta->req;
 	gw = &meta->gw;
-	xm_log = &meta->log;
 
 	req->ops = XMFS_CREATE;
 	req->mode = mode;
@@ -965,6 +865,7 @@ static int xmfs_do_mknod_slave(struct xmfs_sb_info *sbi, struct inode *dir,
 	req->i_ino = 0;
 	req->data_pages = 0;
 	req->log_entries = 1;
+	req->file_index = dev;
 	memcpy(req->name, dentry->d_name.name, dentry->d_name.len + 1);
 
 	req->type = MSG_RW_REQUEST;
@@ -977,25 +878,10 @@ static int xmfs_do_mknod_slave(struct xmfs_sb_info *sbi, struct inode *dir,
 	if (err)
 		goto out;
 	grant = &gw->grant;
-
-	log_off = grant->log_trunk_addr +
-		  offsetof(struct xmfs_log_trunk, log[0]) +
-		  grant->log_slot_start * sizeof(struct xmfs_log);
-	xm_log->ops = XMFS_CREATE;
-	xm_log->mode = mode;
-	xm_log->p_ino = dir->i_ino;
-	xm_log->i_ino = grant->assigned_ino;
-	xm_log->index = 1;
-	xm_log->end_index = dev;
-	xm_log->data_offset = ktime_get_real_seconds();
-	xm_log->offset = ktime_get_real_ns() % NSEC_PER_SEC;
-	xm_log->version = grant->version;
-	memcpy(xm_log->name, dentry->d_name.name,
-	       min(dentry->d_name.len, 255UL));
-	if (dentry->d_name.len < 256)
-		xm_log->name[dentry->d_name.len] = '\0';
-	xm_log->writer_id = sbi->id;
-	xmfs_data_write(sbi, log_off, xm_log, sizeof(*xm_log));
+	if (grant->type == MSG_RW_ERROR || !grant->log_trunk_addr) {
+		err = -EIO;
+		goto out;
+	}
 
 	inode = iget5_locked(dir->i_sb, grant->assigned_ino, xmfs_inode_eq,
 			     xmfs_inode_set, &grant->assigned_ino);
@@ -1297,8 +1183,6 @@ static int xmfs_do_rename_slave(struct xmfs_sb_info *sbi, struct inode *old_dir,
 	unsigned long victim_ino = 0;
 	bool update_victim;
 	int err;
-	struct xmfs_log xm_log;
-	unsigned long log_off;
 
 	if (old_len + 1 + new_len + 1 > 256)
 		return -ENAMETOOLONG;
@@ -1335,38 +1219,11 @@ static int xmfs_do_rename_slave(struct xmfs_sb_info *sbi, struct inode *old_dir,
 	 * -1 means the new name was free. 0 is a real count: the last name
 	 * of the replaced inode is gone.
 	 */
+	if (grant.type == MSG_RW_ERROR || !grant.log_trunk_addr)
+		return -EIO;
 	update_victim = grant.status >= 0;
 	victim_nlink = update_victim ? grant.status : 0;
 	victim_ino = update_victim ? grant.assigned_ino : 0;
-
-	log_off = grant.log_trunk_addr +
-		  offsetof(struct xmfs_log_trunk, log[0]) +
-		  grant.log_slot_start * sizeof(struct xmfs_log);
-	memset(&xm_log, 0, sizeof(xm_log));
-	xm_log.ops = XMFS_RENAME;
-	xm_log.p_ino = old_dir->i_ino;
-	xm_log.i_ino = old_dentry->d_inode->i_ino;
-	xm_log.end_index = -1;
-	xm_log.version = grant.version;
-	memcpy(xm_log.name, old_name, min(old_len, 255UL));
-	if (old_len < 256)
-		xm_log.name[old_len] = '\0';
-	xm_log.writer_id = sbi->id;
-	xmfs_data_write(sbi, log_off, &xm_log, sizeof(xm_log));
-
-	log_off = grant.log_trunk_addr +
-		  offsetof(struct xmfs_log_trunk, log[0]) +
-		  (grant.log_slot_start + 1) * sizeof(struct xmfs_log);
-	memset(&xm_log, 0, sizeof(xm_log));
-	xm_log.ops = XMFS_RENAME;
-	xm_log.p_ino = new_dir->i_ino;
-	xm_log.i_ino = old_dentry->d_inode->i_ino;
-	xm_log.version = grant.version + 1;
-	memcpy(xm_log.name, new_name, min(new_len, 255UL));
-	if (new_len < 256)
-		xm_log.name[new_len] = '\0';
-	xm_log.writer_id = sbi->id;
-	xmfs_data_write(sbi, log_off, &xm_log, sizeof(xm_log));
 
 	xmfs_rename_apply_local(sbi, old_dir, new_dir, old_dentry, new_dentry,
 				victim_ino, update_victim, victim_nlink);
@@ -1550,10 +1407,26 @@ static int xmfs_unlink(struct inode *dir, struct dentry *dentry)
 
 static int xmfs_rmdir(struct inode *dir, struct dentry *dentry)
 {
+	struct xmfs_sb_info *sbi = XMFS_SB(dir->i_sb);
+	struct xmfs_inode_table *tbl;
 	int err;
 
-	if (!simple_empty(dentry))
-		return -ENOTEMPTY;
+	/*
+	 * always_delete_dentry drops cached children, so simple_empty()
+	 * reports every directory empty. The inode table is the record
+	 * of who still names this directory as parent.
+	 */
+	tbl = xmfs_inode_table_get(sbi);
+	if (!tbl || tbl->magic != XMFS_INODE_TABLE_MAGIC) {
+		xmfs_inode_table_put(sbi);
+		return -EIO;
+	}
+	err = xmfs_inode_table_dir_empty(tbl, d_inode(dentry)->i_ino) ?
+		      0 :
+		      -ENOTEMPTY;
+	xmfs_inode_table_put(sbi);
+	if (err)
+		return err;
 
 	drop_nlink(d_inode(dentry));
 	err = xmfs_unlink(dir, dentry);

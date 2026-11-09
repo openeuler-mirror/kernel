@@ -78,38 +78,12 @@ static int xmfs_publish_commit_logs(struct inode *inode,
 				    unsigned long start_index, loff_t size);
 
 #ifdef CONFIG_XMFS_FS_URMA
-static void xmfs_fill_update_logs(struct xmfs_log *logs,
-				  struct xmfs_sb_info *sbi,
-				  struct inode *inode,
-				  struct xmfs_rw_msg *grant,
-				  unsigned long start_index, loff_t size)
-{
-	unsigned int e;
-	unsigned long idx = start_index;
-
-	for (e = 0; e < grant->extent_count; e++) {
-		memset(&logs[e], 0, sizeof(logs[e]));
-		logs[e].ops = XMFS_UPDATE;
-		logs[e].i_ino = inode->i_ino;
-		logs[e].version = grant->version + e;
-		logs[e].writer_id = sbi->id;
-		logs[e].index = idx;
-		logs[e].end_index = idx + grant->extents[e].pages;
-		logs[e].data_offset = xmfs_pack_addr(grant->extents[e].node_id,
-						     grant->extents[e].addr);
-		logs[e].size = size;
-		idx = logs[e].end_index;
-	}
-}
-
 static int xmfs_slave_commit_grant(struct xmfs_sb_info *sbi,
 				   struct inode *inode,
 				   struct xmfs_rw_msg *grant, void *write_buffer,
 				   const size_t *write_lens,
 				   unsigned long start_index, loff_t size)
 {
-	struct xmfs_log *logs;
-	unsigned long log_base;
 	int err = 0;
 
 	if (write_buffer) {
@@ -119,28 +93,12 @@ static int xmfs_slave_commit_grant(struct xmfs_sb_info *sbi,
 			return err;
 	}
 
-	logs = kcalloc(XMFS_MAX_DATA_EXTENTS, sizeof(*logs), GFP_KERNEL);
-	if (!logs)
-		return -ENOMEM;
-
-	xmfs_fill_update_logs(logs, sbi, inode, grant, start_index, size);
-	if (!grant->log_trunk_addr) {
-		err = -EIO;
-		goto out_free;
-	}
-	log_base = grant->log_trunk_addr +
-		   offsetof(struct xmfs_log_trunk, log[0]);
-	err = xmfs_urma_write_logs(sbi, log_base, grant->log_slot_start, logs,
-				   grant->extent_count);
-	if (!err) {
-		unsigned int e;
-
-		for (e = 0; e < grant->extent_count; e++)
-			xmfs_pending_grant_remove(sbi, grant->log_trunk_addr,
-						  grant->log_slot_start + e);
-	}
-out_free:
-	kfree(logs);
+	/*
+	 * Data is in the pool. Host writes the UPDATE records from this
+	 * message; do not WRITE the log from here or the slot is visible
+	 * before it is filled.
+	 */
+	err = xmfs_publish_commit_logs(inode, grant, start_index, size);
 	return err;
 }
 
@@ -194,25 +152,40 @@ static void xmfs_write_worker(struct work_struct *work)
 			break;
 		req.local_free_pages = xmfs_local_free_pages(sbi);
 
-		init_completion(&gw.done);
-		void *old = xa_store(&sbi->urma_cfg.grant_waits, req.request_id, &gw,
-			 GFP_KERNEL);
-		if (xa_err(old))
-			break;
-		if (xmfs_quiesce_wait(sbi)) {
-			xa_erase(&sbi->urma_cfg.grant_waits, req.request_id);
-			break;
-		}
-		err = xmfs_send_request(sbi, &req, &gw, 0);
-		if (err)
-			break;
-		grant = &gw.grant;
-		if (grant->type == MSG_RW_ERROR)
-			break;
-		if (!grant->extent_count) {
-			err = xmfs_finish_data_grant(sbi, &req, grant);
+		if (req.extent_count) {
+			memset(&gw.grant, 0, sizeof(gw.grant));
+			gw.grant.type = MSG_RW_GRANT;
+			gw.grant.extent_count = req.extent_count;
+			gw.grant.allocated_pages = req.allocated_pages;
+			gw.grant.remaining_pages = req.remaining_pages;
+			gw.grant.target_node = sbi->id;
+			memcpy(gw.grant.extents, req.extents,
+			       sizeof(gw.grant.extents));
+			grant = &gw.grant;
+		} else {
+			void *old;
+
+			init_completion(&gw.done);
+			old = xa_store(&sbi->urma_cfg.grant_waits,
+				       req.request_id, &gw, GFP_KERNEL);
+			if (xa_err(old))
+				break;
+			if (xmfs_quiesce_wait(sbi)) {
+				xa_erase(&sbi->urma_cfg.grant_waits,
+					 req.request_id);
+				break;
+			}
+			err = xmfs_send_request(sbi, &req, &gw, 0);
 			if (err)
 				break;
+			grant = &gw.grant;
+			if (grant->type == MSG_RW_ERROR)
+				break;
+			if (!grant->extent_count) {
+				err = xmfs_finish_data_grant(sbi, &req, grant);
+				if (err)
+					break;
+			}
 		}
 
 		nr_pages = grant->allocated_pages;
@@ -726,12 +699,22 @@ reserve_space:
 			}
 			req.local_free_pages = xmfs_local_free_pages(sbi);
 			memset(&grant, 0, sizeof(grant));
-			xmfs_host_handle_urma_request(sbi, sbi->id, &req,
-						      &grant);
-			if (grant.type != MSG_RW_ERROR &&
-			    !grant.extent_count &&
-			    xmfs_finish_data_grant(sbi, &req, &grant))
-				grant.type = MSG_RW_ERROR;
+			if (req.extent_count) {
+				grant.type = MSG_RW_GRANT;
+				grant.extent_count = req.extent_count;
+				grant.allocated_pages = req.allocated_pages;
+				grant.remaining_pages = req.remaining_pages;
+				grant.target_node = sbi->id;
+				memcpy(grant.extents, req.extents,
+				       sizeof(grant.extents));
+			} else {
+				xmfs_host_handle_urma_request(sbi, sbi->id, &req,
+							      &grant);
+				if (grant.type != MSG_RW_ERROR &&
+				    !grant.extent_count &&
+				    xmfs_finish_data_grant(sbi, &req, &grant))
+					grant.type = MSG_RW_ERROR;
+			}
 			if (grant.type == MSG_RW_ERROR) {
 				if (gc_retry) {
 					if (total_written == 0)
@@ -1369,10 +1352,20 @@ static ssize_t xmfs_file_write_ubuf_slave(struct kiocb *iocb,
 		req.local_free_pages = xmfs_local_free_pages(sbi);
 
 		/*
-		 * Host grants locally via host_handle. Slave SENDs to Host.
-		 * Never xmfs_send_request() on Host — that panics.
+		 * Local pages are already reserved. Host is told only after
+		 * the bytes are stored, by the commit below.
 		 */
-		if (!sbi->id) {
+		if (req.extent_count) {
+			memset(&gw.grant, 0, sizeof(gw.grant));
+			gw.grant.type = MSG_RW_GRANT;
+			gw.grant.extent_count = req.extent_count;
+			gw.grant.allocated_pages = req.allocated_pages;
+			gw.grant.remaining_pages = req.remaining_pages;
+			gw.grant.target_node = sbi->id;
+			memcpy(gw.grant.extents, req.extents,
+			       sizeof(gw.grant.extents));
+			grant = &gw.grant;
+		} else if (!sbi->id) {
 			xmfs_host_handle_urma_request(sbi, 0, &req, &gw.grant);
 			grant = &gw.grant;
 			if (grant->type != MSG_RW_ERROR && !grant->extent_count)
@@ -1758,6 +1751,21 @@ static int xmfs_request_update_grant(struct xmfs_sb_info *sbi,
 		return err;
 	req.local_free_pages = xmfs_local_free_pages(sbi);
 
+	/*
+	 * Local pages are already reserved. The caller stores the bytes
+	 * and then commits the log. Asking Host now would only publish an
+	 * empty slot.
+	 */
+	if (req.extent_count) {
+		grant->type = MSG_RW_GRANT;
+		grant->extent_count = req.extent_count;
+		grant->allocated_pages = req.allocated_pages;
+		grant->remaining_pages = req.remaining_pages;
+		grant->target_node = sbi->id;
+		memcpy(grant->extents, req.extents, sizeof(grant->extents));
+		return 0;
+	}
+
 	if (!sbi->id) {
 		xmfs_host_handle_urma_request(sbi, 0, &req, grant);
 		if (grant->type != MSG_RW_ERROR && !grant->extent_count)
@@ -1816,9 +1824,7 @@ static int xmfs_slave_writepage(struct page *page,
 	struct xmfs_sb_info *sbi = XMFS_SB(inode->i_sb);
 	struct xmfs_inode_info *xmfs_inode = XMFS_I(inode);
 	struct xmfs_rw_msg grant = {};
-	struct xmfs_log xm_log = {};
 	unsigned long mapped_offset;
-	unsigned long log_off;
 	void *old_ret;
 	char *kaddr;
 	int err;
@@ -1845,17 +1851,13 @@ static int xmfs_slave_writepage(struct page *page,
 	xmfs_data_write(sbi, mapped_offset, kaddr, PAGE_SIZE);
 	kunmap_local(kaddr);
 
-	log_off = grant.log_trunk_addr +
-		  offsetof(struct xmfs_log_trunk, log[0]) +
-		  grant.log_slot_start * sizeof(struct xmfs_log);
-	xm_log.index = page->index;
-	xm_log.end_index = page->index + 1;
-	xm_log.ops = XMFS_UPDATE;
-	xm_log.size = i_size_read(inode);
-	xm_log.data_offset = mapped_offset;
-	xm_log.version = grant.version;
-	xm_log.writer_id = sbi->id;
-	xmfs_data_write(sbi, log_off, &xm_log, sizeof(xm_log));
+	err = xmfs_publish_commit_logs(inode, &grant, page->index,
+				       i_size_read(inode));
+	if (err) {
+		redirty_page_for_writepage(wbc, page);
+		unlock_page(page);
+		return err;
+	}
 
 	old_ret = xa_store(&xmfs_inode->shared_pages, page->index,
 			   (void *)mapped_offset, GFP_KERNEL);
@@ -1992,46 +1994,58 @@ static int xmfs_publish_commit_logs(struct inode *inode,
 				    unsigned long start_index, loff_t size)
 {
 	struct xmfs_sb_info *sbi = XMFS_SB(inode->i_sb);
-	unsigned long index = start_index;
-	unsigned int e;
-	int err;
+	struct xmfs_rw_msg req = {}, reply = {};
+	struct xmfs_grant_wait gw;
+	int err = 0;
 
-	for (e = 0; e < grant->extent_count; e++) {
-		struct xmfs_log xm_log = {};
+	if (!grant->extent_count)
+		return 0;
 
-		xm_log.ops = XMFS_UPDATE;
-		xm_log.i_ino = inode->i_ino;
-		xm_log.writer_id = sbi->id;
-		xm_log.index = index;
-		xm_log.end_index = index + grant->extents[e].pages;
-		xm_log.data_offset = xmfs_pack_addr(grant->extents[e].node_id,
-						    grant->extents[e].addr);
-		xm_log.size = size;
-		index = xm_log.end_index;
+	req.ops = XMFS_UPDATE;
+	req.commit = 1;
+	req.file_index = start_index;
+	req.i_ino = inode->i_ino;
+	req.size = size;
+	req.extent_count = grant->extent_count;
+	req.allocated_pages = grant->allocated_pages;
+	req.remaining_pages = grant->remaining_pages;
+	req.log_entries = grant->extent_count;
+	req.slave_id = sbi->id;
+	req.type = MSG_RW_REQUEST;
+	req.request_id = xmfs_next_request_id(sbi);
+	memcpy(req.extents, grant->extents, sizeof(req.extents));
 
-		if (!grant->log_trunk_addr) {
+	if (!sbi->id) {
+		xmfs_host_handle_urma_request(sbi, 0, &req, &reply);
+	} else if (sbi->mode == XMFS_SHARED_MEM_MODE) {
+		/*
+		 * Bytes are already in the extents. Host publishes the log
+		 * on its own; this call returns once the request is queued.
+		 */
+		err = xmfs_mbox_post_commit(sbi, &req);
+		if (err)
 			XMFS_I(inode)->die = true;
-			return -EIO;
-		}
-		xm_log.version = grant->version + e;
-		err = xmfs_data_write(sbi,
-				grant->log_trunk_addr +
-				offsetof(struct xmfs_log_trunk, log[0]) +
-				(grant->log_slot_start + e) * sizeof(xm_log),
-				&xm_log, sizeof(xm_log));
+		return err;
+	}
+	if (sbi->id) {
+		init_completion(&gw.done);
+		xa_store(&sbi->urma_cfg.grant_waits, req.request_id, &gw,
+			 GFP_KERNEL);
+		err = xmfs_send_request(sbi, &req, &gw, 0);
 		if (err) {
-			xmfs_error(sbi->sb,
-				   "update log write fail id=%d err=%d ino=%lu trunk=%lu slot=%u+%u ver=%lu size=%lld",
-				   sbi->id, err, inode->i_ino,
-				   grant->log_trunk_addr,
-				   grant->log_slot_start, e,
-				   xm_log.version, size);
 			XMFS_I(inode)->die = true;
 			return err;
 		}
-		xmfs_pending_grant_remove(sbi, grant->log_trunk_addr,
-					  grant->log_slot_start + e);
+		reply = gw.grant;
 	}
+	if (reply.type == MSG_RW_ERROR) {
+		XMFS_I(inode)->die = true;
+		return -EIO;
+	}
+	grant->version = reply.version;
+	grant->log_trunk_addr = reply.log_trunk_addr;
+	grant->log_slot_start = reply.log_slot_start;
+	grant->log_slot_count = reply.log_slot_count;
 	return 0;
 }
 
@@ -2062,6 +2076,7 @@ static int xmfs_publish_run(struct inode *inode, struct folio **folios,
 		unsigned long batch_start = folio_index(folios[folio_i]);
 		unsigned int nr_pages, p, extent_cursor = 0;
 		unsigned int page_in_extent = 0;
+		unsigned int ec, pin, pp;
 
 		err = xmfs_request_update_grant(sbi, inode, pages_remaining,
 						&grant);
@@ -2201,6 +2216,26 @@ static int xmfs_publish_run(struct inode *inode, struct folio **folios,
 					       size);
 		if (err)
 			return err;
+		ec = 0;
+		pin = 0;
+		for (pp = 0; pp < nr_pages; pp++) {
+			unsigned long seal_addr;
+
+			while (ec < grant.extent_count &&
+			       pin >= grant.extents[ec].pages) {
+				ec++;
+				pin = 0;
+			}
+			if (ec >= grant.extent_count)
+				break;
+			seal_addr = xmfs_pack_addr(
+				grant.extents[ec].node_id,
+				grant.extents[ec].addr +
+					(unsigned long)pin * PAGE_SIZE);
+			xmfs_maybe_seal_trunk(sbi, seal_addr,
+					      grant.version + ec);
+			pin++;
+		}
 		pages_remaining -= nr_pages;
 	}
 	return 0;
