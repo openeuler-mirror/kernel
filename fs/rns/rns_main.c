@@ -548,6 +548,10 @@ static int rns_create_mounts(const struct rns_create *request,
 	if (check_mul_overflow((size_t)request->mounts_count,
 			       sizeof(*mounts), &bytes))
 		return -EOVERFLOW;
+	/* Reject sizes unsupported by the backing allocator. */
+	if (bytes > INT_MAX)
+		return -ENOMEM;
+
 	mounts = vmemdup_user(u64_to_user_ptr(request->mounts_ptr), bytes);
 	if (IS_ERR(mounts))
 		return PTR_ERR(mounts);
