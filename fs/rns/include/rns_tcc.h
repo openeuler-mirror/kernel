@@ -863,6 +863,15 @@ int rns_tcc_prewrite_finish(struct rns_prewrite *prewrite);
 int rns_tcc_prewrite_count(struct rns_area *area, u64 *count);
 
 /**
+ * rns_tcc_has_active_sessions - inspect published lifecycle associations
+ *
+ * Context: Atomic except NMI. The caller holds the manager mutex and excludes
+ * in-flight manager users, serializing CREATE against this check and STOP.
+ * Return: True if a published chain still has its lifecycle MAIN.
+ */
+bool rns_tcc_has_active_sessions(void);
+
+/**
  * struct rns_chain_count - one lock-consistent registry observation
  * @filled: output entries holding independent chain references
  * @total: all published chains, independent of output capacity

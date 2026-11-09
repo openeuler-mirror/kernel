@@ -329,7 +329,9 @@ by later writes.
 
 ## Stop and diagnostics
 
-Stop workspace sessions and background work before stopping the service.
+Call EXIT for every workspace session and stop background work before
+stopping the service. An active session makes STOP return EBUSY before
+saving begins; the instance remains ready so callers can finish EXIT.
 The runtime saves history, releases resources and attempts ordinary
 module removal. Saving and unloading are independent confirmations. An idle
 wrapped descriptor can retain module references after saving; its final close
