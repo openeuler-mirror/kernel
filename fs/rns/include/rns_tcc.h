@@ -715,6 +715,14 @@ u64 rns_chain_id(const struct rns_chain *chain);
 bool rns_chain_retired(const struct rns_chain *chain);
 
 /**
+ * rns_chain_exit_cleanup_pending - inspect empty EXIT retirement provenance
+ * @chain: held valid chain
+ *
+ * Return: True only for an empty EXIT awaiting deferred history destruction.
+ */
+bool rns_chain_exit_cleanup_pending(const struct rns_chain *chain);
+
+/**
  * rns_area_reclaim - permanently discard the selected area's history
  * @area: held resolved area with management authorization already checked
  *

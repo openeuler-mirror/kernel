@@ -332,6 +332,11 @@ by later writes.
 Call EXIT for every workspace session and stop background work before
 stopping the service. An active session makes STOP return EBUSY before
 saving begins; the instance remains ready so callers can finish EXIT.
+EXIT can leave deferred cleanup pending for an empty session. If STOP
+encounters that cleanup, it returns EAGAIN and the kernel reports
+"session exit cleanup is pending; retry stop". Retry STOP explicitly after
+cleanup completes. Saving and unloading remain incomplete until that
+retry succeeds. Other missing-chain errors retain their original errno.
 The runtime saves history, releases resources and attempts ordinary
 module removal. Saving and unloading are independent confirmations. An idle
 wrapped descriptor can retain module references after saving; its final close

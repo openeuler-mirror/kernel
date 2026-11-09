@@ -176,6 +176,7 @@ u64 rns_area_history_version(struct rns_area *area)
  * @generation: unique publication generation during this module lifetime
  * @handle: positive registry handle, or zero while unpublished
  * @retired: permanently prevents publication after removal
+ * @exit_cleanup: empty EXIT awaiting deferred history destruction
  * @siblings: entry in the parent's published-child list
  * @relations: task relations, sharing each record with its task-side index
  * @prewrite_list: STOP-only reservations holding this chain
@@ -191,6 +192,7 @@ struct rns_chain {
 	u64 chain_id, generation;
 	int handle;
 	bool retired;
+	bool exit_cleanup;
 	struct list_head siblings, relations, prewrite_list;
 	struct rcu_work final_work;
 	struct rns_gate gate;
@@ -2319,6 +2321,7 @@ int rns_chain_exit(struct rns_chain *chain, enum rns_chain_end mode)
 			idr_remove(&rns_chain_ids, chain->handle);
 			list_del_init(&chain->siblings);
 			chain->handle = 0;
+			WRITE_ONCE(chain->exit_cleanup, mode == RNS_CHAIN_EXIT);
 			chain->retired = true;
 		} else {
 			list_move_tail(&chain->siblings, &chain->area->chains);
@@ -3765,6 +3768,11 @@ u64 rns_chain_id(const struct rns_chain *chain)
 bool rns_chain_retired(const struct rns_chain *chain)
 {
 	return READ_ONCE(chain->retired);
+}
+
+bool rns_chain_exit_cleanup_pending(const struct rns_chain *chain)
+{
+	return READ_ONCE(chain->exit_cleanup);
 }
 
 /**

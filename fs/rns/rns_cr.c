@@ -16,6 +16,7 @@
 #include <linux/file.h>
 #include <linux/refcount.h>
 #include <linux/random.h>
+#include <linux/ratelimit.h>
 #include <linux/rbtree.h>
 #include <linux/sched.h>
 #include <linux/seqlock.h>
@@ -7133,6 +7134,10 @@ struct rns_catalog *rns_cr_catalog_open(struct rns_area *area,
 			if (history->cold && !history->requests && list_empty(&history->events))
 				continue;
 			ret = -ESRCH;
+			if (rns_chain_exit_cleanup_pending(history->chain)) {
+				ret = -EAGAIN;
+				pr_info_ratelimited("rns: session exit cleanup is pending; retry stop\n");
+			}
 			goto unlock;
 		}
 		spin_lock_irqsave(&rns_cr_lock, flags);
