@@ -457,7 +457,9 @@ static int xmfs_replay_update(struct inode *dir, struct dentry *pdentry,
 					  NULL, 0);
 			kunmap_local(kaddr);
 			folio_mark_uptodate(folio);
+			folio_get(folio);
 			folio_unlock(folio);
+			xmfs_pin_hot_folio(inode, folio);
 			folio_put(folio);
 		}
 	}

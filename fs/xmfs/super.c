@@ -333,6 +333,7 @@ static void xmfs_destroy_inode(struct inode *inode)
 	}
 	xa_destroy(&xmfs_inode->shared_pages);
 	xa_destroy(&xmfs_inode->local_pages);
+	xa_destroy(&xmfs_inode->hot_folios);
 
 	if (sbi->always_hot || sbi->freq == 0)
 		return;
@@ -466,6 +467,7 @@ static int xmfs_write_inode(struct inode *inode, struct writeback_control *wbc)
 
 static void xmfs_evict_inode(struct inode *inode)
 {
+	xmfs_unpin_hot_folios(inode, 0);
 	truncate_inode_pages_final(&inode->i_data);
 	clear_inode(inode);
 }
@@ -2019,6 +2021,7 @@ static void xmfs_init_once(void *data)
 	struct xmfs_inode_info *xmfs_inode = data;
 
 	inode_init_once(&xmfs_inode->vfs_inode);
+	xa_init(&xmfs_inode->hot_folios);
 }
 
 static int __init init_xmfs(void)

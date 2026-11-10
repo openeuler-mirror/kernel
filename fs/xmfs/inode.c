@@ -47,6 +47,7 @@ int xmfs_inode_set(struct inode *inode, void *_ino)
 	XMFS_I(inode)->write_page_in_extent = 0;
 	xa_init(&XMFS_I(inode)->shared_pages);
 	xa_init(&XMFS_I(inode)->local_pages);
+	xa_init(&XMFS_I(inode)->hot_folios);
 	xmfs_simple_xattrs_init(&XMFS_I(inode)->xattrs);
 	XMFS_I(inode)->write_wq = NULL;
 
@@ -533,6 +534,34 @@ static void xmfs_inode_table_update_times(struct xmfs_sb_info *sbi,
  * once the XMFS_SETATTR log entry below reaches it). Safe to call
  * unconditionally: it is a no-op if new_size does not shrink i_size.
  */
+/*
+ * always_hot keeps one extra ref. drop_caches and reclaim drop a cache
+ * folio only when the refs are the page cache plus the scanner. The
+ * caller already took that ref. Truncate and evict release it first.
+ */
+void xmfs_pin_hot_folio(struct inode *inode, struct folio *folio)
+{
+	void *prev;
+
+	prev = xa_cmpxchg(&XMFS_I(inode)->hot_folios, folio->index, NULL,
+			  folio, GFP_KERNEL);
+	if (prev)
+		folio_put(folio);
+}
+
+void xmfs_unpin_hot_folios(struct inode *inode, unsigned long start)
+{
+	struct xarray *xa = &XMFS_I(inode)->hot_folios;
+	unsigned long idx = start;
+	struct folio *folio;
+
+	while ((folio = xa_find(xa, &idx, ULONG_MAX, XA_PRESENT))) {
+		xa_erase(xa, idx);
+		folio_put(folio);
+		idx++;
+	}
+}
+
 void xmfs_shrink_shared_pages(struct xmfs_sb_info *sbi, struct inode *inode,
 			      loff_t new_size, bool retire)
 {
@@ -551,6 +580,7 @@ void xmfs_shrink_shared_pages(struct xmfs_sb_info *sbi, struct inode *inode,
 			i++;
 		}
 	}
+	xmfs_unpin_hot_folios(inode, start);
 	if (i_size_read(inode) > new_size)
 		i_size_write(inode, new_size);
 	truncate_pagecache(inode, new_size);
