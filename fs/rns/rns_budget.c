@@ -269,18 +269,15 @@ static int rns_budget_try_reserve(u64 bytes, struct rns_budget_ticket *ticket,
 		if (rns_data_oversize_failures != U64_MAX)
 			rns_data_oversize_failures++;
 		ret = -ENOMEM;
-	} else if (kind == RNS_BUDGET_DATA && rns_budget_error) {
-		ret = rns_budget_error;
-		/* One explicit new attempt can retry storage, but returns its old error. */
-		kick = true;
 	} else if (kind == RNS_BUDGET_DATA &&
 		   !rns_budget_room(rns_data_used, rns_data_reserved, bytes, rns_data_limit)) {
-		if (rns_data_quota_misses != U64_MAX)
+		/* Room needs no reclaim; otherwise this explicit retry must drive it. */
+		ret = rns_budget_error ?: -EAGAIN;
+		if (!rns_budget_error && rns_data_quota_misses != U64_MAX)
 			rns_data_quota_misses++;
 		rns_data_wanted = max(rns_data_wanted, bytes);
 		rns_data_pressure = true;
 		kick = true;
-		ret = -EAGAIN;
 	} else if (kind == RNS_BUDGET_META && bytes > rns_meta_capacity()) {
 		/* A request larger than all ordinary META cannot be reclaimed into fit. */
 		if (rns_meta_quota_failures != U64_MAX)
