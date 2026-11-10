@@ -467,7 +467,7 @@ static int ubase_dbg_dump_perf_stats_ub(struct seq_file *s,
 		return ret;
 	}
 
-	seq_printf(s, "perf_stats_period: %u(ms)\n", UBASE_UB_PERF_STATS_PERIOD);
+	seq_printf(s, "perf_stats_period: %d(ms)\n", UBASE_UB_PERF_STATS_PERIOD);
 	seq_puts(s, "port bandwidth info:\n");
 
 	for (i = 0; i < UBASE_MAX_PORT_NUM; i++) {

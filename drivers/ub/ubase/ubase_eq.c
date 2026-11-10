@@ -264,6 +264,7 @@ static bool ubase_is_udma_ras_event(struct ubase_dev *udev, u32 queue_id,
 		return ubase_is_udma_queue_id(queue_id,
 					      &udev->caps.udma_caps.jfc);
 	case UBASE_SUBEVENT_TYPE_JETTY_GROUP_CHECK_ERROR:
+	case UBASE_SUBEVENT_TYPE_CTP_RQE_NOT_ENOUGH_ERROR:
 		return true;
 	default:
 		break;
@@ -644,7 +645,7 @@ static void ubase_irq_set_affinity(struct ubase_dev *udev, int irqn,
 	if (ret) {
 		ubase_warn(udev,
 			   "failed to set irq %d affinity to %*pbl, ret = %d.\n",
-			   irqn, cpumask_pr_args(affinity), ret);
+			   irqn, (int)nr_cpu_ids, cpumask_bits(affinity), ret);
 		return;
 	}
 
