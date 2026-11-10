@@ -240,6 +240,18 @@ admission attempts. Metadata shortage and physical allocation failure return
 `ENOMEM` directly. Storage errors during reclaim remain storage errors and do
 not discard the original history.
 
+A previous reclaim error does not reject a new request whose complete preimage
+already fits the available data quota. Requests that still need reclaim receive
+the actual error and notify the worker to retry. Existing waiters retain failures
+from their own error generation; accepting a new request does not fabricate a
+successful reclaim or clear the last-error diagnostics.
+
+If a new RESTORE cannot prepare its control resources before task termination
+or replay begins, it rejects that attempt and releases its temporary freeze and
+request ownership. There is no accepted request to QUERY or CONTINUE; the caller
+can retry START with the same request ID after reclaim makes metadata available.
+Failures after execution begins retain the original progress for CONTINUE.
+
 The read-only `/sys/module/rns/parameters/memory_status` reports DATA, META and
 workspace limits, actual charges, outstanding reservations, waiting writers,
 reclaim errors and progress. META used/reserved exclude the separately reported

@@ -6399,18 +6399,15 @@ static int rns_restore_select_tasks(struct rns_restore_request *request,
 }
 
 /**
- * rns_restore_request_run - advance the same plan, preserving failure progress
- * @request: exclusively executing registered request
- * Return: Zero only after confirmed consumption, or the first actual errno.
+ * rns_restore_request_prepare - acquire control resources before the first effect
+ * @request: exclusively executing registered request with its scope frozen
+ * Return: Zero with complete preparation, or errno without signals/file effects.
  */
-static int rns_restore_request_run(struct rns_restore_request *request)
+static int rns_restore_request_prepare(struct rns_restore_request *request)
 {
 	struct rns_area *area = rns_chain_area(request->chain);
 	struct rns_chain *scope = request->selection->session ? request->chain : NULL;
-	struct rns_restore_selection *selection;
-	struct rns_replay *replay;
 	struct rns_kill_plan *kill;
-	ktime_t deadline;
 	int ret;
 
 	if (!request->chains) {
@@ -6457,8 +6454,47 @@ static int rns_restore_request_run(struct rns_restore_request *request)
 	mutex_lock(&rns_cr_control);
 	ret = rns_restore_request_heads(request, false);
 	mutex_unlock(&rns_cr_control);
-	if (ret)
-		return ret;
+	return ret;
+}
+
+/**
+ * rns_restore_request_reject - withdraw a newly prepared request without effects
+ * @chain: caller-held chain keeping its original parent alive through cleanup
+ * @request: new locked request whose first preparation failed before execution
+ * Context: Reclaim serialization held, outside history control. Never for retry.
+ */
+static void rns_restore_request_reject(struct rns_chain *chain,
+				       struct rns_restore_request *request)
+{
+	struct rns_area *area = rns_chain_area(chain);
+	bool session = request->selection->session;
+	LIST_HEAD(held);
+
+	mutex_lock(&rns_cr_control);
+	list_add_tail(&request->discard_node, &held);
+	rns_restore_requests_detach(&held);
+	mutex_unlock(&rns_cr_control);
+	rns_restore_requests_free(&held);
+	if (session)
+		rns_chain_unfreeze(chain);
+	else
+		rns_area_unfreeze(area);
+}
+
+/**
+ * rns_restore_request_run - advance the prepared plan, preserving effect progress
+ * @request: exclusively executing registered request with control resources ready
+ * Return: Zero only after confirmed consumption, or the first actual errno.
+ */
+static int rns_restore_request_run(struct rns_restore_request *request)
+{
+	struct rns_area *area = rns_chain_area(request->chain);
+	struct rns_chain *scope = request->selection->session ? request->chain : NULL;
+	struct rns_restore_selection *selection;
+	struct rns_replay *replay;
+	ktime_t deadline;
+	int ret;
+
 	ret = scope ? rns_tcc_kill_run(request->kill) :
 		rns_tcc_kill_run_begin(request->kill, &deadline);
 	if (ret)
@@ -6603,7 +6639,7 @@ static int rns_cr_restore_point_serialized(struct rns_chain *chain,
 	struct rns_restore_request *request = NULL, *entry;
 	struct rns_restore resolved;
 	struct rns_area *area;
-	bool conflict = false;
+	bool conflict = false, created = false;
 	size_t filled, total;
 	int ret = 0, report;
 
@@ -6670,12 +6706,21 @@ static int rns_cr_restore_point_serialized(struct rns_chain *chain,
 			request = rns_restore_request_new(chain, input);
 			if (IS_ERR(request))
 				ret = PTR_ERR(request);
+			else
+				created = true;
 		}
 		mutex_unlock(&rns_cr_control);
 		if (ret)
 			return ret;
 	}
-	ret = rns_restore_request_run(request);
+	ret = rns_restore_request_prepare(request);
+	if (ret && created) {
+		/* Not accepted: no signal or inverse effect has started. */
+		rns_restore_request_reject(chain, request);
+		return ret;
+	}
+	if (!ret)
+		ret = rns_restore_request_run(request);
 	mutex_lock(&rns_cr_control);
 	if (request->result.error != ret)
 		rns_area_history_changed(area);
