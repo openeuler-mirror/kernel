@@ -2714,7 +2714,7 @@ int rns_tcc_prewrite_validate_current(struct file *file,
 
 	if (!tag || !tag->handle)
 		return -EINVAL;
-	ret = rns_request_validate(current, tag);
+	ret = rns_request_live(current, tag);
 	if (ret)
 		return ret;
 	chain = rns_tcc_resolve(tag);
@@ -2790,7 +2790,7 @@ struct rns_prewrite *rns_tcc_prewrite_begin(const struct rns_seed_value *tag,
 
 	if (!tag || !tag->handle || !file)
 		return ERR_PTR(-EINVAL);
-	ret = rns_request_validate(current, tag);
+	ret = rns_request_live(current, tag);
 	if (ret)
 		return ERR_PTR(ret);
 	if (!rns_manager_can_modify())
