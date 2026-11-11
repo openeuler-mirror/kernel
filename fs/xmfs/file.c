@@ -21,6 +21,8 @@
 #include <linux/splice.h>
 #include <linux/falloc.h>
 #include <linux/uaccess.h>
+#include <linux/highmem.h>
+#include <linux/workqueue.h>
 
 #ifdef CONFIG_XMFS_FS_URMA
 static ssize_t xmfs_file_write_iter_slave(struct kiocb *iocb,
@@ -538,6 +540,79 @@ static int xmfs_write_end(struct file *file, struct address_space *mapping,
 }
 
 /*
+ * Buffered nowait write for io_uring. Allocation and the user copy must
+ * not sleep. A miss returns -EAGAIN so the worker runs the blocking path.
+ * Close-to-open still publishes from ->writepages.
+ */
+static ssize_t xmfs_perform_write_nowait(struct kiocb *iocb,
+					 struct iov_iter *from)
+{
+	struct file *file = iocb->ki_filp;
+	struct address_space *mapping = file->f_mapping;
+	loff_t pos = iocb->ki_pos;
+	ssize_t written = 0;
+
+	do {
+		struct page *page;
+		struct folio *folio;
+		size_t offset, bytes, copied;
+		int status;
+
+		bytes = iov_iter_count(from);
+		if (!bytes)
+			break;
+		offset = pos & (PAGE_SIZE - 1);
+		bytes = min_t(size_t, PAGE_SIZE - offset, bytes);
+
+		page = pagecache_get_page(mapping, pos >> PAGE_SHIFT,
+					  FGP_LOCK | FGP_CREAT | FGP_NOFS |
+					  FGP_NOWAIT,
+					  mapping_gfp_mask(mapping));
+		if (!page) {
+			if (!written)
+				return -EAGAIN;
+			break;
+		}
+		folio = page_folio(page);
+		if (!folio_test_uptodate(folio) &&
+		    bytes < folio_size(folio)) {
+			folio_unlock(folio);
+			folio_put(folio);
+			if (!written)
+				return -EAGAIN;
+			break;
+		}
+
+		offset = offset_in_folio(folio, pos);
+		if (bytes > folio_size(folio) - offset)
+			bytes = folio_size(folio) - offset;
+		copied = copy_folio_from_iter_atomic(folio, offset, bytes,
+						     from);
+		if (copied < bytes) {
+			iov_iter_revert(from, copied);
+			folio_unlock(folio);
+			folio_put(folio);
+			if (!written)
+				return -EAGAIN;
+			break;
+		}
+
+		status = xmfs_write_end(file, mapping, pos, bytes, copied,
+					page, NULL);
+		if (status < 0) {
+			if (!written)
+				return status;
+			break;
+		}
+		written += status;
+		pos += status;
+		iocb->ki_pos = pos;
+	} while (iov_iter_count(from));
+
+	return written;
+}
+
+/*
  * Close-to-open write: dirty the page cache and return. No grant, no pool
  * write, no log entry - all of that happens in ->writepages, driven by
  * close/writeback. Same code for Host and Slave.
@@ -549,12 +624,22 @@ static ssize_t xmfs_file_write_iter_cto(struct kiocb *iocb,
 	struct file *file = iocb->ki_filp;
 	struct inode *inode = file_inode(file);
 	struct xmfs_sb_info *sbi = XMFS_SB(inode->i_sb);
+	bool nowait = iocb->ki_flags & IOCB_NOWAIT;
 	ssize_t ret;
 
-	inode_lock(inode);
-	if (xmfs_quiesce_wait(sbi)) {
-		inode_unlock(inode);
-		return -EINTR;
+	if (nowait) {
+		if (!inode_trylock(inode))
+			return -EAGAIN;
+		if (READ_ONCE(sbi->gc_ctl.gc_running)) {
+			inode_unlock(inode);
+			return -EAGAIN;
+		}
+	} else {
+		inode_lock(inode);
+		if (xmfs_quiesce_wait(sbi)) {
+			inode_unlock(inode);
+			return -EINTR;
+		}
 	}
 	if (XMFS_I(inode)->die) {
 		xmfs_info(sbi->sb,
@@ -573,7 +658,10 @@ static ssize_t xmfs_file_write_iter_cto(struct kiocb *iocb,
 	if (ret)
 		goto out_unlock;
 
-	ret = generic_perform_write(iocb, from);
+	if (nowait)
+		ret = xmfs_perform_write_nowait(iocb, from);
+	else
+		ret = generic_perform_write(iocb, from);
 out_unlock:
 	inode_unlock(inode);
 	return ret;
@@ -602,6 +690,13 @@ static ssize_t xmfs_file_write_iter(struct kiocb *iocb, struct iov_iter *from)
 		 */
 		return xmfs_file_write_iter_cto(iocb, from);
 	}
+
+	/*
+	 * nocto and URMA grant wait. Hand the attempt to io-wq instead of
+	 * sleeping on the submitter.
+	 */
+	if (iocb->ki_flags & IOCB_NOWAIT)
+		return -EAGAIN;
 
 	/*
 	 * Shared-memory slaves use the same write loop as the host. The
@@ -905,6 +1000,394 @@ static size_t splice_zeropage_into_pipe(struct pipe_inode_info *pipe,
 	return size;
 }
 
+/*
+ * io_uring nowait read. Remote extents and a user page that is not
+ * resident both return -EAGAIN; the worker then takes the blocking copy.
+ */
+static int xmfs_read_ubuf_nowait(struct xmfs_sb_info *sbi, void __user *buf,
+				 struct xmfs_read_extent *exts, int ext_cnt,
+				 size_t size)
+{
+	size_t copied = 0;
+	int i;
+
+	for (i = 0; i < ext_cnt && copied < size; i++) {
+		size_t len = min_t(size_t, exts[i].nr_pages * PAGE_SIZE,
+				   size - copied);
+		unsigned long packed = exts[i].start_offset;
+		void *src;
+
+		if (!len)
+			break;
+		if (!xmfs_addr_use_ldst(sbi, packed))
+			return -EAGAIN;
+		src = sbi->kaddr + xmfs_addr_offset(packed);
+		if (copy_to_user_nofault(buf + copied, src, len))
+			return -EAGAIN;
+		copied += len;
+	}
+	return 0;
+}
+
+static int xmfs_bvec_copy_local(struct iov_iter *to, struct xmfs_sb_info *sbi,
+				struct xmfs_read_extent *exts, int nr_exts,
+				size_t size)
+{
+	size_t copied = 0;
+	int i;
+
+	for (i = 0; i < nr_exts && copied < size; i++) {
+		size_t len = min_t(size_t, exts[i].nr_pages * PAGE_SIZE,
+				   size - copied);
+		void *src;
+
+		if (!len)
+			break;
+		src = sbi->kaddr + xmfs_addr_offset(exts[i].start_offset);
+		if (copy_to_iter(src, len, to) != len)
+			return -EFAULT;
+		copied += len;
+	}
+	return 0;
+}
+
+#ifdef CONFIG_XMFS_FS_URMA
+static int xmfs_bvec_write(const struct bio_vec *bv, unsigned int nr,
+			   size_t skip, size_t pos, const void *src, size_t len)
+{
+	size_t at = skip;
+
+	while (nr && pos >= bv->bv_len - at) {
+		pos -= bv->bv_len - at;
+		bv++;
+		nr--;
+		at = 0;
+	}
+	if (nr)
+		at += pos;
+	while (len && nr) {
+		size_t n = min_t(size_t, bv->bv_len - at, len);
+		char *dst = kmap_local_page(bv->bv_page);
+
+		memcpy(dst + bv->bv_offset + at, src, n);
+		kunmap_local(dst);
+		src += n;
+		len -= n;
+		bv++;
+		nr--;
+		at = 0;
+	}
+	return len ? -EFAULT : 0;
+}
+
+static unsigned int xmfs_bvec_nsegs(const struct bio_vec *bv, unsigned long nr,
+				    size_t skip, size_t len)
+{
+	unsigned int n = 0;
+
+	while (len && n < nr) {
+		size_t room = bv[n].bv_len - (n ? 0 : skip);
+
+		if (room >= len)
+			return n + 1;
+		len -= room;
+		n++;
+	}
+	return n;
+}
+
+struct xmfs_bvec_piece {
+	size_t off;
+	size_t len;
+	void *src;
+};
+
+struct xmfs_bvec_io {
+	struct work_struct work;
+	struct kiocb *iocb;
+	struct xmfs_sb_info *sbi;
+	struct bio_vec *bv;
+	unsigned int nr_bv;
+	size_t bv_skip;
+	ssize_t total;
+	int error;
+	int posted;
+	atomic_t left;
+	atomic_t queued;
+	void *staging;
+	u32 *slots;
+	int nslots;
+	struct xmfs_bvec_piece *pieces;
+	int npieces;
+};
+
+static void xmfs_bvec_io_free(struct xmfs_bvec_io *io)
+{
+	if (io->staging)
+		urma_pool_release_nslots(&io->sbi->urma_cfg.pool, io->nslots,
+					 io->slots);
+	kvfree(io->slots);
+	kvfree(io->pieces);
+	kvfree(io->bv);
+	kfree(io);
+}
+
+static void xmfs_bvec_try_finish(struct xmfs_bvec_io *io)
+{
+	if (atomic_read(&io->left))
+		return;
+	/* Pairs with smp_store_release() of posted in the reader. */
+	if (!smp_load_acquire(&io->posted))
+		return;
+	if (atomic_cmpxchg(&io->queued, 0, 1) == 0)
+		queue_work(system_unbound_wq, &io->work);
+}
+
+static void xmfs_bvec_wr_done(void *data, int err)
+{
+	struct xmfs_bvec_io *io = data;
+
+	if (err)
+		cmpxchg(&io->error, 0, err);
+	atomic_dec(&io->left);
+	xmfs_bvec_try_finish(io);
+}
+
+static void xmfs_bvec_finish(struct work_struct *work)
+{
+	struct xmfs_bvec_io *io = container_of(work, struct xmfs_bvec_io, work);
+	struct kiocb *iocb = io->iocb;
+	ssize_t res = io->error ? io->error : io->total;
+	int i;
+
+	if (!io->error) {
+		for (i = 0; i < io->npieces; i++) {
+			if (xmfs_bvec_write(io->bv, io->nr_bv, io->bv_skip,
+					    io->pieces[i].off, io->pieces[i].src,
+					    io->pieces[i].len)) {
+				res = -EFAULT;
+				break;
+			}
+		}
+		if (res >= 0) {
+			iocb->ki_pos += io->total;
+			file_accessed(iocb->ki_filp);
+		}
+	}
+	xmfs_bvec_io_free(io);
+	iocb->ki_complete(iocb, res);
+}
+
+struct xmfs_sync_remote {
+	struct completion done;
+	int err;
+};
+
+static void xmfs_sync_remote_done(void *data, int err)
+{
+	struct xmfs_sync_remote *wait = data;
+
+	wait->err = err;
+	complete(&wait->done);
+}
+
+static int xmfs_bvec_remote_sync(struct iov_iter *to, struct xmfs_sb_info *sbi,
+				 unsigned long packed, size_t len)
+{
+	struct xmfs_sync_remote wait;
+	struct xmfs_urma_pool *pool = &sbi->urma_cfg.pool;
+	int nslots = DIV_ROUND_UP(len, pool->slot_size);
+	u32 *slots;
+	void *staging;
+	int err;
+
+	slots = kmalloc_array(nslots, sizeof(*slots), GFP_KERNEL);
+	if (!slots)
+		return -ENOMEM;
+	staging = urma_pool_acquire_nslots(pool, nslots, slots);
+	if (!staging) {
+		kfree(slots);
+		return -ENOMEM;
+	}
+	init_completion(&wait.done);
+	wait.err = -EIO;
+	err = xmfs_urma_post_read(sbi, staging, len, packed,
+				  xmfs_sync_remote_done, &wait, false);
+	if (err) {
+		urma_pool_release_nslots(pool, nslots, slots);
+		kfree(slots);
+		return err;
+	}
+	wait_for_completion(&wait.done);
+	if (!wait.err && copy_to_iter(staging, len, to) != len)
+		wait.err = -EFAULT;
+	urma_pool_release_nslots(pool, nslots, slots);
+	kfree(slots);
+	return wait.err;
+}
+
+static ssize_t xmfs_bvec_copy_sync(struct iov_iter *to, struct xmfs_sb_info *sbi,
+				   struct xmfs_read_extent *exts, int nr_exts,
+				   size_t size)
+{
+	size_t copied = 0;
+	int i, err;
+
+	for (i = 0; i < nr_exts && copied < size; i++) {
+		size_t len = min_t(size_t, exts[i].nr_pages * PAGE_SIZE,
+				   size - copied);
+
+		if (!len)
+			break;
+		if (xmfs_addr_use_ldst(sbi, exts[i].start_offset)) {
+			void *src = sbi->kaddr +
+				xmfs_addr_offset(exts[i].start_offset);
+
+			if (copy_to_iter(src, len, to) != len)
+				return -EFAULT;
+		} else {
+			err = xmfs_bvec_remote_sync(to, sbi,
+						    exts[i].start_offset, len);
+			if (err)
+				return err;
+		}
+		copied += len;
+	}
+	return 0;
+}
+
+static ssize_t xmfs_bvec_read_async(struct kiocb *iocb, struct iov_iter *to,
+				    struct xmfs_sb_info *sbi,
+				    struct xmfs_read_extent *exts, int nr_exts,
+				    size_t size)
+{
+	gfp_t gfp = GFP_NOWAIT | __GFP_NOWARN;
+	struct xmfs_urma_pool *pool = &sbi->urma_cfg.pool;
+	struct xmfs_bvec_io *io;
+	unsigned int nsegs, nremote = 0;
+	size_t copied = 0;
+	int i, posted_ok = 0;
+
+	for (i = 0; i < nr_exts && copied < size; i++) {
+		size_t len = min_t(size_t, exts[i].nr_pages * PAGE_SIZE,
+				   size - copied);
+
+		if (len && !xmfs_addr_use_ldst(sbi, exts[i].start_offset))
+			nremote++;
+		copied += len;
+	}
+	if (!nremote)
+		return xmfs_bvec_copy_local(to, sbi, exts, nr_exts, size);
+
+	nsegs = xmfs_bvec_nsegs(to->bvec, to->nr_segs, to->iov_offset, size);
+	if (!nsegs)
+		return -EFAULT;
+	io = kzalloc(sizeof(*io), gfp);
+	if (!io)
+		return -EAGAIN;
+	io->bv = kvmalloc(array_size(nsegs, sizeof(*io->bv)), gfp);
+	io->pieces = kvmalloc(array_size(nremote, sizeof(*io->pieces)), gfp);
+	io->nslots = DIV_ROUND_UP(size, pool->slot_size);
+	io->slots = kvmalloc(array_size(io->nslots, sizeof(*io->slots)), gfp);
+	if (!io->bv || !io->pieces || !io->slots) {
+		xmfs_bvec_io_free(io);
+		return -EAGAIN;
+	}
+	memcpy(io->bv, to->bvec, nsegs * sizeof(*io->bv));
+	io->nr_bv = nsegs;
+	io->bv_skip = to->iov_offset;
+	io->total = size;
+	io->iocb = iocb;
+	io->sbi = sbi;
+	INIT_WORK(&io->work, xmfs_bvec_finish);
+	atomic_set(&io->left, nremote);
+	io->staging = urma_pool_acquire_nslots_nowait(pool, io->nslots,
+						      io->slots);
+	if (!io->staging) {
+		xmfs_bvec_io_free(io);
+		return -EAGAIN;
+	}
+
+	copied = 0;
+	for (i = 0; i < nr_exts && copied < size; i++) {
+		size_t len = min_t(size_t, exts[i].nr_pages * PAGE_SIZE,
+				   size - copied);
+		int err;
+
+		if (!len)
+			break;
+		if (xmfs_addr_use_ldst(sbi, exts[i].start_offset)) {
+			void *src = sbi->kaddr +
+				xmfs_addr_offset(exts[i].start_offset);
+
+			err = xmfs_bvec_write(io->bv, io->nr_bv, io->bv_skip,
+					      copied, src, len);
+			if (err) {
+				/* No WR is in flight yet only when nothing
+				 * was posted. A later local extent can run
+				 * after a remote post; keep the WRs and fail
+				 * the completion.
+				 */
+				if (!posted_ok) {
+					xmfs_bvec_io_free(io);
+					return err;
+				}
+				cmpxchg(&io->error, 0, err);
+			}
+		} else {
+			struct xmfs_bvec_piece *piece =
+				&io->pieces[io->npieces++];
+
+			piece->off = copied;
+			piece->len = len;
+			piece->src = io->staging + copied;
+			err = xmfs_urma_post_read(sbi, piece->src, len,
+						  exts[i].start_offset,
+						  xmfs_bvec_wr_done, io, true);
+			if (err)
+				xmfs_bvec_wr_done(io, err);
+			else
+				posted_ok++;
+		}
+		copied += len;
+	}
+	if (!posted_ok) {
+		xmfs_bvec_io_free(io);
+		return -EAGAIN;
+	}
+	/* WRs are queued. Pairs with smp_load_acquire() of posted. */
+	smp_store_release(&io->posted, 1);
+	xmfs_bvec_try_finish(io);
+	return -EIOCBQUEUED;
+}
+#endif
+
+static ssize_t xmfs_read_bvec(struct kiocb *iocb, struct iov_iter *to,
+			      struct xmfs_sb_info *sbi,
+			      struct xmfs_read_extent *exts, int nr_exts,
+			      size_t size)
+{
+	int i;
+
+	for (i = 0; i < nr_exts; i++) {
+		if (!xmfs_addr_use_ldst(sbi, exts[i].start_offset)) {
+#ifdef CONFIG_XMFS_FS_URMA
+			if (iocb->ki_flags & IOCB_NOWAIT) {
+				if (!iocb->ki_complete)
+					return -EAGAIN;
+				return xmfs_bvec_read_async(iocb, to, sbi, exts,
+							    nr_exts, size);
+			}
+			return xmfs_bvec_copy_sync(to, sbi, exts, nr_exts,
+						   size);
+#else
+			return -EOPNOTSUPP;
+#endif
+		}
+	}
+	return xmfs_bvec_copy_local(to, sbi, exts, nr_exts, size);
+}
+
 static int xmfs_collect_read_extents(struct xmfs_inode_info *inode, pgoff_t start,
 			      pgoff_t end, struct xmfs_read_extent *exts,
 			      unsigned int max_exts)
@@ -990,6 +1473,8 @@ static ssize_t xmfs_file_read_ubuf_slave(struct kiocb *iocb,
 	size_t len = iov_iter_count(to);
 	loff_t end_pos;
 	struct xmfs_read_extent *exts;
+	bool nowait = iocb->ki_flags & IOCB_NOWAIT;
+	gfp_t gfp = nowait ? GFP_NOWAIT | __GFP_NOWARN : GFP_KERNEL;
 
 	/*
 	 * A read at or past EOF is 0 bytes. Returning end_pos - pos when
@@ -1006,14 +1491,14 @@ static ssize_t xmfs_file_read_ubuf_slave(struct kiocb *iocb,
 	end_index = (end_pos + PAGE_SIZE - 1) >> PAGE_SHIFT;
 	max_exts = end_index - index + 1;
 
-	exts = vzalloc(array_size(max_exts, sizeof(*exts)));
+	exts = kvmalloc(array_size(max_exts, sizeof(*exts)), gfp);
 	if (!exts)
-		return -ENOMEM;
+		return nowait ? -EAGAIN : -ENOMEM;
 
 	nr_exts = xmfs_collect_read_extents(xmfs_inode, index, end_index, exts,
 					    max_exts);
 	if (nr_exts < 0) {
-		vfree(exts);
+		kvfree(exts);
 		return nr_exts;
 	}
 	for (int i = 0; i < nr_exts; i++)
@@ -1022,9 +1507,19 @@ static ssize_t xmfs_file_read_ubuf_slave(struct kiocb *iocb,
 	retval = min_t(ssize_t, retval, end_pos - *ppos);
 	if (nr_exts > 0 && retval > 0) {
 		exts[0].start_offset += offset;
-		err = xmfs_urma_read_ubuf(sbi, to->ubuf, exts, nr_exts, retval);
+		if (iter_is_ubuf(to)) {
+			if (nowait)
+				err = xmfs_read_ubuf_nowait(sbi, to->ubuf, exts,
+							    nr_exts, retval);
+			else
+				err = xmfs_urma_read_ubuf(sbi, to->ubuf, exts,
+							  nr_exts, retval);
+		} else {
+			err = xmfs_read_bvec(iocb, to, sbi, exts, nr_exts,
+					     retval);
+		}
 	}
-	vfree(exts);
+	kvfree(exts);
 	if (err)
 		return err;
 	iocb->ki_pos += retval;
@@ -1166,12 +1661,19 @@ static ssize_t xmfs_file_read_iter(struct kiocb *iocb, struct iov_iter *to)
 	struct xmfs_sb_info *sbi = XMFS_SB(inode->i_sb);
 
 	/*
-	 * read/pread is an ubuf iter on both Host and Slave. That path reads
-	 * published shared_pages. The folio loop below stays for iters that
-	 * are not a single user buffer.
+	 * pread is a ubuf iter. io_uring READ_FIXED is a bvec iter: the
+	 * pages stay pinned until the kiocb completes. Both read published
+	 * shared_pages. The folio loop below stays for everything else.
 	 */
-	if (iter_is_ubuf(to))
+	if (iter_is_ubuf(to) || iov_iter_is_bvec(to))
 		return xmfs_file_read_ubuf_slave(iocb, to);
+
+	/*
+	 * readv and splice stay on the worker. The folio loop can sleep in
+	 * replay and page-cache fills.
+	 */
+	if (iocb->ki_flags & IOCB_NOWAIT)
+		return -EAGAIN;
 
 	struct xmfs_inode_info *xmfs_inode = XMFS_I(inode);
 	pgoff_t index;
@@ -2666,7 +3168,19 @@ static int xmfs_fsync(struct file *file, loff_t start, loff_t end,
 	return err;
 }
 
+static int xmfs_file_open(struct inode *inode, struct file *file)
+{
+	/*
+	 * io_uring issues the first attempt with IOCB_NOWAIT. Without
+	 * these flags that attempt never enters xmfs and always queues
+	 * an io-wq worker.
+	 */
+	file->f_mode |= FMODE_NOWAIT | FMODE_BUF_WASYNC;
+	return generic_file_open(inode, file);
+}
+
 static const struct file_operations xmfs_file_operations = {
+	.open		= xmfs_file_open,
 	.release	= xmfs_release,
 	.read_iter	= xmfs_file_read_iter,
 	.write_iter	= xmfs_file_write_iter,

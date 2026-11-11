@@ -39,6 +39,10 @@ struct wr_status {
 	int slot;
 	enum xmfs_urma_status status;
 	struct completion done;
+	/* Set for a posted read that must not sleep in the issuer. */
+	void (*done_fn)(void *data, int err);
+	void *done_data;
+	struct ubcore_jfs_wr *wr;
 };
 
 #define XMFS_ACCESS_LOCAL_ONLY 0x1
@@ -266,6 +270,36 @@ retry:
 	}
 }
 
+void *urma_pool_acquire_nslots_nowait(struct xmfs_urma_pool *pool, int nr,
+				      u32 *slots)
+{
+	unsigned long flags;
+	unsigned long idx;
+	int i;
+
+	if (unlikely(nr <= 0 || nr > pool->nr_slots))
+		return NULL;
+
+	spin_lock_irqsave(&pool->lock, flags);
+	if (pool->free_slots < nr)
+		goto miss;
+	idx = bitmap_find_next_zero_area(pool->bitmap, pool->nr_slots, 0, nr,
+					 0);
+	if (idx >= pool->nr_slots)
+		goto miss;
+	for (i = 0; i < nr; i++) {
+		__set_bit(idx + i, pool->bitmap);
+		slots[i] = idx + i;
+	}
+	pool->free_slots -= nr;
+	spin_unlock_irqrestore(&pool->lock, flags);
+	return pool->base + idx * pool->slot_size;
+
+miss:
+	spin_unlock_irqrestore(&pool->lock, flags);
+	return NULL;
+}
+
 void urma_pool_release_nslots(struct xmfs_urma_pool *pool, int nr,
 			      const u32 *slots)
 {
@@ -372,6 +406,17 @@ static void xmfs_process_recv(struct xmfs_sb_info *sbi, struct ubcore_cr *cr)
 				  wrs->slot, sbi->urma_cfg.pool.nr_slots);
 		else
 			urma_pool_release(&sbi->urma_cfg.pool, wrs->slot);
+	}
+	if (wrs->done_fn) {
+		struct ubcore_jfs_wr *own = wrs->wr;
+		int st = wrs->status == URMA_COMPLETE ? 0 : -EIO;
+
+		wrs->done_fn(wrs->done_data, st);
+		if (own) {
+			kfree(own->rw.src.sge);
+			kfree(own->rw.dst.sge);
+			kfree(own);
+		}
 	}
 	complete(&wrs->done);
 	xmfs_wrs_put(&wrs);
@@ -3203,6 +3248,85 @@ free_ret:
 	return err;
 }
 
+static void xmfs_post_read_free(struct ubcore_jfs_wr *wr, struct wr_status *wrs)
+{
+	if (wr) {
+		kfree(wr->rw.src.sge);
+		kfree(wr->rw.dst.sge);
+		kfree(wr);
+	}
+	kfree(wrs);
+}
+
+int xmfs_urma_post_read(struct xmfs_sb_info *sbi, void *dst, size_t len,
+			unsigned long packed, void (*done)(void *data, int err),
+			void *data, bool nowait)
+{
+	gfp_t gfp = nowait ? GFP_NOWAIT | __GFP_NOWARN : GFP_KERNEL;
+	struct ubcore_jfs_wr *wr, *bad = NULL;
+	struct wr_status *wrs;
+	u32 node = xmfs_addr_node(packed);
+	u32 jetty_i;
+	int err;
+
+	if (!sbi || !dst || !len || !done)
+		return -EINVAL;
+
+	wr = kzalloc(sizeof(*wr), gfp);
+	wrs = kzalloc(sizeof(*wrs), gfp);
+	if (!wr || !wrs)
+		goto again;
+	wr->rw.src.sge = kzalloc(sizeof(*wr->rw.src.sge), gfp);
+	wr->rw.dst.sge = kzalloc(sizeof(*wr->rw.dst.sge), gfp);
+	if (!wr->rw.src.sge || !wr->rw.dst.sge)
+		goto again;
+
+	refcount_set(&wrs->refs, 1);
+	wrs->magic = XMFS_MAGIC;
+	wrs->ops = XMFS_URMA_READ;
+	wrs->slot = -1;
+	wrs->status = URMA_ISSUING;
+	wrs->done_fn = done;
+	wrs->done_data = data;
+	wrs->wr = wr;
+	init_completion(&wrs->done);
+
+	jetty_i = xmfs_urma_pick_jetty(sbi);
+	wr->opcode = UBCORE_OPC_READ;
+	wr->flag.bs.complete_enable = 1;
+	wr->tjetty = xmfs_data_tjetty(sbi, node, jetty_i);
+	wr->rw.src.sge->addr = xmfs_peer_va(sbi, node) +
+			       xmfs_addr_offset(packed);
+	wr->rw.src.sge->len = len;
+	wr->rw.src.sge->tseg = xmfs_data_seg(sbi, node);
+	wr->rw.src.num_sge = 1;
+	wr->rw.dst.sge->addr = (u64)(uintptr_t)dst;
+	wr->rw.dst.sge->len = len;
+	wr->rw.dst.sge->tseg = xmfs_src_seg(sbi);
+	wr->rw.dst.num_sge = 1;
+	wr->user_ctx = (u64)(uintptr_t)wrs;
+
+	if (!wr->tjetty || !wr->rw.src.sge->tseg || !wr->rw.dst.sge->tseg ||
+	    !xmfs_peer_va(sbi, node)) {
+		xmfs_post_read_free(wr, wrs);
+		return -EIO;
+	}
+	if (!sbi->urma_cfg.jetty[jetty_i]) {
+		xmfs_post_read_free(wr, wrs);
+		return -EIO;
+	}
+	err = ubcore_post_jetty_send_wr(sbi->urma_cfg.jetty[jetty_i], wr, &bad);
+	if (err) {
+		xmfs_post_read_free(wr, wrs);
+		return nowait ? -EAGAIN : -EIO;
+	}
+	return 0;
+
+again:
+	xmfs_post_read_free(wr, wrs);
+	return nowait ? -EAGAIN : -ENOMEM;
+}
+
 #else
 
 void xmfs_urma_stop_pollers(struct xmfs_sb_info *sbi)
@@ -3264,6 +3388,13 @@ int xmfs_send_request(struct xmfs_sb_info *sbi, struct xmfs_rw_msg *req,
 }
 
 int xmfs_urma_send(struct xmfs_sb_info *sbi, struct xmfs_urma_msg *msg)
+{
+	return -EOPNOTSUPP;
+}
+
+int xmfs_urma_post_read(struct xmfs_sb_info *sbi, void *dst, size_t len,
+			unsigned long packed, void (*done)(void *data, int err),
+			void *data, bool nowait)
 {
 	return -EOPNOTSUPP;
 }

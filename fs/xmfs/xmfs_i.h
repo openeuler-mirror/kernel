@@ -1101,12 +1101,17 @@ int xmfs_urma_write_logs(struct xmfs_sb_info *sbi, unsigned long log_base,
 #endif
 #ifdef CONFIG_XMFS_FS_URMA
 void *urma_pool_acquire_nslots(struct xmfs_urma_pool *pool, int nr, u32 *slots);
+void *urma_pool_acquire_nslots_nowait(struct xmfs_urma_pool *pool, int nr,
+				      u32 *slots);
 void urma_pool_release_nslots(struct xmfs_urma_pool *pool, int nr,
 			      const u32 *slots);
 #endif
 int xmfs_urma_read_ubuf(struct xmfs_sb_info *sbi, void __user *buf,
 			struct xmfs_read_extent *exts, int ext_cnt,
 			size_t size);
+int xmfs_urma_post_read(struct xmfs_sb_info *sbi, void *dst, size_t len,
+			unsigned long packed, void (*done)(void *data, int err),
+			void *data, bool nowait);
 void xmfs_prefetch_worker(struct work_struct *work);
 
 static inline int xmfs_data_write(struct xmfs_sb_info *sbi,
