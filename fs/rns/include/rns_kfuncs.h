@@ -447,6 +447,18 @@ struct rns_ipc_request {
 };
 
 /**
+ * rns_kf_ipc_allowed - decide user scope before reading or allocating peer tags
+ * @peer: trusted held native listener task
+ * @value: confirmed source rns_seed_value
+ * @value__sz: exact verifier-visible source size
+ * Context: Atomic; no BPF spinlock held.
+ * Return: One to propagate, zero to preserve native IPC without propagation,
+ * or a negative attribution error.
+ */
+int rns_kf_ipc_allowed(struct task_struct *peer, const void *value,
+		       __u32 value__sz) RNS_KSYM;
+
+/**
  * rns_kf_ipc_begin - commit registry state while retaining publication gates
  * @peer: trusted held Unix listener task
  * @request: initialized BPF buffer containing one rns_ipc_request
