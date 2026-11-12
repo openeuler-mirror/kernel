@@ -11,9 +11,12 @@
 #include <linux/page_ext.h>
 
 
+struct super_block;
+
 #ifdef CONFIG_CACHE_EXT
 
 DECLARE_STATIC_KEY_TRUE(cache_ext_disabled);
+DECLARE_STATIC_KEY_TRUE(cache_ext_refill_disabled);
 
 static inline bool folio_test_cache_ext(struct folio *folio)
 {
@@ -219,6 +222,11 @@ s64 get_and_clear_cookie_from_folio_page_ext(struct folio *folio);
 bool cache_ext_kfunc(u32 btf_id);
 
 extern bool allow_direct_cache_ext;
+extern unsigned long refill_threshold;
+extern unsigned long hardware_mq_usage_threshold;
+extern unsigned long refill_ms_sleep_duration;
+
+int krefilld_run(struct super_block *sb, const char *name);
 
 #else
 
@@ -243,6 +251,8 @@ static inline void set_cookie_to_folio_page_ext(struct folio *folio, s64 cookie)
 static inline s64 get_and_clear_cookie_from_folio_page_ext(struct folio *folio) { return 0; }
 
 static inline bool cache_ext_kfunc(u32 btf_id) { return false; }
+
+static inline int krefilld_run(struct super_block *sb, const char *name) { return 0; }
 
 #endif
 

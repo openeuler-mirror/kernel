@@ -1254,6 +1254,8 @@ const char * const vmstat_text[] = {
 	"nr_file_cache_ext",
 	"nr_cache_ext_reclaimed_kswapd",
 	"nr_cache_ext_refaulted",
+	"nr_cache_ext_refilled",
+	"refill_refault_file",
 #endif
 	/* enum writeback_stat_item counters */
 	"nr_dirty_threshold",

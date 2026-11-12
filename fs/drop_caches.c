@@ -34,6 +34,12 @@ static void drop_pagecache_sb(struct super_block *sb, void *unused)
 			continue;
 		}
 		__iget(inode);
+
+#ifdef CONFIG_CACHE_EXT
+		if (test_bit(AS_CACHE_EXT, &inode->i_mapping->flags))
+			clear_bit(AS_CACHE_EXT, &inode->i_mapping->flags);
+#endif
+
 		spin_unlock(&inode->i_lock);
 		spin_unlock(&sb->s_inode_list_lock);
 

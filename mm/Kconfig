@@ -1530,7 +1530,7 @@ config GMEM
 
 config CACHE_EXT
 	bool "Cache_ext framework"
-	depends on BPF_SYSCALL && MEMCG && 64BIT
+	depends on BPF_SYSCALL && MEMCG && 64BIT && BLOCK
 	select PAGE_EXTENSION
 	default n
 	help

@@ -220,7 +220,7 @@ static void *pack_shadow(int memcgid, pg_data_t *pgdat, unsigned long eviction,
 	return xa_mk_value(eviction);
 }
 
-static void unpack_shadow(void *shadow, int *memcgidp, pg_data_t **pgdat,
+void unpack_shadow(void *shadow, int *memcgidp, pg_data_t **pgdat,
 			  unsigned long *evictionp, bool *workingsetp, bool *cache_extp)
 {
 	unsigned long entry = xa_to_value(shadow);
@@ -274,8 +274,24 @@ static void account_cache_ext_refault(void *shadow, long nr)
 
 	mod_lruvec_state(lruvec, NR_FILE_CACHE_EXT_REFAULT, nr);
 }
+
+static void account_refault(struct lruvec *lruvec, int type, int nr, void *shadow)
+{
+	if (current_is_krefilld()) {
+		mod_lruvec_state(lruvec, REFILL_REFAULT_FILE, nr);
+	} else {
+		mod_lruvec_state(lruvec, WORKINGSET_REFAULT_BASE + type, nr);
+		if (type)
+			account_cache_ext_refault(shadow, nr);
+	}
+
+}
+
 #else
-static inline void account_cache_ext_refault(void *shadow, long nr) { }
+static void account_refault(struct lruvec *lruvec, int type, int nr, void *shadow)
+{
+	mod_lruvec_state(lruvec, WORKINGSET_REFAULT_BASE + type, nr);
+}
 #endif
 
 #ifdef CONFIG_LRU_GEN
@@ -343,13 +359,10 @@ static void lru_gen_refault(struct folio *folio, void *shadow)
 
 	recent = lru_gen_test_recent(shadow, type, &lruvec, &token, &workingset);
 
-	if (type)
-		account_cache_ext_refault(shadow, delta);
-
 	if (lruvec != folio_lruvec(folio))
 		goto unlock;
 
-	mod_lruvec_state(lruvec, WORKINGSET_REFAULT_BASE + type, delta);
+	account_refault(lruvec, type, delta, shadow);
 
 	if (!recent)
 		goto unlock;
@@ -593,10 +606,7 @@ void workingset_refault(struct folio *folio, void *shadow)
 	pgdat = folio_pgdat(folio);
 	lruvec = mem_cgroup_lruvec(memcg, pgdat);
 
-	mod_lruvec_state(lruvec, WORKINGSET_REFAULT_BASE + file, nr);
-
-	if (file)
-		account_cache_ext_refault(shadow, nr);
+	account_refault(lruvec, file, nr, shadow);
 
 	if (!workingset_test_recent(shadow, file, &workingset))
 		goto out;
@@ -660,10 +670,10 @@ struct list_lru shadow_nodes;
 void workingset_update_node(struct xa_node *node)
 {
 	struct address_space *mapping;
-
+	bool cache_ext_node = false;
 	/*
 	 * Track non-empty nodes that contain only shadow entries;
-	 * unlink those that contain pages or are being freed.
+	 * unlink those that contain pages or are being freed or might be refilled.
 	 *
 	 * Avoid acquiring the list_lru lock when the nodes are
 	 * already where they should be. The list_empty() test is safe
@@ -672,11 +682,31 @@ void workingset_update_node(struct xa_node *node)
 	mapping = container_of(node->array, struct address_space, i_pages);
 	lockdep_assert_held(&mapping->i_pages.xa_lock);
 
+#ifdef CONFIG_CACHE_EXT
+	if (static_branch_unlikely(&cache_ext_refill_disabled))
+		cache_ext_node = false;
+	else
+		cache_ext_node = test_bit(AS_CACHE_EXT, &mapping->flags);
+#endif
+
 	if (node->count && node->count == node->nr_values) {
-		if (list_empty(&node->private_list)) {
+
+		/*
+		 * Do not add cache_ext nodes to shadow list
+		 */
+		if (list_empty(&node->private_list) && !cache_ext_node) {
 			list_lru_add(&shadow_nodes, &node->private_list);
 			__inc_lruvec_kmem_state(node, WORKINGSET_NODES);
 		}
+
+		/*
+		 * If cache_ext node in shadow list - remove it
+		 */
+		if (!list_empty(&node->private_list) && cache_ext_node) {
+			list_lru_del(&shadow_nodes, &node->private_list);
+			__dec_lruvec_kmem_state(node, WORKINGSET_NODES);
+		}
+
 	} else {
 		if (!list_empty(&node->private_list)) {
 			list_lru_del(&shadow_nodes, &node->private_list);

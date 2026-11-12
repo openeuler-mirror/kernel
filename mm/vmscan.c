@@ -782,6 +782,11 @@ static int __remove_mapping(struct address_space *mapping, struct folio *folio,
 			shadow = workingset_eviction(folio, target_memcg);
 		__filemap_remove_folio(folio, shadow);
 		xa_unlock_irq(&mapping->i_pages);
+#ifdef CONFIG_CACHE_EXT
+		if (current_is_cache_ext_reclaim())
+			/* Mark inode for future refill*/
+			set_bit(AS_CACHE_EXT, &mapping->flags);
+#endif
 		if (mapping_shrinkable(mapping))
 			inode_add_lru(mapping->host);
 		spin_unlock(&mapping->host->i_lock);

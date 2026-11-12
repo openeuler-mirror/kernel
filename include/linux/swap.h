@@ -44,8 +44,16 @@ static inline int current_is_cache_ext_reclaim(void)
 {
 	return current->flags & PF_CACHE_EXT_RECLAIM;
 }
+static inline int current_is_krefilld(void)
+{
+	return current->flags & PF_REFILL_THREAD;
+}
 #else
 static inline int current_is_cache_ext_reclaim(void)
+{
+	return 0;
+}
+static inline int current_is_krefilld(void)
 {
 	return 0;
 }

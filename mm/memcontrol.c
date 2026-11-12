@@ -1630,6 +1630,8 @@ static int memcg_page_state_unit(int item)
 	case NR_FILE_CACHE_EXT:
 	case NR_FILE_CACHE_EXT_KSWAPD_RECLAIMED:
 	case NR_FILE_CACHE_EXT_REFAULT:
+	case NR_FILE_CACHE_EXT_REFILLED:
+	case REFILL_REFAULT_FILE:
 #endif
 		return 1;
 	case NR_KERNEL_STACK_KB:
@@ -4982,6 +4984,8 @@ static const unsigned int memcg1_stats[] = {
 	NR_FILE_CACHE_EXT,
 	NR_FILE_CACHE_EXT_KSWAPD_RECLAIMED,
 	NR_FILE_CACHE_EXT_REFAULT,
+	NR_FILE_CACHE_EXT_REFILLED,
+	REFILL_REFAULT_FILE,
 #endif
 };
 
@@ -5005,7 +5009,8 @@ static const char *const memcg1_stat_names[] = {
 	"file_cache_ext",
 	"file_cache_ext_reclaimed_kswapd",
 	"file_cache_ext_refault",
-
+	"file_cache_ext_refilled",
+	"refill_refault_file",
 #endif
 };
 

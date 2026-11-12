@@ -3317,6 +3317,11 @@ void numa_default_policy(void)
 	do_set_mempolicy(MPOL_DEFAULT, 0, NULL);
 }
 
+long numa_set_interleave_policy(nodemask_t *nodes)
+{
+	return do_set_mempolicy(MPOL_INTERLEAVE, 0, nodes);
+}
+
 /*
  * Parse and format mempolicy from/to strings
  */

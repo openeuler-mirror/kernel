@@ -11,10 +11,17 @@
 #include <linux/mm.h>
 #include <linux/mm_inline.h>
 #include <linux/page_ext.h>
+#include <linux/blk-mq.h>
+#include <linux/mempolicy.h>
+#include <linux/fs.h>
+#include <linux/backing-dev.h>
+#include <linux/freezer.h>
+#include <linux/delay.h>
 
 #include "internal.h"
 
 DEFINE_STATIC_KEY_TRUE(cache_ext_disabled);
+DEFINE_STATIC_KEY_TRUE(cache_ext_refill_disabled);
 
 static int __init setup_cache_ext(char *str)
 {
@@ -37,6 +44,35 @@ out:
 	return ret;
 }
 early_param("cache_ext", setup_cache_ext);
+
+static int __init setup_cache_ext_refill(char *str)
+{
+	int ret = 0;
+
+	if (!str)
+		goto out;
+
+	if (!strcmp(str, "on")) {
+
+		if (static_branch_unlikely(&cache_ext_disabled)) {
+			pr_warn("cache_ext_refill= cannot enable without cache_ext\n");
+			return 0;
+		}
+
+		static_branch_disable(&cache_ext_refill_disabled);
+		pr_info("cache_ext_refill enabled via cmdline\n");
+		ret = 1;
+	} else if (!strcmp(str, "off")) {
+		static_branch_enable(&cache_ext_refill_disabled);
+		pr_info("cache_ext_refill disabled via cmdline\n");
+		ret = 1;
+	}
+out:
+	if (!ret)
+		pr_warn("cache_ext_refill= cannot parse, ignored\n");
+	return ret;
+}
+__setup("cache_ext_refill=", setup_cache_ext_refill);
 
 static const struct btf_type *cache_ext_isolation_ctx_type;
 static const struct btf_type *cache_ext_stats_ctx_type;
@@ -949,4 +985,351 @@ int cache_ext_policy_stat_show(struct seq_file *m, void *v)
 	return 0;
 }
 
+unsigned long refill_threshold; /* 0%, disabled by default */
+unsigned long hardware_mq_usage_threshold = 500;
+unsigned long refill_ms_sleep_duration = 500;
 
+static void krefilld_file_sleep(void)
+{
+	msleep_interruptible(READ_ONCE(refill_ms_sleep_duration));
+}
+
+void unpack_shadow(void *shadow, int *memcgidp, pg_data_t **pgdat,
+			  unsigned long *evictionp, bool *workingsetp, bool *cache_ext_p);
+
+static bool below_refill_threshold(void)
+{
+	unsigned long total_pages = 0, free_pages = 0;
+	unsigned long refill_threshold_local = READ_ONCE(refill_threshold);
+	struct zone *zone;
+
+	free_pages = global_zone_page_state(NR_FREE_PAGES);
+
+	for_each_populated_zone(zone) {
+		total_pages += zone_managed_pages(zone);
+	}
+
+	if (!total_pages)
+		return false;
+
+	return (((total_pages - free_pages) * 10000) / total_pages) < refill_threshold_local;
+}
+
+static bool is_candidate_for_refill(struct folio *folio)
+{
+	int memcg_id;
+	struct pglist_data *pgdat;
+	unsigned long token;
+	bool workingset;
+	bool cache_ext;
+
+	if (WARN_ON(!xa_is_value(folio)))
+		return false;
+
+	unpack_shadow(folio, &memcg_id, &pgdat, &token, &workingset, &cache_ext);
+
+	return cache_ext;
+}
+
+struct folio *find_get_entry(struct xa_state *xas, pgoff_t max, xa_mark_t mark);
+
+static unsigned int find_exceptional_entry(struct address_space *mapping, pgoff_t *start,
+		pgoff_t end, pgoff_t *index)
+{
+	XA_STATE(xas, &mapping->i_pages, *start);
+	struct folio *folio;
+	unsigned long res = 0;
+
+	rcu_read_lock();
+	while ((folio = find_get_entry(&xas, end, XA_PRESENT))) {
+		unsigned long base;
+		unsigned long nr;
+
+		if (!xa_is_value(folio)) {
+			nr = folio_nr_pages(folio);
+			base = folio->index;
+			folio_put(folio);
+			/* Omit large folio which begins before the start */
+			if (base < *start)
+				break;
+			/* Omit large folio which extends beyond the end */
+			if (base + nr - 1 > end)
+				break;
+
+			*start = base + nr;
+		} else {
+			nr = 1 << xas_get_order(&xas);
+			base = xas.xa_index & ~(nr - 1);
+			/* Omit order>0 value which begins before the start */
+			if (base < *start)
+				continue;
+			/* Omit order>0 value which extends beyond the end */
+			if (base + nr - 1 > end)
+				break;
+
+			*start = base + nr;
+
+			if (!is_candidate_for_refill(folio))
+				continue;
+
+			*index = xas.xa_index;
+			res = 1;
+			break;
+		}
+	}
+	rcu_read_unlock();
+
+	return res;
+}
+
+static unsigned long refill_page_cache_mapping_pages(struct address_space *mapping,
+		pgoff_t start, pgoff_t end, bool *has_refill_candidates)
+{
+	pgoff_t read_index;
+	pgoff_t index = start;
+	unsigned long count = 0;
+	*has_refill_candidates = false;
+
+	while (find_exceptional_entry(mapping, &index, end, &read_index)) {
+		unsigned long read_size = inode_to_bdi(mapping->host)->ra_pages;
+		struct file_ra_state ra = {
+			.start = -1,
+			.size = read_size,
+			.prev_pos = read_index << PAGE_SHIFT,
+			.ra_pages = read_size,
+		};
+		DEFINE_READAHEAD(ractl, NULL, &ra, mapping, read_index);
+
+		*has_refill_candidates = true;
+
+		page_cache_sync_ra(&ractl, read_size);
+
+		count += ra.ra_pages;
+
+		cond_resched();
+	}
+
+	return count;
+}
+
+static bool below_hardware_queue_threshold(struct super_block *sb)
+{
+	struct block_device *bdev;
+	struct request_queue *q;
+	struct blk_mq_hw_ctx *hctx;
+	unsigned long ret;
+	unsigned int active_hw_requests = 0;
+	unsigned long hw_capacity = 0;
+	unsigned long i;
+	unsigned long hardware_usage_local = READ_ONCE(hardware_mq_usage_threshold);
+	bool result = true;
+
+	if (!sb->s_bdev)
+		return false;
+
+	bdev = sb->s_bdev;
+
+	if (!bdev->bd_disk || !bdev->bd_disk->queue)
+		return false;
+
+	q = bdev->bd_disk->queue;
+
+	ret = blk_queue_enter(q, 0);
+	if (ret)
+		return false;
+
+	queue_for_each_hw_ctx(q, hctx, i) {
+		if (!hctx || !hctx->tags)
+			continue;
+
+		hw_capacity = hctx->tags->nr_tags;
+		active_hw_requests = sbitmap_weight(&hctx->tags->bitmap_tags.sb);
+
+		if (!hw_capacity) {
+			result = false;
+			break;
+		}
+
+		if (((active_hw_requests * 10000) / hw_capacity) > hardware_usage_local) {
+			result = false;
+			break;
+		}
+	}
+
+	blk_queue_exit(q);
+
+	return result;
+}
+
+static void refill_pagecache_sb(struct super_block *sb)
+{
+	struct inode *inode, *toput_inode = NULL;
+	unsigned long total_page_cache_refilled = 0;
+
+	if (!below_refill_threshold())
+		return;
+
+	spin_lock(&sb->s_inode_list_lock);
+
+	list_for_each_entry(inode, &sb->s_inodes, i_sb_list) {
+		bool has_refill_candidates = false;
+
+		if (!spin_trylock(&inode->i_lock))
+			continue;
+		/*
+		 * We must skip inodes in unusual state.
+		 */
+		if (inode->i_state & (I_FREEING|I_WILL_FREE|I_NEW)) {
+			spin_unlock(&inode->i_lock);
+			continue;
+		}
+
+		if (!test_bit(AS_CACHE_EXT, &inode->i_mapping->flags)) {
+			spin_unlock(&inode->i_lock);
+			continue;
+		}
+
+		if (!inode->i_mapping->a_ops->readahead) {
+			clear_bit(AS_CACHE_EXT, &inode->i_mapping->flags);
+			spin_unlock(&inode->i_lock);
+			continue;
+		}
+
+		__iget(inode);
+		spin_unlock(&inode->i_lock);
+		spin_unlock(&sb->s_inode_list_lock);
+
+		total_page_cache_refilled +=
+			refill_page_cache_mapping_pages(inode->i_mapping, 0, -1,
+					&has_refill_candidates);
+
+		if (!has_refill_candidates)
+			clear_bit(AS_CACHE_EXT, &inode->i_mapping->flags);
+
+		mod_memcg_state(root_mem_cgroup, NR_FILE_CACHE_EXT_REFILLED,
+						total_page_cache_refilled);
+
+		total_page_cache_refilled = 0;
+
+		iput(toput_inode);
+		toput_inode = inode;
+
+		cond_resched();
+
+		if (!below_refill_threshold() || !below_hardware_queue_threshold(sb))
+			goto out;
+
+		spin_lock(&sb->s_inode_list_lock);
+
+
+	}
+	spin_unlock(&sb->s_inode_list_lock);
+out:
+	iput(toput_inode);
+
+}
+
+extern bool super_lock_shared(struct super_block *sb);
+extern void super_unlock_shared(struct super_block *sb);
+extern spinlock_t sb_lock;
+extern void put_super(struct super_block *sb);
+
+static int krefilld(void *p)
+{
+	struct super_block *sb = (struct super_block *)p;
+	struct task_struct *tsk = current;
+	nodemask_t target_nodes;
+	unsigned long ret = 0;
+
+	nodes_clear(target_nodes);
+	nodes_or(target_nodes, target_nodes, node_states[N_MEMORY]);
+
+	if (WARN_ON(numa_set_interleave_policy(&target_nodes)))
+		goto out;
+
+	if (WARN_ON(set_task_ioprio(current, IOPRIO_PRIO_VALUE(IOPRIO_CLASS_IDLE, 0))))
+		goto out;
+
+	tsk->flags |= PF_REFILL_THREAD;
+
+	set_freezable();
+	for ( ; ; ) {
+		bool born;
+
+		krefilld_file_sleep();
+
+		ret = try_to_freeze();
+
+		if (kthread_should_stop())
+			break;
+
+		if (ret)
+			continue;
+
+		if (!below_refill_threshold())
+			continue;
+
+		spin_lock(&sb_lock);
+		if (sb->s_count == 0) {
+			spin_unlock(&sb_lock);
+			continue;
+		}
+
+		if (kthread_should_stop()) {
+			spin_unlock(&sb_lock);
+			break;
+		}
+
+		sb->s_count++;
+		spin_unlock(&sb_lock);
+
+
+		born = super_lock_shared(sb);
+
+		if (!below_hardware_queue_threshold(sb))
+			goto skip;
+
+		if (born && sb->s_root)
+			refill_pagecache_sb(sb);
+
+skip:
+		super_unlock_shared(sb);
+
+		put_super(sb);
+	}
+
+	tsk->flags &= ~(PF_REFILL_THREAD);
+out:
+	/*
+	 * Why?
+	 * To prevent kthread_stop on already stopped kthreads and avoid UAF
+	 */
+	for ( ; ; ) {
+		set_current_state(TASK_INTERRUPTIBLE);
+
+		if (kthread_should_stop())
+			break;
+		schedule();
+	}
+
+	set_current_state(TASK_RUNNING);
+	return 0;
+
+}
+
+int krefilld_run(struct super_block *sb, const char *name)
+{
+	struct task_struct *tsk;
+
+	if (static_branch_unlikely(&cache_ext_refill_disabled))
+		return 0;
+
+	tsk = kthread_create(krefilld, sb, "krefilld_%s", name);
+
+	if (IS_ERR(tsk))
+		return PTR_ERR(tsk);
+
+	sb->krefilld = tsk;
+	wake_up_process(tsk);
+	return 0;
+}

@@ -1865,11 +1865,12 @@ extern struct pid *cad_pid;
 
 #ifdef CONFIG_CACHE_EXT
 #define PF_CACHE_EXT_RECLAIM	0x01000000	/* I reclaim from cache_ext right now */
+#define PF_REFILL_THREAD	0x02000000	/* I am refill thread */
 #else
 #define PF__HOLE__01000000	0x01000000
+#define PF__HOLE__02000000	0x02000000
 #endif
 
-#define PF__HOLE__02000000	0x02000000
 #define PF_NO_SETAFFINITY	0x04000000	/* Userland is not allowed to meddle with cpus_mask */
 #define PF_MCE_EARLY		0x08000000      /* Early kill for mce process policy */
 #define PF_MEMALLOC_PIN		0x10000000	/* Allocation context constrained to zones which allow long term pinning. */
