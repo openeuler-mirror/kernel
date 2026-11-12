@@ -4092,6 +4092,17 @@ __bpf_kfunc void rns_kf_fork_release(struct rns_fork_context *context)
 	rns_budget_kfree(context);
 }
 
+__bpf_kfunc int rns_kf_ipc_allowed(struct task_struct *peer, const void *value,
+				   u32 value__sz)
+{
+	struct rns_seed_value snapshot;
+
+	if (value__sz != sizeof(snapshot))
+		return -EINVAL;
+	memcpy(&snapshot, value, sizeof(snapshot));
+	return rns_tcc_ipc_allowed(peer, &snapshot);
+}
+
 __bpf_kfunc struct rns_ipc_context *
 rns_kf_ipc_begin(struct task_struct *peer, void *request,
 		 u32 request__sz, int *error)
@@ -4209,6 +4220,7 @@ BTF_ID_FLAGS(func, rns_kf_fork_prepare,
 BTF_ID_FLAGS(func, rns_kf_fork_commit, KF_TRUSTED_ARGS)
 BTF_ID_FLAGS(func, rns_kf_fork_release, KF_RELEASE)
 BTF_ID_FLAGS(func, rns_kf_peer_task, KF_ACQUIRE | KF_RET_NULL | KF_TRUSTED_ARGS)
+BTF_ID_FLAGS(func, rns_kf_ipc_allowed, KF_TRUSTED_ARGS)
 BTF_ID_FLAGS(func, rns_kf_ipc_begin, KF_ACQUIRE | KF_RET_NULL | KF_TRUSTED_ARGS)
 BTF_ID_FLAGS(func, rns_kf_ipc_end, KF_RELEASE)
 RNS_KFUNCS_END(rns_kfunc_ids)

@@ -423,6 +423,9 @@ static __always_inline int rns_ipc_connect(void *tags, void *seeds,
 		ret = 0;
 		goto put_peer;
 	}
+	ret = rns_kf_ipc_allowed(peer, &request.source, sizeof(request.source));
+	if (ret <= 0)
+		goto put_peer;
 	ret = rns_tag_task(tags, seeds, peer, &request.expected);
 	if (ret)
 		goto put_peer;

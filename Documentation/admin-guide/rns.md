@@ -195,6 +195,18 @@ boundary, not a per-message identity. Explicitly attach actual workers at
 queue, connection-reuse and service work boundaries. `target_tid=0` means the
 calling thread and is distinct from the event-zero convention.
 
+Automatic IPC propagation uses the lifecycle Agent's effective UID recorded
+at activation. For an ordinary Agent, both the connecting worker and the
+listener must have that UID. Later credential changes cannot expand the
+worker's propagation scope. A root Agent in the initial user namespace with
+effective CAP_SYS_ADMIN may propagate across users, including through a
+worker that has dropped privileges.
+
+RNS checks this scope before reading, consuming or allocating the listener's
+attribution. Outside the scope, it skips propagation, preserves the listener's
+existing attribution and leaves native IPC behavior unchanged. This policy
+does not grant credentials to workers: RESTORE still checks the actual caller.
+
 ## Capture, checkpoints and persistence
 
 BPF consumes attribution requests and invokes the driver's kfuncs. File

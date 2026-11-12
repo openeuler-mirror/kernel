@@ -162,6 +162,18 @@ int rns_tcc_fork_commit(struct rns_fork_reservation *reservation,
 void rns_tcc_fork_release(struct rns_fork_reservation *reservation);
 
 /**
+ * rns_tcc_ipc_allowed - check automatic IPC user scope before touching peer tags
+ * @peer: held native listener task
+ * @source: coherent confirmed current-task attribution
+ * Context: Atomic except NMI; does not admit or modify either task.
+ * Return: One if allowed, zero to skip propagation while preserving native IPC,
+ * or a negative attribution/identity error. Root qualification is retained from
+ * the lifecycle Agent, not borrowed from the listener or the current worker.
+ */
+int rns_tcc_ipc_allowed(struct task_struct *peer,
+			const struct rns_seed_value *source);
+
+/**
  * rns_tcc_ipc_begin - publish an external binding with protection until tag commit
  * @peer: held initialized service task, distinct from current
  * @source: coherent confirmed current-task attribution
@@ -176,8 +188,8 @@ void rns_tcc_fork_release(struct rns_fork_reservation *reservation);
  * Both old and new scopes remain counted until rns_tcc_ipc_end(). M3 must
  * publish the output without further fallible preparation, even if connect
  * subsequently fails. This is registration protection, not an M4 event lease.
- * Return: Owned publication, NULL for DEL-revoked attribution, or error pointer;
- * errors preserve prior bindings.
+ * Return: Owned publication, NULL for skipped user scope/DEL attribution,
+ * or an error pointer. Errors preserve prior bindings.
  * -EAGAIN denotes changed/pending/frozen state; other native errors propagate.
  */
 struct rns_ipc_publication *

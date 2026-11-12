@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0
 #include <linux/atomic.h>
 #include <linux/bpf.h>
+#include <linux/capability.h>
+#include <linux/cred.h>
 #include <linux/err.h>
 #include <linux/errno.h>
 #include <linux/file.h>
@@ -24,6 +26,7 @@
 #include <linux/task_work.h>
 #include <linux/types.h>
 #include <linux/uidgid.h>
+#include <linux/user_namespace.h>
 #include <linux/wait.h>
 #include <linux/workqueue.h>
 #include <linux/xarray.h>
@@ -185,6 +188,8 @@ u64 rns_area_history_version(struct rns_area *area)
  * @gate: chain admission and actual-completion count
  * @pending_forks: prepared child publications not yet completed or cancelled
  * @pending_ipc: effective IPC bindings awaiting tag publication
+ * @ipc_uid: effective UID of the lifecycle Agent at activation
+ * @ipc_root: that Agent was privileged root in the initial user namespace
  */
 struct rns_chain {
 	refcount_t refs;
@@ -198,6 +203,8 @@ struct rns_chain {
 	struct rcu_work final_work;
 	struct rns_gate gate;
 	u64 pending_forks, pending_ipc;
+	kuid_t ipc_uid;
+	bool ipc_root;
 };
 
 /* Caller-owned reservation; kept on the chain until native vfs_write exits. */
@@ -1819,6 +1826,24 @@ void rns_area_remap_discard(struct rns_area_remap *remap)
 }
 
 /**
+ * rns_chain_ipc_identity - retain the actual Agent's IPC propagation authority
+ * @chain: private chain or a chain held under the TCC metadata lock
+ * @task: held lifecycle Agent task
+ * Context: Atomic. No credentials are installed on the caller or its workers.
+ */
+static void rns_chain_ipc_identity(struct rns_chain *chain,
+				   struct task_struct *task)
+{
+	const struct cred *cred = get_task_cred(task);
+
+	chain->ipc_uid = cred->euid;
+	chain->ipc_root = uid_eq(cred->euid, GLOBAL_ROOT_UID) &&
+		cred->user_ns == &init_user_ns &&
+		cap_raised(cred->cap_effective, CAP_SYS_ADMIN);
+	put_cred(cred);
+}
+
+/**
  * rns_chain_alloc_private - initialize an unpublished child with no side effects
  * @area: held parent
  * @chain_id: external identity within the parent
@@ -1836,6 +1861,7 @@ rns_chain_alloc_private(struct rns_area *area, u64 chain_id,
 	chain = rns_tcc_alloc(sizeof(*chain), GFP_KERNEL);
 	if (!chain)
 		return ERR_PTR(-ENOMEM);
+	chain->ipc_uid = INVALID_UID;
 	if (main) {
 		chain->main = rns_main_alloc(main);
 		if (IS_ERR(chain->main)) {
@@ -1844,6 +1870,7 @@ rns_chain_alloc_private(struct rns_area *area, u64 chain_id,
 			rns_tcc_free(chain);
 			return ERR_PTR(ret);
 		}
+		rns_chain_ipc_identity(chain, main);
 	}
 	refcount_set(&chain->refs, 1);
 	refcount_inc(&area->refs);
@@ -2206,6 +2233,7 @@ static int rns_chain_activate_named(struct rns_chain *chain,
 	} else if (!chain->main) {
 		ret = rns_main_attach(chain, candidate);
 		if (!ret) {
+			rns_chain_ipc_identity(chain, main);
 			candidate = NULL;
 			list_move(&chain->siblings, &chain->area->chains);
 		}
@@ -3298,6 +3326,62 @@ static int rns_ipc_binding(struct rns_main *main,
 	return expected->handle && hlist_unhashed(&main->deleted_tag) ? -EAGAIN : 0;
 }
 
+/**
+ * rns_ipc_user_allowed - keep automatic propagation in the Agent's user domain
+ * @chain: retained source chain, with its activation-time Agent identity
+ * @peer: held native listener task
+ * Context: Atomic. The TCC metadata lock protects the Agent snapshot.
+ * Return: True for the same effective UID, or a privileged root Agent chain.
+ */
+static bool rns_ipc_user_allowed(const struct rns_chain *chain,
+				 struct task_struct *peer)
+{
+	const struct cred *cred;
+	bool allowed;
+
+	if (chain->ipc_root)
+		return true;
+	if (!uid_eq(current_euid(), chain->ipc_uid))
+		return false;
+	cred = get_task_cred(peer);
+	allowed = uid_eq(cred->euid, chain->ipc_uid);
+	put_cred(cred);
+	return allowed;
+}
+
+int rns_tcc_ipc_allowed(struct task_struct *peer,
+			const struct rns_seed_value *source)
+{
+	struct rns_chain *chain;
+	struct rns_main *caller;
+	struct rns_relation *relation;
+	unsigned long flags;
+	int ret;
+
+	if (!peer || !source)
+		return -EINVAL;
+	ret = rns_request_live(current, source);
+	if (ret || !source->handle)
+		return ret ?: -EINVAL;
+	spin_lock_irqsave(&rns_tcc_lock, flags);
+	chain = idr_find(&rns_chain_ids, source->handle);
+	caller = xa_load(&rns_main_index, (unsigned long)current);
+	ret = -ESRCH;
+	if (chain && chain->generation == source->chain_generation &&
+	    !chain->retired && !chain->area->retired) {
+		ret = -EAGAIN;
+		if (caller && !caller->has_pending && !caller->ipc_busy &&
+		    rns_request_equal(&caller->last, source)) {
+			relation = rns_relation_find(caller, chain);
+			if (relation && (relation->roles & RNS_TASK_BOUND) &&
+			    rns_request_equal(&relation->tag, source))
+				ret = rns_ipc_user_allowed(chain, peer);
+		}
+	}
+	spin_unlock_irqrestore(&rns_tcc_lock, flags);
+	return ret == -ESRCH && rns_tcc_tag_revoked(source) ? 0 : ret;
+}
+
 struct rns_ipc_publication *
 rns_tcc_ipc_begin(struct task_struct *peer, const struct rns_seed_value *source,
 		  const struct rns_seed_value *expected, struct rns_seed_value *tag)
@@ -3308,7 +3392,7 @@ rns_tcc_ipc_begin(struct task_struct *peer, const struct rns_seed_value *source,
 	struct rns_chain *chain, *previous;
 	struct rns_seed_value value;
 	unsigned long flags;
-	bool inserted;
+	bool inserted, skipped = false;
 	int ret;
 
 	if (!peer || peer == current || !source || !expected || !tag)
@@ -3319,6 +3403,10 @@ rns_tcc_ipc_begin(struct task_struct *peer, const struct rns_seed_value *source,
 	ret = rns_request_live(current, &value);
 	if (ret || !value.handle)
 		return ERR_PTR(ret ? ret : -EINVAL);
+	ret = rns_tcc_ipc_allowed(peer, &value);
+	if (ret <= 0)
+		return ret == -ESRCH && rns_tcc_tag_revoked(&value) ? NULL :
+			ret ? ERR_PTR(ret) : NULL;
 	if (expected->manager_generation || expected->handle) {
 		ret = rns_request_live(peer, expected);
 		if (ret)
@@ -3343,6 +3431,11 @@ rns_tcc_ipc_begin(struct task_struct *peer, const struct rns_seed_value *source,
 	if (!chain || chain->generation != value.chain_generation ||
 	    chain->retired || chain->area->retired)
 		goto unlock;
+	if (!rns_ipc_user_allowed(chain, peer)) {
+		skipped = true;
+		ret = 0;
+		goto unlock;
+	}
 	target = rns_relation_find(caller, chain);
 	ret = -EAGAIN;
 	if (!target || !(target->roles & RNS_TASK_BOUND) ||
@@ -3413,9 +3506,11 @@ undo_index:
 unlock:
 	spin_unlock_irqrestore(&rns_tcc_lock, flags);
 	rns_main_put(candidate);
-	if (!ret)
+	if (!ret && !skipped)
 		return publication;
 	rns_tcc_ipc_end(publication);
+	if (skipped)
+		return NULL;
 	return ret == -ESRCH && rns_tcc_tag_revoked(&value) ? NULL : ERR_PTR(ret);
 free_publication:
 	rns_tcc_free(publication);
