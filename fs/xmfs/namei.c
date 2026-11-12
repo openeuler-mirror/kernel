@@ -1152,8 +1152,6 @@ static void xmfs_rename_apply_local(struct xmfs_sb_info *sbi,
 	victim_dir = victim && S_ISDIR(victim->i_mode);
 
 	if (update_victim && victim) {
-		xmfs_info(sbi->sb, "posix rename victim -> nlink %u",
-			  victim_nlink);
 		set_nlink(victim, victim_nlink);
 		if (!victim->i_nlink)
 			xmfs_unpin_inode(sbi, victim);
@@ -1533,11 +1531,6 @@ static struct dentry *xmfs_lookup(struct inode *dir, struct dentry *dentry,
 		}
 
 		if (inode) {
-			xmfs_info(sbi->sb,
-				  "posix lookup %.*s table nlink %u size %lld",
-				  (int)dentry->d_name.len,
-				  (const char *)dentry->d_name.name,
-				  ent.nlink, (long long)ent.size);
 			inode_lock(inode);
 			set_nlink(inode, ent.nlink);
 			/*

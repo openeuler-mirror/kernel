@@ -495,22 +495,38 @@ void xmfs_inode_refresh_size_from_table(struct xmfs_sb_info *sbi,
 
 /*
  * Push inode's current size/ctime/mtime into its shared inode table
- * entry. Only ever called on the Host for its own local inode (the
- * table itself is the only thing other nodes can read this from -
- * see xmfs_lookup()/xmfs_iterate() - there is no separate log entry
- * for it).
+ * entry. write() reaches this through file_update_time(). The table
+ * is local only when metadata is LD/ST; a URMA slave's kaddr is its
+ * own pool, and the Host table is reached through the inode-table
+ * cache instead. Other nodes read the published entry from lookup
+ * and iterate. There is no separate log record for the timestamps.
  */
 static void xmfs_inode_table_update_times(struct xmfs_sb_info *sbi,
 					  struct inode *inode)
 {
-	struct xmfs_inode_table *tbl =
-		(void *)(sbi->kaddr + INODE_TABLE_OFFSET);
-	unsigned long ci;
+	struct xmfs_inode_table *tbl;
+	unsigned long ci, n, max_entries;
+	unsigned long limit;
 
-	if (!sbi->kaddr)
+	if (!sbi || !inode || !xmfs_meta_use_ldst(sbi) || !sbi->kaddr)
 		return;
+	limit = xmfs_node_limit(sbi, 0);
+	if (limit <= INODE_TABLE_OFFSET ||
+	    limit - INODE_TABLE_OFFSET < INODE_TABLE_SIZE)
+		return;
+
+	tbl = (void *)(sbi->kaddr + INODE_TABLE_OFFSET);
+	max_entries = (INODE_TABLE_SIZE - XMFS_ITABLE_HDR) /
+		      sizeof(struct xmfs_inode_entry);
 	spin_lock(&sbi->space_lock);
-	for (ci = 0; ci < tbl->count; ci++) {
+	if (tbl->magic != XMFS_INODE_TABLE_MAGIC) {
+		spin_unlock(&sbi->space_lock);
+		return;
+	}
+	n = tbl->count;
+	if (n > max_entries)
+		n = max_entries;
+	for (ci = 0; ci < n; ci++) {
 		if (tbl->entries[ci].i_ino != inode->i_ino)
 			continue;
 		tbl->entries[ci].mode = inode->i_mode;
@@ -715,7 +731,13 @@ int xmfs_update_time(struct inode *inode, int flags)
 		return 0;
 
 	generic_update_time(inode, flags);
-	xmfs_inode_table_update_times(sbi, inode);
+	/*
+	 * The shared table lives in the Host pool. A URMA slave only
+	 * updates its VFS inode; publishing the entry is the Host's
+	 * grant path.
+	 */
+	if (xmfs_meta_use_ldst(sbi))
+		xmfs_inode_table_update_times(sbi, inode);
 	return 0;
 	if (inode->i_ino == 0)
 		return 0;

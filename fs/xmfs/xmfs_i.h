@@ -94,7 +94,8 @@ enum xmfs_mbox_state {
 };
 
 #define INODE_TABLE_OFFSET (MSG_RING_OFFSET + MSG_RING_SIZE)
-#define INODE_TABLE_SIZE (2UL << 21)
+/* 64MB. Header table and the data area start after this. */
+#define INODE_TABLE_SIZE (64UL << 20)
 #define XMFS_INODE_TABLE_MAGIC 0x494E4F44UL
 
 /*

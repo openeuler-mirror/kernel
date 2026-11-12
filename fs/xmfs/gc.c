@@ -1597,6 +1597,16 @@ void xmfs_host_handle_urma_request(struct xmfs_sb_info *sbi, int slave_i,
 	const char *link_name;
 	const char *extra;
 
+	/*
+	 * Host pool only. A URMA slave's kaddr is its own memory; the
+	 * shared inode table and log are updated from the grant this
+	 * function sends back, not by the slave calling in here.
+	 */
+	if (sbi->id != 0) {
+		grant->type = MSG_RW_ERROR;
+		return;
+	}
+
 	if (req->ops == XMFS_SETATTR) {
 		struct iattr *attr = (struct iattr *)req->name;
 		struct xmfs_inode_table *tbl;
