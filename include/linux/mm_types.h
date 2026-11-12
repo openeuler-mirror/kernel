@@ -1500,4 +1500,37 @@ enum {
 	/* See also internal only FOLL flags in mm/internal.h */
 };
 
+#define CACHE_EXT_NR_ISOLATED (32)
+struct cache_ext_isolation_ctx {
+	/* Requested nr */
+	unsigned long nr_folios_to_isolate;
+	int numa_node_id;
+	/* Actual nr */
+	unsigned long nr_folios_isolated;
+	unsigned long nr_base_pages_isolated;
+	struct folio *folios[CACHE_EXT_NR_ISOLATED];
+	s64 scores[CACHE_EXT_NR_ISOLATED];
+	s64 cookies[CACHE_EXT_NR_ISOLATED];
+};
+
+#define MAX_STATS_COUNT (4)
+#define MAX_STAT_LEN (32)
+struct cache_ext_stats {
+	u64 n;
+	char names[MAX_STATS_COUNT][MAX_STAT_LEN];
+	u64 values[MAX_STATS_COUNT];
+};
+
+struct lruvec;
+struct cache_ext_ops {
+	/* Implement bpf_verifier_ops */
+	s32  (*init)(struct mem_cgroup *memcg);
+	int (*isolate_folios)(struct cache_ext_isolation_ctx *ctx, struct mem_cgroup *memcg);
+	void (*folio_added)(struct folio *folio, s64 cookie);
+	void (*folio_accessed)(struct folio *folio);
+	s64 (*folio_evicted)(struct folio *folio);
+	void (*get_statistics)(struct lruvec *lruvec, struct cache_ext_stats *stats);
+	struct mem_cgroup *memcg;
+};
+
 #endif /* _LINUX_MM_TYPES_H */

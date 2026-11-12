@@ -26,6 +26,7 @@
 #include <linux/poison.h>
 #include <linux/module.h>
 #include <linux/cpumask.h>
+#include <linux/cache_ext.h>
 #include <net/xdp.h>
 
 #ifdef CONFIG_BPF_SCHED
@@ -9758,6 +9759,73 @@ static int set_rbtree_add_callback_state(struct bpf_verifier_env *env,
 	return 0;
 }
 
+#ifdef CONFIG_CACHE_EXT
+
+BTF_ID_LIST_SINGLE(bpf_cache_ext_list_node_btf_id, struct, cache_ext_list_node)
+
+static int set_cache_ext_list_iterate_callback_state(
+	struct bpf_verifier_env *env,
+	struct bpf_func_state *caller,
+	struct bpf_func_state *callee,
+	int insn_idx)
+{
+	/* int bpf_cache_ext_list_iterate(
+	 *     struct mem_cgroup *memcg,
+	 *	   u64 list,
+	 *	   int (iter_fn)(int idx, struct cache_ext_list_node *node),
+	 *	   struct cache_ext_eviction_ctx *ctx)
+	 */
+	__mark_reg_not_init(env, &callee->regs[BPF_REG_0]);
+
+	/* Set scalar register */
+	__mark_reg_unknown(env, &callee->regs[BPF_REG_1]);
+
+	/* Set node pointer */
+	callee->regs[BPF_REG_2].type = PTR_TO_BTF_ID;
+	__mark_reg_known_zero(&callee->regs[BPF_REG_2]);
+	callee->regs[BPF_REG_2].btf =  btf_vmlinux;
+	callee->regs[BPF_REG_2].btf_id = bpf_cache_ext_list_node_btf_id[0];
+
+	/* unused */
+	__mark_reg_not_init(env, &callee->regs[BPF_REG_3]);
+	__mark_reg_not_init(env, &callee->regs[BPF_REG_4]);
+	__mark_reg_not_init(env, &callee->regs[BPF_REG_5]);
+
+	callee->in_callback_fn = true;
+	callee->callback_ret_range = retval_range(0, 2);
+	return 0;
+}
+
+static int set_cache_ext_list_sample_callback_state(
+	struct bpf_verifier_env *env,
+	struct bpf_func_state *caller,
+	struct bpf_func_state *callee,
+	int insn_idx)
+{
+	/* int bpf_cache_ext_list_sample(struct mem_cgroup *memcg, u64 list,
+	 *					s64(score_fn)(struct cache_ext_list_node *a),
+	 *					struct sampling_options *opts,
+	 *					struct cache_ext_eviction_ctx *ctx)
+	 */
+	__mark_reg_not_init(env, &callee->regs[BPF_REG_0]);
+
+	/* Set node pointer */
+	callee->regs[BPF_REG_1].type = PTR_TO_BTF_ID;
+	__mark_reg_known_zero(&callee->regs[BPF_REG_1]);
+	callee->regs[BPF_REG_1].btf =  btf_vmlinux;
+	callee->regs[BPF_REG_1].btf_id = bpf_cache_ext_list_node_btf_id[0];
+
+	/* unused */
+	__mark_reg_not_init(env, &callee->regs[BPF_REG_3]);
+	__mark_reg_not_init(env, &callee->regs[BPF_REG_4]);
+	__mark_reg_not_init(env, &callee->regs[BPF_REG_5]);
+
+	callee->in_callback_fn = true;
+	callee->callback_ret_range = retval_range(S32_MIN, S32_MAX);
+	return 0;
+}
+#endif
+
 static bool is_rbtree_lock_required_kfunc(u32 btf_id);
 
 /* Are we currently verifying the callback for a rbtree helper that must
@@ -11238,7 +11306,9 @@ static bool is_bpf_graph_api_kfunc(u32 btf_id)
 
 static bool is_sync_callback_calling_kfunc(u32 btf_id)
 {
-	return btf_id == special_kfunc_list[KF_bpf_rbtree_add_impl];
+	return (btf_id == special_kfunc_list[KF_bpf_rbtree_add_impl] ||
+		    cache_ext_is_callback_calling_kfunc_iterate(btf_id) ||
+			cache_ext_is_callback_calling_kfunc_sample(btf_id));
 }
 
 static bool is_rbtree_lock_required_kfunc(u32 btf_id)
@@ -11931,6 +12001,36 @@ static int fetch_kfunc_meta(struct bpf_verifier_env *env,
 	return 0;
 }
 
+#ifdef CONFIG_CACHE_EXT
+static bool in_cache_ext_list_cb(struct bpf_verifier_env *env)
+{
+	struct bpf_verifier_state *state = env->cur_state;
+	struct bpf_insn *insn = env->prog->insnsi;
+	struct bpf_func_state *callee;
+	int kfunc_btf_id;
+	u32 frame;
+
+	if (static_branch_unlikely(&cache_ext_disabled))
+		return false;
+
+	for (frame = state->curframe; frame; frame--) {
+		callee = state->frame[frame];
+
+		if (!callee->in_callback_fn)
+			continue;
+
+		kfunc_btf_id = insn[callee->callsite].imm;
+		if (cache_ext_is_callback_calling_kfunc_iterate(kfunc_btf_id) ||
+		    cache_ext_is_callback_calling_kfunc_sample(kfunc_btf_id))
+			return true;
+	}
+
+	return false;
+}
+#else
+static bool in_cache_ext_list_cb(struct bpf_verifier_env *env) { return false; }
+#endif
+
 static int check_kfunc_call(struct bpf_verifier_env *env, struct bpf_insn *insn,
 			    int *insn_idx_p)
 {
@@ -11971,6 +12071,12 @@ static int check_kfunc_call(struct bpf_verifier_env *env, struct bpf_insn *insn,
 		return -EACCES;
 	}
 
+	if (in_cache_ext_list_cb(env) && cache_ext_kfunc(meta.func_id)) {
+		verbose(env, "kfunc %s#%d cannot be called from cache_ext list callback\n",
+			func_name, meta.func_id);
+		return -EACCES;
+	}
+
 	/* Check the arguments */
 	err = check_kfunc_args(env, &meta, insn_idx);
 	if (err < 0)
@@ -11985,6 +12091,27 @@ static int check_kfunc_call(struct bpf_verifier_env *env, struct bpf_insn *insn,
 			return err;
 		}
 	}
+
+#ifdef CONFIG_CACHE_EXT
+	if (cache_ext_is_callback_calling_kfunc_iterate(meta.func_id)) {
+		err = push_callback_call(env, insn, insn_idx, meta.subprogno,
+					set_cache_ext_list_iterate_callback_state);
+		if (err) {
+			verbose(env, "kfunc %s#%d failed callback verification\n",
+				func_name, meta.func_id);
+			return err;
+		}
+	}
+	if (cache_ext_is_callback_calling_kfunc_sample(meta.func_id)) {
+		err = push_callback_call(env, insn, insn_idx, meta.subprogno,
+					set_cache_ext_list_sample_callback_state);
+		if (err) {
+			verbose(env, "kfunc %s#%d failed callback verification\n",
+				func_name, meta.func_id);
+			return err;
+		}
+	}
+#endif
 
 	rcu_lock = is_kfunc_bpf_rcu_read_lock(&meta);
 	rcu_unlock = is_kfunc_bpf_rcu_read_unlock(&meta);

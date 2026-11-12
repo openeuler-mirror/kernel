@@ -21,6 +21,7 @@
 #include <linux/vmstat.h>
 #include <linux/writeback.h>
 #include <linux/page-flags.h>
+#include <linux/cache_ext.h>
 #include <linux/kabi.h>
 
 #ifndef __GENKSYMS__
@@ -156,6 +157,10 @@ struct mem_cgroup_per_node {
 	bool			on_tree;
 	struct mem_cgroup	*memcg;		/* Back pointer, we cannot */
 						/* use container_of	   */
+
+#ifdef CONFIG_CACHE_EXT
+	struct cache_ext_ds_registry *cache_ext_ds_registry;
+#endif
 
 	KABI_RESERVE(1)
 	KABI_RESERVE(2)
@@ -410,6 +415,11 @@ struct mem_cgroup {
 
 #ifdef CONFIG_DYNAMIC_POOL
 	struct dynamic_pool *dpool;
+#endif
+
+#ifdef CONFIG_CACHE_EXT
+	struct cache_ext_policy *cache_ext_policy;
+	struct cache_ext_policy *cache_ext_ptr;
 #endif
 
 	KABI_RESERVE(1)
@@ -2104,6 +2114,22 @@ static inline void obj_cgroup_charge_zswap(struct obj_cgroup *objcg,
 static inline void obj_cgroup_uncharge_zswap(struct obj_cgroup *objcg,
 					     size_t size)
 {
+}
+#endif
+
+#ifdef CONFIG_CACHE_EXT
+static inline struct cache_ext_ops *get_cache_ext_ops_memcg(struct mem_cgroup *memcg)
+{
+	if (memcg && memcg->cache_ext_ptr)
+		return memcg->cache_ext_ptr->cache_ext_ops;
+	return NULL;
+}
+
+static inline struct cache_ext_ops *get_cache_ext_ops_lruvec(struct lruvec *lruvec)
+{
+	if (!lruvec)
+		return NULL;
+	return get_cache_ext_ops_memcg(lruvec_memcg(lruvec));
 }
 #endif
 

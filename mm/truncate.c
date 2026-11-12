@@ -21,6 +21,8 @@
 #include <linux/task_io_accounting_ops.h>
 #include <linux/shmem_fs.h>
 #include <linux/rmap.h>
+#include <linux/cache_ext.h>
+
 #include "internal.h"
 
 /*
@@ -286,7 +288,8 @@ long mapping_evict_folio(struct address_space *mapping, struct folio *folio)
 		return 0;
 	/* The refcount will be elevated if any page in the folio is mapped */
 	if (folio_ref_count(folio) >
-			folio_nr_pages(folio) + folio_has_private(folio) + 1)
+			folio_nr_pages(folio) + folio_has_private(folio) + 1 +
+				!!folio_test_cache_ext(folio))
 		return 0;
 	if (!filemap_release_folio(folio, 0))
 		return 0;
@@ -561,11 +564,14 @@ EXPORT_SYMBOL(invalidate_mapping_pages);
 static int invalidate_complete_folio2(struct address_space *mapping,
 					struct folio *folio)
 {
+	s64 cookie;
 	if (folio->mapping != mapping)
 		return 0;
 
 	if (!filemap_release_folio(folio, GFP_KERNEL))
 		return 0;
+
+	cookie = cache_ext_folio_evicted(folio);
 
 	spin_lock(&mapping->host->i_lock);
 	xa_lock_irq(&mapping->i_pages);
@@ -584,6 +590,10 @@ static int invalidate_complete_folio2(struct address_space *mapping,
 failed:
 	xa_unlock_irq(&mapping->i_pages);
 	spin_unlock(&mapping->host->i_lock);
+
+	if (cookie >= 0)
+		cache_ext_folio_added(folio, true, cookie);
+
 	return 0;
 }
 

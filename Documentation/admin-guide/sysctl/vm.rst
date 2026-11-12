@@ -80,6 +80,7 @@ Currently, these files are in /proc/sys/vm:
 - cache_reclaim_weight
 - cache_reclaim_enable
 - cache_limit_mbytes
+- allow_direct_cache_ext
 
 
 admin_reserve_kbytes
@@ -1099,3 +1100,13 @@ cache_limit_mbytes
 
 This is used to set the upper limit of page cache in megabytes.
 Page cache will be reclaimed periodically if page cache is over limit.
+
+
+allow_direct_cache_ext
+===================
+
+When CONFIG_CACHE_EXT is enabled, bpf policies for page cache reclaim might be
+implemented and loaded per memory cgroup. This file controls whether direct
+reclaim is allowed to be performed from the custom policy or not. If not,
+only kswapd will reclaim from the cache_ext policy. Noop if cache_ext=on is
+not specified in kernel cmdline. Default value is true.

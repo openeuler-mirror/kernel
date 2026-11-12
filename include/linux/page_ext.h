@@ -40,6 +40,10 @@ enum page_ext_flags {
 	PAGE_EXT_YOUNG,
 	PAGE_EXT_IDLE,
 #endif
+#ifdef CONFIG_CACHE_EXT
+	PAGE_EXT_CACHE_EXT,
+	PAGE_EXT_CACHE_EXT_SPECIAL_LIST,
+#endif
 };
 
 /*

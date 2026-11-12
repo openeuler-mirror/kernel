@@ -16,6 +16,8 @@
 #include <linux/dax.h>
 #include <linux/fs.h>
 #include <linux/mm.h>
+#include <linux/cache_ext.h>
+
 #include "internal.h"
 
 /*
@@ -181,9 +183,14 @@
  */
 
 #define WORKINGSET_SHIFT 1
+#ifdef CONFIG_CACHE_EXT
+#define CACHE_EXT_RECLAIM_SHIFT 1
+#else
+#define CACHE_EXT_RECLAIM_SHIFT 0
+#endif
 #define EVICTION_SHIFT	((BITS_PER_LONG - BITS_PER_XA_VALUE) +	\
-			 WORKINGSET_SHIFT + NODES_SHIFT + \
-			 MEM_CGROUP_ID_SHIFT)
+			 CACHE_EXT_RECLAIM_SHIFT + WORKINGSET_SHIFT + \
+			 NODES_SHIFT + MEM_CGROUP_ID_SHIFT)
 #define EVICTION_MASK	(~0UL >> EVICTION_SHIFT)
 
 /*
@@ -199,20 +206,30 @@ static unsigned int bucket_order __read_mostly;
 static void *pack_shadow(int memcgid, pg_data_t *pgdat, unsigned long eviction,
 			 bool workingset)
 {
+	bool cache_ext = false;
+
+	if (current_is_cache_ext_reclaim())
+		cache_ext = true;
+
 	eviction &= EVICTION_MASK;
 	eviction = (eviction << MEM_CGROUP_ID_SHIFT) | memcgid;
 	eviction = (eviction << NODES_SHIFT) | pgdat->node_id;
 	eviction = (eviction << WORKINGSET_SHIFT) | workingset;
+	eviction = (eviction << CACHE_EXT_RECLAIM_SHIFT) | cache_ext;
 
 	return xa_mk_value(eviction);
 }
 
 static void unpack_shadow(void *shadow, int *memcgidp, pg_data_t **pgdat,
-			  unsigned long *evictionp, bool *workingsetp)
+			  unsigned long *evictionp, bool *workingsetp, bool *cache_extp)
 {
 	unsigned long entry = xa_to_value(shadow);
 	int memcgid, nid;
 	bool workingset;
+	bool cache_ext;
+
+	cache_ext = entry & ((1UL << CACHE_EXT_RECLAIM_SHIFT) - 1);
+	entry >>= CACHE_EXT_RECLAIM_SHIFT;
 
 	workingset = entry & ((1UL << WORKINGSET_SHIFT) - 1);
 	entry >>= WORKINGSET_SHIFT;
@@ -225,7 +242,41 @@ static void unpack_shadow(void *shadow, int *memcgidp, pg_data_t **pgdat,
 	*pgdat = NODE_DATA(nid);
 	*evictionp = entry;
 	*workingsetp = workingset;
+
+	if (cache_extp)
+		*cache_extp = cache_ext;
 }
+
+#ifdef CONFIG_CACHE_EXT
+static void account_cache_ext_refault(void *shadow, long nr)
+{
+	struct mem_cgroup *eviction_memcg;
+	struct lruvec *lruvec;
+	int memcgid;
+	struct pglist_data *pgdat;
+	unsigned long eviction;
+	bool workingset;
+	bool cache_ext;
+
+	unpack_shadow(shadow, &memcgid, &pgdat, &eviction, &workingset, &cache_ext);
+
+	if (!cache_ext)
+		return;
+
+	eviction_memcg = mem_cgroup_from_id(memcgid);
+	/* We need to account this somewhere */
+	if (!mem_cgroup_disabled() && !eviction_memcg)
+		eviction_memcg = root_mem_cgroup;
+	if (!eviction_memcg->cache_ext_ptr)
+		return;
+
+	lruvec = &eviction_memcg->nodeinfo[pgdat->node_id]->lruvec;
+
+	mod_lruvec_state(lruvec, NR_FILE_CACHE_EXT_REFAULT, nr);
+}
+#else
+static inline void account_cache_ext_refault(void *shadow, long nr) { }
+#endif
 
 #ifdef CONFIG_LRU_GEN
 
@@ -268,7 +319,7 @@ static bool lru_gen_test_recent(void *shadow, bool file, struct lruvec **lruvec,
 	struct mem_cgroup *memcg;
 	struct pglist_data *pgdat;
 
-	unpack_shadow(shadow, &memcg_id, &pgdat, token, workingset);
+	unpack_shadow(shadow, &memcg_id, &pgdat, token, workingset, NULL);
 
 	memcg = mem_cgroup_from_id(memcg_id);
 	*lruvec = mem_cgroup_lruvec(memcg, pgdat);
@@ -291,6 +342,10 @@ static void lru_gen_refault(struct folio *folio, void *shadow)
 	rcu_read_lock();
 
 	recent = lru_gen_test_recent(shadow, type, &lruvec, &token, &workingset);
+
+	if (type)
+		account_cache_ext_refault(shadow, delta);
+
 	if (lruvec != folio_lruvec(folio))
 		goto unlock;
 
@@ -429,7 +484,7 @@ bool workingset_test_recent(void *shadow, bool file, bool *workingset)
 	if (lru_gen_enabled())
 		return lru_gen_test_recent(shadow, file, &eviction_lruvec, &eviction, workingset);
 
-	unpack_shadow(shadow, &memcgid, &pgdat, &eviction, workingset);
+	unpack_shadow(shadow, &memcgid, &pgdat, &eviction, workingset, NULL);
 	eviction <<= bucket_order;
 
 	/*
@@ -539,6 +594,9 @@ void workingset_refault(struct folio *folio, void *shadow)
 	lruvec = mem_cgroup_lruvec(memcg, pgdat);
 
 	mod_lruvec_state(lruvec, WORKINGSET_REFAULT_BASE + file, nr);
+
+	if (file)
+		account_cache_ext_refault(shadow, nr);
 
 	if (!workingset_test_recent(shadow, file, &workingset))
 		goto out;
