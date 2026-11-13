@@ -11,6 +11,7 @@
 
 #include <linux/ioctl.h>
 #include <linux/types.h>
+#include <uapi/linux/psp-hygon.h>
 
 /* Length of the user input datas used in VMMCALL */
 #define CSV_REPORT_USER_DATA_LEN	64
