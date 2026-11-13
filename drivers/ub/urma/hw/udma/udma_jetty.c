@@ -1011,6 +1011,7 @@ static int udma_batch_jetty_get_ack(struct udma_dev *dev,
 	int ret;
 
 	for (i = 0; i < jetty_cnt; i++) {
+		cond_resched();
 		sq = sq_list[i];
 		if (sq->state != UBCORE_JETTY_STATE_READY &&
 		    sq->state != UBCORE_JETTY_STATE_SUSPENDED)
@@ -1091,6 +1092,7 @@ static bool udma_batch_query_jetty_fd(struct udma_dev *dev,
 				continue;
 
 			sq = sq_list[i];
+			cond_resched();
 			if (udma_query_jetty_ctx(dev, &ctx, sq->id)) {
 				kfree(jetty_flag);
 				*bad_jetty_index = 0;
@@ -1132,6 +1134,7 @@ static int batch_modify_jetty_to_error(struct udma_dev *dev,
 	int ret;
 
 	for (i = 0; i < jetty_cnt; i++) {
+		cond_resched();
 		sq = sq_list[i];
 		if (sq->state == UBCORE_JETTY_STATE_ERROR ||
 		    sq->state == UBCORE_JETTY_STATE_RESET)
@@ -1234,6 +1237,7 @@ int udma_batch_modify_and_destroy_jetty(struct udma_dev *dev,
 				}
 			}
 
+			cond_resched();
 			ret = udma_destroy_hw_jetty_ctx(dev, sq_list[i]->id);
 			if (ret) {
 				dev_err(dev->dev,
