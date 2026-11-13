@@ -40,4 +40,14 @@ struct csv_report_req {
  */
 #define CSV_CMD_GET_REPORT	_IOWR('D', 1, struct csv_report_req)
 
+/*
+ * Maximum size of an RTMR subcommand buffer. The read subcommand is the
+ * largest one, as it may carry the values of all the RTMR registers.
+ *
+ * This is a kernel internal limit, it is not part of the user ABI.
+ */
+#define CSV_RTMR_USER_READ_LEN_MAX \
+	(sizeof(struct csv_guest_user_rtmr_read) + \
+	 CSV_RTMR_REG_INDEX_MAX * CSV_RTMR_REG_SIZE)
+
 #endif /* __VIRT_CSVGUEST_H__ */
