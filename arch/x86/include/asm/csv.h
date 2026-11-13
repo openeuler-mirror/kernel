@@ -95,6 +95,7 @@ void __init csv_early_update_memory_dec(u64 vaddr, u64 pages);
 
 void __init csv_early_memory_enc_dec(u64 vaddr, u64 size, bool enc);
 int csv3_issue_request_report(phys_addr_t paddr, size_t size);
+int csv3_issue_request_rtmr(void *req_buffer, size_t buffer_size);
 
 void csv_memory_enc_dec(u64 vaddr, u64 pages, bool enc);
 
@@ -109,6 +110,7 @@ static inline void __init csv_early_update_memory_dec(u64 vaddr, u64 pages) { }
 static inline void __init csv_early_memory_enc_dec(u64 vaddr, u64 size,
 						   bool enc) { }
 static inline int csv3_issue_request_report(phys_addr_t paddr, size_t size) { return -EIO; }
+static inline int csv3_issue_request_rtmr(void *req_buffer, size_t buffer_size) { return -ENODEV; }
 
 static inline void csv_memory_enc_dec(u64 vaddr, u64 pages, bool enc) { }
 
