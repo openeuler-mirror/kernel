@@ -1454,6 +1454,324 @@ static int xmfs_collect_read_extents(struct xmfs_inode_info *inode, pgoff_t star
 	return nr_exts;
 }
 
+static void xmfs_hot_fill_worker(struct work_struct *work)
+{
+	struct xmfs_cache_work *cw =
+		container_of(work, struct xmfs_cache_work, work);
+	struct inode *inode = cw->inode;
+	struct xmfs_sb_info *sbi = XMFS_SB(inode->i_sb);
+	pgoff_t i;
+
+	for (i = cw->index; i < cw->end_index; i++) {
+		unsigned long mapped, now;
+		struct folio *folio;
+		char *kaddr;
+		int err = 0;
+
+		mapped = (unsigned long)xa_load(&XMFS_I(inode)->shared_pages,
+						i);
+		if (!mapped)
+			continue;
+		folio = filemap_grab_folio(inode->i_mapping, i);
+		if (IS_ERR(folio))
+			continue;
+		if (folio_test_dirty(folio) || folio_test_writeback(folio)) {
+			folio_unlock(folio);
+			folio_put(folio);
+			continue;
+		}
+		now = (unsigned long)xa_load(&XMFS_I(inode)->shared_pages, i);
+		if (now != mapped) {
+			folio_clear_uptodate(folio);
+			folio_unlock(folio);
+			folio_put(folio);
+			continue;
+		}
+		if (folio_test_uptodate(folio)) {
+			folio_get(folio);
+			folio_unlock(folio);
+			xmfs_pin_hot_folio(inode, folio);
+			folio_put(folio);
+			continue;
+		}
+		kaddr = kmap_local_folio(folio, 0);
+		err = get_data_and_copy(sbi, mapped, kaddr, PAGE_SIZE, NULL, 0);
+		kunmap_local(kaddr);
+		now = (unsigned long)xa_load(&XMFS_I(inode)->shared_pages, i);
+		if (err || now != mapped) {
+			folio_unlock(folio);
+			folio_put(folio);
+			continue;
+		}
+		folio_mark_uptodate(folio);
+		folio_get(folio);
+		folio_unlock(folio);
+		xmfs_pin_hot_folio(inode, folio);
+		folio_put(folio);
+	}
+	iput(inode);
+	kfree(cw);
+}
+
+static void xmfs_queue_hot_fill(struct inode *inode, pgoff_t start,
+				pgoff_t end)
+{
+	struct xmfs_sb_info *sbi = XMFS_SB(inode->i_sb);
+	struct xmfs_cache_work *cw;
+
+	if (!sbi->always_hot || start >= end || !sbi->prefetch_wq)
+		return;
+	cw = kmalloc(sizeof(*cw), GFP_NOWAIT | __GFP_NOWARN);
+	if (!cw)
+		return;
+	cw->inode = inode;
+	cw->index = start;
+	cw->end_index = end;
+	ihold(inode);
+	INIT_WORK(&cw->work, xmfs_hot_fill_worker);
+	queue_work(sbi->prefetch_wq, &cw->work);
+}
+
+static struct folio *xmfs_hot_folio(struct inode *inode, pgoff_t index)
+{
+	struct folio *folio;
+	bool ok;
+
+	folio = filemap_get_folio(inode->i_mapping, index);
+	if (IS_ERR(folio))
+		return NULL;
+	folio_lock(folio);
+	ok = folio_test_uptodate(folio);
+	folio_unlock(folio);
+	if (!ok) {
+		folio_put(folio);
+		return NULL;
+	}
+	return folio;
+}
+
+static void xmfs_hold_hot_folio(struct inode *inode, struct folio *folio)
+{
+	folio_get(folio);
+	xmfs_pin_hot_folio(inode, folio);
+}
+
+static int xmfs_copy_hot_folio(struct folio *folio, unsigned int skip,
+			       size_t len, struct iov_iter *to,
+			       void __user *ubuf, bool nowait)
+{
+	if (ubuf) {
+		char *kaddr = kmap_local_folio(folio, 0);
+		int err = 0;
+
+		if (nowait) {
+			if (copy_to_user_nofault(ubuf, kaddr + skip, len))
+				err = -EAGAIN;
+		} else if (copy_to_user(ubuf, kaddr + skip, len)) {
+			err = -EFAULT;
+		}
+		kunmap_local(kaddr);
+		return err;
+	}
+	if (copy_page_to_iter(folio_page(folio, 0), skip, len, to) != len)
+		return -EFAULT;
+	return 0;
+}
+
+struct xmfs_hot_miss {
+	bool on;
+	pgoff_t index;
+	pgoff_t end;
+	unsigned long pool;
+	size_t off;
+	size_t len;
+};
+
+static int xmfs_flush_hot_miss(struct kiocb *iocb, struct iov_iter *to,
+			       struct xmfs_sb_info *sbi, struct inode *inode,
+			       void __user *ubuf, struct xmfs_hot_miss *miss,
+			       bool nowait)
+{
+	struct xmfs_read_extent ext;
+	int err;
+
+	if (!miss->on)
+		return 0;
+	ext.start_index = miss->index;
+	ext.start_offset = miss->pool;
+	ext.nr_pages = DIV_ROUND_UP(miss->len, PAGE_SIZE);
+	if (!ext.nr_pages)
+		ext.nr_pages = 1;
+	if (ubuf && nowait) {
+		if (!xmfs_addr_use_ldst(sbi, miss->pool) ||
+		    copy_to_user_nofault(ubuf + miss->off,
+					 sbi->kaddr +
+					 xmfs_addr_offset(miss->pool),
+					 miss->len))
+			return -EAGAIN;
+		err = 0;
+	} else if (ubuf) {
+		err = xmfs_urma_read_ubuf(sbi, ubuf + miss->off, &ext, 1,
+					  miss->len);
+	} else {
+		err = xmfs_read_bvec(iocb, to, sbi, &ext, 1, miss->len);
+	}
+	if (!err)
+		xmfs_queue_hot_fill(inode, miss->index, miss->end);
+	miss->on = false;
+	return err;
+}
+
+static bool xmfs_hot_needs_remote(struct xmfs_sb_info *sbi, struct inode *inode,
+				  struct xmfs_read_extent *exts, int nr_exts,
+				  size_t size, unsigned int first_skip)
+{
+	size_t done = 0;
+	int e;
+
+	for (e = 0; e < nr_exts && done < size; e++) {
+		unsigned int skip = e ? 0 : first_skip;
+		unsigned long pool = exts[e].start_offset;
+		pgoff_t idx = exts[e].start_index;
+		unsigned int pg;
+
+		for (pg = 0; pg < exts[e].nr_pages && done < size; pg++) {
+			unsigned int n = min_t(unsigned int, PAGE_SIZE - skip,
+					       size - done);
+			struct folio *folio = xmfs_hot_folio(inode, idx);
+
+			if (folio)
+				folio_put(folio);
+			else if (!xmfs_addr_use_ldst(sbi, pool))
+				return true;
+			done += n;
+			pool += n;
+			skip = 0;
+			idx++;
+		}
+	}
+	return false;
+}
+
+/* Pages in this read that already have an uptodate folio. */
+static unsigned int xmfs_count_hot_pages(struct inode *inode,
+					 struct xmfs_read_extent *exts,
+					 int nr_exts, size_t size,
+					 unsigned int first_skip)
+{
+	unsigned int hits = 0;
+	size_t done = 0;
+	int e;
+
+	for (e = 0; e < nr_exts && done < size; e++) {
+		unsigned int skip = e ? 0 : first_skip;
+		pgoff_t idx = exts[e].start_index;
+		unsigned int pg;
+
+		for (pg = 0; pg < exts[e].nr_pages && done < size; pg++) {
+			unsigned int n = min_t(unsigned int, PAGE_SIZE - skip,
+					       size - done);
+			struct folio *folio = xmfs_hot_folio(inode, idx);
+
+			if (folio) {
+				hits++;
+				folio_put(folio);
+			}
+			done += n;
+			skip = 0;
+			idx++;
+		}
+	}
+	return hits;
+}
+
+static bool xmfs_extents_cover(struct xmfs_read_extent *exts, int nr,
+			       pgoff_t index, pgoff_t end, size_t size,
+			       unsigned int skip)
+{
+	pgoff_t expect = index;
+	size_t bytes = 0;
+	int i;
+
+	for (i = 0; i < nr; i++) {
+		if (exts[i].start_index != expect)
+			return false;
+		expect += exts[i].nr_pages;
+		bytes += (size_t)exts[i].nr_pages << PAGE_SHIFT;
+	}
+	return expect == end && bytes >= size + skip;
+}
+
+static int xmfs_read_hot(struct kiocb *iocb, struct iov_iter *to,
+			 struct xmfs_sb_info *sbi, struct inode *inode,
+			 struct xmfs_read_extent *exts, int nr_exts,
+			 size_t size, unsigned int first_skip)
+{
+	void __user *ubuf = iter_is_ubuf(to) ? to->ubuf : NULL;
+	bool nowait = iocb->ki_flags & IOCB_NOWAIT;
+	struct xmfs_hot_miss miss = { };
+	size_t done = 0;
+	int e, err;
+
+	if (nowait && xmfs_hot_needs_remote(sbi, inode, exts, nr_exts, size,
+					    first_skip))
+		return -EAGAIN;
+
+	for (e = 0; e < nr_exts && done < size; e++) {
+		unsigned int skip = e ? 0 : first_skip;
+		unsigned long pool = exts[e].start_offset;
+		pgoff_t idx = exts[e].start_index;
+		unsigned int pg;
+
+		/*
+		 * The next extent is a different pool address. A miss
+		 * run must not read across that gap.
+		 */
+		err = xmfs_flush_hot_miss(iocb, to, sbi, inode, ubuf, &miss,
+					  nowait);
+		if (err)
+			return err;
+
+		for (pg = 0; pg < exts[e].nr_pages && done < size; pg++) {
+			unsigned int n = min_t(unsigned int, PAGE_SIZE - skip,
+					       size - done);
+			struct folio *folio = xmfs_hot_folio(inode, idx);
+
+			if (folio) {
+				err = xmfs_flush_hot_miss(iocb, to, sbi, inode,
+							  ubuf, &miss, nowait);
+				if (err) {
+					folio_put(folio);
+					return err;
+				}
+				xmfs_hold_hot_folio(inode, folio);
+				err = xmfs_copy_hot_folio(folio, skip, n, to,
+							  ubuf ? ubuf + done :
+								 NULL,
+							  nowait);
+				folio_put(folio);
+				if (err)
+					return err;
+			} else {
+				if (!miss.on) {
+					miss.on = true;
+					miss.index = idx;
+					miss.pool = pool;
+					miss.off = done;
+					miss.len = 0;
+				}
+				miss.len += n;
+				miss.end = idx + 1;
+			}
+			done += n;
+			pool += n;
+			skip = 0;
+			idx++;
+		}
+	}
+	return xmfs_flush_hot_miss(iocb, to, sbi, inode, ubuf, &miss, nowait);
+}
+
 static ssize_t xmfs_file_read_ubuf_slave(struct kiocb *iocb,
 					 struct iov_iter *to)
 {
@@ -1506,8 +1824,30 @@ static ssize_t xmfs_file_read_ubuf_slave(struct kiocb *iocb,
 
 	retval = min_t(ssize_t, retval, end_pos - *ppos);
 	if (nr_exts > 0 && retval > 0) {
+		unsigned int skip = offset;
+		bool cover = sbi->always_hot &&
+			     xmfs_extents_cover(exts, nr_exts, index, end_index,
+						retval, skip);
+		unsigned int hits = 0;
+		bool ubuf = iter_is_ubuf(to);
+		bool from_pool = false;
+
 		exts[0].start_offset += offset;
-		if (iter_is_ubuf(to)) {
+		/*
+		 * ubuf can move a lot of bytes in one call. Count folio
+		 * hits first: none means one pool read plus a background
+		 * fill, any hit means those pages are copied from the
+		 * folio so a dirty page is not replaced by the pool.
+		 */
+		if (cover)
+			hits = xmfs_count_hot_pages(inode, exts, nr_exts,
+						    retval, skip);
+		if (cover && ubuf && !hits)
+			from_pool = true;
+		if (cover && !from_pool) {
+			err = xmfs_read_hot(iocb, to, sbi, inode, exts, nr_exts,
+					    retval, skip);
+		} else if (ubuf) {
 			if (nowait)
 				err = xmfs_read_ubuf_nowait(sbi, to->ubuf, exts,
 							    nr_exts, retval);
@@ -1517,6 +1857,14 @@ static ssize_t xmfs_file_read_ubuf_slave(struct kiocb *iocb,
 		} else {
 			err = xmfs_read_bvec(iocb, to, sbi, exts, nr_exts,
 					     retval);
+		}
+		if (!err && sbi->always_hot && (from_pool || !cover)) {
+			int i;
+
+			for (i = 0; i < nr_exts; i++)
+				xmfs_queue_hot_fill(inode, exts[i].start_index,
+						    exts[i].start_index +
+							    exts[i].nr_pages);
 		}
 	}
 	kvfree(exts);
@@ -1585,6 +1933,8 @@ static ssize_t xmfs_file_splice_read(struct file *in, loff_t *ppos,
 			if (mapping_writably_mapped(mapping))
 				flush_dcache_folio(folio);
 			folio_mark_accessed(folio);
+			if (sbi->always_hot)
+				xmfs_hold_hot_folio(inode, folio);
 			/*
 			 * Ok, we have the page, and it's up-to-date, so we can
 			 * now splice it into the pipe.
@@ -1628,6 +1978,8 @@ static ssize_t xmfs_file_splice_read(struct file *in, loff_t *ppos,
 				}
 				kunmap_local(kaddr);
 				folio_mark_uptodate(folio);
+				if (sbi->always_hot)
+					xmfs_hold_hot_folio(inode, folio);
 				n = splice_folio_into_pipe(pipe, folio, *ppos,
 							   part);
 				folio_unlock(folio);
@@ -1677,6 +2029,8 @@ static ssize_t xmfs_file_read_iter(struct kiocb *iocb, struct iov_iter *to)
 
 	struct xmfs_inode_info *xmfs_inode = XMFS_I(inode);
 	pgoff_t index;
+	pgoff_t hot_fill = (pgoff_t)-1;
+	pgoff_t hot_end = 0;
 	unsigned long offset;
 	int error = 0;
 	ssize_t retval = 0;
@@ -1727,6 +2081,12 @@ static ssize_t xmfs_file_read_iter(struct kiocb *iocb, struct iov_iter *to)
 			folio = NULL;
 
 		if (folio) {
+			if (hot_fill != (pgoff_t)-1) {
+				xmfs_queue_hot_fill(inode, hot_fill, hot_end);
+				hot_fill = (pgoff_t)-1;
+			}
+			if (sbi->always_hot)
+				xmfs_hold_hot_folio(inode, folio);
 			page = folio_page(folio, 0);
 			ret = copy_page_to_iter(page, offset, nr, to);
 			folio_put(folio);
@@ -1740,6 +2100,11 @@ static ssize_t xmfs_file_read_iter(struct kiocb *iocb, struct iov_iter *to)
 				(unsigned long)xa_load(&xmfs_inode->shared_pages,
 						       index);
 			if (!mapped_offset) {
+				if (hot_fill != (pgoff_t)-1) {
+					xmfs_queue_hot_fill(inode, hot_fill,
+							    hot_end);
+					hot_fill = (pgoff_t)-1;
+				}
 				ret = copy_page_to_iter(ZERO_PAGE(0), offset,
 							nr, to);
 			} else {
@@ -1753,6 +2118,11 @@ static ssize_t xmfs_file_read_iter(struct kiocb *iocb, struct iov_iter *to)
 				}
 				ret = _copy_to_iter(data, nr, to);
 				put_data(sbi, data);
+				if (sbi->always_hot && ret) {
+					if (hot_fill == (pgoff_t)-1)
+						hot_fill = index;
+					hot_end = index + 1;
+				}
 			}
 		}
 
@@ -1768,6 +2138,9 @@ static ssize_t xmfs_file_read_iter(struct kiocb *iocb, struct iov_iter *to)
 			break;
 		}
 	}
+
+	if (hot_fill != (pgoff_t)-1)
+		xmfs_queue_hot_fill(inode, hot_fill, hot_end);
 
 	*ppos = ((loff_t)index << PAGE_SHIFT) + offset;
 	file_accessed(file);

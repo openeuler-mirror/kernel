@@ -431,7 +431,23 @@ static int xmfs_replay_update(struct inode *dir, struct dentry *pdentry,
 		/*
 		 * Close-to-open: a record from another node makes our clean
 		 * cache stale. Dirty and under-writeback folios stay.
+		 * The hot pin holds an extra ref, so drop it or
+		 * invalidate_mapping_pages leaves the old folio in place.
 		 */
+		if (sbi->always_hot) {
+			struct folio *folio;
+
+			xmfs_unpin_hot_folio(inode, i);
+			folio = filemap_get_folio(inode->i_mapping, i);
+			if (!IS_ERR(folio)) {
+				folio_lock(folio);
+				if (!folio_test_dirty(folio) &&
+				    !folio_test_writeback(folio))
+					folio_clear_uptodate(folio);
+				folio_unlock(folio);
+				folio_put(folio);
+			}
+		}
 		invalidate_mapping_pages(inode->i_mapping, i, i);
 		ret = xa_store(&xmfs_inode->shared_pages, i, (void *)page_off,
 			       GFP_KERNEL);
@@ -444,27 +460,7 @@ static int xmfs_replay_update(struct inode *dir, struct dentry *pdentry,
 			xmfs_info(sbi->sb, "replay cannot store %lu %lu", i,
 				  page_off);
 		}
-		if (sbi->always_hot) {
-			struct folio *folio =
-				filemap_grab_folio(inode->i_mapping, i);
-			if (IS_ERR(folio)) {
-				err = -ENOMEM;
-				goto done;
-			}
-			char *kaddr = kmap_local_page(folio_page(folio, 0));
-
-			get_data_and_copy(sbi, page_off, kaddr, PAGE_SIZE,
-					  NULL, 0);
-			kunmap_local(kaddr);
-			folio_mark_uptodate(folio);
-			folio_get(folio);
-			folio_unlock(folio);
-			xmfs_pin_hot_folio(inode, folio);
-			folio_put(folio);
-		}
 	}
-
-done:
 
 	if (log.size > i_size_read(inode))
 		i_size_write(inode, log.size);

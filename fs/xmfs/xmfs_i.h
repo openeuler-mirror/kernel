@@ -1015,6 +1015,7 @@ void xmfs_mark_page_live(struct xmfs_sb_info *sbi, unsigned long data_offset);
 void xmfs_shrink_shared_pages(struct xmfs_sb_info *sbi, struct inode *inode,
 			      loff_t new_size, bool retire);
 void xmfs_pin_hot_folio(struct inode *inode, struct folio *folio);
+void xmfs_unpin_hot_folio(struct inode *inode, unsigned long index);
 void xmfs_unpin_hot_folios(struct inode *inode, unsigned long start);
 void xmfs_inode_refresh_size_from_table(struct xmfs_sb_info *sbi,
 					struct inode *inode);

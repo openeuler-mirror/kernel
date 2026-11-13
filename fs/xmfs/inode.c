@@ -565,6 +565,15 @@ void xmfs_pin_hot_folio(struct inode *inode, struct folio *folio)
 		folio_put(folio);
 }
 
+void xmfs_unpin_hot_folio(struct inode *inode, unsigned long index)
+{
+	struct folio *folio;
+
+	folio = xa_erase(&XMFS_I(inode)->hot_folios, index);
+	if (folio)
+		folio_put(folio);
+}
+
 void xmfs_unpin_hot_folios(struct inode *inode, unsigned long start)
 {
 	struct xarray *xa = &XMFS_I(inode)->hot_folios;
