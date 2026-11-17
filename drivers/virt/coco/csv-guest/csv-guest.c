@@ -23,6 +23,13 @@
 /* Mutex to serialize the command handling. */
 static DEFINE_MUTEX(csv_cmd_mutex);
 
+/* The magic string is used to identify extended attestation aware requests. */
+static const char csv_attestation_magic[CSV_ATTESTATION_MAGIC_LEN] =
+	CSV_ATTESTATION_MAGIC_STRING;
+
+static_assert(CSV_ATTESTATION_USER_DATA_EXT_LEN ==
+	      sizeof(struct csv_guest_user_data_attestation_ext));
+
 static int csv_get_report(unsigned long arg)
 {
 	u8	*csv_report;
@@ -64,10 +71,14 @@ out:
 static int csv3_get_report(unsigned long arg)
 {
 	struct csv_report_req input;
-	struct page *page = NULL;
+	struct page *cmd_page = NULL;
+	struct page *req_page = NULL;
+	struct page *resp_page = NULL;
 	struct csv3_data_attestation_report *cmd_buff = NULL;
+	struct csv_guest_user_data_attestation_ext *udata = NULL;
 	void *req_buff = NULL;
 	void *resp_buff = NULL;
+	u32 req_len;
 	int ret;
 
 	if (copy_from_user(&input, (void __user *)arg, sizeof(input)))
@@ -76,106 +87,92 @@ static int csv3_get_report(unsigned long arg)
 	if (input.len <= 0 || !input.report_data)
 		return -EINVAL;
 
-	/* Use alloc_page for alignment */
-	page = alloc_page(GFP_KERNEL_ACCOUNT | __GFP_ZERO);
-	if (!page)
-		return -ENOMEM;
-	cmd_buff = (struct csv3_data_attestation_report *)page_address(page);
-
 	/*
-	 * Query the firmware to get minimum length of request buffer and
-	 * respond buffer.
+	 * The firmware rejects the zero-GPA length query used by the
+	 * two-stage flow (resp_gpa == 0 -> OSAL_ERROR_INVALID_ADDRESS), so
+	 * allocate the request and the response buffer up front and issue a
+	 * single secure call.
+	 *
+	 * One page per buffer satisfies the firmware constraints:
+	 *  - resp_gpa is page aligned and resp_len == PAGE_SIZE lies within
+	 *    [CSV3_ATTESTATION_REPORT_SIZE, PAGE_SIZE]; for the extended
+	 *    report CSV3_ATTESTATION_REPORT_EXT_SIZE is PAGE_SIZE itself.
+	 *  - req_gpa is 16-byte aligned and req_len does not cross a page.
 	 */
-	ret = csv3_issue_request_report(__pa(cmd_buff), sizeof(*cmd_buff));
-	if (ret) {
-		pr_err("%s: fail to query report length, ret:%d\n", __func__, ret);
-		goto err;
-	}
-
-	/*
-	 * The req_buff and resp_buff are both one page, so the lengths
-	 * returned by firmware must not exceed PAGE_SIZE.
-	 */
-	if (cmd_buff->req_len > PAGE_SIZE || cmd_buff->resp_len > PAGE_SIZE) {
-		ret = -EINVAL;
-		goto err;
-	}
-
-	/*
-	 * The input.len must be the maxinum length of the req and resp buffer
-	 * at least, otherwise return with error.
-	 */
-	if (input.len < max(cmd_buff->req_len, cmd_buff->resp_len)) {
-		ret = -EINVAL;
-		goto err;
-	}
-
-	/* Use alloc_page for alignment */
-	page = alloc_page(GFP_KERNEL_ACCOUNT | __GFP_ZERO);
-	if (!page) {
+	cmd_page = alloc_page(GFP_KERNEL_ACCOUNT | __GFP_ZERO);
+	req_page = alloc_page(GFP_KERNEL_ACCOUNT | __GFP_ZERO);
+	resp_page = alloc_page(GFP_KERNEL_ACCOUNT | __GFP_ZERO);
+	if (!cmd_page || !req_page || !resp_page) {
 		ret = -ENOMEM;
 		goto err;
 	}
-	req_buff = page_address(page);
 
-	/* Use alloc_page for alignment */
-	page = alloc_page(GFP_KERNEL_ACCOUNT | __GFP_ZERO);
-	if (!page) {
-		ret = -ENOMEM;
-		goto err;
-	}
-	resp_buff = page_address(page);
+	cmd_buff = page_address(cmd_page);
+	req_buff = page_address(req_page);
+	resp_buff = page_address(resp_page);
+
+	req_len = min_t(u32, (u32)input.len, (u32)PAGE_SIZE);
 
 	/* Copy user's input data */
-	if (copy_from_user(req_buff, input.report_data, cmd_buff->req_len)) {
+	if (copy_from_user(req_buff, input.report_data, req_len)) {
 		ret = -EFAULT;
 		goto err;
 	}
 
 	/*
-	 * The req_len and resp_len fields has already been filled by firmware
-	 * when we query the lengths from firmware.
+	 * If user space issues an extended attestation aware request, then sync
+	 * the flags to @cmd_buff.
 	 */
+	if (req_len >= CSV_ATTESTATION_USER_DATA_EXT_LEN) {
+		udata = (struct csv_guest_user_data_attestation_ext *)req_buff;
+		if (!memcmp(udata->magic, csv_attestation_magic,
+			    sizeof(csv_attestation_magic)))
+			cmd_buff->flags = udata->flags;
+	}
+
 	cmd_buff->req_gpa  = __pa(req_buff);
+	cmd_buff->req_len  = req_len;
 	cmd_buff->resp_gpa = __pa(resp_buff);
+	cmd_buff->resp_len = PAGE_SIZE;
 
 	ret = csv3_issue_request_report(__pa(cmd_buff), sizeof(*cmd_buff));
-	if (ret || (!ret && cmd_buff->fw_error_code)) {
+	if (ret || cmd_buff->fw_error_code) {
 		pr_err("%s: fail to generate report, fw_error:%#x ret:%d\n",
-			__func__, cmd_buff->fw_error_code, ret);
+		       __func__, cmd_buff->fw_error_code, ret);
 		ret = -EIO;
 		goto err;
 	}
 
 	/*
-	 * The firmware may update resp_len, and it must not exceed the size
-	 * of resp_buff, otherwise copy_to_user() would leak kernel memory.
+	 * The firmware updates resp_len to the real report length.  It must
+	 * not exceed the size of resp_buff, otherwise copy_to_user() would
+	 * leak kernel memory.  It must also fit in the user buffer described
+	 * by input.len, otherwise copy_to_user() would overwrite user memory
+	 * beyond it.
 	 */
-	if (cmd_buff->resp_len > PAGE_SIZE) {
-		ret = -EIO;
-		goto err;
-	}
-
-	/*
-	 * The report must also fit in the user buffer described by input.len,
-	 * otherwise copy_to_user() would overwrite user memory beyond it.
-	 */
-	if (cmd_buff->resp_len > input.len) {
+	if (!cmd_buff->resp_len || cmd_buff->resp_len > PAGE_SIZE ||
+	    cmd_buff->resp_len > input.len) {
+		pr_err("%s: invalid report length %u, user buffer %u\n",
+		       __func__, cmd_buff->resp_len, input.len);
 		ret = -EINVAL;
 		goto err;
 	}
 
 	/* Copy attestation report to user */
-	if (copy_to_user(input.report_data, resp_buff, cmd_buff->resp_len))
+	if (copy_to_user(input.report_data, resp_buff, cmd_buff->resp_len)) {
 		ret = -EFAULT;
+		goto err;
+	}
+
+	ret = 0;
 
 err:
-	if (resp_buff)
-		free_page((unsigned long)resp_buff);
-	if (req_buff)
-		free_page((unsigned long)req_buff);
-	if (cmd_buff)
-		free_page((unsigned long)cmd_buff);
+	if (resp_page)
+		__free_page(resp_page);
+	if (req_page)
+		__free_page(req_page);
+	if (cmd_page)
+		__free_page(cmd_page);
 
 	return ret;
 }

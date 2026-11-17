@@ -60,13 +60,51 @@ struct csv_user_data_download_firmware {
  * struct csv_guest_user_data_attestation - ATTESTATION command parameters
  *
  * @user_data: user specified data for the attestation report
- * @mnonce: user's random nonce
- * @hash: sm3 hash of the @user_data and @mnonce
+ * @monce: user's random nonce
+ * @hash: sm3 hash of the @user_data and @monce
  */
 struct csv_guest_user_data_attestation {
 	__u8 user_data[64];			/* In */
 	__u8 monce[16];				/* In */
 	__u8 hash[32];				/* In */
+} __packed;
+
+/* The length of the extended attestation request buffer. */
+#define CSV_ATTESTATION_USER_DATA_EXT_LEN	132U
+
+#define CSV_ATTESTATION_MAGIC_LEN		16
+#define CSV_ATTESTATION_MAGIC_STRING		"ATTESTATION_EXT"
+
+#define CSV_ATTESTATION_FLAG_REPORT_EXT_BIT	0
+#define CSV_ATTESTATION_FLAG_REPORT_EXT		(1U << CSV_ATTESTATION_FLAG_REPORT_EXT_BIT)
+
+/**
+ * struct csv_guest_user_data_attestation_ext - extended ATTESTATION parameters
+ *
+ * In the extended attestation, the size of tee info portion of the
+ * attestation report is 0x490. The tee info contains rtmr by default.
+ *
+ * Currently, the extended attestation is only supported for CSV3 guest.
+ *
+ * @user_data: user defined data, it's suggest that contains challenge data
+ *	       from the relying party.
+ * @mnonce: user's random nonce, just for anti-replay attack protection.
+ * @hash: the sm3 hash of the @user_data and @mnonce.
+ * @magic: the magic string indicates this is an extended attestation aware
+ *	   request. Due to historical reasons, users always provide a buffer
+ *	   that is much larger than the size of structure
+ *	   csv_guest_user_data_attestation_ext. The magic string will be used to
+ *	   determine whether the user space uses the extended attestation aware
+ *	   request. If the user space is using such a request, the flags field
+ *	   will be used to indicate the format of the attestation report.
+ * @flags: the bit flags used to indicate how to extend the attestation report.
+ */
+struct csv_guest_user_data_attestation_ext {
+	__u8  user_data[64];			/* In */
+	__u8  mnonce[16];			/* In */
+	__u8  hash[32];				/* In */
+	__u8  magic[CSV_ATTESTATION_MAGIC_LEN];	/* In */
+	__u32 flags;				/* In */
 } __packed;
 
 /* The CSV RTMR version in the kernel */
