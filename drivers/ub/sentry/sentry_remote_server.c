@@ -15,6 +15,7 @@
 #include <linux/init.h>
 #include <linux/mm.h>
 #include <linux/kthread.h>
+#include <linux/ratelimit.h>
 #include <linux/sched.h>
 #include <linux/delay.h>
 #include <linux/workqueue.h>
@@ -421,16 +422,19 @@ int create_kworker_to_process_msg(const struct sentry_binary_msg *event_msg,
 				__func__, msg.msgid, msg.helper_msg_info.remote_info.eid);
 		return -ETIMEDOUT;
 	}
-	mutex_unlock(&sentry_msg_info_mutex);
 
 	child_data = kzalloc(sizeof(*child_data), GFP_KERNEL);
 	if (!child_data) {
+		sentry_remote_ctx.node_msg_info[node_idx].work_pending = false;
+		mutex_unlock(&sentry_msg_info_mutex);
 		pr_err("Failed to allocate memory for child_data\n");
 		return -ENOMEM;
 	}
 
 	child_data->msg = kzalloc(sizeof(*child_data->msg), GFP_KERNEL);
 	if (!child_data->msg) {
+		sentry_remote_ctx.node_msg_info[node_idx].work_pending = false;
+		mutex_unlock(&sentry_msg_info_mutex);
 		kfree(child_data);
 		pr_err("Failed to allocate memory for child_data->msg\n");
 		return -ENOMEM;
@@ -456,7 +460,6 @@ int create_kworker_to_process_msg(const struct sentry_binary_msg *event_msg,
 	 * still-valid workqueue or drops here; it never reaches
 	 * queue_work(NULL, ...) nor a use-after-free.
 	 */
-	mutex_lock(&sentry_msg_info_mutex);
 	if (!sentry_remote_ctx.sentry_msg_wq) {
 		sentry_remote_ctx.node_msg_info[node_idx].work_pending = false;
 		mutex_unlock(&sentry_msg_info_mutex);
@@ -484,7 +487,7 @@ int create_kworker_to_process_msg(const struct sentry_binary_msg *event_msg,
  * process_urma_data - Process URMA data in kernel thread
  * @data: Thread data (unused)
  *
- * Return: 0 on success, negative error code on failure
+ * Return: 0.
  *
  * This function runs in a kernel thread to receive and process URMA messages,
  * scheduling work items for message processing.
@@ -493,13 +496,35 @@ static int process_urma_data(void *data)
 {
 	int ret = 0;
 	int recv_msg_nodes = 0;
-	struct sentry_binary_msg *binary_msg_array;
+	struct sentry_binary_msg *binary_msg_array = NULL;
 	int i;
 
-	binary_msg_array = kmalloc_array(MAX_NODE_NUM * MAX_DIE_NUM,
-			sizeof(struct sentry_binary_msg), GFP_KERNEL);
-	if (!binary_msg_array)
-		return -ENOMEM;
+	/*
+	 * This kthread is torn down via kthread_stop() in
+	 * sentry_remote_server_cleanup(), which dereferences the stored
+	 * urma_receiver_thread pointer. A kthread that returns on its own frees
+	 * its task_struct, leaving that pointer dangling; kthread_stop() on the
+	 * freed task is a use-after-free and can hang forever in
+	 * wait_for_completion(&kthread->exited). The thread must therefore never
+	 * bail out on a transient error -- it stays alive until kthread_stop() is
+	 * requested, i.e. until kthread_should_stop() becomes true.
+	 */
+
+	/* Allocate the receive buffer once, retrying under memory pressure. */
+	while (!kthread_should_stop()) {
+		binary_msg_array = kmalloc_array(MAX_NODE_NUM * MAX_DIE_NUM,
+				sizeof(struct sentry_binary_msg), GFP_KERNEL);
+		if (binary_msg_array)
+			break;
+		/*
+		 * The buffer allocation can persistently fail under memory
+		 * pressure. Rate-limit the log so a stuck allocation stays
+		 * observable without flooding: the loop sleeps only
+		 * RECV_THREAD_MILLISECONDS (10 ms) between attempts (~100 Hz).
+		 */
+		pr_err_ratelimited("urma recv buffer kmalloc_array failed, retrying\n");
+		msleep_interruptible(RECV_THREAD_MILLISECONDS);
+	}
 
 	while (!kthread_should_stop()) {
 		/* Listen for URMA messages */
@@ -518,8 +543,15 @@ static int process_urma_data(void *data)
 
 		for (i = 0; i < recv_msg_nodes; i++) {
 			ret = create_kworker_to_process_msg(&binary_msg_array[i], COMM_TYPE_URMA);
-			if (ret == -ENOMEM)
-				goto free_msg;
+			if (ret == -ENOMEM) {
+				/*
+				 * Transient allocation failure for a single message: the
+				 * client retries on its own timeout. Drop the rest of this
+				 * batch and keep polling rather than killing the thread.
+				 */
+				pr_err_ratelimited("create_kworker_to_process_msg OOM, drop batch\n");
+				break;
+			}
 		}
 
 		/*
@@ -529,10 +561,9 @@ static int process_urma_data(void *data)
 		msleep_interruptible(RECV_THREAD_MILLISECONDS);
 	}
 
-free_msg:
 	kfree(binary_msg_array);
 	pr_info("Urma receiver thread stopped!\n");
-	return ret;
+	return 0;
 }
 
 /**
