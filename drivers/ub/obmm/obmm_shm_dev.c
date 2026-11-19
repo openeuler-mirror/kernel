@@ -42,25 +42,31 @@ static void obmm_vma_close(struct vm_area_struct *vma)
 	uint8_t access = vm_flags_to_access(vma->vm_flags);
 	unsigned long region_pgoff = vma->vm_pgoff;
 	unsigned long npages = (vma->vm_end - vma->vm_start) >> PAGE_SHIFT;
-	uint8_t cache_ops;
+	uint8_t cache_ops = OBMM_SHM_CACHE_NONE;
 	int ret;
 
 	mutex_lock(&reg->state_mutex);
 
-	/* NO_ACCESS target only decrements counters, which cannot overflow */
-	(void)update_vma_perm_count(reg, region_pgoff, npages, access, OBMM_SHM_MEM_NO_ACCESS,
-				    &cache_ops, NULL);
-
-	/* Skip the flush while a switch is transitional: the backend is
-	 * mid-swap and gap-scoped mappings may own the dirty lines (the
-	 * decrement above still runs; STRANDED has no backend).
+	/* Only cacheable mappings take ownership counters at mmap time.  Use
+	 * the VMA's own O_SYNC flag, exactly like the mmap side, so an O_SYNC
+	 * VMA on a region that once had a cacheable one cannot decrement the
+	 * counters (uint16 wrap to 65535).
 	 */
-	if (cache_ops != OBMM_SHM_CACHE_NONE && reg->mmap_mode == OBMM_MMAP_NORMAL &&
-	    !obmm_switch_state_transitional(READ_ONCE(reg->switch_state))) {
-		ret = obmm_region_flush_range(reg, region_pgoff << PAGE_SHIFT,
-					      npages << PAGE_SHIFT, cache_ops);
-		if (ret)
-			pr_err("vma close: cache flush failed: %d\n", ret);
+	if (!(vma->vm_file->f_flags & O_SYNC)) {
+		(void)update_vma_perm_count(reg, region_pgoff, npages, access,
+					    OBMM_SHM_MEM_NO_ACCESS, &cache_ops, NULL);
+
+		/* Skip the flush while a switch is transitional: the backend is
+		 * mid-swap and gap-scoped mappings may own the dirty lines (the
+		 * decrement above still runs; STRANDED has no backend).
+		 */
+		if (cache_ops != OBMM_SHM_CACHE_NONE &&
+		    !obmm_switch_state_transitional(READ_ONCE(reg->switch_state))) {
+			ret = obmm_region_flush_range(reg, region_pgoff << PAGE_SHIFT,
+						      npages << PAGE_SHIFT, cache_ops);
+			if (ret)
+				pr_err("vma close: cache flush failed: %d\n", ret);
+		}
 	}
 
 	if (atomic_dec_and_test(&reg->mmap_count)) {
