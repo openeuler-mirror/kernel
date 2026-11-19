@@ -76,6 +76,11 @@ static int rns_buffer_check(u64 address, u32 count, size_t width)
 	return 0;
 }
 
+static int rns_report_capacity_check(u32 count)
+{
+	return count > RNS_REPORT_MAX ? -E2BIG : 0;
+}
+
 /**
  * rns_request_check - validate fields before permission and readiness gates
  * @command: recognized command
@@ -130,6 +135,8 @@ static int rns_request_check(unsigned int command,
 		    (restore->target_kind || restore->turns_back ||
 		     restore->target_event_id))
 			return -EINVAL;
+		if (rns_report_capacity_check(restore->killed_buf_cap))
+			return -E2BIG;
 		return rns_buffer_check(restore->killed_buf_ptr,
 					restore->killed_buf_cap, sizeof(struct rns_task_entry));
 		}
@@ -170,6 +177,8 @@ static int rns_request_check(unsigned int command,
 		    request->stop.action < RNS_STOP_REQUEST ||
 		    request->stop.action > RNS_STOP_CANCEL)
 			return -EINVAL;
+		if (rns_report_capacity_check(request->stop.areas_cap))
+			return -E2BIG;
 		return rns_buffer_check(request->stop.areas_ptr,
 					request->stop.areas_cap,
 					sizeof(struct rns_stop_area));
@@ -1858,6 +1867,9 @@ int rns_control_restore(const struct rns_restore *request, void __user *output)
 	bool managed = false, entered = false;
 	int ret;
 
+	ret = rns_report_capacity_check(request->killed_buf_cap);
+	if (ret)
+		return ret;
 	if (request->action != RNS_RESTORE_QUERY && !rns_manager_can_modify())
 		return -EAGAIN;
 	if (request->killed_buf_cap && !request->killed_buf_ptr)
@@ -1993,6 +2005,9 @@ int rns_control_stop(struct file *file,
 	u32 count;
 	int ret;
 
+	ret = rns_report_capacity_check(request->areas_cap);
+	if (ret)
+		return ret;
 	if (request->flags || request->reserved || !request->generation ||
 	    request->response_valid || request->response_reserved ||
 	    request->action < RNS_STOP_REQUEST || request->action > RNS_STOP_CANCEL ||
