@@ -460,6 +460,18 @@ generation. SAVE_AND_STOP actions are REQUEST (1), QUERY (2), CANCEL (3).
 REQUEST explicitly continues an errored save; cancellation checks ownership,
 generation and state. Ordinary SDK descriptor close is neither EXIT nor DEL.
 
+During STOP, when both the workspace file and history storage are on ext4,
+RNS can batch ordinary overwrites in the same checkpoint that reuse an
+already confirmed preservation link. Each batch is limited to 32 records
+and 512 KiB of encoded data. First-time preservation and other operations
+remain on the single-record path. The disk format and meaning of SAVED
+are unchanged.
+
+If a batch header may have been written when STOP fails, a repeat REQUEST
+confirms the same candidate. CANCEL and DEL also confirm it before thawing
+or deleting history; a confirmation error prevents either from proceeding.
+This does not extend the recovery guarantees for sudden power loss.
+
 ## Driver structure
 
 `rns_main.c` validates requests and coordinates lifecycle. `rns_tcc.c` owns

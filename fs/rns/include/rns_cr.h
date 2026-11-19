@@ -422,6 +422,15 @@ const struct path *rns_trash_path(const struct rns_trash_ref *reference);
 int rns_trash_release(struct rns_trash_ref *reference);
 struct rns_trash_ref *rns_trash_round_prepare(const struct path *victim, const char *name,
 					      bool *created);
+/**
+ * rns_trash_round_lookup - borrow an exact existing round preservation link
+ * @victim: held native inode view
+ * @name: deterministic round basename
+ * Does not create a link or its directory. The caller must already know that
+ * the persistent history owns the link; use rns_trash_forget() on the handle.
+ * Return: Owned transient handle, ENOENT for a clean miss, or a validation error.
+ */
+struct rns_trash_ref *rns_trash_round_lookup(const struct path *victim, const char *name);
 void rns_trash_retire(struct rns_trash_ref *reference);
 int rns_trash_mount_sync(struct vfsmount *mount, const struct rns_saved_identity *parent);
 

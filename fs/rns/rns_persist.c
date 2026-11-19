@@ -158,7 +158,7 @@ struct rns_persist_area {
 	/* At most one uncertain publication; retry syncs these exact bytes. */
 	struct file *pending_file, *pending_parent;
 	struct rns_round before, after;
-	bool pending_ready;
+	bool pending_ready, pending_stop_data_synced;
 	struct list_head readers, references, done, consumptions;
 	struct rns_log_index *prepared;
 	bool consuming, gc_needed, gc_again, gc_waiting;
@@ -832,6 +832,7 @@ static void rns_pending_put(struct rns_persist_area *store)
 	store->pending_file = NULL;
 	store->pending_parent = NULL;
 	store->pending_ready = false;
+	store->pending_stop_data_synced = false;
 }
 
 /*
@@ -851,7 +852,8 @@ static int rns_round_confirm(struct rns_persist_area *store)
 	block = rns_store_alloc(sizeof(*block));
 	if (!block)
 		return -ENOMEM;
-	ret = rns_store_sync(store->pending_file);
+	/* A STOP batch arrived with durable data. Never discard its header retry. */
+	ret = store->pending_stop_data_synced ? 0 : rns_store_sync(store->pending_file);
 	/*
 	 * A failed writeback is reported once and leaves its pages clean, so a
 	 * retried fsync would succeed without the appended blocks on disk. Drop
@@ -1157,30 +1159,44 @@ static int rns_store_blob(struct rns_persist_area *store, struct file *file,
 	return 0;
 }
 
+struct rns_stop_anchor {
+	struct vfsmount *mount;
+	u64 ino;
+	u32 generation;
+	char name[64];
+	struct rns_disk_identity parent;
+};
+
 static int rns_preserve(struct rns_persist_area *store, u64 event,
 			const struct rns_file_identity *identity, char *name,
 			struct rns_disk_identity *parent_identity,
-			struct rns_trash_ref **created, bool *lost)
+			struct rns_trash_ref **created, bool *lost,
+			const struct rns_stop_anchor *anchor)
 {
 	struct rns_trash_ref *link;
 	struct rns_saved_identity saved;
 	const struct path *path;
 	struct file *file;
 	struct path parent;
-	bool fresh;
+	bool fresh = false;
 	int ret;
 
 	if (!identity->inode || S_ISDIR(identity->inode->i_mode))
 		return 0;
 	snprintf(name, 64, "%016llx-%016llx-%016llx-%08x", store->incarnation, event, identity->ino,
 		 identity->generation);
-	link = rns_trash_round_prepare(&identity->path, name, &fresh);
+	if (anchor && strcmp(name, anchor->name))
+		return -ESTALE;
+	link = anchor ? rns_trash_round_lookup(&identity->path, name) :
+		       rns_trash_round_prepare(&identity->path, name, &fresh);
 	if (IS_ERR(link))
-		return PTR_ERR(link);
+		return anchor && PTR_ERR(link) == -ENOENT ? -ESTALE : PTR_ERR(link);
 	path = rns_trash_path(link);
 	ret = rns_trash_parent_encode(link, &saved);
 	if (!ret)
 		rns_identity_encode(parent_identity, &saved);
+	if (!ret && anchor && memcmp(parent_identity, &anchor->parent, sizeof(*parent_identity)))
+		ret = -ESTALE;
 	if (!ret && S_ISREG(identity->inode->i_mode)) {
 		file = dentry_open(path,
 				   O_RDONLY | O_LARGEFILE | O_NOATIME,
@@ -1219,7 +1235,8 @@ static int rns_preserve(struct rns_persist_area *store, u64 event,
 
 static int rns_record_save(struct rns_persist_area *store, struct rns_disk_record *d,
 			   const struct rns_log_view *v, char *route,
-			   struct rns_trash_ref **created, bool *lost)
+			   struct rns_trash_ref **created, bool *lost,
+			   const struct rns_stop_anchor *anchor)
 {
 	struct rns_saved_view view;
 	const struct rns_preimage *image = v->truncate ? &v->truncate->before :
@@ -1254,7 +1271,7 @@ static int rns_record_save(struct rns_persist_area *store, struct rns_disk_recor
 	rns_identity_encode(&d->mount, &view.mount);
 	d->route_bytes = cpu_to_le64(strlen(route) + 1);
 	ret = rns_preserve(store, v->event_id, v->identity, d->object_trash,
-			   &d->object_parent, &created[0], lost);
+			   &d->object_parent, &created[0], lost, anchor);
 	if (ret)
 		return ret;
 	if (image) {
@@ -1299,7 +1316,7 @@ static int rns_record_save(struct rns_persist_area *store, struct rns_disk_recor
 		ret = rns_identity_save(&d->victim, &v->rename->identity);
 		if (!ret)
 			ret = rns_preserve(store, v->event_id, &v->rename->identity, d->trash,
-					   &d->trash_parent, &created[1], lost);
+					   &d->trash_parent, &created[1], lost, NULL);
 	}
 	if (!ret && v->rename->whiteout) {
 		whiteout = (struct rns_file_identity){
@@ -1312,7 +1329,7 @@ static int rns_record_save(struct rns_persist_area *store, struct rns_disk_recor
 		ret = rns_identity_save(&d->whiteout, &whiteout);
 		if (!ret)
 			ret = rns_preserve(store, v->event_id, &whiteout, d->whiteout_trash,
-					   &d->whiteout_parent, &created[2], lost);
+					   &d->whiteout_parent, &created[2], lost, NULL);
 		dput(whiteout.path.dentry);
 	}
 	return ret;
@@ -1437,9 +1454,151 @@ void rns_log_put(struct rns_log_ref *ref)
 
 static int rns_chain_save(struct rns_persist_area *store, u64 chain, u64 baseline);
 
+#define RNS_STOP_BATCH_RECORDS 32U
+#define RNS_STOP_BATCH_BLOCKS (SZ_512K / RNS_DISK_BLOCK)
+#define RNS_STOP_ANCHORS 4U
+
+/* A draft is private to the STOP catalog; it is not a pending disk commit. */
+struct rns_stop_batch {
+	struct file *file, *parent;
+	struct rns_round after;
+	u64 base_generation, base_end, last_order;
+	u64 chain, event;
+	u32 records, next_anchor;
+	struct rns_stop_anchor anchors[RNS_STOP_ANCHORS];
+};
+
+static bool rns_stop_batch_ext4(const struct super_block *sb)
+{
+	/* ext2 and ext3 share the same magic but are outside this rollout. */
+	return sb->s_magic == EXT4_SUPER_MAGIC && !strcmp(sb->s_type->name, "ext4");
+}
+
+/* Zero means the record must take the ordinary save path. */
+static u64 rns_stop_write_blocks(struct rns_persist_area *store,
+				 const struct rns_log_view *view)
+{
+	const struct rns_file_identity *id = view->identity;
+	u64 bytes, blocks;
+
+	if (view->kind != RNS_RECORD_WRITE || !view->write || view->result <= 0 ||
+	    !id || !id->path.mnt || !id->inode || !S_ISREG(id->inode->i_mode) ||
+	    !rns_path_file_valid(id) || !rns_stop_batch_ext4(id->path.mnt->mnt_sb) ||
+	    !rns_stop_batch_ext4(file_inode(store->directory)->i_sb))
+		return 0;
+	bytes = view->write->before.length;
+	if (bytes != view->result || bytes > SZ_512K)
+		return 0;
+	blocks = 1 + DIV_ROUND_UP(PATH_MAX, RNS_DISK_DATA) +
+		 DIV_ROUND_UP_ULL(bytes, RNS_DISK_DATA);
+	return blocks <= RNS_STOP_BATCH_BLOCKS ? blocks : 0;
+}
+
+static void rns_stop_anchors_clear(struct rns_stop_batch *batch)
+{
+	u32 i;
+
+	for (i = 0; i < RNS_STOP_ANCHORS; i++) {
+		if (batch->anchors[i].mount)
+			mntput(batch->anchors[i].mount);
+		batch->anchors[i].mount = NULL;
+	}
+	batch->next_anchor = 0;
+}
+
+static const struct rns_stop_anchor *
+rns_stop_anchor_find(const struct rns_stop_batch *batch, const struct rns_file_identity *id)
+{
+	u32 i;
+
+	for (i = 0; i < RNS_STOP_ANCHORS; i++) {
+		const struct rns_stop_anchor *a = &batch->anchors[i];
+
+		if (a->mount == id->path.mnt && a->ino == id->ino &&
+		    a->generation == id->generation)
+			return a;
+	}
+	return NULL;
+}
+
+static void rns_stop_anchor_add(struct rns_stop_batch *batch,
+				const struct rns_log_view *view,
+				const struct rns_disk_record *record)
+{
+	const struct rns_file_identity *id = view->identity;
+	struct rns_stop_anchor *a;
+
+	if (!record->object_trash[0])
+		return;
+	a = &batch->anchors[batch->next_anchor++ % RNS_STOP_ANCHORS];
+	if (a->mount)
+		mntput(a->mount);
+	a->mount = mntget(id->path.mnt);
+	a->ino = id->ino;
+	a->generation = id->generation;
+	a->parent = record->object_parent;
+	strscpy(a->name, record->object_trash, sizeof(a->name));
+}
+
+static bool rns_stop_batch_fits(const struct rns_stop_batch *batch,
+				const struct rns_log_view *view, u64 blocks)
+{
+	u64 used = le64_to_cpu(batch->after.disk.end) - batch->base_end;
+
+	return batch->after.disk.chain == cpu_to_le64(view->chain_id) &&
+	       batch->after.disk.event == cpu_to_le64(view->event_id) &&
+	       batch->records < RNS_STOP_BATCH_RECORDS &&
+	       used + blocks <= RNS_STOP_BATCH_BLOCKS;
+}
+
+static int rns_stop_batch_finish(struct rns_persist_area *store,
+				 struct rns_stop_batch *batch, bool commit)
+{
+	struct rns_round on_disk;
+	int ret = 0;
+
+	if (!batch->file)
+		return 0;
+	mutex_lock(&store->lock);
+	if (commit) {
+		ret = store->pending_file ? -EBUSY :
+			rns_round_read(store, batch->file, le64_to_cpu(batch->after.disk.chain),
+				       le64_to_cpu(batch->after.disk.event), &on_disk);
+		if (!ret && (on_disk.generation != batch->base_generation ||
+			     le64_to_cpu(on_disk.disk.end) != batch->base_end))
+			ret = -ESTALE;
+		/* Failure here cannot publish a header; the draft has made no links. */
+		if (!ret)
+			ret = rns_store_sync(batch->file);
+		if (!ret) {
+			store->before = on_disk;
+			store->after = batch->after;
+			store->pending_file = get_file(batch->file);
+			store->pending_parent = get_file(batch->parent);
+			store->pending_ready = true;
+			store->pending_stop_data_synced = true;
+			ret = rns_round_confirm(store);
+			store->highwater.event_highwater =
+				max(store->highwater.event_highwater,
+				    le64_to_cpu(batch->after.disk.event));
+			store->highwater.order_highwater =
+				max3(store->highwater.order_highwater, batch->last_order,
+				     le64_to_cpu(batch->after.disk.seal));
+		}
+	}
+	rns_store_put(batch->file);
+	rns_store_put(batch->parent);
+	batch->file = NULL;
+	batch->parent = NULL;
+	batch->records = 0;
+	mutex_unlock(&store->lock);
+	return ret;
+}
+
 static int rns_save_one(struct rns_area *area, const struct rns_catalog_event *event,
 			const struct rns_log_view *view, struct rns_log_item *item,
-			struct rns_catalog *catalog, struct rns_log_ref **ref)
+			struct rns_catalog *catalog, struct rns_log_ref **ref,
+			struct rns_stop_batch *batch, const struct rns_stop_anchor *anchor)
 {
 	struct rns_persist_area *store = rns_area_storage(area);
 	struct rns_disk_block *block;
@@ -1462,6 +1621,17 @@ static int rns_save_one(struct rns_area *area, const struct rns_catalog_event *e
 	}
 	route = (void *)(record + 1);
 	mutex_lock(&store->lock);
+	if (anchor && batch->file) {
+		if (view->order <= batch->last_order) {
+			ret = -ESTALE;
+			goto unlock;
+		}
+		parent = get_file(batch->parent);
+		file = get_file(batch->file);
+		round = batch->after;
+		rns_round_metadata(&round, event);
+		goto append;
+	}
 	ret = rns_round_confirm(store);
 	if (!ret)
 		ret = rns_chain_save(store, event->chain_id, event->baseline);
@@ -1535,12 +1705,18 @@ static int rns_save_one(struct rns_area *area, const struct rns_catalog_event *e
 		ret = -ENODATA;
 		goto put;
 	}
-	store->before = round;
+	if (anchor) {
+		batch->base_generation = round.generation;
+		batch->base_end = le64_to_cpu(round.disk.end);
+	} else {
+		store->before = round;
+	}
 	rns_round_metadata(&round, event);
 	round.generation++;
+append:
 	position = le64_to_cpu(round.disk.end);
 	if (view) {
-		ret = rns_record_save(store, record, view, route, created, &lost);
+		ret = rns_record_save(store, record, view, route, created, &lost, anchor);
 		if (ret)
 			goto put;
 		if (lost) {
@@ -1588,12 +1764,26 @@ static int rns_save_one(struct rns_area *area, const struct rns_catalog_event *e
 		le64_add_cpu(&round.disk.records, 1);
 		le64_add_cpu(&round.disk.bytes, payload);
 	}
+	if (anchor) {
+		if (!batch->file) {
+			batch->file = get_file(file);
+			batch->parent = get_file(parent);
+		}
+		batch->after = round;
+		batch->last_order = view->order;
+		batch->records++;
+		ret = 0;
+		goto put;
+	}
 	handed = true;
 	store->after = round;
 	store->pending_file = get_file(file);
 	store->pending_parent = get_file(parent);
 	store->pending_ready = true;
 	ret = rns_round_confirm(store);
+	/* Only a successfully published single-record save can seed lookup. */
+	if (!ret && batch && !lost)
+		rns_stop_anchor_add(batch, view, record);
 	if (!ret && view && ref) {
 		ret = rns_record_header(store, file, &round, position, block, &row);
 		if (!ret) {
@@ -1646,7 +1836,7 @@ int rns_log_save(struct rns_log_item *item, struct rns_log_ref **stored)
 		.rules = view.rules,
 	};
 	memcpy(event.label, view.label, sizeof(event.label));
-	ret = rns_save_one(view.area, &event, &view, item, NULL, stored);
+	ret = rns_save_one(view.area, &event, &view, item, NULL, stored, NULL, NULL);
 	if (ret && IS_ERR(*stored))
 		*stored = NULL;
 	return ret;
@@ -1661,7 +1851,7 @@ int rns_log_save_event(struct rns_area *area, const struct rns_catalog_event *ev
 	int ret;
 
 	*index = NULL;
-	ret = rns_save_one(area, event, NULL, NULL, NULL, NULL);
+	ret = rns_save_one(area, event, NULL, NULL, NULL, NULL, NULL, NULL);
 	if (!ret) {
 		*index = rns_persist_index_open(&reader, area, event->event_id);
 		if (IS_ERR(*index)) {
@@ -3926,29 +4116,46 @@ leave:
 	return ret ?: rns_store_sync(store->directory);
 }
 
-int rns_log_flush(struct rns_area *area, struct rns_catalog *catalog,
-		  const struct rns_catalog_info *info)
+static int rns_stop_save_records(struct rns_area *area, struct rns_catalog *catalog)
 {
 	struct rns_persist_area *store = rns_area_storage(area);
-	struct rns_disk_block *block = rns_store_alloc(sizeof(*block));
-	struct rns_disk_identity identities[2];
+	struct rns_stop_batch *batch = NULL;
 	struct rns_catalog_event event;
 	struct rns_log_view view;
 	struct rns_log_ref *stored;
-	struct rns_done *done;
-	const struct rns_file_identity *original, *replacement;
-	struct rns_disk_done receipt;
-	struct file *candidate;
-	u64 at, position = 0, chain, baseline, previous_blocks;
-	u8 task[24];
-	u32 i;
+	bool tried = false;
 	int ret;
 
-	if (!block)
-		return -ENOMEM;
+	/* The catalog pins one current record; append it before advancing. */
 	while ((ret = rns_cr_catalog_record_next(catalog, &view, &stored)) == 1) {
+		const struct rns_stop_anchor *anchor = NULL;
+		u64 blocks;
+
 		if (stored)
 			continue;
+		blocks = rns_stop_write_blocks(store, &view);
+		if (blocks && !tried) {
+			/* Optional scratch exhaustion keeps the whole area on the old path. */
+			batch = rns_store_alloc(sizeof(*batch));
+			tried = true;
+		}
+		if (batch) {
+			bool same = batch->chain == view.chain_id && batch->event == view.event_id;
+
+			if (blocks && same)
+				anchor = rns_stop_anchor_find(batch, view.identity);
+			if (batch->file &&
+			    (!anchor || !rns_stop_batch_fits(batch, &view, blocks))) {
+				ret = rns_stop_batch_finish(store, batch, true);
+				if (ret)
+					break;
+			}
+			if (!same || !blocks) {
+				rns_stop_anchors_clear(batch);
+				batch->chain = view.chain_id;
+				batch->event = view.event_id;
+			}
+		}
 		event = (struct rns_catalog_event){
 			.chain_id = view.chain_id,
 			.event_id = view.event_id,
@@ -3962,10 +4169,41 @@ int rns_log_flush(struct rns_area *area, struct rns_catalog *catalog,
 			.rules = view.rules,
 		};
 		memcpy(event.label, view.label, sizeof(event.label));
-		ret = rns_save_one(area, &event, &view, NULL, catalog, NULL);
+		ret = rns_save_one(area, &event, &view, NULL, catalog, NULL,
+				   blocks ? batch : NULL, anchor);
 		if (ret)
-			goto free;
+			break;
 	}
+	if (batch) {
+		if (!ret)
+			ret = rns_stop_batch_finish(store, batch, true);
+		else
+			rns_stop_batch_finish(store, batch, false);
+		rns_stop_anchors_clear(batch);
+		rns_store_free(batch, sizeof(*batch));
+	}
+	return ret;
+}
+
+int rns_log_flush(struct rns_area *area, struct rns_catalog *catalog,
+		  const struct rns_catalog_info *info)
+{
+	struct rns_persist_area *store = rns_area_storage(area);
+	struct rns_disk_block *block = rns_store_alloc(sizeof(*block));
+	struct rns_disk_identity identities[2];
+	struct rns_catalog_event event;
+	struct rns_done *done;
+	const struct rns_file_identity *original, *replacement;
+	struct rns_disk_done receipt;
+	struct file *candidate;
+	u64 at, position = 0, chain, baseline, previous_blocks;
+	u8 task[24];
+	u32 i;
+	int ret;
+
+	if (!block)
+		return -ENOMEM;
+	ret = rns_stop_save_records(area, catalog);
 	if (ret)
 		goto free;
 	for (at = 0; at < info->events; at++) {
@@ -3976,7 +4214,7 @@ int rns_log_flush(struct rns_area *area, struct rns_catalog *catalog,
 		}
 		if (event.closed)
 			continue;
-		ret = rns_save_one(area, &event, NULL, NULL, NULL, NULL);
+		ret = rns_save_one(area, &event, NULL, NULL, NULL, NULL, NULL, NULL);
 		if (ret)
 			goto free;
 	}
@@ -4193,6 +4431,18 @@ out:
 	return ret ?: rns_inventory(store, NULL, NULL, NULL);
 }
 
+int rns_log_stop_resolve(struct rns_area *area)
+{
+	struct rns_persist_area *store = rns_area_storage(area);
+	int ret = 0;
+
+	mutex_lock(&store->lock);
+	if (store->pending_stop_data_synced)
+		ret = rns_round_confirm(store);
+	mutex_unlock(&store->lock);
+	return ret;
+}
+
 int rns_log_mark_active(struct rns_area *area)
 {
 	struct rns_persist_area *store = rns_area_storage(area);
@@ -4354,6 +4604,11 @@ int rns_log_discard(struct rns_area *area, bool *changed)
 	if (rns_round_held(store, 0, true)) {
 		ret = -EBUSY;
 		goto out;
+	}
+	if (store->pending_stop_data_synced) {
+		ret = rns_round_confirm(store);
+		if (ret)
+			goto out;
 	}
 	*changed = true;
 	if (!store->deleting) {
