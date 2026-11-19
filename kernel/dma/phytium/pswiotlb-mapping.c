@@ -61,17 +61,11 @@ dma_addr_t pswiotlb_dma_map_page_attrs_distribute(struct device *dev, struct pag
 	const struct dma_map_ops *ops = dev->orig_dma_ops;
 	dma_addr_t addr;
 
-	if (dma_map_direct(dev, ops)) {
-		if (!pswiotlb_bypass_is_needed(dev, 0, dir))
-			addr = pswiotlb_dma_direct_map_page(dev, page, offset, size, dir, attrs);
-		else
-			addr = dma_direct_map_page(dev, page, offset, size, dir, attrs);
-	} else {
-		if (!pswiotlb_bypass_is_needed(dev, 0, dir))
-			addr = pswiotlb_iommu_dma_map_page(dev, page, offset, size, dir, attrs);
-		else
-			addr = ops->map_page(dev, page, offset, size, dir, attrs);
-	}
+	if (dma_map_direct(dev, ops))
+		addr = pswiotlb_dma_direct_map_page(dev, page, offset, size, dir, attrs);
+	else
+		addr = pswiotlb_iommu_dma_map_page(dev, page, offset, size, dir, attrs);
+
 	debug_dma_map_page(dev, page, offset, size, dir, addr);
 
 	return addr;
@@ -95,25 +89,13 @@ int pswiotlb_dma_map_sg_attrs_distribute(struct device *dev, struct scatterlist 
 	const struct dma_map_ops *ops = dev->orig_dma_ops;
 	int ents;
 
-	if (dma_map_direct(dev, ops)) {
-		if (!pswiotlb_bypass_is_needed(dev, nents, dir))
-			ents = pswiotlb_dma_direct_map_sg(dev, sg, nents, dir, attrs);
-		else
-			ents = dma_direct_map_sg(dev, sg, nents, dir, attrs);
-	} else {
-		if (!pswiotlb_bypass_is_needed(dev, nents, dir))
-			ents = pswiotlb_iommu_dma_map_sg(dev, sg, nents, dir, attrs);
-		else
-			ents = ops->map_sg(dev, sg, nents, dir, attrs);
-	}
+	if (dma_map_direct(dev, ops))
+		ents = pswiotlb_dma_direct_map_sg(dev, sg, nents, dir, attrs);
+	else
+		ents = pswiotlb_iommu_dma_map_sg(dev, sg, nents, dir, attrs);
 
-	if (!pswiotlb_bypass_is_needed(dev, nents, dir)) {
-		if (ents > 0)
-			debug_dma_map_sg(dev, sg, nents, ents, dir);
-		else if (WARN_ON_ONCE(ents != -EINVAL && ents != -ENOMEM &&
-				      ents != -EIO))
-			return -EIO;
-	}
+	BUG_ON(ents < 0);
+	debug_dma_map_sg(dev, sg, nents, ents, dir);
 
 	return ents;
 }
@@ -308,8 +290,9 @@ static const struct dma_map_ops pswiotlb_noiommu_dma_ops = {
 struct pswiotlb_dma_map_ops *pswiotlb_clone_orig_dma_ops(struct device *dev,
 			const struct dma_map_ops *ops)
 {
-	struct pswiotlb_dma_map_ops *new_dma_ops = kmalloc(sizeof(struct pswiotlb_dma_map_ops),
-				GFP_KERNEL);
+	struct pswiotlb_dma_map_ops *new_dma_ops = devm_kzalloc(dev,
+				sizeof(struct pswiotlb_dma_map_ops), GFP_KERNEL);
+
 	if (!new_dma_ops)
 		return NULL;
 
@@ -324,8 +307,12 @@ void pswiotlb_setup_dma_ops(struct device *dev)
 	struct pswiotlb_dma_map_ops *new_ops;
 	struct pci_dev *pdev;
 
+	if (orig_ops && orig_ops->alloc == pswiotlb_dma_alloc_distribute)
+		return;
+
 	if (dev && dev_is_pci(dev) && (pswiotlb_force_disable != true) &&
-			is_phytium_ps_socs()) {
+			is_phytium_ps_socs() && (dev->local_node != NUMA_NO_NODE)
+			&& is_pswiotlb_active(dev)) {
 		pdev = to_pci_dev(dev);
 		pdev->dev.can_use_pswiotlb = pswiotlb_is_dev_in_passthroughlist(pdev);
 		dev_info(&pdev->dev, "The device %s use pswiotlb because vendor 0x%04x %s in pswiotlb passthroughlist\n",
@@ -334,16 +321,17 @@ void pswiotlb_setup_dma_ops(struct device *dev)
 	}
 
 	if (check_if_pswiotlb_is_applicable(dev)) {
-		if (!orig_ops)
+		if (!orig_ops) {
+			dev->orig_dma_ops = NULL;
 			set_dma_ops(dev, &pswiotlb_noiommu_dma_ops);
-		else {
+		} else {
 			new_ops = pswiotlb_clone_orig_dma_ops(dev, orig_ops);
 			if (!new_ops) {
 				dev_warn(dev, "Failed to clone dma ops, pswiotlb is NOT applicable\n");
 				return;
 			}
 
-			dev->orig_dma_ops = get_dma_ops(dev);
+			dev->orig_dma_ops = orig_ops;
 			new_ops->alloc		= pswiotlb_dma_alloc_distribute;
 			new_ops->map_page	= pswiotlb_dma_map_page_attrs_distribute;
 			new_ops->unmap_page	= pswiotlb_dma_unmap_page_attrs_distribute;

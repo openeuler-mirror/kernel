@@ -157,8 +157,9 @@ void pswiotlb_iommu_dma_free(struct device *dev, size_t size, void *cpu_addr,
 
 static inline bool check_if_pswiotlb_is_applicable(struct device *dev)
 {
-	if (dev && dev->can_use_pswiotlb && is_phytium_ps_socs()
-				&& !pswiotlb_force_disable) {
+	if (!pswiotlb_force_disable && is_phytium_ps_socs()
+				&& dev && dev->can_use_pswiotlb
+				&& is_pswiotlb_active(dev)) {
 		if (dev->numa_node == NUMA_NO_NODE ||
 			dev->numa_node != dev->local_node)
 			dev->numa_node = dev->local_node;
@@ -240,9 +241,13 @@ static inline dma_addr_t pswiotlb_dma_direct_map_page(struct device *dev,
 			if (unlikely(!dma_is_in_local_node(dev, nid, dma_addr, size))) {
 				dma_addr = pswiotlb_map(dev, nid, phys, size, dir, attrs);
 				if (dma_addr == DMA_MAPPING_ERROR) {
+					dev_warn_once(dev, "Failed to allocate memory from pswiotlb, %s\n",
+						is_ps23064_socs ?
+						"report DMA map error"
+						: "fall back to non-local dma");
+					if (is_ps23064_socs)
+						return DMA_MAPPING_ERROR;
 					dma_addr = phys_to_dma(dev, phys);
-					dev_warn_once(dev,
-						"Failed to allocate memory from pswiotlb, fall back to non-local dma\n");
 				} else
 					return dma_addr;
 			}
