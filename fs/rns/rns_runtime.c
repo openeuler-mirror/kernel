@@ -735,6 +735,8 @@ static int rns_runtime_save(void)
 		goto out;
 	mutex_lock(&rns_runtime_lock);
 	rns_runtime_state = RNS_STOP_SAVED;
+	list_for_each_entry(entry, &rns_runtime_areas, node)
+		rns_area_prewrite_stop_saved(entry->area);
 	rns_runtime_capture_release();
 	if (rns_runtime_map)
 		bpf_map_put(rns_runtime_map);

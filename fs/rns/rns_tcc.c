@@ -106,6 +106,7 @@ struct rns_exclusions {
  * @prewrites: STOP-only reservations not yet returned by the native call
  * @prewrite_stopping: a STOP freeze may accept an already reserved write
  * @prewrite_canceling: defer accepted promotions during CANCEL restoration
+ * @prewrite_stop_saved: successful STOP makes held fork waits terminal
  * @list_version: unique volatile token changed with visible history
  * @management: serialize management operations within this area
  */
@@ -132,6 +133,7 @@ struct rns_area {
 	u64 prewrites;
 	bool prewrite_stopping;
 	bool prewrite_canceling;
+	bool prewrite_stop_saved;
 	atomic64_t list_version;
 	/* Serializes user management operations for this area. */
 	struct mutex management;
@@ -2562,9 +2564,28 @@ void rns_area_prewrite_stop_freeze(struct rns_area *area)
 		return;
 	spin_lock_irqsave(&rns_tcc_lock, flags);
 	area->prewrite_stopping = true;
+	area->prewrite_stop_saved = false;
 	area->gate.frozen = true;
 	spin_unlock_irqrestore(&rns_tcc_lock, flags);
 	rns_budget_cancel_waiters(-EAGAIN);
+}
+
+/* A completed STOP is terminal for forks held behind this freeze. */
+void rns_area_prewrite_stop_saved(struct rns_area *area)
+{
+	unsigned long flags;
+	bool saved = false;
+
+	if (!area)
+		return;
+	spin_lock_irqsave(&rns_tcc_lock, flags);
+	if (!area->retired && area->gate.frozen && area->prewrite_stopping) {
+		area->prewrite_stop_saved = true;
+		saved = true;
+	}
+	spin_unlock_irqrestore(&rns_tcc_lock, flags);
+	if (saved)
+		wake_up_all(&area->gate.wait);
 }
 
 void rns_area_unfreeze(struct rns_area *area)
@@ -2577,6 +2598,7 @@ void rns_area_unfreeze(struct rns_area *area)
 	if (!area->deleting && !area->loader) {
 		area->gate.frozen = false;
 		area->prewrite_stopping = false;
+		area->prewrite_stop_saved = false;
 	}
 	spin_unlock_irqrestore(&rns_tcc_lock, flags);
 	wake_up_all(&area->gate.wait);
@@ -3070,7 +3092,8 @@ bool rns_gate_deny(struct rns_chain *chain)
 /**
  * rns_fork_wait_status - inspect a held scope without admitting a new producer
  * @chain: held original chain
- * Return: Zero when open, -EAGAIN while frozen, or -ESRCH after retirement.
+ * Return: Zero when open, -EAGAIN while reversibly frozen, -ESHUTDOWN after
+ * a saved STOP, or -ESRCH after retirement.
  */
 static int rns_fork_wait_status(struct rns_chain *chain)
 {
@@ -3079,6 +3102,7 @@ static int rns_fork_wait_status(struct rns_chain *chain)
 
 	spin_lock_irqsave(&rns_tcc_lock, flags);
 	ret = chain->retired || chain->area->retired ? -ESRCH :
+		chain->area->prewrite_stop_saved ? -ESHUTDOWN :
 		chain->gate.frozen || chain->area->gate.frozen ? -EAGAIN : 0;
 	spin_unlock_irqrestore(&rns_tcc_lock, flags);
 	return ret;
