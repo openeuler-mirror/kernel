@@ -916,8 +916,10 @@ static struct ummu_tecte_data *ummu_alloc_tecte(struct ummu_device *ummu, u32 te
 	l1_desc = &tect->l1_tect_desc[l1_index];
 	if (!l1_desc->l2ptr) {
 		ret = ummu_init_tect_second_lvl(ummu, tect, tect_tag);
-		if (ret)
+		if (ret) {
+			dev_err(ummu->dev, "alloc tecte failed, ret=%d\n", ret);
 			return NULL;
+		}
 	}
 
 	tect_index = tect_tag & GENMASK(TECT_SPLIT - 1, 0);
