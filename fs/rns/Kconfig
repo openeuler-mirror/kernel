@@ -4,6 +4,7 @@ config RNS
 	depends on m
 	depends on ARM64 || X86_64
 	depends on BPF_LSM && DEBUG_INFO_BTF_MODULES && SECURITY_PATH
+	depends on SECURITY_NETWORK
 	depends on DYNAMIC_FTRACE_WITH_ARGS || DYNAMIC_FTRACE_WITH_REGS
 	depends on KPROBES
 	help
