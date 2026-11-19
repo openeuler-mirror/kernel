@@ -915,9 +915,45 @@ static int rns_request_validate(struct task_struct *task,
 {
 	int ret = rns_request_live(task, request);
 
-	if (!ret && request->task_start_time != task->start_time)
+	if (!ret && request->task_start_time != READ_ONCE(task->start_time))
 		ret = -EINVAL;
 	return ret;
+}
+
+static bool rns_seed_matches_task(struct task_struct *task,
+				  const struct rns_seed_value *request, u32 tid)
+{
+	return !rns_request_validate(task, request) &&
+	       (!tid || tid == task_pid_nr(task));
+}
+
+/* The caller holds the TCC lock and a reference to main. */
+static void rns_seed_expire_pending(struct rns_main *main)
+{
+	struct rns_relation *relation, *next;
+	bool owns_key;
+
+	if (!main->has_pending)
+		return;
+	/* A preparation can replace pending before publishing its own key. */
+	owns_key = main->seed_tid &&
+		   rns_request_equal(&main->pending, &main->seed_request);
+	if (rns_seed_matches_task(main->task, &main->pending,
+				  owns_key ? main->seed_tid : 0))
+		return;
+
+	main->has_pending = false;
+	if (owns_key) {
+		migrate_disable();
+		rcu_read_lock();
+		rns_seed_key_clear(main, rcu_dereference(rns_seed_map));
+		rcu_read_unlock();
+		migrate_enable();
+	}
+	list_for_each_entry_safe(relation, next, &main->relations, task_node)
+		if (relation->roles & RNS_TASK_PENDING)
+			rns_relation_clear(relation, RNS_TASK_PENDING);
+	rns_main_unindex_empty(main);
 }
 
 static int rns_seed_prepare(struct task_struct *task, struct rns_chain *chain,
@@ -1023,6 +1059,8 @@ static void rns_seed_finish(struct rns_seed_preparation *preparation, int error)
 			rns_relation_clear(preparation->target, RNS_TASK_PENDING);
 		if (preparation->bound_added && preparation->bound->roles)
 			rns_relation_clear(preparation->bound, RNS_TASK_PENDING);
+		/* Exec may have happened while the newer preparation hid this request. */
+		rns_seed_expire_pending(main);
 		rns_main_unindex_empty(main);
 	}
 	spin_unlock_irqrestore(&rns_tcc_lock, flags);
@@ -1037,11 +1075,12 @@ int rns_tcc_confirm_task(struct task_struct *task,
 	struct rns_main *main;
 	struct rns_relation *relation, *next, *target = NULL;
 	unsigned long flags;
-	int ret = rns_request_validate(task, request);
+	int ret;
 
-	if (ret)
-		return ret;
 	spin_lock_irqsave(&rns_tcc_lock, flags);
+	ret = rns_request_validate(task, request);
+	if (ret)
+		goto out;
 	main = xa_load(&rns_main_index, (unsigned long)task);
 	ret = -EAGAIN;
 	if (!main) {
@@ -1273,7 +1312,7 @@ int rns_seed_submit(const struct rns_task_set *tasks, struct rns_chain *chain,
 		ret = -ESRCH;
 		tid = task_pid_nr(task);
 		entry.request.tgid = task_tgid_nr(task);
-		entry.request.task_start_time = task->start_time;
+		entry.request.task_start_time = READ_ONCE(task->start_time);
 		if (!tid || !entry.request.tgid)
 			break;
 		ret = rns_seed_prepare(task, chain, &entry.request, &preparation);
@@ -1283,13 +1322,12 @@ int rns_seed_submit(const struct rns_task_set *tasks, struct rns_chain *chain,
 		}
 		migrate_disable();
 		rcu_read_lock();
-		/* Pair the final exit check and update with exit-side deletion. */
+		/* Do not publish an identity invalidated by exec or exit. */
 		spin_lock_irqsave(&rns_tcc_lock, flags);
 		ret = -ESRCH;
-		if (tid && entry.request.tgid &&
-		    !(READ_ONCE(task->flags) & PF_EXITING) &&
-		    preparation.main->indexed && preparation.main->has_pending &&
-		    rns_request_equal(&preparation.main->pending, &entry.request))
+		if (preparation.main->indexed && preparation.main->has_pending &&
+		    rns_request_equal(&preparation.main->pending, &entry.request) &&
+		    rns_seed_matches_task(task, &entry.request, tid))
 			ret = map->ops->map_update_elem(map, &tid, &entry, BPF_F_LOCK);
 		if (!ret) {
 			if (preparation.main->seed_tid != tid)
@@ -2248,6 +2286,21 @@ static int rns_chain_activate_named(struct rns_chain *chain,
 	if (!ret && remap && list_empty(&remap->node))
 		rns_tcc_free(remap);
 	return ret;
+}
+
+void rns_tcc_task_exec(struct task_struct *task)
+{
+	struct rns_main *main;
+	unsigned long flags;
+
+	spin_lock_irqsave(&rns_tcc_lock, flags);
+	main = xa_load(&rns_main_index, (unsigned long)task);
+	if (main && main->has_pending) {
+		refcount_inc(&main->refs);
+		rns_seed_expire_pending(main);
+		rns_main_put(main);
+	}
+	spin_unlock_irqrestore(&rns_tcc_lock, flags);
 }
 
 void rns_tcc_task_exit(struct task_struct *task)

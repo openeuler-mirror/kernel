@@ -486,6 +486,7 @@ static int rns_capture_path_enter(const struct rns_seed_value *tag,
 }
 
 static struct tracepoint *rns_exit_tracepoint;
+static struct tracepoint *rns_exec_tracepoint;
 static bool rns_kfuncs_registered;
 static struct workqueue_struct *rns_completion_wq;
 
@@ -4536,30 +4537,37 @@ static void rns_task_exit_probe(void *unused, struct task_struct *task)
 	rns_tcc_task_exit(task);
 }
 
-/**
- * rns_find_exit_tracepoint - locate the built-in task exit notification
- * @tracepoint: borrowed built-in tracepoint
- * @data: output pointer, initialized to NULL by the caller
- *
- * Context: Module initialization, before callback registration.
- */
-static void rns_find_exit_tracepoint(struct tracepoint *tracepoint, void *data)
+/* Run after successful exec has installed the task's new native identity. */
+static void rns_task_exec_probe(void *unused, struct task_struct *task,
+				pid_t old_pid, struct linux_binprm *bprm)
 {
-	struct tracepoint **found = data;
+	rns_tcc_task_exec(task);
+}
+
+struct rns_task_tracepoints {
+	struct tracepoint *exit;
+	struct tracepoint *exec;
+};
+
+static void rns_find_task_tracepoints(struct tracepoint *tracepoint, void *data)
+{
+	struct rns_task_tracepoints *found = data;
 
 	if (!strcmp(tracepoint->name, "sched_process_exit"))
-		*found = tracepoint;
+		found->exit = tracepoint;
+	else if (!strcmp(tracepoint->name, "sched_process_exec"))
+		found->exec = tracepoint;
 }
 
 int rns_lifecycle_init(void)
 {
-	struct tracepoint *tracepoint = NULL;
+	struct rns_task_tracepoints tracepoints = {};
 	int ret;
 
 	if (rns_exit_tracepoint)
 		return -EALREADY;
-	for_each_kernel_tracepoint(rns_find_exit_tracepoint, &tracepoint);
-	if (!tracepoint)
+	for_each_kernel_tracepoint(rns_find_task_tracepoints, &tracepoints);
+	if (!tracepoints.exit || !tracepoints.exec)
 		return -EOPNOTSUPP;
 	ret = rns_tracing_register();
 	if (ret)
@@ -4572,24 +4580,19 @@ int rns_lifecycle_init(void)
 	if (ret)
 		goto destroy;
 	ret = rns_signal_register();
-	if (ret) {
-		rns_range_unregister(ARRAY_SIZE(rns_range_hooks));
-		goto destroy;
-	}
-	ret = tracepoint_probe_register(tracepoint, rns_task_exit_probe, NULL);
-	if (!ret) {
-		ret = rns_unlink_register();
-		if (ret) {
-			tracepoint_probe_unregister(tracepoint, rns_task_exit_probe, NULL);
-			tracepoint_synchronize_unregister();
-		}
-	}
-	if (ret) {
-		rns_signal_unregister();
-		rns_range_unregister(ARRAY_SIZE(rns_range_hooks));
-		goto destroy;
-	}
-	rns_exit_tracepoint = tracepoint;
+	if (ret)
+		goto unregister_range;
+	ret = tracepoint_probe_register(tracepoints.exit, rns_task_exit_probe, NULL);
+	if (ret)
+		goto unregister_signal;
+	ret = tracepoint_probe_register(tracepoints.exec, rns_task_exec_probe, NULL);
+	if (ret)
+		goto unregister_exit;
+	ret = rns_unlink_register();
+	if (ret)
+		goto unregister_exec;
+	rns_exec_tracepoint = tracepoints.exec;
+	rns_exit_tracepoint = tracepoints.exit;
 	ret = rns_pwrite_trace_init();
 	if (ret) {
 		rns_lifecycle_fini();
@@ -4601,6 +4604,15 @@ int rns_lifecycle_init(void)
 		return ret;
 	}
 	return 0;
+unregister_exec:
+	tracepoint_probe_unregister(tracepoints.exec, rns_task_exec_probe, NULL);
+unregister_exit:
+	tracepoint_probe_unregister(tracepoints.exit, rns_task_exit_probe, NULL);
+	tracepoint_synchronize_unregister();
+unregister_signal:
+	rns_signal_unregister();
+unregister_range:
+	rns_range_unregister(ARRAY_SIZE(rns_range_hooks));
 destroy:
 	destroy_workqueue(rns_completion_wq);
 	rns_completion_wq = NULL;
@@ -4616,10 +4628,13 @@ void rns_lifecycle_fini(void)
 	rns_unlink_unregister();
 	rns_signal_unregister();
 	rns_range_unregister(ARRAY_SIZE(rns_range_hooks));
+	tracepoint_probe_unregister(rns_exec_tracepoint, rns_task_exec_probe,
+				    NULL);
 	tracepoint_probe_unregister(rns_exit_tracepoint, rns_task_exit_probe,
 				    NULL);
 	tracepoint_synchronize_unregister();
 	rns_pwrite_bits_fini();
+	rns_exec_tracepoint = NULL;
 	rns_exit_tracepoint = NULL;
 	destroy_workqueue(rns_completion_wq);
 	rns_completion_wq = NULL;

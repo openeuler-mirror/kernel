@@ -609,6 +609,15 @@ enum rns_chain_end {
 int rns_chain_exit(struct rns_chain *chain, enum rns_chain_end mode);
 
 /**
+ * rns_tcc_task_exec - retire a pending seed whose native identity expired
+ * @task: actual task after successful exec, identified by its held object
+ *
+ * Context: Atomic. Keep confirmed attribution and any pending seed that
+ * already matches the task's new identity.
+ */
+void rns_tcc_task_exec(struct task_struct *task);
+
+/**
  * rns_tcc_task_exit - end every actual relation of the exiting thread
  * @task: actual exiting task, whose identity is valid throughout the callback
  *
