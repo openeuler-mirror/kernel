@@ -11,7 +11,7 @@
 #define RNS_TURN_LABEL_MAX 256
 #define RNS_EXCL_MAX 16
 #define RNS_EXCL_BYTES_MAX 8192
-#define RNS_MOUNT_PATH_MAX 1024
+#define RNS_MOUNT_PATH_MAX 4095 /* Linux PATH_MAX minus the terminating NUL */
 #define RNS_LIST_MAX 1024U
 /* Keep one-shot task and stop reports bounded like a LIST page. */
 #define RNS_REPORT_MAX RNS_LIST_MAX
