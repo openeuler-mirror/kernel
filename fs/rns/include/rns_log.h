@@ -80,6 +80,15 @@ int rns_log_open(struct rns_area *area);
 int rns_log_mark_active(struct rns_area *area);
 
 /**
+ * rns_log_stop_resolve - confirm an uncertain STOP batch before thaw
+ * @area: held area with admission closed
+ *
+ * Context: Sleepable, outside M4 control. Uses only the existing candidate.
+ * Return: Zero if no batch remains pending, or errno keeping it pending.
+ */
+int rns_log_stop_resolve(struct rns_area *area);
+
+/**
  * rns_log_flush - commit a complete stopped-area directory
  * @area: held stopped parent, prevented from reopening throughout the call
  * @catalog: exclusively owned complete M4 stopped reservation for this area

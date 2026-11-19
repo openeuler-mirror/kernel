@@ -716,10 +716,11 @@ void rns_trash_mount_clear(void)
  * rns_trash_select - borrow no registry pointer while preparing preservation
  * @victim: original native target, whose parent is already held by its caller
  * @reference: private initialized output taking its own parent path
+ * @lookup_only: report an unregistered domain without reserving a sequence
  * Return: Zero, unsupported mount, self-capture rejection or sequence exhaustion.
  */
 static int rns_trash_select(const struct path *victim,
-			    struct rns_trash_ref *reference)
+			    struct rns_trash_ref *reference, bool lookup_only)
 {
 	struct rns_trash_dir *entry;
 	struct inode *parent = d_inode(victim->dentry->d_parent);
@@ -731,8 +732,8 @@ static int rns_trash_select(const struct path *victim,
 	ret = rns_trash_device(victim, &device);
 	revert_creds(old);
 	if (ret)
-		return ret;
-	ret = -ENODEV;
+		return lookup_only && ret == -ENOENT ? -ESTALE : ret;
+	ret = lookup_only ? -ENOENT : -ENODEV;
 	mutex_lock(&rns_trash_lock);
 	list_for_each_entry(entry, &rns_trash_dirs, node)
 		if (d_inode(entry->path.dentry) == parent) {
@@ -746,7 +747,7 @@ static int rns_trash_select(const struct path *victim,
 			ret = 0;
 			break;
 		}
-	if (!ret) {
+	if (!ret && !lookup_only) {
 		if (rns_trash_sequence == U64_MAX) {
 			ret = -EOVERFLOW;
 		} else {
@@ -794,10 +795,12 @@ void rns_trash_forget(struct rns_trash_ref *reference)
  * @victim: held native inode view
  * @held_parent: already locked native parent with write guard, or NULL
  * @name: deterministic round owner, or NULL for a new capture link
+ * @lookup_only: reuse an exact existing link without creating one
  * Return: Owned preservation reference or an error before native deletion.
  */
 static struct rns_trash_ref *rns_trash_link_prepare_at(const struct path *victim,
-						       struct inode *held_parent, const char *name)
+						       struct inode *held_parent, const char *name,
+						       bool lookup_only)
 {
 	struct rns_trash_ref *reference;
 	struct rns_native_write native;
@@ -810,20 +813,20 @@ static struct rns_trash_ref *rns_trash_link_prepare_at(const struct path *victim
 		return ERR_PTR(-EINVAL);
 	inode = d_inode(victim->dentry);
 	if (!inode || S_ISDIR(inode->i_mode))
-		return ERR_PTR(inode ? -EISDIR : -ENOENT);
+		return ERR_PTR(inode ? -EISDIR : lookup_only ? -ESTALE : -ENOENT);
 	if ((victim->dentry->d_flags & DCACHE_OP_REAL) ||
 	    inode->i_sb != victim->mnt->mnt_sb)
 		return ERR_PTR(-EOPNOTSUPP);
 	reference = rns_trash_alloc();
 	if (IS_ERR(reference))
 		return reference;
-	ret = rns_trash_select(victim, reference);
-	if (ret == -ENODEV) {
+	ret = rns_trash_select(victim, reference, lookup_only);
+	if (!lookup_only && ret == -ENODEV) {
 		ret = rns_trash_mount_prepare_at(victim, held_parent);
 		if (!ret)
-			ret = rns_trash_select(victim, reference);
+			ret = rns_trash_select(victim, reference, false);
 	}
-	if (ret == -ENODEV)
+	if (!lookup_only && ret == -ENODEV)
 		ret = -EOPNOTSUPP;
 	if (ret)
 		goto free;
@@ -838,7 +841,7 @@ static struct rns_trash_ref *rns_trash_link_prepare_at(const struct path *victim
 		strscpy(reference->name, name, sizeof(reference->name));
 	rns_capture_internal_enter(&native);
 	old = override_creds(rns_trash_cred);
-	/* The original unlink/rename already holds this exact mount's write guard. */
+	/* Link creation requires the caller to hold this mount's write guard. */
 	dir = d_inode(reference->parent.dentry);
 	if (!dir) {
 		ret = -ESTALE;
@@ -852,10 +855,15 @@ static struct rns_trash_ref *rns_trash_link_prepare_at(const struct path *victim
 	child = lookup_one_len(reference->name, reference->parent.dentry,
 			       strlen(reference->name));
 	ret = PTR_ERR_OR_ZERO(child);
-	if (IS_ERR(child))
+	if (IS_ERR(child)) {
+		if (lookup_only && ret == -ENOENT)
+			ret = -ESTALE;
 		goto unlock;
+	}
 	if (!d_is_negative(child)) {
 		ret = name && d_inode(child) == inode ? 0 : -EEXIST;
+	} else if (lookup_only) {
+		ret = -ENOENT;
 	} else {
 		ret = vfs_link(victim->dentry, mnt_idmap(reference->parent.mnt),
 			       dir, child, NULL);
@@ -880,14 +888,31 @@ free:
 	return ERR_PTR(ret);
 }
 
+static bool rns_trash_round_name_valid(const char *name)
+{
+	return name && *name && strnlen(name, 64) < 64 &&
+	       strspn(name, "0123456789abcdef-") == strlen(name);
+}
+
+struct rns_trash_ref *rns_trash_round_lookup(const struct path *victim, const char *name)
+{
+	int ret;
+
+	if (!rns_trash_round_name_valid(name))
+		return ERR_PTR(-EINVAL);
+	ret = rns_trash_retry();
+	if (ret)
+		return ERR_PTR(ret == -ENOENT ? -ESTALE : ret);
+	return rns_trash_link_prepare_at(victim, NULL, name, true);
+}
+
 struct rns_trash_ref *rns_trash_round_prepare(const struct path *victim, const char *name,
 					      bool *created)
 {
 	struct rns_trash_ref *ref;
 	int ret;
 
-	if (!name || !*name || strnlen(name, 64) >= 64 ||
-	    strspn(name, "0123456789abcdef-") != strlen(name))
+	if (!rns_trash_round_name_valid(name))
 		return ERR_PTR(-EINVAL);
 	ret = rns_trash_retry();
 	if (ret)
@@ -895,7 +920,7 @@ struct rns_trash_ref *rns_trash_round_prepare(const struct path *victim, const c
 	ret = mnt_want_write(victim->mnt);
 	if (ret)
 		return ERR_PTR(ret);
-	ref = rns_trash_link_prepare_at(victim, NULL, name);
+	ref = rns_trash_link_prepare_at(victim, NULL, name, false);
 	if (!IS_ERR(ref))
 		*created = ref->created;
 	mnt_drop_write(victim->mnt);
@@ -1512,7 +1537,8 @@ rns_cr_unlink_prepare(struct rns_chain *chain, struct rns_event *event,
 	inode_unlock(inode);
 	if (IS_ERR_OR_NULL(entry))
 		return (struct rns_unlink_record *)entry;
-	entry->trash = rns_trash_link_prepare_at(path, d_inode(path->dentry->d_parent), NULL);
+	entry->trash = rns_trash_link_prepare_at(path, d_inode(path->dentry->d_parent), NULL,
+						 false);
 	if (IS_ERR(entry->trash)) {
 		int ret = PTR_ERR(entry->trash);
 
@@ -1610,7 +1636,8 @@ rns_cr_rename_prepare(struct rns_chain *chain, struct rns_event *event,
 		goto cancel;
 	if (victim && !S_ISDIR(victim->i_mode)) {
 		entry->trash =
-			rns_trash_link_prepare_at(target, d_inode(target->dentry->d_parent), NULL);
+			rns_trash_link_prepare_at(target, d_inode(target->dentry->d_parent), NULL,
+						  false);
 		if (IS_ERR(entry->trash)) {
 			ret = PTR_ERR(entry->trash);
 			entry->trash = NULL;

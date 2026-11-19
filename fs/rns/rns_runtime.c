@@ -780,6 +780,12 @@ static int rns_runtime_cancel(void)
 	list_for_each_entry(entry, &rns_runtime_areas, node)
 		if (entry->released)
 			return -EBUSY;
+	/* Resolve every uncertain STOP header before thawing any area. */
+	list_for_each_entry(entry, &rns_runtime_areas, node) {
+		ret = rns_log_stop_resolve(entry->area);
+		if (ret)
+			return ret;
+	}
 	/* Hold old promotions until all history restore and thaw steps finish. */
 	list_for_each_entry(entry, &rns_runtime_areas, node) {
 		ret = rns_tcc_prewrite_cancel_begin(entry->area);
