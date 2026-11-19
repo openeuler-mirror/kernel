@@ -136,7 +136,6 @@ static int export_user_alloc_memory(struct obmm_export_user_backend *ub)
 	struct mm_struct *mm;
 	bool remote_mm;
 	int pinned, ret = 0;
-	int locked = 0;
 
 	nrpages = ub->base.mem_size >> PAGE_SHIFT;
 	if (!nrpages) {
@@ -176,17 +175,24 @@ static int export_user_alloc_memory(struct obmm_export_user_backend *ub)
 	pr_debug("exporting useraddr: pid(%d) va(%#llx) size(%#llx)\n", ub->pid,
 		 (u64)(uintptr_t)ub->user_va, ub->base.mem_size);
 
-	mmap_read_lock(mm);
-	locked = 1;
 	if (remote_mm) {
+		int locked = 0;
+
+		mmap_read_lock(mm);
+		locked = 1;
 		pinned = pin_user_pages_remote(mm, (uintptr_t)ub->user_va, nrpages, FOLL_WRITE,
 					       page_list, &locked);
+		if (locked)
+			mmap_read_unlock(mm);
 	} else {
+		/*
+		 * GUP-fast must not run under mmap_lock: when the lockless walk
+		 * misses, __get_user_pages_locked() takes the read lock itself
+		 * and would deadlock behind a queued writer while we hold it.
+		 */
 		pinned = pin_user_pages_fast((uintptr_t)ub->user_va, nrpages, FOLL_WRITE,
 					     page_list);
 	}
-	if (locked)
-		mmap_read_unlock(mm);
 
 	if (pinned < 0) {
 		pr_err("pin memory failed, %d.\n", pinned);
