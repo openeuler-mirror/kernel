@@ -326,16 +326,16 @@ long rns_capture_fallocate(struct file *file, int mode, loff_t offset,
 int rns_tracing_register(void);
 
 /**
- * rns_lifecycle_init - subscribe to native task exit after TCC initialization
+ * rns_lifecycle_init - subscribe to native task exec and exit notifications
  *
  * Context: Serialized module initialization after TCC initialization.
- * Return: Zero, -EALREADY if subscribed, -EOPNOTSUPP if the native tracepoint
+ * Return: Zero, -EALREADY if subscribed, -EOPNOTSUPP if a native tracepoint
  * or module BTF is unavailable, or the native registration error.
  */
 int rns_lifecycle_init(void);
 
 /**
- * rns_lifecycle_fini - stop exit notifications and drain completion work
+ * rns_lifecycle_fini - stop task notifications and drain completion work
  *
  * Context: Serialized module teardown, before TCC task-index teardown, after
  * producers stop and all prepared or executing I/O owners finish. Live carriers
