@@ -24,25 +24,39 @@ static int check_config(void)
 	struct rns_config *config;
 	size_t line;
 	int fd, ret = -1, error;
-	const char *group;
+	const char *group, *storage;
 
 	if (rns_config_read(&config, &line)) {
-		fprintf(stderr, "check-config: line %zu: %s\n", line, strerror(errno));
+		error = errno;
+		if (line)
+			fprintf(stderr, "check-config: configuration '%s' at line %zu: %s\n",
+				RNS_CONFIG_PATH, line, strerror(error));
+		else
+			fprintf(stderr, "check-config: cannot read configuration '%s': %s\n",
+				RNS_CONFIG_PATH, strerror(error));
+		errno = error;
 		return -1;
 	}
-	group = (const char *)config->data + config->storage_bytes;
+	storage = (const char *)config->data;
+	group = storage + config->storage_bytes;
 	if (*group && !getgrnam(group)) {
-		errno = ENOENT;
+		error = ENOENT;
+		fprintf(stderr, "check-config: cannot resolve device_group '%s': %s\n",
+			group, strerror(error));
 		goto out;
 	}
-	fd = rns_storage_open((const char *)config->data);
-	if (fd < 0)
+	fd = rns_storage_open(storage);
+	if (fd < 0) {
+		error = errno;
+		fprintf(stderr, "check-config: cannot open storage_root '%s': %s\n",
+			storage, strerror(error));
 		goto out;
+	}
 	close(fd);
 	puts("configuration valid (pending next start)");
 	ret = 0;
-out:
 	error = errno;
+out:
 	free(config);
 	errno = error;
 	return ret;
@@ -352,7 +366,8 @@ int main(int argc, char **argv)
 	if (service) {
 		ret = stop_service_holder(argv[2]);
 	} else if (!strcmp(argv[1], "check-config")) {
-		ret = check_config();
+		/* check_config prints its own diagnostic with the failing object. */
+		return check_config() ? 1 : 0;
 	} else if (!strcmp(argv[1], "status")) {
 		ret = status(human);
 	} else if (!strcmp(argv[1], "stop")) {
