@@ -3,6 +3,7 @@
 #include <linux/exportfs.h>
 #include <linux/fs.h>
 #include <linux/limits.h>
+#include <linux/lockref.h>
 #include <linux/magic.h>
 #include <linux/mount.h>
 #include <linux/mutex.h>
@@ -272,19 +273,32 @@ static bool rns_mount_route_valid(const struct rns_mount_entry *entry,
 				  struct path *stale)
 {
 	const struct rns_mount_anchor *anchor;
-	struct path upper;
-	bool valid;
 
 	list_for_each_entry(anchor, &entry->anchors, node) {
-		upper = anchor->lower;
-		path_get(&upper);
-		valid = follow_up(&upper) && path_equal(&upper, &anchor->upper);
-		if (!valid) {
+		struct path upper = { .mnt = mntget(anchor->lower.mnt) };
+
+		/*
+		 * follow_up() needs the child mount for its lookup under
+		 * mount_lock, but dput()s its input dentry. Keep that dentry NULL
+		 * so this check never calls dput() from the RCU walk. The anchor
+		 * still owns the child mount.
+		 */
+		if (!follow_up(&upper)) {
+			mntput(upper.mnt);
+			return false;
+		}
+		if (!path_equal(&upper, &anchor->upper) ||
+		    !lockref_put_not_zero(&upper.dentry->d_lockref)) {
 			*stale = upper;
 			return false;
 		}
-		/* The matching anchor owns a reference: this cannot destroy a path. */
-		path_put(&upper);
+		/*
+		 * Drop follow_up()'s dentry ref without dput(), which calls
+		 * might_sleep() even on its fast path. The matching anchor owns
+		 * another ref, so this decrement cannot reach zero. Its mount ref
+		 * likewise keeps mntput() non-final.
+		 */
+		mntput(upper.mnt);
 	}
 	return true;
 }
