@@ -14,6 +14,7 @@
 #include <linux/overflow.h>
 #include <linux/pagemap.h>
 #include <linux/pid.h>
+#include <linux/printk.h>
 #include <linux/random.h>
 #include <linux/refcount.h>
 #include <linux/slab.h>
@@ -166,7 +167,7 @@ struct rns_persist_area {
 	struct work_struct gc_work;
 	struct rns_area *gc_area;
 	/* gc_failed: first cleanup error of the current scan, reported at its end. */
-	int gc_error, gc_failed;
+	int gc_failed;
 };
 
 struct rns_directory_entry {
@@ -4038,7 +4039,6 @@ static void rns_gc_work(struct work_struct *work)
 	do {
 		ret = rns_log_collect(area, 64, &removed, &done);
 		mutex_lock(&store->lock);
-		store->gc_error = ret;
 		again = !ret && (!done || store->gc_again) && !store->consuming &&
 			!store->pending_file;
 		store->gc_again = false;
@@ -4047,6 +4047,9 @@ static void rns_gc_work(struct work_struct *work)
 		mutex_unlock(&store->lock);
 		cond_resched();
 	} while (again);
+	if (ret)
+		pr_warn_ratelimited("rns: background history cleanup failed for area %llu: %pe\n",
+				    (unsigned long long)store->id, ERR_PTR(ret));
 	rns_area_put(area);
 }
 
