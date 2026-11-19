@@ -3742,7 +3742,9 @@ int rns_log_restore_commit(struct rns_area *area, const struct rns_restore *requ
 		done = NULL;
 		store->highwater.event_highwater = completion->event_highwater;
 		store->highwater.order_highwater = completion->order_highwater;
-		*completion->confirmed_generation = ++store->generation;
+		store->generation++;
+		if (completion->confirmed_generation)
+			*completion->confirmed_generation = store->generation;
 		list_del(&pending->node);
 		rns_store_free(pending, pending->bytes);
 		store->consuming = !list_empty(&store->consumptions);
