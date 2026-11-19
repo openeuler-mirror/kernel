@@ -441,6 +441,14 @@ structures. An output-copy error does not prove absence of side effects.
 LIST, SETUP and SAVE_AND_STOP responses require `response_valid`; RESTORE
 uses its validity mask.
 
+The one-shot `areas_cap` and `killed_buf_cap` result arrays are limited to
+`RNS_REPORT_MAX` entries per ioctl. Larger capacities return `E2BIG` before
+allocation or operation. This bounds kernel memory even for privileged callers
+with malformed requests. The limit applies only to copied status rows: STOP
+still processes every area, and RESTORE still processes all selected tasks.
+`areas_count` and `killed_count` report the total; when the total exceeds the
+requested capacity, only the first `areas_cap` or `killed_buf_cap` rows fit.
+
 LIST begins with zero version and offset. Continue with returned version and
 cursor, clearing `response_valid` before each request. Pages contain at most
 1024 entries. Concurrent history change returns EAGAIN and requires the caller

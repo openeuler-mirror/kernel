@@ -13,6 +13,8 @@
 #define RNS_EXCL_BYTES_MAX 8192
 #define RNS_MOUNT_PATH_MAX 1024
 #define RNS_LIST_MAX 1024U
+/* Keep one-shot task and stop reports bounded like a LIST page. */
+#define RNS_REPORT_MAX RNS_LIST_MAX
 #define RNS_LIST_AREA 0U
 #define RNS_LIST_SESSION 1U
 #define RNS_CREATE_BIND_AREA 1U
@@ -302,7 +304,7 @@ enum rns_restore_target {
  * @target_event_id: event target when target_kind is RNS_RESTORE_EVENT
  * @event_id_out: surviving event identity after complete recovery
  * @killed_buf_ptr: optional user address of an array of struct rns_task_entry
- * @killed_buf_cap: report capacity, independent of actual task processing
+ * @killed_buf_cap: report capacity, at most RNS_REPORT_MAX entries
  * @killed_count: total terminated tasks; zero when no report was requested
  * @overlap_count: reported overlapping operations
  * @unrestored_count: remaining operation records
@@ -432,7 +434,8 @@ enum rns_stop_state {
  * @flags: must be zero
  * @generation: expected manager generation
  * @areas_ptr: optional output array of struct rns_stop_area
- * @areas_cap: report capacity, independent of actual area processing
+ * @areas_cap: report capacity, at most RNS_REPORT_MAX entries; processing is
+ *	independent
  * @areas_count: total affected areas
  * @state_out: current stop stage
  * @error_out: retained stop error
