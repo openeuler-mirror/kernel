@@ -559,7 +559,7 @@ static void ummu_setup_irq_affinity(struct ummu_device *ummu, u32 evtq_irq,
 		ret = irq_set_affinity(evtq_irq, &affinity_mask);
 		if (ret)
 			dev_warn(ummu->dev,
-				 "failed to set irq%d affinity=%*pb, ret=%d\n",
+				 "failed to set irq%u affinity=%*pb, ret=%d\n",
 				 evtq_irq, cpumask_pr_args(&affinity_mask), ret);
 	}
 
@@ -567,7 +567,7 @@ static void ummu_setup_irq_affinity(struct ummu_device *ummu, u32 evtq_irq,
 		ret = irq_set_affinity(gerr_irq, &affinity_mask);
 		if (ret)
 			dev_warn(ummu->dev,
-				 "failed to set irq%d affinity=%*pb, ret=%d\n",
+				 "failed to set irq%u affinity=%*pb, ret=%d\n",
 				 gerr_irq, cpumask_pr_args(&affinity_mask), ret);
 	}
 }
