@@ -128,7 +128,8 @@ rns_tcc_fork_prepare(struct task_struct *child, const struct rns_seed_value *tag
  * rns_tcc_fork_wait - sleep without admission until the original scope is open
  * @tag: coherent parent attribution retained by the caller
  * Context: Sleepable, with no held BPF spinlock or native fork reservation.
- * Return: Zero, retirement error, or -ERESTARTSYS for signals/pending task work.
+ * Return: Zero when the scope reopens, -ESHUTDOWN after a saved STOP,
+ * retirement errors, or -ERESTARTSYS for signals/pending task work.
  */
 int rns_tcc_fork_wait(const struct rns_seed_value *tag);
 
@@ -867,6 +868,7 @@ int rns_restore_gate_wait(struct rns_area *area, struct rns_chain *chain,
 
 /* Candidate pre-write interfaces, not connected to BPF yet. */
 void rns_area_prewrite_stop_freeze(struct rns_area *area);
+void rns_area_prewrite_stop_saved(struct rns_area *area);
 int rns_tcc_prewrite_stop_wait(struct rns_area *area, ktime_t deadline);
 int rns_tcc_prewrite_cancel_begin(struct rns_area *area);
 void rns_tcc_prewrite_cancel_end(struct rns_area *area, bool success);
