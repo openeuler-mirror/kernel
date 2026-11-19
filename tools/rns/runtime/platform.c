@@ -428,6 +428,21 @@ denied:
 	return -1;
 }
 
+static int rns_module_present(void)
+{
+	struct stat status;
+
+	if (stat("/sys/module", &status))
+		return -1;
+	if (!S_ISDIR(status.st_mode)) {
+		errno = ENOTDIR;
+		return -1;
+	}
+	if (!stat("/sys/module/rns", &status))
+		return 1;
+	return errno == ENOENT ? 0 : -1;
+}
+
 /**
  * rns_unload - attempt ordinary removal after confirmed save and holder release
  * Return: Zero or -1/errno; EBUSY is retained, never force removal.
@@ -435,13 +450,18 @@ denied:
 int rns_unload(void)
 {
 	const struct timespec pause = { .tv_nsec = 50000000 };
-	int error;
+	int error, ret;
 
 	/* Native BPF frees run after RCU/work callbacks, outside the holder. */
 	for (unsigned int attempt = 0; attempt < 100; attempt++) {
-		if (!syscall(SYS_delete_module, "rns", O_NONBLOCK))
-			return 0;
+		ret = syscall(SYS_delete_module, "rns", O_NONBLOCK);
 		error = errno;
+		if (!ret || error == ENOENT) {
+			ret = rns_module_present();
+			if (!ret)
+				return 0;
+			error = ret < 0 ? errno : EBUSY;
+		}
 		if ((error != EAGAIN && error != EBUSY) || attempt == 99) {
 			errno = error;
 			return -1;
