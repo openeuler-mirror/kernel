@@ -235,10 +235,18 @@ static int pins_validate(void)
 	int anchor, parent = -1, fd = -1, error;
 
 	anchor = rns_open_trusted("/sys/fs", O_RDONLY | O_DIRECTORY);
-	if (anchor < 0)
+	if (anchor < 0) {
+		if (errno == ENOENT)
+			errno = ENODEV;
 		return -1;
+	}
 	parent = openat(anchor, "bpf", O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
-	if (parent < 0 || fstat(parent, &status) || fstatfs(parent, &filesystem))
+	if (parent < 0) {
+		if (errno == ENOENT)
+			errno = ENODEV;
+		goto out;
+	}
+	if (fstat(parent, &status) || fstatfs(parent, &filesystem))
 		goto out;
 	if (filesystem.f_type != BPF_FS_MAGIC || status.st_uid ||
 	    ((status.st_mode & 0022) && !(status.st_mode & S_ISVTX))) {
@@ -315,6 +323,8 @@ static int adopt_bpf(struct runtime *runtime, bool saved)
 
 static int start(struct runtime *runtime, bool stop_only)
 {
+	static const char busy_msg[] =
+		"History saved; old RNS module busy. Close open /dev/rns descriptors and retry.\n";
 	struct rns_setup query;
 	struct rns_config *pending = NULL;
 	char build_id[65];
@@ -322,6 +332,8 @@ static int start(struct runtime *runtime, bool stop_only)
 
 	if (rns_bundle_verify(build_id))
 		return -1;
+
+load_runtime:
 	if (rns_module_matches(build_id)) {
 		if (errno != ENOENT || stop_only)
 			return -1;
@@ -374,6 +386,29 @@ static int start(struct runtime *runtime, bool stop_only)
 		verbosity = runtime->config->log_level;
 		if (ioctl(runtime->device, RNS_SAVE_AND_STOP, &stop) || !stop.response_valid)
 			goto out;
+		if (!stop_only && stop.state_out == RNS_STOP_SAVED && pins_validate()) {
+			if (errno != ENOENT)
+				goto out;
+			/*
+			 * STOP already saved history and removed its pins.
+			 * Finish ordinary teardown before loading a fresh runtime.
+			 */
+			resources_close(runtime);
+			free(runtime->config);
+			runtime->config = NULL;
+			free(pending);
+			pending = NULL;
+			runtime->generation = 0;
+			if (rns_unload()) {
+				error = errno;
+				if (error == EAGAIN || error == EBUSY)
+					fputs(busy_msg, stderr);
+				errno = error;
+				goto out;
+			}
+			runtime->loaded = false;
+			goto load_runtime;
+		}
 		ret = adopt_bpf(runtime, stop.state_out == RNS_STOP_SAVED);
 		if (!ret) {
 			runtime->started = true;
