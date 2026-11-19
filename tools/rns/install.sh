@@ -8,6 +8,10 @@ identity=$(sed -n 's/^build_id=//p' "$bundle/manifest")
 manifest=$(sha256sum "$bundle/manifest" | cut -c1-64)
 version="$identity-$manifest"
 base="$dest/usr/lib/rns"
+# Provision the default device group on live installs, never when staging.
+if { test -z "$dest" || test "$dest" = /; } && ! getent group rns >/dev/null; then
+    groupadd --system rns
+fi
 install -d -m 0755 "$base/versions/$version" "$dest/usr/sbin" \
     "$dest/usr/include" "$dest/usr/lib" "$dest/usr/lib/systemd/system" \
     "$dest/etc/rns"
