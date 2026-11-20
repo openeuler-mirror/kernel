@@ -993,7 +993,7 @@ struct rns_ckpt_result {
  * rns_cr_ckpt_rollover - checkpoint backend contract consumed by M1
  * @chain: caller-held authorized chain
  * @label: final kernel snapshot; NULL when length is zero
- * @length: label byte count, at most RNS_TURN_LABEL_MAX
+ * @length: label byte count; only the first RNS_TURN_LABEL_MAX - 1 bytes are read
  * @result: initially zero; valid only when switched is set
  *
  * Context: Sleepable. M4 completes fallible preparation before atomic metadata

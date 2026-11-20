@@ -288,11 +288,7 @@ int rns_ckpt(const char *workspace, const char *session, const char *label,
 	struct rns_ckpt request = { 0 };
 	int ret;
 
-	request.label_len = label ? strnlen(label, RNS_API_LABEL_MAX + 1) : 0;
-	if (request.label_len > RNS_API_LABEL_MAX) {
-		errno = E2BIG;
-		return -1;
-	}
+	request.label_len = label ? strnlen(label, RNS_API_LABEL_MAX) : 0;
 	if (identity(workspace, session, &id))
 		return -1;
 	request.area_id = id.area;
