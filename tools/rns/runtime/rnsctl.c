@@ -17,6 +17,7 @@
 #define RNS_RUNNING_CONFIG_FORMAT "running configuration: memory_limit_mb=%llu storage_root=%s device_group=%s log_level=%u excludes=%u\n"
 #define RNS_STATUS_FORMAT "{\"loaded\":true,\"generation\":%llu,\"state\":%u,\"owner\":%s,\"stop_state\":%u,\"stop_error\":%d,\"stop_errno\":%u,\"pending_config_differs_or_invalid\":%s"
 #define RNS_DISCARD_FORMAT "{\"operation\":\"del\",\"completed\":%s,\"errno\":%d,\"workspace\":"
+#define RNS_DISCARD_CORRUPT_OPTION "--discard-corrupt-history"
 #define RNS_ALREADY_STOPPED_JSON "{\"saved\":\"unknown\",\"unloaded\":1,\"already_stopped\":true,\"areas\":0,\"error\":0}"
 
 static int check_config(void)
@@ -190,13 +191,14 @@ out:
 /**
  * discard_area - synchronously discard one workspace area's history
  * @workspace: explicit workspace identity, passed unchanged to the SDK
+ * @corrupt: explicitly select offline discard of damaged STOP history
  *
  * ESRCH reports an absent area, not confirmation of an earlier cleanup.
  * Return: Zero only when deletion completes; failures are never retried here.
  */
-static int discard_area(const char *workspace)
+static int discard_area(const char *workspace, bool corrupt)
 {
-	int ret = rns_del(workspace);
+	int ret = corrupt ? rns_del_corrupt(workspace) : rns_del(workspace);
 	int error = ret ? errno : 0;
 
 	printf(RNS_DISCARD_FORMAT,
@@ -341,19 +343,32 @@ invalid:
  */
 int main(int argc, char **argv)
 {
+	const char *delete_workspace = NULL;
 	int ret;
 	int lock = -1;
 	bool human = argc == 3 && !strcmp(argv[1], "status") &&
 		!strcmp(argv[2], "--human");
-	bool deleting = argc == 3 && !strcmp(argv[1], "del") && *argv[2];
+	bool deleting = argc >= 2 && !strcmp(argv[1], "del");
+	bool discard_corrupt = deleting && argc >= 3 &&
+		!strcmp(argv[2], RNS_DISCARD_CORRUPT_OPTION);
 	bool service = argc == 3 && !strcmp(argv[1], "--service-stop");
 	bool service_start = argc == 2 && !strcmp(argv[1], "--service-start");
 
-	if ((argc != 2 && !human && !deleting && !service) ||
-	    (argc == 2 && !strcmp(argv[1], "del"))) {
+	if (deleting) {
+		if (discard_corrupt) {
+			if (argc == 4 && *argv[3] &&
+			    strcmp(argv[3], RNS_DISCARD_CORRUPT_OPTION))
+				delete_workspace = argv[3];
+		} else if (argc == 3 && *argv[2]) {
+			delete_workspace = argv[2];
+		}
+	}
+	if ((argc != 2 && !human && !delete_workspace && !service) ||
+	    (deleting && !delete_workspace)) {
 		fprintf(stderr, "usage: rnsctl check-config|start|status|stop\n"
 				"       rnsctl status --human\n"
-				"       rnsctl del WORKSPACE\n");
+				"       rnsctl del WORKSPACE\n"
+				"       rnsctl del " RNS_DISCARD_CORRUPT_OPTION " WORKSPACE\n");
 		return 2;
 	}
 	if (!strcmp(argv[1], "start") || !strcmp(argv[1], "stop") || service || service_start) {
@@ -374,8 +389,8 @@ int main(int argc, char **argv)
 		ret = stop();
 	} else if (!strcmp(argv[1], "start") || service_start) {
 		ret = start();
-	} else if (deleting) {
-		ret = discard_area(argv[2]);
+	} else if (delete_workspace) {
+		ret = discard_area(delete_workspace, discard_corrupt);
 	} else {
 		fprintf(stderr, "unknown action: %s\n", argv[1]);
 		return 2;

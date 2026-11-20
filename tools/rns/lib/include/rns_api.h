@@ -261,6 +261,16 @@ RNS_API_EXPORT int rns_exit(const char *workspace, const char *session);
  * Return: Zero or -1/errno; never invoked implicitly by other APIs.
  */
 RNS_API_EXPORT int rns_del(const char *workspace);
+/**
+ * rns_del_corrupt - explicitly discard an offline area's damaged STOP history
+ * @workspace: workspace identity
+ *
+ * Requires native management authority, an initialized runtime, and an area
+ * that is not live. This does not restore files or fall back to ordinary DEL.
+ * Retry an unfinished discard explicitly with the same workspace and API.
+ * Return: Zero on confirmed deletion, otherwise -1/errno.
+ */
+RNS_API_EXPORT int rns_del_corrupt(const char *workspace);
 
 #ifdef __cplusplus
 }

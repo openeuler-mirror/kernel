@@ -314,6 +314,7 @@ inputs; their structures are not aliases of device structures.
 | `rns_restore` | Start, query or continue an explicitly identified restore |
 | `rns_exit` | End session activity while retaining history |
 | `rns_del` | Administratively discard area history |
+| `rns_del_corrupt` | Explicitly discard eligible corrupt STOP history without replay |
 
 For an immediately executed worker, query the current event and explicitly
 bind the actual TID before its managed I/O:
@@ -378,10 +379,41 @@ Task reports are cumulative: each successfully signalled and exited process is
 reported once; QUERY does not consume the report. Output capacity limits
 reporting, not processing.
 
-A failed area restore retains its workspace admission gate until DONE. QUERY
-or removal of the immediate fault does not reopen it. Excluded unrelated work
-retains native behavior. Consumed fixed events are not recreated or rebound
-by later writes.
+A failed area restore retains its workspace admission gate until DONE or
+administrative DEL of the area. QUERY or removal of the immediate fault does
+not reopen it. Ordinary DEL rejects active replay or other users that prevent
+exclusive cleanup; an idle retained failed request does not itself prevent
+DEL. A successful DEL retires the whole area and its restore requests
+without replay.
+
+Excluded unrelated work retains native behavior. Consumed fixed events are not
+recreated or rebound by later writes.
+
+### Discarding corrupt STOP history
+
+If a corrupt round header prevents an area saved by STOP from loading, an
+administrator can explicitly discard its history once the runtime is ready:
+
+```sh
+sudo rnsctl del --discard-corrupt-history /absolute/workspace
+```
+
+This operation requires CAP_SYS_ADMIN, an unloaded area, a valid STOP state and
+manifest, and exactly one corrupt round header listed in that manifest. The
+kernel uses the manifest's committed bounds and verifies record headers,
+indices and history link routes before removing the links. It refuses cleanup
+if it cannot establish link ownership. This discards all retained checkpoints
+and backups for the area without modifying workspace files, replaying events
+or retaining an archive.
+
+The SDK entry point is `rns_del_corrupt(workspace)`; direct ioctl callers set
+`RNS_DEL_CORRUPT` in the DEL flags. This is separate from ordinary DEL of a
+loaded area. An error can leave cleanup incomplete;
+address the error and retry with the same option and workspace. Do not attempt
+to repair the corrupt header during cleanup. Only a successful return confirms
+deletion; an absent area is not a success receipt. After success, use CREATE and
+ATTACH to start capturing new work and rebuild checkpoint selections from a
+fresh LIST instead of reusing old IDs.
 
 ## Stop and diagnostics
 
@@ -400,10 +432,12 @@ releases those references so ordinary `rmmod rns` can succeed. Inflight I/O must
 drain first.
 
 An incomplete restore causes normal stop to return EBUSY with the instance
-and request retained. Continue it to DONE before retrying stop. Killing the
-controller is not cancellation. A save error is not successful saving. If the
-caller abandons saving and unloads, unsaved changes have no restoration
-guarantee, including later unsaved modifications of previously saved files.
+and request retained. Before retrying stop, continue to DONE or use ordinary
+DEL if an administrator explicitly chooses to discard the area's history.
+Killing the controller is not cancellation. A save error is not successful
+saving. If the caller stops trying to save and unloads, unsaved changes have
+no restoration guarantee, including later unsaved modifications of previously
+saved files.
 
 SAVE_AND_STOP reports idle, draining, saving, saved or failed, with retained
 error information. Kernel SAVED does not unload the module. The
@@ -431,7 +465,7 @@ command numbers. The ioctl magic is `0x52`, ABI version 1:
 | LIST | 0x06 | Read consistent area or session history |
 | RESTORE | 0x07 | Start, query or continue inverse replay |
 | EXIT | 0x08 | End activity while retaining history |
-| DEL | 0x09 | Administratively discard area history |
+| DEL | 0x09 | Administratively discard area history; `RNS_DEL_CORRUPT` selects explicit corrupt STOP history cleanup |
 | SETUP | 0x0a | Configure, install map, ready, query or adopt |
 | SAVE_AND_STOP | 0x0b | Request, query, cancel or resume saving |
 

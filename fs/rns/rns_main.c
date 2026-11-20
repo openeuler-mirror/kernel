@@ -142,7 +142,8 @@ static int rns_request_check(unsigned int command,
 	case RNS_EXIT:
 		return request->exit.flags || request->exit.reserved ? -EINVAL : 0;
 	case RNS_DEL:
-		return request->del.flags || request->del.reserved ? -EINVAL : 0;
+		return request->del.flags & ~RNS_DEL_CORRUPT ||
+			request->del.reserved ? -EINVAL : 0;
 	case RNS_SETUP:
 		if (request->setup.flags || request->setup.reserved ||
 		    request->setup.runtime_flags || request->setup.response_valid ||
@@ -1952,22 +1953,14 @@ out_area:
 	return ret;
 }
 
-/**
- * rns_control_del - authorize one explicit permanent area deletion
- * @request: final kernel copy of the area request
- *
- * Return: Zero or the first error, retaining any confirmed backend effects.
- */
-int rns_control_del(const struct rns_del *request)
+static int rns_control_del_loaded(u64 area_id)
 {
 	struct rns_area *area;
 	int ret;
 
-	if (request->flags || request->reserved)
-		return -EINVAL;
 	if (!capable(CAP_SYS_ADMIN))
 		return -EPERM;
-	area = rns_area_resolve(request->area_id, current_euid());
+	area = rns_area_resolve(area_id, current_euid());
 	if (IS_ERR(area))
 		return PTR_ERR(area);
 	if (!area)
@@ -1984,6 +1977,76 @@ int rns_control_del(const struct rns_del *request)
 	rns_area_manage_end(area);
 	rns_area_put(area);
 	return ret;
+}
+
+static int rns_control_del_corrupt(u64 area_id)
+{
+	struct rns_policy *policy;
+	struct rns_area *area;
+	struct path root;
+	u64 id;
+	int ret;
+
+	if (!capable(CAP_SYS_ADMIN))
+		return -EPERM;
+	ret = rns_manager_cleanup_enter();
+	if (ret)
+		return ret;
+	mutex_lock(&rns_create_lock);
+	ret = rns_area_resolve_id(area_id, current_euid(), &id);
+	if (ret)
+		goto unlock;
+	area = rns_area_lookup(id);
+	if (IS_ERR(area)) {
+		ret = PTR_ERR(area);
+		goto unlock;
+	}
+	if (area) {
+		rns_area_put(area);
+		ret = -EBUSY;
+		goto unlock;
+	}
+	policy = rns_manager_policy_get();
+	if (!policy) {
+		ret = -EAGAIN;
+		goto unlock;
+	}
+	area = rns_area_alloc(id, current_euid());
+	if (IS_ERR(area)) {
+		ret = PTR_ERR(area);
+		goto put_policy;
+	}
+	get_fs_root(current->fs, &root);
+	ret = rns_area_install_inputs(area, policy, NULL);
+	if (!ret)
+		ret = rns_area_install_root(area, &root);
+	if (!ret)
+		ret = rns_area_prepare_storage(area);
+	if (!ret)
+		ret = rns_log_discard_corrupt(area);
+	path_put(&root);
+	rns_area_put(area);
+put_policy:
+	rns_policy_put(policy);
+unlock:
+	mutex_unlock(&rns_create_lock);
+	rns_manager_leave();
+	return ret;
+}
+
+/**
+ * rns_control_del - authorize one explicit permanent area deletion
+ * @request: final kernel copy of the area request
+ *
+ * Return: Zero or the first error, retaining any confirmed backend effects.
+ */
+int rns_control_del(const struct rns_del *request)
+{
+	if (request->flags & ~RNS_DEL_CORRUPT || request->reserved)
+		return -EINVAL;
+	if (request->flags)
+		return rns_control_del_corrupt(request->area_id);
+	return rns_control_del_loaded(request->area_id);
 }
 
 /**
