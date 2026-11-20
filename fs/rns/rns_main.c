@@ -106,8 +106,7 @@ static int rns_request_check(unsigned int command,
 		return request->detach.flags & ~RNS_DETACH_SIBLINGS ||
 			request->detach.target_tid < 0 ? -EINVAL : 0;
 	case RNS_CKPT:
-		if (request->ckpt.reserved ||
-		    request->ckpt.label_len > RNS_TURN_LABEL_MAX)
+		if (request->ckpt.reserved)
 			return -EINVAL;
 		return rns_buffer_check(request->ckpt.label_ptr,
 					request->ckpt.label_len, 1);
@@ -1724,6 +1723,7 @@ int rns_control_ckpt(struct rns_ckpt *request, void __user *argument)
 	struct rns_area *area;
 	struct rns_chain *chain;
 	char label[RNS_TURN_LABEL_MAX];
+	u32 label_len = min_t(u32, request->label_len, sizeof(label) - 1);
 	bool managed = false;
 	int ret = -ESRCH;
 
@@ -1751,17 +1751,16 @@ int rns_control_ckpt(struct rns_ckpt *request, void __user *argument)
 	}
 	if (!chain)
 		goto out_area;
-	if (request->label_len &&
-	    copy_from_user(label, u64_to_user_ptr(request->label_ptr),
-			   request->label_len)) {
+	if (label_len &&
+	    copy_from_user(label, u64_to_user_ptr(request->label_ptr), label_len)) {
 		ret = -EFAULT;
 		goto out_chain;
 	}
 	ret = rns_manager_enter(0);
 	if (ret)
 		goto out_chain;
-	ret = rns_cr_ckpt_rollover(chain, request->label_len ? label : NULL,
-				   request->label_len, &result);
+	ret = rns_cr_ckpt_rollover(chain, label_len ? label : NULL,
+				   label_len, &result);
 	rns_manager_leave();
 	if (!result.switched) {
 		if (!ret)

@@ -183,7 +183,7 @@ struct rns_ckpt_stats {
  * @event_id_out: successfully sealed event identity
  * @stats_ptr: optional user address of struct rns_ckpt_stats
  * @label_ptr: optional user address of the event label
- * @label_len: label byte count
+ * @label_len: label byte count, truncated to RNS_TURN_LABEL_MAX - 1 bytes
  * @reserved: must be zero
  */
 struct rns_ckpt {

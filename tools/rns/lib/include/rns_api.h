@@ -210,7 +210,8 @@ RNS_API_EXPORT int rns_cur_event(const char *workspace, const char *session,
  * rns_ckpt - seal the current event with an explicit label
  * @workspace: workspace identity
  * @session: session identity
- * @label: optional raw bytes; more than RNS_API_LABEL_MAX returns E2BIG locally
+ * @label: optional NUL-terminated raw bytes; only the first RNS_API_LABEL_MAX
+ * bytes are used
  * @event_id_out: optional sealed-event output
  * Return: Zero or -1/errno; failure can retain already confirmed effects.
  */

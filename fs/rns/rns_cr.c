@@ -3313,8 +3313,9 @@ int rns_cr_ckpt_rollover(struct rns_chain *chain, const char *label, u32 length,
 	if (!result)
 		return -EINVAL;
 	*result = (struct rns_ckpt_result) {};
-	if (!chain || length > RNS_TURN_LABEL_MAX || (length && !label))
+	if (!chain || (length && !label))
 		return -EINVAL;
+	length = min_t(u32, length, RNS_TURN_LABEL_MAX - 1);
 	rns_cr_reclaim_pause();
 	mutex_lock(&rns_cr_control);
 	/* Do not count a control operation which is still waiting for this lock. */
