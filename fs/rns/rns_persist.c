@@ -51,6 +51,7 @@ enum rns_disk_type {
 	RNS_DISK_MAPPING,
 	RNS_DISK_DONE,
 	RNS_DISK_TASK,
+	RNS_DISK_COLD_CLEARED,
 };
 
 enum rns_disk_state { RNS_DISK_ACTIVE = 1, RNS_DISK_STOPPED, RNS_DISK_DISCARDED };
@@ -129,6 +130,12 @@ static u32 rns_record_bytes(const struct rns_disk_record *record)
 struct rns_disk_state_record {
 	__le64 count, digest[2], manifest_blocks, event_highwater, order_highwater;
 	__le32 state, owner;
+};
+
+/* All linked objects have been durably removed; only the old log tree remains. */
+struct rns_disk_cold_cleared {
+	__le64 directory_ino, event_highwater, order_highwater;
+	__le32 directory_generation, reserved;
 };
 
 struct rns_round {
@@ -1168,6 +1175,12 @@ struct rns_stop_anchor {
 	struct rns_disk_identity parent;
 };
 
+static void rns_round_trash_name(char name[64], u64 incarnation, u64 event,
+				 u64 ino, u32 generation)
+{
+	snprintf(name, 64, "%016llx-%016llx-%016llx-%08x", incarnation, event, ino, generation);
+}
+
 static int rns_preserve(struct rns_persist_area *store, u64 event,
 			const struct rns_file_identity *identity, char *name,
 			struct rns_disk_identity *parent_identity,
@@ -1184,8 +1197,7 @@ static int rns_preserve(struct rns_persist_area *store, u64 event,
 
 	if (!identity->inode || S_ISDIR(identity->inode->i_mode))
 		return 0;
-	snprintf(name, 64, "%016llx-%016llx-%016llx-%08x", store->incarnation, event, identity->ino,
-		 identity->generation);
+	rns_round_trash_name(name, store->incarnation, event, identity->ino, identity->generation);
 	if (anchor && strcmp(name, anchor->name))
 		return -ESTALE;
 	link = anchor ? rns_trash_round_lookup(&identity->path, name) :
@@ -3863,25 +3875,169 @@ static bool rns_round_held(struct rns_persist_area *store, u64 event, bool disca
 	return false;
 }
 
+struct rns_link_scan {
+	struct rns_disk_block *block;
+	struct rns_disk_record *saved;
+	char *route;
+};
+
+static int rns_link_scan_alloc(struct rns_link_scan *scan)
+{
+	scan->block = rns_store_alloc(sizeof(*scan->block));
+	scan->saved = rns_store_alloc(sizeof(*scan->saved));
+	scan->route = rns_store_alloc(PATH_MAX);
+	return scan->block && scan->saved && scan->route ? 0 : -ENOMEM;
+}
+
+static void rns_link_scan_free(struct rns_link_scan *scan)
+{
+	rns_store_free(scan->route, PATH_MAX);
+	rns_store_free(scan->saved, sizeof(*scan->saved));
+	rns_store_free(scan->block, sizeof(*scan->block));
+}
+
+/* The caller has validated the record in scan->block before reading its route. */
+static noinline_for_stack int rns_record_links(struct rns_area *area, struct file *file,
+					       const struct rns_manifest_record *record,
+					       struct rns_link_scan *scan, bool remove, bool cold)
+{
+	struct rns_persist_area *store = rns_area_storage(area);
+	struct rns_disk_record *d = scan->saved;
+	struct rns_saved_identity identity, directory, actual;
+	struct rns_saved_view view;
+	struct rns_file_identity native;
+	struct rns_trash_ref *link;
+	struct vfsmount *mount = NULL;
+	u64 route_bytes;
+	int ret, i;
+
+	memcpy(d, scan->block->data, sizeof(*d));
+	route_bytes = le64_to_cpu(d->route_bytes);
+	ret = rns_store_blob(store, file, scan->block, RNS_DISK_BYTES, record->event_id,
+			     record->generation, record->offset / RNS_DISK_BLOCK + 1,
+			     scan->route, route_bytes, false);
+	if (!ret && (scan->route[route_bytes - 1] || strlen(scan->route) + 1 != route_bytes))
+		ret = -EBADMSG;
+	if (!ret)
+		ret = rns_identity_decode(&d->root, &view.root);
+	if (!ret)
+		ret = rns_identity_decode(&d->mount, &view.mount);
+	if (!ret)
+		ret = rns_path_route_resolve(rns_area_root(area), &view, scan->route, &mount);
+	for (i = 0; !ret && i < 3; i++) {
+		const char *name = i == 2 ? d->whiteout_trash : i ? d->trash : d->object_trash;
+		const struct rns_saved_identity *locator = NULL;
+
+		if (!*name)
+			continue;
+		ret = rns_identity_decode(i == 2 ? &d->whiteout :
+					  i && le32_to_cpu(d->kind) == RNS_RECORD_RENAME ?
+							   &d->victim : &d->object,
+					  &identity);
+		if (ret)
+			break;
+		if (le32_to_cpu(d->reserved) & RNS_DISK_TRASH_PARENTS) {
+			ret = rns_identity_decode(i == 2 ? &d->whiteout_parent :
+						  i ? &d->trash_parent : &d->object_parent,
+					  &directory);
+			if (!ret && (directory.mode != S_IFDIR || !directory.ino))
+				ret = -EBADMSG;
+			if (ret)
+				break;
+			locator = &directory;
+		}
+		if (cold) {
+			char expected[64];
+
+			/* A cold scan has no authority from a runtime-only trash locator. */
+			if (!locator || !identity.ino || !identity.mode || S_ISDIR(identity.mode) ||
+			    identity.magic != mount->mnt_sb->s_magic ||
+			    memcmp(identity.uuid, &mount->mnt_sb->s_uuid, sizeof(identity.uuid))) {
+				ret = -ESTALE;
+				break;
+			}
+			rns_round_trash_name(expected, store->incarnation, record->event_id,
+					     identity.ino, identity.generation);
+			if (strncmp(name, expected, sizeof(expected))) {
+				ret = -EBADMSG;
+				break;
+			}
+		}
+		link = rns_trash_reopen(mount, locator, name, identity.ino, identity.generation);
+		ret = PTR_ERR_OR_ZERO(link);
+		if (ret == -ENOENT) {
+			/*
+			 * Distinguish an absent link from an unresolvable parent, and flush
+			 * an earlier removal even when retrying after an interrupted discard.
+			 */
+			ret = rns_trash_mount_sync(mount, locator);
+			continue;
+		}
+		if (ret)
+			break;
+		ret = cold && d_mountpoint(rns_trash_path(link)->dentry) ? -ESTALE :
+			      rns_path_identity_get(rns_trash_path(link), &native);
+		if (!ret) {
+			ret = rns_path_identity_encode(&native, &actual);
+			rns_path_file_put(&native);
+		}
+		if (!ret && memcmp(&actual, &identity, sizeof(actual)))
+			ret = -ESTALE;
+		if (!ret && remove)
+			ret = rns_trash_release(link);
+		if (ret || !remove)
+			rns_trash_forget(link);
+		if (!ret && remove)
+			ret = rns_trash_mount_sync(mount, locator);
+	}
+	if (mount)
+		mntput(mount);
+	return ret;
+}
+
+static int rns_round_remove_links(struct rns_area *area, struct file *file,
+				  const struct rns_round *round, struct rns_link_scan *scan,
+				  bool cold)
+{
+	struct rns_persist_area *store = rns_area_storage(area);
+	struct rns_manifest_record record;
+	u64 position = le64_to_cpu(round->disk.tail), end = le64_to_cpu(round->disk.end);
+	u64 generation = round->generation, order = 0;
+	int ret;
+
+	while (position) {
+		ret = rns_record_header(store, file, round, position, scan->block, &record);
+		if (ret)
+			return ret;
+		if (cold && (position + record.length / RNS_DISK_BLOCK != end ||
+			     record.generation < 2 || record.generation > generation ||
+			     (order && record.order >= order) ||
+			     record.order <= le64_to_cpu(round->disk.baseline) ||
+			     record.order > store->highwater.order_highwater ||
+			     (!record.previous && position != 2)))
+			return -EBADMSG;
+		ret = rns_record_links(area, file, &record, scan, true, cold);
+		if (ret)
+			return ret;
+		end = position;
+		generation = record.generation - 1;
+		order = record.order;
+		position = record.previous;
+		cond_resched();
+	}
+	return 0;
+}
+
 static int rns_round_cleanup(struct rns_area *area, const struct rns_round *round)
 {
 	struct rns_persist_area *store = rns_area_storage(area);
-	struct rns_disk_block *block = rns_store_alloc(sizeof(*block));
-	struct rns_disk_record *d;
-	struct rns_saved_identity identity;
-	struct rns_saved_view view;
-	struct rns_manifest_record record = {};
-	struct rns_trash_ref *link;
+	struct rns_link_scan scan;
 	struct file *parent, *file;
-	struct vfsmount *mount;
-	char *route = rns_store_alloc(PATH_MAX);
-	u64 position = le64_to_cpu(round->disk.tail);
-	int ret, i;
+	int ret;
 
-	if (!block || !route) {
-		ret = -ENOMEM;
+	ret = rns_link_scan_alloc(&scan);
+	if (ret)
 		goto free;
-	}
 	parent = rns_round_parent(store, le64_to_cpu(round->disk.chain), false);
 	if (IS_ERR(parent)) {
 		ret = PTR_ERR(parent);
@@ -3892,85 +4048,7 @@ static int rns_round_cleanup(struct rns_area *area, const struct rns_round *roun
 		ret = PTR_ERR(file);
 		goto put_parent;
 	}
-	ret = 0;
-	while (position && !ret) {
-		/* Keep metadata separate from the block used to read the route. */
-		struct rns_disk_record *saved = rns_store_alloc(sizeof(*saved));
-
-		if (!saved) {
-			ret = -ENOMEM;
-			break;
-		}
-		ret = rns_record_header(store, file, round, position, block, &record);
-		if (!ret)
-			memcpy(saved, block->data, sizeof(*saved));
-		d = saved;
-		if (!ret)
-			ret = rns_store_blob(store, file, block, RNS_DISK_BYTES, record.event_id,
-					     record.generation, position + 1, route,
-					     le64_to_cpu(d->route_bytes), false);
-		if (!ret && (route[le64_to_cpu(d->route_bytes) - 1] ||
-			     strlen(route) + 1 != le64_to_cpu(d->route_bytes)))
-			ret = -EBADMSG;
-		if (!ret)
-			ret = rns_identity_decode(&d->root, &view.root);
-		if (!ret)
-			ret = rns_identity_decode(&d->mount, &view.mount);
-		mount = NULL;
-		if (!ret)
-			ret = rns_path_route_resolve(rns_area_root(area), &view, route, &mount);
-		for (i = 0; !ret && i < 3; i++) {
-			char *name = i == 2 ? d->whiteout_trash : i ? d->trash : d->object_trash;
-			struct rns_saved_identity directory, actual;
-			struct rns_file_identity native;
-			const struct rns_saved_identity *locator = NULL;
-
-			if (!*name)
-				continue;
-			ret = rns_identity_decode(i == 2 ? &d->whiteout :
-						  i && le32_to_cpu(d->kind) == RNS_RECORD_RENAME ?
-							   &d->victim :
-							   &d->object,
-						  &identity);
-			if (ret)
-				break;
-			if (le32_to_cpu(d->reserved) & RNS_DISK_TRASH_PARENTS) {
-				ret = rns_identity_decode(i == 2 ? &d->whiteout_parent :
-							  i ? &d->trash_parent : &d->object_parent,
-							  &directory);
-				if (!ret && (directory.mode != S_IFDIR || !directory.ino))
-					ret = -EBADMSG;
-				if (ret)
-					break;
-				locator = &directory;
-			}
-			link = rns_trash_reopen(mount, locator, name, identity.ino,
-						identity.generation);
-			ret = PTR_ERR_OR_ZERO(link);
-			if (!IS_ERR(link)) {
-				ret = rns_path_identity_get(rns_trash_path(link), &native);
-				if (!ret) {
-					ret = rns_path_identity_encode(&native, &actual);
-					rns_path_file_put(&native);
-				}
-				if (!ret && memcmp(&actual, &identity, sizeof(actual)))
-					ret = -ESTALE;
-				if (!ret)
-					ret = rns_trash_release(link);
-				if (ret)
-					rns_trash_forget(link);
-			} else if (ret == -ENOENT) {
-				ret = 0;
-			}
-			/* Retry the same directory even if its link was already removed. */
-			if (!ret)
-				ret = rns_trash_mount_sync(mount, locator);
-		}
-		if (mount)
-			mntput(mount);
-		rns_store_free(saved, sizeof(*saved));
-		position = record.previous;
-	}
+	ret = rns_round_remove_links(area, file, round, &scan, false);
 	if (!ret)
 		ret = rns_store_remove(parent, file);
 	if (!ret)
@@ -3979,8 +4057,7 @@ static int rns_round_cleanup(struct rns_area *area, const struct rns_round *roun
 put_parent:
 	rns_store_put(parent);
 free:
-	rns_store_free(block, sizeof(*block));
-	rns_store_free(route, PATH_MAX);
+	rns_link_scan_free(&scan);
 	return ret;
 }
 
@@ -4073,7 +4150,8 @@ static void rns_gc_queue(struct rns_area *area)
 	queue_work(rns_storage_wq, &store->gc_work);
 }
 
-static int rns_manifest_publish(struct rns_persist_area *store, struct file *candidate)
+static int rns_store_publish(struct file *parent, struct file *candidate,
+			     const char *name, unsigned int flags)
 {
 	struct rns_native_write native;
 	struct dentry *target;
@@ -4086,16 +4164,16 @@ static int rns_manifest_publish(struct rns_persist_area *store, struct file *can
 		return ret;
 	rns_capture_internal_enter(&native);
 	old = override_creds(rns_storage_cred);
-	ret = mnt_want_write(store->directory->f_path.mnt);
+	ret = mnt_want_write(parent->f_path.mnt);
 	if (ret)
 		goto leave;
-	lock_rename(store->directory->f_path.dentry, store->directory->f_path.dentry);
-	target = lookup_one_len("manifest", store->directory->f_path.dentry, 8);
+	lock_rename(parent->f_path.dentry, parent->f_path.dentry);
+	target = lookup_one_len(name, parent->f_path.dentry, strlen(name));
 	ret = PTR_ERR_OR_ZERO(target);
 	if (!IS_ERR(target)) {
 		ret = d_mountpoint(target) || (target->d_flags & DCACHE_OP_REAL) ||
-				      candidate->f_path.dentry->d_parent !=
-					      store->directory->f_path.dentry ||
+				      candidate->f_path.mnt != parent->f_path.mnt ||
+				      candidate->f_path.dentry->d_parent != parent->f_path.dentry ||
 				      d_unhashed(candidate->f_path.dentry) ?
 			      -ESTALE :
 		      d_is_positive(target) ? rns_store_permissions(d_inode(target), false) :
@@ -4104,21 +4182,27 @@ static int rns_manifest_publish(struct rns_persist_area *store, struct file *can
 			rename = (struct renamedata){
 				.old_mnt_idmap = mnt_idmap(candidate->f_path.mnt),
 				.new_mnt_idmap = mnt_idmap(candidate->f_path.mnt),
-				.old_dir = file_inode(store->directory),
-				.new_dir = file_inode(store->directory),
+				.old_dir = file_inode(parent),
+				.new_dir = file_inode(parent),
 				.old_dentry = candidate->f_path.dentry,
 				.new_dentry = target,
+				.flags = flags,
 			};
 			ret = vfs_rename(&rename);
 		}
 		dput(target);
 	}
-	unlock_rename(store->directory->f_path.dentry, store->directory->f_path.dentry);
-	mnt_drop_write(store->directory->f_path.mnt);
+	unlock_rename(parent->f_path.dentry, parent->f_path.dentry);
+	mnt_drop_write(parent->f_path.mnt);
 leave:
 	revert_creds(old);
 	rns_capture_internal_leave(&native);
-	return ret ?: rns_store_sync(store->directory);
+	return ret ?: rns_store_sync(parent);
+}
+
+static int rns_manifest_publish(struct rns_persist_area *store, struct file *candidate)
+{
+	return rns_store_publish(store->directory, candidate, "manifest", 0);
 }
 
 static int rns_stop_save_records(struct rns_area *area, struct rns_catalog *catalog)
@@ -4318,12 +4402,49 @@ free:
 	return ret;
 }
 
+/* Shared validation for rows that do not carry chain or round membership. */
+static int rns_manifest_aux(const struct rns_disk_block *block, u32 *tasks)
+{
+	const struct rns_disk_identity *mapping = (const void *)block->data;
+	struct rns_catalog_request saved;
+	struct rns_saved_identity identity;
+	u32 type = le32_to_cpu(block->type), bytes = le32_to_cpu(block->bytes);
+	int ret;
+
+	if (*tasks) {
+		if (type != RNS_DISK_TASK || bytes != 24)
+			return -EBADMSG;
+		(*tasks)--;
+		return 0;
+	}
+	switch (type) {
+	case RNS_DISK_MAPPING:
+		if (bytes != 2 * sizeof(*mapping))
+			return -EBADMSG;
+		ret = rns_identity_decode(&mapping[0], &identity);
+		if (ret || identity.mode != S_IFDIR || !identity.ino)
+			return -EBADMSG;
+		ret = rns_identity_decode(&mapping[1], &identity);
+		if (!ret && (identity.mode != S_IFDIR || !identity.ino))
+			ret = -EBADMSG;
+		return ret;
+	case RNS_DISK_DONE:
+		if (bytes != sizeof(struct rns_disk_done))
+			return -EBADMSG;
+		ret = rns_done_decode((const void *)block->data, &saved);
+		if (ret)
+			return ret;
+		*tasks = saved.result.killed_count;
+		return 0;
+	default:
+		return -EBADMSG;
+	}
+}
+
 static int rns_manifest_validate(struct rns_area *area, struct rns_disk_block *block)
 {
 	struct rns_persist_area *store = rns_area_storage(area);
 	struct rns_persist_reader reader = { .area = area, .chain_bound = true };
-	struct rns_catalog_request saved;
-	struct rns_saved_identity identity;
 	struct rns_round round;
 	struct file *file, *parent;
 	u64 at, event, generation, end, baseline, count = 0, expected[2];
@@ -4341,12 +4462,10 @@ static int rns_manifest_validate(struct rns_area *area, struct rns_disk_block *b
 			goto out;
 		type = le32_to_cpu(block->type);
 		bytes = le32_to_cpu(block->bytes);
-		if (tasks) {
-			if (type != RNS_DISK_TASK || bytes != 24) {
-				ret = -EBADMSG;
+		if (tasks || (type != RNS_DISK_MEMBER && type != RNS_DISK_CHAIN)) {
+			ret = rns_manifest_aux(block, &tasks);
+			if (ret)
 				goto out;
-			}
-			tasks--;
 			continue;
 		}
 		switch (type) {
@@ -4399,31 +4518,6 @@ static int rns_manifest_validate(struct rns_area *area, struct rns_disk_block *b
 			rns_chain_digest(store, reader.chain_id, baseline);
 			count++;
 			break;
-		case RNS_DISK_MAPPING:
-			ret = bytes == 2 * sizeof(struct rns_disk_identity) ?
-				      rns_identity_decode((void *)block->data, &identity) :
-				      -EBADMSG;
-			if (!ret && identity.mode == S_IFDIR && identity.ino)
-				ret = rns_identity_decode((void *)(block->data +
-						 sizeof(struct rns_disk_identity)), &identity);
-			else
-				ret = -EBADMSG;
-			if (!ret && (identity.mode != S_IFDIR || !identity.ino))
-				ret = -EBADMSG;
-			if (ret)
-				goto out;
-			break;
-		case RNS_DISK_DONE:
-			ret = bytes == sizeof(struct rns_disk_done) ?
-				      rns_done_decode((void *)block->data, &saved) :
-				      -EBADMSG;
-			if (ret)
-				goto out;
-			tasks = saved.result.killed_count;
-			break;
-		default:
-			ret = -EBADMSG;
-			goto out;
 		}
 	}
 	ret = !tasks && count == store->count && store->digest[0] == expected[0] &&
@@ -4459,6 +4553,338 @@ int rns_log_mark_active(struct rns_area *area)
 	return ret;
 }
 
+struct rns_cold_member {
+	u64 chain, event;
+	u64 generation, end, baseline;
+	u64 tail, ino;
+	u32 inode_generation;
+	bool seen;
+};
+
+static int rns_cold_member_cmp(const void *a, const void *b)
+{
+	const struct rns_cold_member *left = a, *right = b;
+
+	/* Event zero denotes a chain descriptor. Nonzero events are globally unique. */
+	if (left->event != right->event)
+		return left->event < right->event ? -1 : 1;
+	return left->chain < right->chain ? -1 : left->chain > right->chain;
+}
+
+static struct rns_cold_member *rns_cold_member_find(struct rns_cold_member *members,
+						    size_t count, u64 chain, u64 event)
+{
+	struct rns_cold_member key = { .chain = chain, .event = event };
+	size_t lo = 0, hi = count;
+
+	while (lo < hi) {
+		size_t mid = lo + (hi - lo) / 2;
+		int cmp = rns_cold_member_cmp(&key, &members[mid]);
+
+		if (!cmp)
+			return &members[mid];
+		if (cmp < 0)
+			hi = mid;
+		else
+			lo = mid + 1;
+	}
+	return NULL;
+}
+
+static int rns_cold_manifest(struct rns_persist_area *store, struct rns_disk_block *block,
+			     struct rns_cold_member *members, size_t count)
+{
+	u32 tasks = 0, type, bytes;
+	size_t used = 0;
+	u64 at;
+	int ret;
+
+	/* No bytes after the state-backed committed prefix carry authority. */
+	if (i_size_read(file_inode(store->manifest)) < store->manifest_blocks * RNS_DISK_BLOCK)
+		return -EBADMSG;
+	for (at = 0; at < store->manifest_blocks; at++) {
+		cond_resched();
+		ret = rns_store_block(store, store->manifest, block, 0, 0, at, store->generation, 0,
+				      false);
+		if (ret)
+			return ret;
+		type = le32_to_cpu(block->type);
+		bytes = le32_to_cpu(block->bytes);
+		if (tasks || (type != RNS_DISK_MEMBER && type != RNS_DISK_CHAIN)) {
+			ret = rns_manifest_aux(block, &tasks);
+			if (ret)
+				return ret;
+			continue;
+		}
+		switch (type) {
+		case RNS_DISK_CHAIN:
+			if (bytes != 16 || used == count)
+				return -EBADMSG;
+			members[used] = (struct rns_cold_member) {
+				.chain = get_unaligned_le64(block->data),
+				.baseline = get_unaligned_le64(block->data + 8),
+			};
+			if (!members[used].baseline ||
+			    members[used].baseline > store->highwater.order_highwater)
+				return -EBADMSG;
+			used++;
+			break;
+		case RNS_DISK_MEMBER:
+			if (bytes != 32 || used == count)
+				return -EBADMSG;
+			members[used] = (struct rns_cold_member) {
+				.chain = get_unaligned_le64(block->data),
+				.event = get_unaligned_le64(block->data + 8),
+				.generation = get_unaligned_le64(block->data + 16),
+				.end = get_unaligned_le64(block->data + 24),
+			};
+			if (!members[used].event ||
+			    members[used].event > store->highwater.event_highwater ||
+			    !members[used].generation || members[used].end < 2 ||
+			    members[used].end >= RNS_DISK_LIMIT)
+				return -EBADMSG;
+			used++;
+			break;
+		}
+	}
+	if (tasks || used != count)
+		return -ESTALE;
+	sort(members, count, sizeof(*members), rns_cold_member_cmp, NULL);
+	for (used = 1; used < count; used++)
+		if (!rns_cold_member_cmp(&members[used - 1], &members[used]) ||
+		    (members[used].event && members[used - 1].event == members[used].event))
+			return -EBADMSG;
+	return 0;
+}
+
+static int rns_cold_name(const char *name, const char *suffix, u64 *id)
+{
+	unsigned int i;
+
+	if (strlen(name) != 16 + strlen(suffix) || strcmp(name + 16, suffix))
+		return -EBADMSG;
+	*id = 0;
+	for (i = 0; i < 16; i++) {
+		if (!strchr("0123456789abcdef", name[i]))
+			return -EBADMSG;
+		*id = (*id << 4) | hex_to_bin(name[i]);
+	}
+	return 0;
+}
+
+static void rns_cold_round_bound(const struct rns_cold_member *member, struct rns_round *round)
+{
+	*round = (struct rns_round) {
+		.generation = member->generation,
+		.disk.chain = cpu_to_le64(member->chain),
+		.disk.event = cpu_to_le64(member->event),
+		.disk.end = cpu_to_le64(member->end),
+		.disk.tail = cpu_to_le64(member->tail),
+		.disk.baseline = cpu_to_le64(member->baseline),
+	};
+}
+
+static int rns_cold_round_verify(struct rns_area *area, struct file *file,
+				 struct rns_cold_member *member, u64 baseline,
+				 struct rns_link_scan *scan, bool *damaged)
+{
+	struct rns_persist_area *store = rns_area_storage(area);
+	struct rns_manifest_record record;
+	struct rns_round round;
+	u64 position = 2, tail = 0, generation = 1, order = baseline, records = 0, bytes = 0;
+	bool intact;
+	int ret;
+
+	/* Extra data may contain an uncommitted frame with unprovable links. */
+	if (i_size_read(file_inode(file)) != member->end * RNS_DISK_BLOCK)
+		return -ESTALE;
+	ret = rns_round_read(store, file, member->chain, member->event, &round);
+	intact = !ret;
+	if (ret == -EBADMSG && !*damaged) {
+		*damaged = true;
+		rns_cold_round_bound(member, &round);
+	} else if (ret) {
+		return ret;
+	} else if (round.generation != member->generation ||
+		   le64_to_cpu(round.disk.end) != member->end ||
+		   le64_to_cpu(round.disk.baseline) != baseline || round.disk.consumed) {
+		return -ESTALE;
+	}
+	/* Derive the tail from the full forward sequence, never from damaged metadata. */
+	while (position < member->end) {
+		ret = rns_record_header(store, file, &round, position, scan->block, &record);
+		if (ret)
+			return ret;
+		if (record.previous != tail || record.generation <= generation ||
+		    record.generation > member->generation || record.order <= order ||
+		    record.order > store->highwater.order_highwater)
+			return -EBADMSG;
+		ret = rns_record_links(area, file, &record, scan, false, true);
+		if (ret)
+			return ret;
+		tail = position;
+		generation = record.generation;
+		order = record.order;
+		position += record.length / RNS_DISK_BLOCK;
+		records++;
+		bytes += record.payload_length;
+		cond_resched();
+	}
+	if (position != member->end ||
+	    (intact && (tail != le64_to_cpu(round.disk.tail) ||
+			records != le64_to_cpu(round.disk.records) ||
+			bytes != le64_to_cpu(round.disk.bytes))))
+		return -EBADMSG;
+	member->baseline = baseline;
+	member->tail = tail;
+	member->ino = file_inode(file)->i_ino;
+	member->inode_generation = file_inode(file)->i_generation;
+	return 0;
+}
+
+static int rns_cold_chain_verify(struct rns_area *area, struct file *parent,
+				 const struct rns_cold_member *chain,
+				 struct rns_cold_member *members, size_t count,
+				 struct rns_link_scan *scan, bool *damaged)
+{
+	struct rns_persist_area *store = rns_area_storage(area);
+	struct rns_cold_member *member;
+	struct file *file;
+	char name[NAME_MAX + 1];
+	loff_t position = 0;
+	u64 event;
+	int ret;
+
+	file = rns_store_open(parent, "chain", false, false, NULL);
+	if (IS_ERR(file))
+		return PTR_ERR(file);
+	ret = rns_store_block(store, file, scan->block, RNS_DISK_CHAIN, chain->chain, 0, 1, 0,
+			      false);
+	if (!ret && (i_size_read(file_inode(file)) != RNS_DISK_BLOCK ||
+		     le32_to_cpu(scan->block->bytes) != 8 ||
+		     get_unaligned_le64(scan->block->data) != chain->baseline))
+		ret = -ESTALE;
+	rns_store_put(file);
+	if (ret)
+		return ret;
+	while (!(ret = rns_dir_next(parent, &position, name))) {
+		if (!strcmp(name, "chain"))
+			continue;
+		ret = rns_cold_name(name, ".rns", &event);
+		if (ret || !event)
+			return -EBADMSG;
+		member = rns_cold_member_find(members, count, chain->chain, event);
+		if (!member || member->seen)
+			return -ESTALE;
+		file = rns_round_file(parent, event, false, NULL);
+		if (IS_ERR(file))
+			return PTR_ERR(file);
+		ret = rns_cold_round_verify(area, file, member, chain->baseline, scan, damaged);
+		rns_store_put(file);
+		if (ret)
+			return ret;
+		member->seen = true;
+		cond_resched();
+	}
+	return ret == -ENOENT ? 0 : ret;
+}
+
+static int rns_cold_inventory_verify(struct rns_area *area, struct rns_cold_member *members,
+				     size_t count, struct rns_link_scan *scan)
+{
+	struct rns_persist_area *store = rns_area_storage(area);
+	struct rns_cold_member *member;
+	struct file *parent;
+	char name[NAME_MAX + 1];
+	loff_t position = 0;
+	bool damaged = false;
+	u64 chain;
+	size_t i;
+	int ret;
+
+	while (!(ret = rns_dir_next(store->events, &position, name))) {
+		ret = rns_cold_name(name, "", &chain);
+		if (ret)
+			return ret;
+		member = rns_cold_member_find(members, count, chain, 0);
+		if (!member || member->seen)
+			return -ESTALE;
+		parent = rns_round_parent(store, chain, false);
+		if (IS_ERR(parent))
+			return PTR_ERR(parent);
+		ret = rns_cold_chain_verify(area, parent, member, members, count, scan, &damaged);
+		rns_store_put(parent);
+		if (ret)
+			return ret;
+		member->seen = true;
+		cond_resched();
+	}
+	if (ret != -ENOENT)
+		return ret;
+	for (i = 0; i < count; i++)
+		if (!members[i].seen)
+			return -ESTALE;
+	return damaged ? 0 : -ESTALE;
+}
+
+/*
+ * STOPPED only. Keep the authoritative state and every log intact until all
+ * links have been verified and the second pass has durably removed them.
+ */
+static int rns_cold_reclaim_links(struct rns_area *area)
+{
+	struct rns_persist_area *store = rns_area_storage(area);
+	struct rns_cold_member *members, *member;
+	struct rns_link_scan scan;
+	struct rns_round round;
+	struct file *parent, *file;
+	size_t i, count, bytes;
+	int ret;
+
+	if (!store->count || store->count > store->manifest_blocks || store->count > SIZE_MAX)
+		return -ESTALE;
+	count = store->count;
+	if (check_mul_overflow(count, sizeof(*members), &bytes))
+		return -EOVERFLOW;
+	members = rns_store_alloc(bytes);
+	if (!members)
+		return -ENOMEM;
+	ret = rns_link_scan_alloc(&scan);
+	if (!ret)
+		ret = rns_cold_manifest(store, scan.block, members, count);
+	if (!ret)
+		ret = rns_cold_inventory_verify(area, members, count, &scan);
+	for (i = 0; !ret && i < count; i++) {
+		member = &members[i];
+		if (!member->event)
+			continue;
+		parent = rns_round_parent(store, member->chain, false);
+		if (IS_ERR(parent)) {
+			ret = PTR_ERR(parent);
+			break;
+		}
+		file = rns_round_file(parent, member->event, false, NULL);
+		rns_store_put(parent);
+		if (IS_ERR(file)) {
+			ret = PTR_ERR(file);
+			break;
+		}
+		if (file_inode(file)->i_ino != member->ino ||
+		    file_inode(file)->i_generation != member->inode_generation ||
+		    i_size_read(file_inode(file)) != member->end * RNS_DISK_BLOCK) {
+			ret = -ESTALE;
+		} else {
+			rns_cold_round_bound(member, &round);
+			ret = rns_round_remove_links(area, file, &round, &scan, true);
+		}
+		rns_store_put(file);
+		cond_resched();
+	}
+	rns_link_scan_free(&scan);
+	rns_store_free(members, bytes);
+	return ret;
+}
+
 static int rns_create_cleanup(struct rns_persist_area *store)
 {
 	const char *const names[] = { "config", "events", "state" };
@@ -4481,6 +4907,14 @@ static int rns_create_cleanup(struct rns_persist_area *store)
 	return rns_store_remove(store->root, store->directory);
 }
 
+static struct file *rns_cold_marker(struct rns_persist_area *store, bool staging)
+{
+	char name[40];
+
+	snprintf(name, sizeof(name), ".discard-%016llx%s", store->id, staging ? ".next" : "");
+	return rns_store_open(store->root, name, false, staging, NULL);
+}
+
 int rns_log_open(struct rns_area *area)
 {
 	struct rns_persist_area *store = rns_area_storage(area);
@@ -4493,6 +4927,16 @@ int rns_log_open(struct rns_area *area)
 
 	if (!block)
 		return -ENOMEM;
+	/* A cold cleanup can outlive the canonical directory. */
+	file = rns_cold_marker(store, false);
+	if (!IS_ERR(file)) {
+		rns_store_put(file);
+		ret = -EBUSY;
+		goto out;
+	}
+	ret = PTR_ERR(file);
+	if (ret != -ENOENT)
+		goto out;
 	snprintf(name, sizeof(name), "%016llx", store->id);
 	file = rns_store_open(store->root, name, true, true, &fresh);
 	if (IS_ERR(file)) {
@@ -4583,6 +5027,235 @@ out:
 		if (cleanup)
 			ret = cleanup;
 	}
+	rns_store_free(block, sizeof(*block));
+	return ret;
+}
+
+enum rns_cold_directory {
+	RNS_COLD_AREA, RNS_COLD_EVENTS, RNS_COLD_CHAIN, RNS_COLD_CONFIGS,
+};
+
+/* Recognize only the bounded, native RNS log tree. Never follow arbitrary names. */
+static int rns_cold_log_tree(struct file *parent, enum rns_cold_directory where, bool remove)
+{
+	loff_t pos = 0;
+	char name[NAME_MAX + 1];
+	int ret;
+
+	while (!(ret = rns_dir_next(parent, &pos, name))) {
+		enum rns_cold_directory child = 0;
+		size_t hex = strspn(name, "0123456789abcdef");
+		struct file *file;
+		bool directory = false;
+
+		switch (where) {
+		case RNS_COLD_AREA:
+			if (!strcmp(name, "events") || !strcmp(name, "configs")) {
+				directory = true;
+				child = name[0] == 'e' ? RNS_COLD_EVENTS : RNS_COLD_CONFIGS;
+			} else if (strcmp(name, "config") && strcmp(name, "manifest") &&
+				   strcmp(name, ".manifest.next") && strcmp(name, "state")) {
+				return -EBADMSG;
+			}
+			break;
+		case RNS_COLD_EVENTS:
+			if (hex != 16 || name[16])
+				return -EBADMSG;
+			directory = true;
+			child = RNS_COLD_CHAIN;
+			break;
+		case RNS_COLD_CHAIN:
+			if (strcmp(name, "chain") && (hex != 16 || strcmp(name + 16, ".rns")))
+				return -EBADMSG;
+			break;
+		case RNS_COLD_CONFIGS:
+			if (hex != 16 || name[16])
+				return -EBADMSG;
+			break;
+		}
+		file = rns_store_open(parent, name, directory, false, NULL);
+		if (IS_ERR(file))
+			return PTR_ERR(file);
+		if (directory)
+			ret = rns_cold_log_tree(file, child, remove);
+		if (!ret && remove)
+			ret = rns_store_remove(parent, file);
+		rns_store_put(file);
+		if (ret)
+			return ret;
+		cond_resched();
+	}
+	return ret == -ENOENT ? 0 : ret;
+}
+
+static int rns_cold_open_stopped(struct rns_persist_area *store, struct rns_disk_block *block)
+{
+	struct rns_disk_state_record *disk;
+	struct file *file;
+	int ret;
+
+	file = rns_store_open(store->directory, "state", false, false, NULL);
+	if (IS_ERR(file))
+		return PTR_ERR(file);
+	store->state = file;
+	if (i_size_read(file_inode(file)) != RNS_DISK_BLOCK)
+		return -EBADMSG;
+	ret = rns_store_block(store, file, block, RNS_DISK_STATE, 0, 0, 0, 0, false);
+	if (ret)
+		return ret;
+	disk = (void *)block->data;
+	if (le32_to_cpu(block->bytes) != sizeof(*disk) || !le64_to_cpu(block->incarnation) ||
+	    !uid_valid(make_kuid(&init_user_ns, le32_to_cpu(disk->owner))))
+		return -EBADMSG;
+	if (le32_to_cpu(disk->state) != RNS_DISK_STOPPED)
+		return -ESTALE;
+	store->incarnation = le64_to_cpu(block->incarnation);
+	store->generation = le64_to_cpu(block->generation);
+	store->manifest_blocks = le64_to_cpu(disk->manifest_blocks);
+	store->count = le64_to_cpu(disk->count);
+	store->digest[0] = le64_to_cpu(disk->digest[0]);
+	store->digest[1] = le64_to_cpu(disk->digest[1]);
+	store->highwater.event_highwater = le64_to_cpu(disk->event_highwater);
+	store->highwater.order_highwater = le64_to_cpu(disk->order_highwater);
+	if (!store->manifest_blocks || store->manifest_blocks >= RNS_DISK_LIMIT ||
+	    !store->count || store->count > store->manifest_blocks)
+		return -EBADMSG;
+	file = rns_store_open(store->directory, "events", true, false, NULL);
+	if (IS_ERR(file))
+		return PTR_ERR(file);
+	store->events = file;
+	file = rns_store_open(store->directory, "manifest", false, false, NULL);
+	if (IS_ERR(file))
+		return PTR_ERR(file);
+	store->manifest = file;
+	return 0;
+}
+
+static struct file *rns_cold_commit(struct rns_persist_area *store, struct rns_disk_block *block)
+{
+	struct inode *inode = file_inode(store->directory);
+	struct rns_disk_cold_cleared *disk;
+	struct file *file = rns_cold_marker(store, true);
+	char name[40];
+	int ret;
+
+	if (IS_ERR(file))
+		return file;
+	if (i_size_read(file_inode(file)) > RNS_DISK_BLOCK) {
+		ret = -EBADMSG;
+		goto out;
+	}
+	ret = rns_store_block(store, NULL, block, RNS_DISK_COLD_CLEARED, 0, 0,
+			      store->generation, sizeof(*disk), true);
+	if (ret)
+		goto out;
+	disk = (void *)block->data;
+	*disk = (struct rns_disk_cold_cleared) {
+		.directory_ino = cpu_to_le64(inode->i_ino),
+		.directory_generation = cpu_to_le32(inode->i_generation),
+		.event_highwater = cpu_to_le64(store->highwater.event_highwater),
+		.order_highwater = cpu_to_le64(store->highwater.order_highwater),
+	};
+	ret = rns_store_write(file, block);
+	if (!ret) {
+		snprintf(name, sizeof(name), ".discard-%016llx", store->id);
+		ret = rns_store_publish(store->root, file, name, RENAME_NOREPLACE);
+	}
+	if (!ret)
+		return file;
+out:
+	rns_store_put(file);
+	return ERR_PTR(ret);
+}
+
+static int rns_cold_confirm(struct rns_persist_area *store, struct file *file,
+			    struct rns_disk_block *block)
+{
+	struct rns_disk_cold_cleared *disk;
+	int ret;
+
+	if (i_size_read(file_inode(file)) != RNS_DISK_BLOCK)
+		return -EBADMSG;
+	ret = rns_store_block(store, file, block, RNS_DISK_COLD_CLEARED, 0, 0, 0, 0, false);
+	if (ret)
+		return ret;
+	disk = (void *)block->data;
+	if (le32_to_cpu(block->bytes) != sizeof(*disk) || !le64_to_cpu(block->incarnation) ||
+	    !le64_to_cpu(disk->directory_ino) || !le32_to_cpu(disk->directory_generation) ||
+	    disk->reserved)
+		return -EBADMSG;
+	if (store->directory) {
+		struct inode *inode = file_inode(store->directory);
+
+		if (le64_to_cpu(disk->directory_ino) != inode->i_ino ||
+		    le32_to_cpu(disk->directory_generation) != inode->i_generation)
+			return -ESTALE;
+	}
+	store->highwater.event_highwater = le64_to_cpu(disk->event_highwater);
+	store->highwater.order_highwater = le64_to_cpu(disk->order_highwater);
+	ret = rns_store_sync(file);
+	return ret ?: rns_store_sync(store->root);
+}
+
+int rns_log_discard_corrupt(struct rns_area *area)
+{
+	struct rns_persist_area *store = rns_area_storage(area);
+	struct rns_disk_block *block;
+	struct file *marker, *directory;
+	char name[17];
+	int ret;
+
+	ret = rns_persist_check_root(store->root);
+	if (ret)
+		return ret;
+	block = rns_store_alloc(sizeof(*block));
+	if (!block)
+		return -ENOMEM;
+	marker = rns_cold_marker(store, false);
+	if (IS_ERR(marker) && PTR_ERR(marker) != -ENOENT) {
+		ret = PTR_ERR(marker);
+		goto free;
+	}
+	snprintf(name, sizeof(name), "%016llx", store->id);
+	directory = rns_store_open(store->root, name, true, false, NULL);
+	if (IS_ERR(directory)) {
+		ret = PTR_ERR(directory);
+		if (ret != -ENOENT || IS_ERR(marker))
+			goto put;
+	} else {
+		store->directory = directory;
+	}
+	if (IS_ERR(marker)) {
+		/* Never discard by filename or traverse an untrusted legacy store. */
+		ret = file_inode(directory)->i_generation ? 0 : -EOPNOTSUPP;
+		if (!ret)
+			ret = rns_cold_log_tree(directory, RNS_COLD_AREA, false);
+		if (!ret)
+			ret = rns_cold_open_stopped(store, block);
+		if (!ret)
+			ret = rns_cold_reclaim_links(area);
+		if (ret)
+			goto put;
+		marker = rns_cold_commit(store, block);
+		if (IS_ERR(marker)) {
+			ret = PTR_ERR(marker);
+			goto put;
+		}
+	}
+	ret = rns_cold_confirm(store, marker, block);
+	if (!ret && store->directory)
+		ret = rns_cold_log_tree(directory, RNS_COLD_AREA, true);
+	if (!ret && store->directory)
+		ret = rns_store_remove(store->root, directory);
+	if (!ret) {
+		rns_cr_history_highwater(store->highwater.event_highwater,
+					 store->highwater.order_highwater);
+		ret = rns_store_remove(store->root, marker);
+	}
+put:
+	if (!IS_ERR(marker))
+		rns_store_put(marker);
+free:
 	rns_store_free(block, sizeof(*block));
 	return ret;
 }

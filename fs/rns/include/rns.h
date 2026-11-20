@@ -344,13 +344,15 @@ struct rns_exit {
 /**
  * struct rns_del - explicitly discard an area under management authorization
  * @area_id: external area identity
- * @flags: must be zero
+ * @flags: RNS_DEL_CORRUPT for a verified stopped, unloaded area; otherwise zero
  * @reserved: must be zero
  */
 struct rns_del {
 	__u64 area_id;
 	__u32 flags, reserved;
 };
+
+#define RNS_DEL_CORRUPT (1U << 0)
 
 /**
  * struct rns_setup - manager operation and immutable configuration transfer

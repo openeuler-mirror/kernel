@@ -312,15 +312,25 @@ int rns_exit(const char *workspace, const char *session)
 	return simple(RNS_EXIT, &request);
 }
 
-int rns_del(const char *workspace)
+static int delete_area(const char *workspace, uint32_t flags)
 {
 	struct rns_api_identity id;
-	struct rns_del request = { 0 };
+	struct rns_del request = { .flags = flags };
 
 	if (identity(workspace, NULL, &id))
 		return -1;
 	request.area_id = id.area;
 	return simple(RNS_DEL, &request);
+}
+
+int rns_del(const char *workspace)
+{
+	return delete_area(workspace, 0);
+}
+
+int rns_del_corrupt(const char *workspace)
+{
+	return delete_area(workspace, RNS_DEL_CORRUPT);
 }
 
 int rns_list(const char *workspace, const char *session,

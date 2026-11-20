@@ -66,6 +66,16 @@ struct rns_log_completion {
 int rns_log_open(struct rns_area *area);
 
 /**
+ * rns_log_discard_corrupt - explicitly discard a damaged stopped area
+ * @area: private area with configured storage and original root view
+ *
+ * Context: CAP_SYS_ADMIN management caller; CREATE serialization held.
+ * Verifies and retires owned trash before removing the persistent history.
+ * Return: Zero only after cleanup is complete, or a negative errno.
+ */
+int rns_log_discard_corrupt(struct rns_area *area);
+
+/**
  * rns_log_mark_active - revoke normal-stop load eligibility before new work
  * @area: held area with admission closed throughout this call
  *
