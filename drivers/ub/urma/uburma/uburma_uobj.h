@@ -52,6 +52,11 @@ struct uburma_uobj {
 	const struct uobj_type *type;
 	struct ubcore_cg_object cg_obj; /* cgroup control */
 	int class_id;
+
+	/* FD uobj ownership boundary for delayed free: when true, the uobj
+	 * removal is owned by file cleanup and fd release only does uobj_put().
+	 * Only meaningful for FD uobjs. */
+	atomic_t async_owned;
 };
 
 struct uobj_type {

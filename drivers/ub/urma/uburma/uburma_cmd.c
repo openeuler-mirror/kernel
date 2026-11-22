@@ -75,6 +75,16 @@ static int uburma_cmd_create_ctx(struct ubcore_device *ubc_dev,
 
 	down_write(&file->ucontext_rwsem);
 
+	if (atomic_read(&file->release_state) != UBURMA_RELEASE_NONE) {
+		/* File teardown owns the cleanup (async handoff or its sync
+		 * fallback); a context created now would be leaked: close
+		 * skips the cleanup for a non-NONE state. */
+		up_write(&file->ucontext_rwsem);
+		uburma_log_err("file is in release, should not create ctx.\n");
+		UBCORE_PERF_TRACE_END(PERF_URMA_CMD_CREATE_CTX);
+		return -EIO;
+	}
+
 	if (file->ucontext) {
 		up_write(&file->ucontext_rwsem);
 		uburma_log_err(
@@ -5533,14 +5543,27 @@ long uburma_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 			ret = -EINVAL;
 		} else {
 			if (!is_cmd_ucontext_free(&hdr)) {
-				/* Check ucontext */
+				/* Check ucontext and release state atomically
+				 * against the marking in
+				 * uburma_try_release_locked() (write lock). */
 				down_read(&file->ucontext_rwsem);
 				if (!file->ucontext)
 					ret = -EINVAL;
+				else if (atomic_read(&file->release_state) !=
+					 UBURMA_RELEASE_NONE)
+					/* file teardown (async handoff or its
+					 * sync fallback) owns the cleanup */
+					ret = -EIO;
 				else
 					ret = (long)uburma_cmd_parse(
 						ubc_dev, file, &hdr);
 				up_read(&file->ucontext_rwsem);
+			} else if (atomic_read(&file->release_state) !=
+				   UBURMA_RELEASE_NONE) {
+				/* Best-effort rejection for ucontext-free
+				 * commands; CREATE_CTX re-checks under the
+				 * write lock in its handler. */
+				ret = -EIO;
 			} else {
 				ret = (long)uburma_cmd_parse(ubc_dev, file,
 							     &hdr);
