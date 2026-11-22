@@ -228,6 +228,14 @@ static int uburma_delete_jfce(struct inode *inode, struct file *filp)
 	if (!uobj)
 		return 0;
 
+	/* Delayed-free fast path: the file async cleanup owns the uobj
+	 * removal, only drop the fops ref paired with alloc_commit. Must
+	 * not dereference uobj->ufile, cleanup may be detaching it. */
+	if (atomic_read(&uobj->async_owned)) {
+		uobj_put(uobj);
+		return 0;
+	}
+
 	ufile = uobj->ufile;
 	if (!ufile) {
 		/* cleanup done, only put fops ref paired with alloc_commit */
@@ -236,6 +244,14 @@ static int uburma_delete_jfce(struct inode *inode, struct file *filp)
 	}
 
 	down_write(&ufile->ucontext_rwsem);
+	/* Re-check under the write lock: uburma_try_release_locked() marks
+	 * async_owned under this same lock, so if it flipped to true the
+	 * async cleanup now owns the removal. */
+	if (atomic_read(&uobj->async_owned)) {
+		up_write(&ufile->ucontext_rwsem);
+		uobj_put(uobj);
+		return 0;
+	}
 	if (!uobj->ufile) {
 		up_write(&ufile->ucontext_rwsem);
 		uobj_put(uobj);
@@ -491,6 +507,14 @@ static int uburma_delete_jfae(struct inode *inode, struct file *filp)
 		return 0;
 	}
 
+	/* Delayed-free fast path: the file async cleanup owns the uobj
+	 * removal, only drop the fops ref paired with alloc_commit. Must
+	 * not dereference uobj->ufile, cleanup may be detaching it. */
+	if (atomic_read(&uobj->async_owned)) {
+		uobj_put(uobj);
+		return 0;
+	}
+
 	ufile = uobj->ufile;
 	if (!ufile) {
 		/* cleanup done, only put fops ref paired with alloc_commit */
@@ -499,6 +523,12 @@ static int uburma_delete_jfae(struct inode *inode, struct file *filp)
 	}
 
 	down_write(&ufile->ucontext_rwsem);
+	/* Re-check under the write lock, see uburma_delete_jfce(). */
+	if (atomic_read(&uobj->async_owned)) {
+		up_write(&ufile->ucontext_rwsem);
+		uobj_put(uobj);
+		return 0;
+	}
 	if (!uobj->ufile) {
 		up_write(&ufile->ucontext_rwsem);
 		uobj_put(uobj);
@@ -808,6 +838,14 @@ static int uburma_delete_notifier(struct inode *inode, struct file *filp)
 	if (!uobj)
 		return 0;
 
+	/* Delayed-free fast path: the file async cleanup owns the uobj
+	 * removal, only drop the fops ref paired with alloc_commit. Must
+	 * not dereference uobj->ufile, cleanup may be detaching it. */
+	if (atomic_read(&uobj->async_owned)) {
+		uobj_put(uobj);
+		return 0;
+	}
+
 	ufile = uobj->ufile;
 	if (!ufile) {
 		/* cleanup done, only put fops ref paired with alloc_commit */
@@ -816,6 +854,12 @@ static int uburma_delete_notifier(struct inode *inode, struct file *filp)
 	}
 
 	down_write(&ufile->ucontext_rwsem);
+	/* Re-check under the write lock, see uburma_delete_jfce(). */
+	if (atomic_read(&uobj->async_owned)) {
+		up_write(&ufile->ucontext_rwsem);
+		uobj_put(uobj);
+		return 0;
+	}
 	if (!uobj->ufile) {
 		up_write(&ufile->ucontext_rwsem);
 		uobj_put(uobj);

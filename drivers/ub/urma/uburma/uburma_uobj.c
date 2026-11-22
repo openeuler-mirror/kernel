@@ -1511,10 +1511,10 @@ declare_uobj_class(UOBJ_CLASS_JFC,
 					   uburma_free_jfc,
 					   uburma_free_jfc_batch));
 declare_uobj_class(UOBJ_CLASS_TOKEN,
-		   &uobj_type_alloc_idr(sizeof(struct uburma_uobj), 1,
+		   &uobj_type_alloc_idr(sizeof(struct uburma_uobj), 3,
 					uburma_free_token_id));
 declare_uobj_class(UOBJ_CLASS_SEG,
-		   &uobj_type_alloc_idr(sizeof(struct uburma_uobj), 1,
+		   &uobj_type_alloc_idr(sizeof(struct uburma_uobj), 2,
 					uburma_free_seg));
 declare_uobj_class(UOBJ_CLASS_JFS,
 		   &uobj_type_alloc_idr_ex(sizeof(struct uburma_jfs_uobj), 1,
