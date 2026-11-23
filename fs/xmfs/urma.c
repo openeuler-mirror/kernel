@@ -562,6 +562,25 @@ static int xmfs_host_send(struct xmfs_sb_info *sbi, struct ubcore_cr *cr)
 	return 0;
 }
 
+/*
+ * udma_k_set_sqe() loads tjetty->vtpn with the SQ spinlock held.
+ * A NULL tjetty or vtpn oopses there and the lock is never dropped,
+ * so every later post hard-lockups in udma_post_sq_wr.
+ */
+static struct ubcore_tjetty *xmfs_send_tjetty(struct xmfs_sb_info *sbi, int id)
+{
+	struct ubcore_tjetty *tjetty;
+
+	if (!sbi || !sbi->urma_cfg.send_jetty || !sbi->urma_cfg.send_seg)
+		return NULL;
+	if (id < 0 || id >= XMFS_MAX_NODES)
+		return NULL;
+	tjetty = sbi->urma_cfg.send_tjettys[id];
+	if (!tjetty || !tjetty->vtpn)
+		return NULL;
+	return tjetty;
+}
+
 static void xmfs_host_reply_worker(struct work_struct *work)
 {
 	struct xmfs_send_work *sw =
@@ -572,7 +591,17 @@ static void xmfs_host_reply_worker(struct work_struct *work)
 	struct ubcore_jfs_wr *bad_send_wr = NULL;
 	struct ubcore_jfs_wr send_wr = {};
 	struct ubcore_sge sge = {};
+	struct ubcore_tjetty *tjetty;
 	int slot, ret;
+
+	tjetty = xmfs_send_tjetty(sbi, grant.slave_id);
+	if (!tjetty) {
+		xmfs_error(sbi->sb,
+			   "drop send reply: slave %d has no send tjetty",
+			   grant.slave_id);
+		kfree(sw);
+		return;
+	}
 
 	buf = (struct xmfs_rw_msg *)urma_pool_acquire(&sbi->urma_cfg.send_pool,
 						      &slot);
@@ -588,7 +617,7 @@ static void xmfs_host_reply_worker(struct work_struct *work)
 	sge.tseg = sbi->urma_cfg.send_seg;
 
 	send_wr.opcode = UBCORE_OPC_SEND;
-	send_wr.tjetty = sbi->urma_cfg.send_tjettys[grant.slave_id];
+	send_wr.tjetty = tjetty;
 	send_wr.send.src.sge = &sge;
 	send_wr.send.src.num_sge = 1;
 	send_wr.user_ctx = slot;
@@ -712,6 +741,26 @@ static int xmfs_host_recv(struct xmfs_sb_info *sbi, struct ubcore_cr *cr)
 		return -EINVAL;
 	}
 	req = (struct xmfs_rw_msg *)xmfs_get_recv_buf(sbi, idx);
+	/*
+	 * A spill reply (GRANT / ERROR) comes back with slave_id 0,
+	 * because the host put its own id in the ALLOC_REQUEST. Host
+	 * never imports send_tjettys[0]. Treating the reply as a new
+	 * request posts a SEND at that NULL tjetty.
+	 */
+	if (req->type == MSG_RW_GRANT || req->type == MSG_RW_ALLOC_GRANT ||
+	    req->type == MSG_RW_ERROR || req->type == MSG_RW_COMPLETE) {
+		memcpy(&grant, req, sizeof(grant));
+		xmfs_post_recv(sbi, idx);
+		gw = xa_load(&sbi->urma_cfg.grant_waits, grant.request_id);
+		if (gw) {
+			memcpy(&gw->grant, &grant, sizeof(gw->grant));
+			complete(&gw->done);
+		} else {
+			xmfs_error(NULL, "err cannot get the grant wait %ld",
+				   grant.request_id);
+		}
+		return 0;
+	}
 	if (req->type == MSG_RW_ALLOC_REQUEST ||
 	    req->type == MSG_PEER_JOIN) {
 		rw = kmalloc(sizeof(*rw), GFP_ATOMIC);
@@ -2485,7 +2534,15 @@ int xmfs_send_request(struct xmfs_sb_info *sbi, struct xmfs_rw_msg *req,
 	sge.tseg = sbi->urma_cfg.send_seg;
 
 	send_wr.opcode = UBCORE_OPC_SEND;
-	send_wr.tjetty = sbi->urma_cfg.send_tjettys[id];
+	send_wr.tjetty = xmfs_send_tjetty(sbi, id);
+	if (!send_wr.tjetty) {
+		xmfs_error(sbi->sb, "drop send request: node %d has no send tjetty",
+			   id);
+		urma_pool_release(&sbi->urma_cfg.send_pool, slot);
+		if (gw)
+			xa_erase(&sbi->urma_cfg.grant_waits, req->request_id);
+		return -EAGAIN;
+	}
 	send_wr.send.src.sge = &sge;
 	send_wr.send.src.num_sge = 1;
 	send_wr.flag.value = 0;
