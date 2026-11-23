@@ -1689,6 +1689,15 @@ static inline int kvm_arch_flush_remote_tlbs_range(struct kvm *kvm,
 int kvm_arch_flush_remote_tlbs_range(struct kvm *kvm, gfn_t gfn, u64 nr_pages);
 #endif
 
+/*
+ * Whether the secondary TLB must be flushed after the accessed state of a
+ * young mapping is cleared. Override it when the choice depends on how the
+ * host was booted rather than on the architecture alone.
+ */
+#ifndef kvm_arch_flush_on_young
+#define kvm_arch_flush_on_young() (!IS_ENABLED(CONFIG_KVM_ELIDE_TLB_FLUSH_IF_YOUNG))
+#endif
+
 #ifdef __KVM_HAVE_ARCH_NONCOHERENT_DMA
 void kvm_arch_register_noncoherent_dma(struct kvm *kvm);
 void kvm_arch_unregister_noncoherent_dma(struct kvm *kvm);
