@@ -924,7 +924,7 @@ static int kvm_mmu_notifier_clear_flush_young(struct mmu_notifier *mn,
 
 	return kvm_handle_hva_range(mn, start, end, KVM_MMU_NOTIFIER_NO_ARG,
 				    kvm_age_gfn,
-				    !IS_ENABLED(CONFIG_KVM_ELIDE_TLB_FLUSH_IF_YOUNG));
+				    kvm_arch_flush_on_young());
 }
 
 static int kvm_mmu_notifier_clear_young(struct mmu_notifier *mn,

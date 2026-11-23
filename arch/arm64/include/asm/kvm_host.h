@@ -1439,6 +1439,14 @@ struct kvm *kvm_arch_alloc_vm(void);
 
 #define __KVM_HAVE_ARCH_FLUSH_REMOTE_TLBS_RANGE
 
+/*
+ * A PVM remote flush invalidates every context on the host. Clearing the
+ * access flag needs no flush for correctness: an access through a stale
+ * young entry raises no access fault, so the page may only look old for a
+ * while. Unmapping it still goes through the precise invalidation path.
+ */
+#define kvm_arch_flush_on_young() (!is_pvm_mode())
+
 #define __KVM_HAVE_ARCH_FINISH_DIRTY_LOG
 #define kvm_arch_manual_dirty_log_supported() (!is_pvm_mode())
 struct kvm_memory_slot;
