@@ -2070,6 +2070,7 @@ CIFSSMBPosixLock(const unsigned int xid, struct cifs_tcon *tcon,
 		cifs_dbg(FYI, "Send error in Posix Lock = %d\n", rc);
 	} else if (pLockData) {
 		/* lock structure can be returned on get */
+		unsigned int rsp_len;
 		__u16 data_offset;
 		__u16 data_count;
 		rc = validate_t2((struct smb_t2_rsp *)pSMBr);
@@ -2078,9 +2079,15 @@ CIFSSMBPosixLock(const unsigned int xid, struct cifs_tcon *tcon,
 			rc = -EIO;      /* bad smb */
 			goto plk_err_exit;
 		}
+		rsp_len = smbCalcSize(&pSMBr->hdr);
 		data_offset = le16_to_cpu(pSMBr->t2.DataOffset);
 		data_count  = le16_to_cpu(pSMBr->t2.DataCount);
 		if (data_count < sizeof(struct cifs_posix_lock)) {
+			rc = -EIO;
+			goto plk_err_exit;
+		}
+		if (data_offset + 4 > rsp_len ||
+		    data_count > rsp_len - data_offset - 4) {
 			rc = -EIO;
 			goto plk_err_exit;
 		}
