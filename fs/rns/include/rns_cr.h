@@ -21,6 +21,7 @@ struct rns_log_index;
 struct rns_catalog;
 struct rns_chain_key;
 struct rns_restore_storage;
+struct super_block;
 
 /* Sleepable control serialization; acquire before history/TCC/storage locks. */
 void rns_cr_reclaim_pause(void);
@@ -365,12 +366,14 @@ void rns_path_file_put(struct rns_file_identity *identity);
 int rns_path_name_locked(const struct path *path, const struct path *root,
 			 char *buffer, size_t capacity);
 
+bool rns_control_fs(const struct super_block *sb);
+
 /**
  * rns_path_excluded_capture - apply mechanism and original path exclusions
  * @rules: caller-held rules, or NULL
  * @path: exact native view, possibly a negative creation target
  * @gfp: original caller allocation restrictions
- * @excluded: true for procfs/sysfs or a complete original-view prefix match
+ * @excluded: true for a kernel control filesystem or a full prefix match
  * Context: May hold native inode locks. Non-sleepable callers must supply an
  * atomic/NOWAIT mask. Mapping readers use RCU; rename races restart the
  * snapshot internally. Temporary resources use preallocated cleanup work while
