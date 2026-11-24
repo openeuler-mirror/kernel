@@ -25,6 +25,7 @@
 #include "ubagg_failback.h"
 #include "ubagg_msg.h"
 #include "ubagg_session.h"
+#include "ubagg_topo_info.h"
 
 #define UBAGG_MODULE_NAME "ubagg"
 #define UBAGG_DEVNODE_MODE (0666)
@@ -227,7 +228,7 @@ static void __exit ubagg_exit(void)
 	ubagg_fb_exit();
 	ubagg_connect_uninit();
 	ubagg_clear_dev_list();
-	ubagg_delete_topo_map();
+	ubagg_topo_clear();
 	ubagg_session_uninit();
 	ubagg_genl_unregister_family();
 	ubagg_cdev_destroy();

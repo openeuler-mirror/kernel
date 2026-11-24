@@ -15,7 +15,7 @@
 #include <ub/urma/ubcore_types.h>
 
 #define EID_LEN (16)
-#define MAX_NODE_NUM (1024)
+#define MAX_NODE_NUM (4096)
 #define MAX_PORT_NUM (9)
 #define IODIE_NUM_PER_CHIP (1)
 #define PORT_NUM (9)
@@ -47,11 +47,6 @@ struct ubagg_topo_node {
 	struct ubagg_topo_agg_dev agg_devs[DEV_NUM];
 };
 
-struct ubagg_topo_map {
-	struct ubagg_topo_node topo_infos[MAX_NODE_NUM];
-	uint32_t node_num;
-};
-
 struct ubagg_topo_by_eid_out {
 	uint32_t type;
 	uint32_t super_node_id;
@@ -68,28 +63,29 @@ enum ubagg_topo_type {
 	UBAGG_TOPO_TYPE_CLOS
 };
 
-struct ubagg_topo_map *
-create_global_ubagg_topo_map(struct ubagg_topo_node *topo_infos,
-			     uint32_t node_num);
+/*
+ * Updates merge by node ID and publish only after all allocations and validation
+ * succeed. Inputs remain caller-owned. Queries return copies from one generation;
+ * no internal pointer or synchronization primitive is exposed.
+ */
+int ubagg_topo_update(const struct ubagg_topo_node *nodes, u32 count);
+void ubagg_topo_clear(void);
+int ubagg_topo_get_local_agg(const union ubcore_eid *eid,
+	struct ubagg_topo_agg_dev *out);
+int ubagg_topo_get_peer_eid(u32 node_id, union ubcore_eid *out);
+/* out is large and must not be allocated on the kernel stack. */
+int ubagg_topo_get_node(u32 index, struct ubagg_topo_node *out, u32 *total);
+/* Process context; required is set even on -ENOSPC. Zero capacity queries size. */
+int ubagg_topo_export_user(struct ubagg_topo_node __user *dst,
+	u32 capacity, u32 *required);
+/* Legacy fixed-size ABI: copy the prefix and return the number copied. */
+int ubagg_topo_export_legacy_user(struct ubagg_topo_node __user *dst,
+	u32 capacity, u32 *copied);
 
-void delete_global_ubagg_topo_map(void);
-
-struct ubagg_topo_map *get_global_ubagg_map(void);
-struct ubagg_topo_node *get_current_topo_node(void);
 int find_linked_port(
 	union ubcore_eid *dst_eid,
 	bool connected[UBAGG_DEV_MAX_NUM][UBAGG_DEV_MAX_NUM]);
 
-struct ubagg_topo_map *
-create_ubagg_topo_map_from_user(struct ubagg_topo_node *topo_infos,
-				uint32_t node_num);
-
-void delete_ubagg_topo_map(struct ubagg_topo_map *topo_map);
-
-struct ubagg_topo_node *find_cur_topo_node(struct ubagg_topo_map *topo_map);
-struct ubagg_topo_agg_dev *
-find_cur_topo_agg_dev(struct ubagg_topo_map *topo_map,
-		      const union ubcore_eid *bonding_eid);
 int ubagg_get_primary_eid_by_agg_eid(union ubcore_eid *agg_eid,
 	union ubcore_eid *primary_eid, uint32_t ue_id);
 bool ubagg_eid_belongs_to_agg(const union ubcore_eid *eid,
@@ -97,8 +93,8 @@ bool ubagg_eid_belongs_to_agg(const union ubcore_eid *eid,
 bool ubagg_eid_is_known(const union ubcore_eid *eid);
 int ubagg_get_topo_by_eid(const union ubcore_eid *eid,
 	struct ubagg_topo_by_eid_out *out);
-int ubagg_rebuild_topo_eid_index(struct ubagg_topo_map *topo_map);
 int ubagg_get_path_set(union ubcore_eid *src_bonding_eid,
 	union ubcore_eid *dst_bonding_eid, enum ubcore_tp_type tp_type,
 	bool iodie_level, struct ubcore_path_set *path_set);
+
 #endif // ubagg_topo_node_H
