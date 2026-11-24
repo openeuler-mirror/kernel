@@ -121,14 +121,14 @@ int update_vma_perm_count(struct obmm_region *reg,
 	return 0;
 }
 
-/* Convert access bits to vm_flags (R/W only, preserves existing EXEC) */
+/* Convert access bits to vm_flags, including executable permission. */
 vm_flags_t access_to_vm_flags(uint8_t access)
 {
 	switch (access & OBMM_SHM_MEM_ACCESS_MASK) {
 	case OBMM_SHM_MEM_READWRITE:
 		return VM_READ | VM_WRITE | VM_MAYREAD | VM_MAYWRITE;
 	case OBMM_SHM_MEM_READEXEC:
-		return VM_READ | VM_MAYREAD;
+		return VM_READ | VM_MAYREAD | VM_EXEC;
 	case OBMM_SHM_MEM_READONLY:
 		return VM_READ | VM_MAYREAD;
 	default:
