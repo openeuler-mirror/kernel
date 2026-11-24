@@ -277,7 +277,7 @@ int udma_open_ue_rx(struct udma_dev *dev, bool check_feature_enable, bool check_
 	   (!tp_num && dev->disable_ue_rx_count == 1))) {
 		ret = ubase_activate_dev(dev->comdev.adev);
 		if (ret) {
-			dev_err(dev->dev, "failed to open UE rx, ret = %d.\n", ret);
+			udma_err_rl(dev->dev, "failed to open UE rx, ret = %d.\n", ret);
 			goto out;
 		}
 	}

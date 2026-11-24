@@ -1525,7 +1525,7 @@ int udma_reset_down(struct auxiliary_device *adev)
 	}
 
 	if (udma_dev->status != UDMA_NORMAL) {
-		dev_info(&adev->dev, "udma device status(%u).\n", udma_dev->status);
+		dev_err(&adev->dev, "udma device status(%u).\n", udma_dev->status);
 		mutex_unlock(&udma_reset_mutex);
 		return -EINVAL;
 	}

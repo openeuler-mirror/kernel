@@ -963,7 +963,8 @@ void udma_destroy_hugepage(struct udma_dev *dev)
 	mutex_lock(&dev->hugepage_lock);
 	list_for_each_entry_safe(priv, tmp, &dev->hugepage_list, list) {
 		list_del(&priv->list);
-		udma_info_rl(dev->dev, "free_hugepage, seq=%u.\n", priv->seq);
+		if (debug_switch)
+			udma_info_rl(dev->dev, "free_hugepage, seq=%u.\n", priv->seq);
 		udma_unpin_k_addr(priv->umem);
 		vfree(priv->va_base);
 		kfree(priv);
