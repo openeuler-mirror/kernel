@@ -257,10 +257,11 @@ size_t conti_alloc_memory(struct conti_mem_allocator *allocator, size_t size,
 			  struct list_head *head, bool clear, bool allow_slow)
 {
 	struct list_head *first, *second, *entry, temp_list;
-	struct memseg_node *node;
+	struct memseg_node *node, *tmp;
 	size_t allocated = 0;
 	size_t first_allocated = 0, second_allocated = 0;
 	unsigned long flags;
+	bool requeued = false;
 
 	atomic_inc(&pool_thread_should_pause);
 	INIT_LIST_HEAD(&temp_list);
@@ -319,10 +320,30 @@ size_t conti_alloc_memory(struct conti_mem_allocator *allocator, size_t size,
 	/* Synchronously clear memory from uncleared list when clear=true.
 	 * head: memory from first list
 	 * temp_list: memory from second list (uncleared), needs clearing
+	 *
+	 * A failed clear must not hand stale data to the consumer: return the
+	 * node to the uncleared pool and account it as unallocated; the slow
+	 * path below makes up the shortfall.
 	 */
-	if (clear)
-		list_for_each_entry(node, &temp_list, list)
-			conti_clear_memseg(allocator, node);
+	if (clear) {
+		list_for_each_entry_safe(node, tmp, &temp_list, list) {
+			if (!conti_clear_memseg(allocator, node))
+				continue;
+
+			pr_err_ratelimited("%s: clearing memseg failed on nid %d; returning it to the pool.\n",
+					   __func__, allocator->nid);
+			list_del(&node->list);
+			spin_lock_irqsave(&allocator->lock, flags);
+			list_add_tail(&node->list, &allocator->memseg_uncleared);
+			spin_unlock_irqrestore(&allocator->lock, flags);
+			atomic64_add(allocator->granu, &allocator->uncleared_mem_size);
+			atomic64_sub(allocator->granu, &allocator->used_mem_size);
+			allocated -= allocator->granu;
+			requeued = true;
+		}
+		if (requeued)
+			wake_up_interruptible(&allocator->clear_wq);
+	}
 	list_splice(&temp_list, head);
 
 	/* Slow path: allocate new memory via ops when pools are exhausted */
