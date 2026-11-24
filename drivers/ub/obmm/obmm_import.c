@@ -427,10 +427,13 @@ static int obmm_import_backend_destroy(struct obmm_backend *be)
 			goto err_teardown_numa;
 	}
 
-	ret = import_flush_range(be, 0, be->mem_size, OBMM_SHM_CACHE_INVAL);
-	if (ret) {
-		pr_err("failed to flush import region, ret=%pe.\n", ERR_PTR(ret));
-		goto err_flush;
+	/* A non-cacheable import never placed dirty lines in the cache. */
+	if (imp->base.mem_cap & OBMM_MEM_ALLOW_CACHEABLE_MMAP) {
+		ret = import_flush_range(be, 0, be->mem_size, OBMM_SHM_CACHE_INVAL);
+		if (ret) {
+			pr_err("failed to flush import region, ret=%pe.\n", ERR_PTR(ret));
+			goto err_flush;
+		}
 	}
 
 	/* unplug memory */
