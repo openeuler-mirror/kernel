@@ -952,7 +952,8 @@ static void rns_pwrite_sys_enter(void *unused, struct pt_regs *regs, long nr)
 		file = fget_raw((unsigned int)args[0]);
 		if (!file)
 			return;
-		if (!S_ISREG(file_inode(file)->i_mode)) {
+		if (!S_ISREG(file_inode(file)->i_mode) ||
+		    rns_control_fs(file_inode(file)->i_sb)) {
 			fput(file);
 			return;
 		}
@@ -1887,7 +1888,8 @@ static void notrace rns_range_redirect(unsigned long ip, unsigned long parent,
 	if (current->flags & PF_IO_WORKER || rns_write_nested() || rns_task_is_replayer() ||
 	    !try_module_get(THIS_MODULE))
 		goto clear;
-	if (!S_ISREG(file_inode(output)->i_mode))
+	if (!S_ISREG(file_inode(output)->i_mode) ||
+	    rns_control_fs(file_inode(output)->i_sb))
 		goto put;
 	ret = rns_capture_tag_query(query.owner, &query);
 	if (!query.answered || (!ret && !query.value.handle))
@@ -2342,6 +2344,9 @@ int rns_capture_wrap_file(struct file *file,
 	if (!file || !methods || !(file->f_mode & FMODE_OPENED) ||
 	    !S_ISREG(file_inode(file)->i_mode))
 		return -EINVAL;
+	/* Native release may own and free the installed file operations table. */
+	if (rns_control_fs(file_inode(file)->i_sb))
+		return -EOPNOTSUPP;
 	spin_lock_irqsave(&rns_files_lock, flags);
 	ret = rns_wrapper_reuse(xa_load(&rns_wrapped_files, (unsigned long)file),
 				file, methods);
@@ -3900,8 +3905,9 @@ __bpf_kfunc int rns_kf_write_candidate(struct file *file, int mask)
 	if (current->flags & PF_IO_WORKER || !(mask & MAY_WRITE) ||
 	    !(file->f_mode & FMODE_WRITE) ||
 	    !(file->f_mode & FMODE_OPENED) ||
-	    !S_ISREG(file_inode(file)->i_mode) || rns_write_nested() ||
-	    rns_task_is_replayer())
+	    !S_ISREG(file_inode(file)->i_mode) ||
+	    rns_control_fs(file_inode(file)->i_sb) ||
+	    rns_write_nested() || rns_task_is_replayer())
 		return 0;
 	spin_lock_irqsave(&rns_files_lock, flags);
 	wrapper = xa_load(&rns_wrapped_files, (unsigned long)file);

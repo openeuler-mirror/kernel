@@ -675,6 +675,19 @@ static void rns_path_temporary_release(struct work_struct *work)
 	rns_budget_kfree(temporary);
 }
 
+bool rns_control_fs(const struct super_block *sb)
+{
+	switch (sb->s_magic) {
+	case PROC_SUPER_MAGIC:
+	case SYSFS_MAGIC:
+	case DEBUGFS_MAGIC:
+	case TRACEFS_MAGIC:
+		return true;
+	default:
+		return false;
+	}
+}
+
 int rns_path_excluded_capture(const struct rns_exclusions *rules,
 			      const struct path *path, gfp_t gfp, bool *excluded)
 {
@@ -691,8 +704,7 @@ int rns_path_excluded_capture(const struct rns_exclusions *rules,
 	 * Kernel control interfaces have no file-history inverse. Match the
 	 * actual filesystem, including bind mounts, independently of user rules.
 	 */
-	if (path->dentry->d_sb->s_magic == PROC_SUPER_MAGIC ||
-	    path->dentry->d_sb->s_magic == SYSFS_MAGIC) {
+	if (rns_control_fs(path->dentry->d_sb)) {
 		*excluded = true;
 		return 0;
 	}

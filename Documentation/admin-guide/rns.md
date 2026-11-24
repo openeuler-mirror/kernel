@@ -38,11 +38,12 @@ hard links can change ctime and link counts; restoring every such transition
 is outside the interface. Recorded parent-directory timestamps are restored
 for supported operations.
 
-Procfs and sysfs are excluded by filesystem identity. An ext4 directory named
-`proc` or `sys` is not excluded by that name. Configured exclusions remain
-effective during restoration. Unmanaged writes and independent modifications
-to shared files do not acquire rollback isolation. The overlap diagnostic
-does not detect every external conflict.
+Procfs, sysfs, debugfs and tracefs are excluded by filesystem identity,
+including through bind mounts. RNS leaves their native file operations in
+place. An ext4 directory named `proc` or `sys` is not excluded by that name.
+Configured exclusions remain effective during restoration. Unmanaged writes
+and independent modifications to shared files do not acquire rollback
+isolation. The overlap diagnostic does not detect every external conflict.
 
 ## Build and deployment contract
 
