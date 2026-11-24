@@ -89,67 +89,6 @@ static bool fb_key_equal(const struct fb_task *left,
 	       left->new_pjetty_id == right->new_pjetty_id;
 }
 
-static int fb_get_peer_first_eid(uint32_t peer_node_id,
-				 union ubcore_eid *peer_eid)
-{
-	struct ubagg_topo_map *topo_map;
-	struct ubagg_topo_node *peer_node = NULL;
-	struct ubagg_topo_agg_dev *agg_dev;
-	int node_id, dev_id, ue_id, port_id;
-
-	if (peer_eid == NULL)
-		return -EINVAL;
-
-	topo_map = get_global_ubagg_map();
-	if (topo_map == NULL) {
-		ubagg_log_err("Failed to get global topo map.\n");
-		return -EINVAL;
-	}
-
-	for (node_id = 0; node_id < topo_map->node_num; node_id++) {
-		if (topo_map->topo_infos[node_id].node_id == peer_node_id) {
-			peer_node = &topo_map->topo_infos[node_id];
-			break;
-		}
-	}
-	if (peer_node == NULL) {
-		ubagg_log_err("Failed to find peer node:%u.\n", peer_node_id);
-		return -ENODEV;
-	}
-
-	for (dev_id = 0; dev_id < DEV_NUM; dev_id++) {
-		agg_dev = &peer_node->agg_devs[dev_id];
-		if (is_eid_valid(agg_dev->agg_eid)) {
-			(void)memcpy(peer_eid->raw, agg_dev->agg_eid, EID_LEN);
-			return 0;
-		}
-
-		for (ue_id = 0; ue_id < IODIE_NUM; ue_id++) {
-			if (is_eid_valid(agg_dev->ues[ue_id].primary_eid)) {
-				(void)memcpy(peer_eid->raw,
-					     agg_dev->ues[ue_id].primary_eid,
-					     EID_LEN);
-				return 0;
-			}
-
-			for (port_id = 0; port_id < PORT_NUM; port_id++) {
-				if (!is_eid_valid(
-					    agg_dev->ues[ue_id].port_eid[port_id]))
-					continue;
-
-				(void)memcpy(
-					peer_eid->raw,
-					agg_dev->ues[ue_id].port_eid[port_id],
-					EID_LEN);
-				return 0;
-			}
-		}
-	}
-
-	ubagg_log_err("No valid eid found for peer node:%u.\n", peer_node_id);
-	return -ENOENT;
-}
-
 static int fb_update_exchange_jetty_info(struct ubagg_device *bonding_dev,
 					 uint32_t vjetty_id,
 					 uint32_t pjetty_idx,
@@ -224,7 +163,7 @@ static int fb_send_req(struct ubcore_device *dev, uint32_t session_id,
 	msg.session_id = session_id;
 	msg.data = (void *)task;
 
-	ret = fb_get_peer_first_eid(task->peer_node_id, &peer_eid);
+	ret = ubagg_topo_get_peer_eid(task->peer_node_id, &peer_eid);
 	if (ret != 0)
 		return ret;
 

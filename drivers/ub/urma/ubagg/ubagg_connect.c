@@ -58,61 +58,29 @@ struct msg_jetty_info_resp {
 static struct ubcore_device *find_phys_dev(struct ubcore_device *bonding_dev,
 					   uint32_t ue_id)
 {
-	struct ubagg_topo_node *topo_info;
-	union ubcore_eid *primary_eid;
+	struct ubagg_topo_agg_dev agg_dev;
+	union ubcore_eid primary_eid;
 	union ubcore_eid bonding_eid;
-	int dev_id;
 	uint32_t eid_idx;
-	bool is_eid_found = false;
-	bool is_bonding_dev_found = false;
+	bool found = false;
 
-	if (bonding_dev == NULL) {
-		ubagg_log_err("bonding_dev is NULL");
+	if (bonding_dev == NULL || ue_id >= IODIE_NUM)
 		return NULL;
-	}
-	if (ue_id >= IODIE_NUM) {
-		ubagg_log_err("Invalid ue_id: %u.\n", ue_id);
-		return NULL;
-	}
-	topo_info = get_current_topo_node();
-	if (!topo_info) {
-		ubagg_log_err("Failed get global topo info");
-		return NULL;
-	}
 
 	spin_lock(&bonding_dev->eid_table.lock);
 	for (eid_idx = 0; eid_idx < bonding_dev->eid_table.eid_cnt; eid_idx++) {
 		if (bonding_dev->eid_table.eid_entries[eid_idx].valid) {
-			bonding_eid =
-				bonding_dev->eid_table.eid_entries[eid_idx].eid;
-			is_eid_found = true;
+			bonding_eid = bonding_dev->eid_table.eid_entries[eid_idx].eid;
+			found = true;
 			break;
 		}
 	}
 	spin_unlock(&bonding_dev->eid_table.lock);
-	if (!is_eid_found) {
-		ubagg_log_err("Failed to find bonding eid.\n");
+	if (!found || ubagg_topo_get_local_agg(&bonding_eid, &agg_dev))
 		return NULL;
-	}
 
-	for (dev_id = 0; dev_id < DEV_NUM; dev_id++) {
-		if (memcmp((union ubcore_eid *)topo_info->agg_devs[dev_id]
-				   .agg_eid,
-			   &bonding_eid, sizeof(union ubcore_eid)) == 0) {
-			is_bonding_dev_found = true;
-			break;
-		}
-	}
-	if (!is_bonding_dev_found) {
-		ubagg_log_err("Failed to find bonding device.\n");
-		return NULL;
-	}
-
-	primary_eid = (union ubcore_eid *)topo_info->agg_devs[dev_id]
-			      .ues[ue_id]
-			      .primary_eid;
-
-	return ubcore_get_device_by_eid(primary_eid, UBCORE_TRANSPORT_UB);
+	memcpy(primary_eid.raw, agg_dev.ues[ue_id].primary_eid, EID_LEN);
+	return ubcore_get_device_by_eid(&primary_eid, UBCORE_TRANSPORT_UB);
 }
 
 static struct ubagg_session *alloc_xchg_session(int *result, void *udata_out,
