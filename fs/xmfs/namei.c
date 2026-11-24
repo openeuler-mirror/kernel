@@ -1158,11 +1158,17 @@ static void xmfs_rename_apply_local(struct xmfs_sb_info *sbi,
 	}
 	if (put_victim)
 		iput(victim);
+	/*
+	 * A directory moved to another parent gives one subdirectory link
+	 * back to the old parent and adds one on the new parent. Replacing
+	 * a directory keeps the new parent's count unchanged. Same-directory
+	 * rename does not change either count.
+	 */
 	if (source_dir && old_dir != new_dir) {
-		if (old_dir->i_nlink > 0)
-			set_nlink(old_dir, old_dir->i_nlink - 1);
-		if (!victim_dir)
-			set_nlink(new_dir, new_dir->i_nlink + 1);
+		if (!xmfs_dir_set_nlink(sbi, old_dir) && old_dir->i_nlink > 2)
+			drop_nlink(old_dir);
+		if (!xmfs_dir_set_nlink(sbi, new_dir) && !victim_dir)
+			inc_nlink(new_dir);
 	}
 	simple_rename_timestamp(old_dir, old_dentry, new_dir, new_dentry);
 }
@@ -1426,10 +1432,15 @@ static int xmfs_rmdir(struct inode *dir, struct dentry *dentry)
 	if (err)
 		return err;
 
-	drop_nlink(d_inode(dentry));
+	if (d_inode(dentry)->i_nlink > 0)
+		drop_nlink(d_inode(dentry));
 	err = xmfs_unlink(dir, dentry);
 
-	if (!err)
+	/*
+	 * The removed child is already gone from the table. Refresh this
+	 * parent only; a nested rmdir does not change grandparents.
+	 */
+	if (!err && !xmfs_dir_set_nlink(sbi, dir) && dir->i_nlink > 2)
 		drop_nlink(dir);
 	return err;
 }
@@ -1444,7 +1455,8 @@ static struct dentry *xmfs_lookup(struct inode *dir, struct dentry *dentry,
 	struct xmfs_inode_entry ent;
 	unsigned long max_entries, i;
 	struct inode *inode;
-	bool found = false, have_ent = false;
+	unsigned int child_nlink = 2;
+	bool found = false, have_ent = false, child_dir_nlink = false;
 
 	if (dentry->d_name.len > NAME_MAX)
 		return ERR_PTR(-ENAMETOOLONG);
@@ -1495,9 +1507,16 @@ static struct dentry *xmfs_lookup(struct inode *dir, struct dentry *dentry,
 			 */
 			ent = *e;
 			have_ent = true;
+			if (S_ISDIR(e->mode)) {
+				child_nlink = xmfs_inode_table_dir_nlink(tbl,
+									 e->i_ino);
+				child_dir_nlink = true;
+			}
 			break;
 		}
 	}
+	if (tbl && tbl->magic == XMFS_INODE_TABLE_MAGIC && S_ISDIR(dir->i_mode))
+		set_nlink(dir, xmfs_inode_table_dir_nlink(tbl, dir->i_ino));
 	xmfs_inode_table_put(sbi);
 
 	if (have_ent) {
@@ -1532,7 +1551,18 @@ static struct dentry *xmfs_lookup(struct inode *dir, struct dentry *dentry,
 
 		if (inode) {
 			inode_lock(inode);
-			set_nlink(inode, ent.nlink);
+			/*
+			 * ent.nlink counts names. A directory's nlink is 2
+			 * plus the subdirectories currently under it.
+			 */
+			if (S_ISDIR(inode->i_mode)) {
+				if (child_dir_nlink)
+					set_nlink(inode, child_nlink);
+				else if (inode->i_nlink < 2)
+					set_nlink(inode, 2);
+			} else {
+				set_nlink(inode, ent.nlink);
+			}
 			/*
 			 * Copied out of the table before dropping its lock.
 			 * Close-to-open: while dirty, do not shrink to a

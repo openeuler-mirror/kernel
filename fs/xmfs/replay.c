@@ -23,6 +23,7 @@ static struct inode *xmfs_get_inode_from_table(struct xmfs_sb_info *sbi,
 	struct xmfs_inode_entry ent, *e = NULL;
 	struct inode *inode;
 	unsigned long max_entries, i;
+	unsigned int dir_nlink = 2;
 
 	inode = ilookup5(sbi->sb, ino, xmfs_inode_eq, &ino);
 	if (inode)
@@ -38,8 +39,12 @@ static struct inode *xmfs_get_inode_from_table(struct xmfs_sb_info *sbi,
 				break;
 			}
 		}
-		if (e)
+		if (e) {
 			ent = *e;
+			if (S_ISDIR(e->mode))
+				dir_nlink = xmfs_inode_table_dir_nlink(tbl,
+								       e->i_ino);
+		}
 	}
 	xmfs_inode_table_put(sbi);
 	if (!e)
@@ -55,7 +60,14 @@ static struct inode *xmfs_get_inode_from_table(struct xmfs_sb_info *sbi,
 		xmfs_inode->leaf = (ent.i_ino != 0);
 		inode->i_ino = ent.i_ino;
 		inode->i_mode = ent.mode;
-		set_nlink(inode, ent.nlink);
+		/*
+		 * Table nlink is the name count. A directory's VFS nlink is
+		 * 2 plus the subdirectories already recorded under it.
+		 */
+		if (S_ISDIR(ent.mode))
+			set_nlink(inode, dir_nlink);
+		else
+			set_nlink(inode, ent.nlink);
 		i_size_write(inode, ent.size);
 		inode->__i_ctime.tv_sec = ent.ctime.tv_sec;
 		inode->__i_ctime.tv_nsec = ent.ctime.tv_nsec;
@@ -100,6 +112,32 @@ static int xmfs_replay_link(struct inode *dir, struct dentry *pdentry,
 	return 0;
 }
 
+/*
+ * Refresh one cached directory from the inode table. Only that directory
+ * changes: a new grandchild does not add a link to its grandparent.
+ * Root stays unpinned, so ilookup5 misses ino 0.
+ */
+static void xmfs_replay_dir_account(struct xmfs_sb_info *sbi, unsigned long ino)
+{
+	struct inode *dir;
+	bool root = false;
+
+	if (!sbi->sb->s_root)
+		return;
+	if (ino == 0) {
+		dir = d_inode(sbi->sb->s_root);
+		root = true;
+	} else {
+		dir = ilookup5(sbi->sb, ino, xmfs_inode_eq, &ino);
+		if (!dir)
+			return;
+	}
+	if (S_ISDIR(dir->i_mode))
+		xmfs_dir_set_nlink(sbi, dir);
+	if (!root)
+		iput(dir);
+}
+
 static int xmfs_replay_mkdir(struct inode *dir, struct dentry *pdentry,
 			     struct xmfs_log log, unsigned long replay,
 			     unsigned long ino)
@@ -111,6 +149,13 @@ static int xmfs_replay_mkdir(struct inode *dir, struct dentry *pdentry,
 	if (log.writer_id == sbi->id)
 		return 0;
 
+	/*
+	 * The creator already bumped its own parent. The table already
+	 * lists this child, so the cached parent — at any depth — picks
+	 * up that one subdirectory here.
+	 */
+	xmfs_replay_dir_account(sbi, log.p_ino);
+
 	inode = ilookup5(dir->i_sb, ino, xmfs_inode_eq, &ino);
 	if (!inode) {
 		inode = iget5_locked(dir->i_sb, ino, xmfs_inode_eq,
@@ -121,6 +166,8 @@ static int xmfs_replay_mkdir(struct inode *dir, struct dentry *pdentry,
 			inode->i_ino = ino;
 			inode_init_owner(&nop_mnt_idmap, inode, dir, log.mode);
 			xmfs_init_dir_inode(inode, false);
+			if (!xmfs_dir_set_nlink(sbi, inode))
+				set_nlink(inode, 2);
 			i_size_write(inode, log.size);
 			inode->__i_ctime.tv_sec = log.data_offset;
 			inode->__i_ctime.tv_nsec = log.offset;
@@ -133,6 +180,8 @@ static int xmfs_replay_mkdir(struct inode *dir, struct dentry *pdentry,
 			XMFS_I(inode)->pinned = true;
 		}
 	} else {
+		if (!xmfs_dir_set_nlink(sbi, inode) && inode->i_nlink < 2)
+			set_nlink(inode, 2);
 		iput(inode);
 	}
 
@@ -227,11 +276,15 @@ static int xmfs_replay_rename(struct inode *dir, struct dentry *pdentry,
 
 	/*
 	 * The inode table already has the new parent and name. Drop cached
-	 * dentries for both so the next lookup reads the table instead of
-	 * a stale hashed name. Do not touch nlink here.
+	 * dentries for both. A directory that changed parent moves one
+	 * subdirectory link from the old parent to the new one.
 	 */
 	xmfs_replay_drop_name(sbi->sb, o_log.p_ino, o_log.name);
 	xmfs_replay_drop_name(sbi->sb, n_log.p_ino, n_log.name);
+	if (o_log.p_ino != n_log.p_ino) {
+		xmfs_replay_dir_account(sbi, o_log.p_ino);
+		xmfs_replay_dir_account(sbi, n_log.p_ino);
+	}
 	return 0;
 }
 
@@ -312,8 +365,17 @@ static int xmfs_replay_delete(struct inode *dir, struct dentry *pdentry,
 		iput(inode);
 		return 0;
 	}
-	if (inode->i_nlink > 0)
+	/*
+	 * A removed directory drops its own nlink to 0. Its immediate
+	 * parent loses that subdirectory; the table is already updated,
+	 * so the parent is refreshed rather than decremented blind.
+	 */
+	if (S_ISDIR(inode->i_mode)) {
+		xmfs_replay_dir_account(sbi, log.p_ino);
+		clear_nlink(inode);
+	} else if (inode->i_nlink > 0) {
 		drop_nlink(inode);
+	}
 	if (!inode->i_nlink && XMFS_I(inode)->pinned) {
 		XMFS_I(inode)->pinned = false;
 		xa_erase(&sbi->pinned_inodes, inode->i_ino);

@@ -1148,6 +1148,9 @@ unsigned int xmfs_inode_table_sync_nlink(struct xmfs_inode_table *tbl,
 					 unsigned long ino);
 bool xmfs_inode_table_dir_empty(struct xmfs_inode_table *tbl,
 				unsigned long ino);
+unsigned int xmfs_inode_table_dir_nlink(struct xmfs_inode_table *tbl,
+					unsigned long ino);
+bool xmfs_dir_set_nlink(struct xmfs_sb_info *sbi, struct inode *dir);
 bool xmfs_inode_table_remove(struct xmfs_inode_table *tbl, unsigned long ino,
 			     unsigned long p_ino, const char *name);
 int xmfs_inode_table_rename(struct xmfs_inode_table *tbl, unsigned long ino,

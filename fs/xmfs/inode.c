@@ -134,6 +134,44 @@ bool xmfs_inode_table_dir_empty(struct xmfs_inode_table *tbl,
 	return true;
 }
 
+/*
+ * VFS directory nlink is 2 plus the number of immediate subdirectories.
+ * A nested child adds one to its parent only; ancestors stay unchanged.
+ */
+unsigned int xmfs_inode_table_dir_nlink(struct xmfs_inode_table *tbl,
+					unsigned long ino)
+{
+	unsigned long i;
+	unsigned int subdirs = 0;
+
+	if (!tbl)
+		return 2;
+	for (i = 0; i < tbl->count; i++) {
+		if (tbl->entries[i].p_ino == ino &&
+		    S_ISDIR(tbl->entries[i].mode))
+			subdirs++;
+	}
+	return 2 + subdirs;
+}
+
+bool xmfs_dir_set_nlink(struct xmfs_sb_info *sbi, struct inode *dir)
+{
+	struct xmfs_inode_table *tbl;
+	unsigned int nlink;
+
+	if (!sbi || !dir || !S_ISDIR(dir->i_mode))
+		return false;
+	tbl = xmfs_inode_table_get(sbi);
+	if (!tbl || tbl->magic != XMFS_INODE_TABLE_MAGIC) {
+		xmfs_inode_table_put(sbi);
+		return false;
+	}
+	nlink = xmfs_inode_table_dir_nlink(tbl, dir->i_ino);
+	xmfs_inode_table_put(sbi);
+	set_nlink(dir, nlink);
+	return true;
+}
+
 int xmfs_inode_table_rename(struct xmfs_inode_table *tbl, unsigned long ino,
 			    unsigned long old_pino, const char *old_name,
 			    unsigned long new_pino, const char *new_name,
