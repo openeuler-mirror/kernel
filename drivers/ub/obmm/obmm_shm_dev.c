@@ -1037,7 +1037,7 @@ static long obmm_shm_update_range(struct file *file,
 	 * 1. Validate continuity and ownership
 	 * 2. Split VMA at range boundaries if needed
 	 * 3. Update ownership counters and vm_flags
-	 * 4. Execute cache flush for this VMA
+	 * 4. Revoke the PTE/TLB permissions, then run the cache flush
 	 *
 	 * Rollback tracks modified_end to know which VMAs need restoration.
 	 */
@@ -1137,19 +1137,23 @@ static long obmm_shm_update_range(struct file *file,
 		else
 			flush_op = OBMM_SHM_CACHE_NONE;
 
-		/* Execute cache flush immediately for this VMA */
-		if (flush_op != OBMM_SHM_CACHE_NONE) {
-			ret = obmm_region_flush_range(reg, region_offset, length, flush_op);
-			if (ret)
-				goto rollback;
-		}
-
-		/* Update page tables for this VMA */
+		/* Revoke first: rewrite the PTE/PMD and invalidate the TLB
+		 * before the cache maintenance below, so a writer using a stale
+		 * TLB entry cannot dirty a line after its range was flushed.
+		 */
 		ret = update_vma_page_range(vma, update_info->mem_state);
 		if (ret) {
 			pr_err("Failed to update page tables: vma=[%#lx, %#lx) mem_state=%#x ret=%d\n",
 			       vma->vm_start, vma->vm_end, update_info->mem_state, ret);
 			goto rollback;
+		}
+		obmm_flush_tlb(mm);
+
+		/* Execute cache flush immediately for this VMA */
+		if (flush_op != OBMM_SHM_CACHE_NONE) {
+			ret = obmm_region_flush_range(reg, region_offset, length, flush_op);
+			if (ret)
+				goto rollback;
 		}
 
 		cursor = vma->vm_end;
@@ -1162,8 +1166,6 @@ static long obmm_shm_update_range(struct file *file,
 		ret = -EFAULT;
 		goto rollback;
 	}
-
-	obmm_flush_tlb(mm);
 
 	mutex_unlock(&reg->state_mutex);
 	mmap_write_unlock(mm);
@@ -1204,10 +1206,9 @@ rollback:
 		vma->vm_page_prot = mem_state_to_pgprot(old_mem_state);
 
 		/*
-		 * Restore page tables.
-		 * Note: If failure occurred before page table update (e.g., cache flush
-		 * failed), this operation is redundant but harmless - it simply sets
-		 * the page tables to their original values.
+		 * Restore page tables.  If this VMA was not updated yet (failure
+		 * before update_vma_page_range()), the rewrite is a no-op;
+		 * otherwise it installs the old protection again.
 		 */
 		update_vma_page_range(vma, old_mem_state);
 
