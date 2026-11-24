@@ -743,9 +743,14 @@ static int obmm_shm_fops_mmap(struct file *file, struct vm_area_struct *vma)
 		return -EINVAL;
 	}
 
-	/* VM_IO | VM_DONTDUMP mirror remap_pfn_range(); PTEs arrive on fault */
+	/* VM_IO | VM_DONTDUMP mirror remap_pfn_range(); PTEs arrive on fault.
+	 * Only MAP_SHARED is supported: keep VM_SHARED even though the kernel
+	 * clears it for a shared mapping of a read-only file, otherwise a
+	 * later UPDATE_RANGE write grant would turn this PFNMAP VMA into a
+	 * COW mapping and trip vmf_insert_pfn's BUG_ON.
+	 */
 	set_flags = VM_DONTCOPY | VM_DONTEXPAND | VM_LOCKED | VM_PFNMAP |
-		    VM_IO | VM_DONTDUMP;
+		    VM_IO | VM_DONTDUMP | VM_SHARED;
 	vm_flags_set(vma, set_flags);
 	cacheable = !o_sync;
 	mem_state = vm_flags_to_mem_state(vma->vm_flags, cacheable);
