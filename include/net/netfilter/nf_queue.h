@@ -21,6 +21,7 @@ struct nf_queue_entry {
 	struct net_device	*physout;
 #endif
 	struct nf_hook_state	state;
+	bool			in_nf_duplicate;
 	u16			size; /* sizeof(entry) + saved route keys */
 	KABI_EXTEND(bool nf_ct_is_unconfirmed)
 
