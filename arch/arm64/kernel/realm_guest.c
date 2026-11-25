@@ -3,12 +3,15 @@
  * Copyright (C) 2025. Huawei Technologies Co., Ltd. All rights reserved.
  */
 #include <linux/io.h>
+#include <linux/dma-mapping.h>
 #include <linux/swiotlb.h>
 #include <asm/rsi.h>
 #ifdef CONFIG_HISI_CCADA_GUEST
 #include <linux/pci.h>
 #endif
 #include <asm/realm_guest.h>
+#include <asm/realm_ub.h>
+#include <asm/mem_encrypt.h>
 
 static struct device realm_alloc_device;
 
@@ -120,4 +123,61 @@ int ccada_init_mem_region(struct pci_dev *pdev, int bar)
 	return 0;
 }
 EXPORT_SYMBOL_GPL(ccada_init_mem_region);
+
+#endif
+
+/* UB Guest adaptation is kept outside the generic bus implementation. */
+#ifdef CONFIG_HISI_CCADA_GUEST
+void ccada_ub_setup_controller(struct device *dev)
+{
+	if (!is_realm_world())
+		return;
+
+	dev->coherent_dma_mask = DMA_BIT_MASK(64);
+	dev->dma_coherent = true;
+}
+EXPORT_SYMBOL_GPL(ccada_ub_setup_controller);
+
+int ccada_ub_share_queue(struct device *dev, void **addr, size_t size,
+			 dma_addr_t *dma_addr)
+{
+	void *entry = *addr;
+	int ret;
+
+	if (!is_realm_world())
+		return 0;
+
+	/* Host emulation needs shared queues, while assigned-device DMA is private. */
+	ret = set_memory_decrypted((unsigned long)entry, PFN_UP(size));
+	if (ret) {
+		dev_err(dev, "failed to share UB controller queue, size=%zu ret=%d\n",
+			size, ret);
+		/* Restore any partially converted range before freeing it. */
+		if (!set_memory_encrypted((unsigned long)entry, PFN_UP(size)))
+			dma_free_coherent(dev, size, entry, *dma_addr);
+		*addr = NULL;
+		return ret;
+	}
+
+	memset(entry, 0, size);
+	*dma_addr = dma_addr_unencrypted(*dma_addr);
+	return 0;
+}
+EXPORT_SYMBOL_GPL(ccada_ub_share_queue);
+
+int ccada_ub_unshare_queue(void *addr, size_t size, dma_addr_t *dma_addr)
+{
+	int ret;
+
+	if (!is_realm_world())
+		return 0;
+
+	ret = set_memory_encrypted((unsigned long)addr, PFN_UP(size));
+	if (ret)
+		return ret;
+
+	*dma_addr = dma_addr_canonical(*dma_addr);
+	return 0;
+}
+EXPORT_SYMBOL_GPL(ccada_ub_unshare_queue);
 #endif

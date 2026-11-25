@@ -84,4 +84,37 @@ void __rme_raw_writel_hook(u32 val, void __iomem *addr, struct pci_dev *pdev);
 int __rme_iowrite64_copy_hook(void __iomem *to, const void *from,
 	size_t count, struct pci_dev *pdev);
 
+#ifdef CONFIG_HISI_CCA_UB
+/* Shared TECT L2 pages outlive individual devices and Realms. */
+struct ub_tect_page {
+	struct list_head node;
+	void *addr;
+};
+
+struct ub_attach_request {
+	struct list_head node;
+	struct device *dev;
+	u32 eid;
+	phys_addr_t pummu_pa;
+	bool attached;
+};
+
+struct ub_entity;
+
+int kvm_rme_assign_ub_device(struct ub_entity *uent, struct kvm *kvm);
+int kvm_rme_unassign_ub_device(struct ub_entity *uent, struct kvm *kvm);
+void kvm_complete_ub_dev_op(struct kvm_vcpu *vcpu);
+void rme_ub_release_tect_pages(void);
+bool is_ub_dev_realm(struct device *dev);
+void rme_ub_dev_fix_msi_address(struct msi_desc *desc, struct msi_msg *msg);
+int realm_attach_ub_devs(struct realm *realm);
+int realm_init_vummu(struct realm *realm, u64 base_ipa, u64 top_ipa);
+#else
+static inline int realm_init_vummu(struct realm *realm,
+				   u64 base_ipa, u64 top_ipa)
+{
+	return 0;
+}
+
+#endif
 #endif

@@ -203,6 +203,8 @@ struct realm_config {
  * ret0 == Status / error
  */
 #define SMC_RSI_RDEV_START			SMC_RSI_FID(0x1AA)
+
+#define SMC_RSI_VALIDATE_UB_DEV			SMC_RSI_FID(0x1AB)
 #endif
 #ifdef CONFIG_HISI_CCA
 #define SMC_RSI_ATTESTATION_DEV_CERT	SMC_RSI_FID(0x19C)
