@@ -810,14 +810,6 @@ int rns_gate_enter(struct rns_chain *chain);
 void rns_gate_exit(struct rns_chain *chain);
 
 /**
- * rns_gate_deny - observe selected admission without changing counters
- * @chain: caller-held chain
- *
- * Return: True for invalid, retired or frozen scope without its own replayer.
- */
-bool rns_gate_deny(struct rns_chain *chain);
-
-/**
  * rns_replayer_enter - register the current executor in an already frozen scope
  * @area: caller-held published area
  * @chain: caller-held selected chain, or NULL for area-wide restoration
