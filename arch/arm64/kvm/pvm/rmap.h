@@ -93,4 +93,16 @@ bool kvm_pvm_rmap_invalidate(struct kvm *kvm, gfn_t start, gfn_t end,
 bool kvm_pvm_rmap_recover(struct kvm *kvm, bool may_block);
 void kvm_pvm_rmap_reclaim_leaf(struct kvm_s2_mmu *mmu, u64 addr);
 
+enum kvm_pvm_age_result {
+	PVM_AGE_OLD,
+	PVM_AGE_YOUNG,
+	/* The index is incomplete and cannot prove the range old. */
+	PVM_AGE_UNTRUSTED,
+	/* No alias is young, but shadow leaves depend on a page table in it. */
+	PVM_AGE_PGTABLE,
+};
+
+enum kvm_pvm_age_result kvm_pvm_rmap_age(struct kvm *kvm, gfn_t start,
+					 gfn_t end, bool mkold);
+
 #endif /* __ARM64_KVM_PVM_RMAP_H__ */

@@ -1604,6 +1604,9 @@ static int stage2_age_walker(const struct kvm_pgtable_visit_ctx *ctx,
 	kvm_pte_t new = ctx->old & ~KVM_PTE_LEAF_ATTR_LO_S2_AF;
 	struct stage2_age_data *data = ctx->arg;
 
+	/* PVM ages stage-1 format shadow leaves with this walker. */
+	BUILD_BUG_ON(KVM_PTE_LEAF_ATTR_LO_S2_AF != PTE_AF);
+
 	if (!kvm_pte_valid(ctx->old) || new == ctx->old)
 		return 0;
 

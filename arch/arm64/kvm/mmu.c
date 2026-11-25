@@ -2303,9 +2303,9 @@ bool kvm_age_gfn(struct kvm *kvm, struct kvm_gfn_range *range)
 	if (!kvm->arch.mmu.pgt)
 		return false;
 
-	/* A GFN does not identify all aliases in the GVA-indexed shadows. */
 	if (is_pvm_mode())
-		return true;
+		return kvm_pvm_rmap_age(kvm, range->start, range->end,
+					true) != PVM_AGE_OLD;
 
 	/* We don't support aging for Realms */
 	if (_kvm_is_realm(kvm))
@@ -2324,7 +2324,8 @@ bool kvm_test_age_gfn(struct kvm *kvm, struct kvm_gfn_range *range)
 		return false;
 
 	if (is_pvm_mode())
-		return true;
+		return kvm_pvm_rmap_age(kvm, range->start, range->end,
+					false) != PVM_AGE_OLD;
 
 	/* We don't support aging for Realms */
 	if (_kvm_is_realm(kvm))
