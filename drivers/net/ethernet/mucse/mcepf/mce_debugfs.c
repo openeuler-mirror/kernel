@@ -1,11 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0
-/* Copyright (c) 2024-2026 Mucse Corporation. */
+/* Copyright(c) 2024 - 2026 Mucse Corporation. */
 
 #include <linux/fs.h>
 #include <linux/debugfs.h>
 #include <linux/module.h>
 #include <linux/kernel.h>
-#include <linux/irq.h>
 #include <linux/ip.h>
 #include <linux/tcp.h>
 #include <linux/skbuff.h>
@@ -21,10 +20,8 @@
 #include "mce_n20/mce_hw_n20.h"
 #include "mce_dcbnl.h"
 
-typedef int (*SHOW_OP)(struct mce_pf *pf, struct mce_hw *hw, char *buf,
-			       int buf_sz);
-typedef int (*SHOW_PRE_OP)(struct mce_pf *pf, struct mce_hw *hw,
-				  char __user *buf, int buf_sz);
+typedef int (*SHOW_OP)(struct mce_pf *pf, struct mce_hw *hw, char __user *buf,
+		       int buf_sz);
 typedef int (*STORE_OP)(struct mce_pf *pf, struct mce_hw *hw, char *buf,
 			size_t count);
 
@@ -38,7 +35,7 @@ typedef int (*STORE_OP)(struct mce_pf *pf, struct mce_hw *hw, char *buf,
 		struct mce_pf *pf = file->private_data;                       \
 		struct mce_hw *hw = &pf->hw;                                \
 		int err;                                                      \
-		SHOW_PRE_OP pre_op = op_show_pre;                              \
+		SHOW_OP pre_op = op_show_pre;                                 \
 		SHOW_OP show_op = op_show;                                    \
 		if (*pos == 0 && pre_op) {                            \
 			err = pre_op(pf, hw, buf, count);                     \
@@ -56,7 +53,7 @@ typedef int (*STORE_OP)(struct mce_pf *pf, struct mce_hw *hw, char *buf,
 		struct mce_hw *hw = &pf->hw;                                \
 		int err;                                                      \
 		char *tmp_buf;                                                \
-		STORE_OP store_op = op_store;                                 \
+		STORE_OP store_op = op_store; \
 		if (*pos != 0)                                                \
 			return 0;                                             \
 		tmp_buf = kmalloc(count + 1, GFP_KERNEL);                     \
@@ -87,8 +84,8 @@ static struct dentry *mce_debugfs_root;
 
 static int check_pri2buf(struct mce_pfc_cfg *pfccfg, int fifo)
 {
-	int ret = 0;
 	int i;
+	int ret = 0;
 
 	for (i = 0; i < MCE_MAX_PRIORITY; i++) {
 		if (pfccfg->rx_pri2buf[i] == fifo)
@@ -131,9 +128,10 @@ static int init_debugfs_buffer(struct mce_pf *pf, struct mce_hw *hw)
 
 static ssize_t mce_debugfs_common_read(struct mce_pf *pf, char __user *buf,
 				       size_t count, loff_t *pos,
-				       int (*fill_msg_buf)(struct mce_pf *pf, struct mce_hw *hw,
+				       int (*fill_msg_buf)(struct mce_pf *pf,
+							   struct mce_hw *hw,
 							   char *buf,
-							    int buf_sz))
+							   int buf_sz))
 {
 	struct device *dev = mce_pf_to_dev(pf);
 	struct mce_hw *hw = &pf->hw;
@@ -215,7 +213,6 @@ static const char *const logd_lvl_names[LOG_NET_MAX] = {
 	[LOG_NET_DEV_EVENT] = "NET_DEV_EVENT", /* 11 */
 	[LOG_FDIR_INFO] = "FDIR_INFO", /* 12 */
 	[LOG_FDIR_DEBUG] = "FDIR_DEBUG", /* 13 */
-	[LOG_ARFS] = "ARFS", /* 14 */
 };
 
 static int logd_lvl_show(struct mce_pf *pf, struct mce_hw *hw, char *buf,
@@ -249,7 +246,7 @@ static int logd_lvl_store(struct mce_pf *pf, struct mce_hw *hw, char *buf,
 	else
 		mce_loglevel &= ~BIT(logd_idx);
 
-	return count;
+	return 0;
 }
 
 DECLEAR_DEBUGFS_OPS(logd_lvl, NULL, logd_lvl_show, logd_lvl_store);
@@ -271,8 +268,10 @@ static int vf_recv_xmit_by_self_store(struct mce_pf *pf, struct mce_hw *hw,
 {
 	struct net_device *netdev = mce_get_main_net_dev(pf);
 	int en;
+	int ret;
 
-	if (kstrtoint(buf, 10, &en)) {
+	ret = kstrtoint(buf, 10, &en);
+	if (ret) {
 		netdev_info(netdev, "vf_recv_xmit_by_self: en 0|1\n");
 		return -EINVAL;
 	}
@@ -282,7 +281,8 @@ static int vf_recv_xmit_by_self_store(struct mce_pf *pf, struct mce_hw *hw,
 	else
 		clear_bit(MCE_FLAG_VF_RECV_XMIT_BY_SELF, pf->flags);
 	hw->vf.ops->set_vf_recv_ximit_by_self(hw, en);
-	return count;
+
+	return 0;
 }
 
 DECLEAR_DEBUGFS_OPS(vf_recv_xmit_by_self, NULL, vf_recv_xmit_by_self_show,
@@ -349,7 +349,8 @@ static int select_queue_store(struct mce_pf *pf, struct mce_hw *hw, char *buf,
 	pf->d_txqueue.s_id = s_id;
 	pf->d_txqueue.e_id = e_id;
 	pf->d_txqueue.en = !!en;
-	return count;
+
+	return 0;
 }
 
 DECLEAR_DEBUGFS_OPS(select_queue, NULL, select_queue_show, select_queue_store);
@@ -374,7 +375,8 @@ static int txring_intr_mask_store(struct mce_pf *pf, struct mce_hw *hw,
 		hw->ops->enable_txrxring_irq(vsi->tx_rings[ring_id]);
 	dev_warn(mce_pf_to_dev(pf), "%s en:%d txring_id:%d\n", __func__, en,
 		 ring_id);
-	return count;
+
+	return 0;
 }
 
 DECLEAR_DEBUGFS_OPS(txring_intr_mask, NULL, NULL, txring_intr_mask_store);
@@ -414,17 +416,17 @@ static int __mce_check_dvlan(u32 proto, u32 id, enum mce_dvlan_type *type)
 static int set_dvlan_store(struct mce_pf *pf, struct mce_hw *hw, char *buf,
 			   size_t count)
 {
-	struct net_device *netdev = pf->vsi[0]->netdev;
-	struct mce_dvlan_ctrl *dvc = &pf->dvlan_ctrl;
 	struct mce_vf *vf = NULL;
-	int o_proto, i_proto;
 	int cnt = 0;
+	struct mce_dvlan_ctrl *dvc = &pf->dvlan_ctrl;
+	unsigned int o_proto, i_proto;
+	struct net_device *netdev = pf->vsi[0]->netdev;
 
 	memset(dvc, 0, sizeof(struct mce_dvlan_ctrl));
 	/* enable(1/0) + outer_vlan_type(8100/88a8) + outer_vlan_vla(vid) +
 	 * inner_vlan_type(8100/88a8) + inner_vlan_val(vid)
 	 */
-	cnt = sscanf(buf, "%d %x %hd %x %hd", &dvc->en, &o_proto,
+	cnt = sscanf(buf, "%d %x %hu %x %hu", &dvc->en, &o_proto,
 		     &dvc->outer_hdr.vid, &i_proto, &dvc->inner_hdr.vid);
 	if (cnt != 5)
 		return -EINVAL;
@@ -450,10 +452,10 @@ static int set_dvlan_store(struct mce_pf *pf, struct mce_hw *hw, char *buf,
 		/* enable vlan filter */
 		hw->ops->add_vlan_filter(hw, dvc->outer_hdr.vid);
 		if (!test_bit(MCE_FLAG_SRIOV_ENA, pf->flags))
-			return count;
+			return 0;
 		vf = mce_pf_to_vf(pf);
 		if (!vf || !vf->vfinfo)
-			return count;
+			return 0;
 		/* pf take as vf 0, when turn on sriov */
 		mce_vf_setup_flr_vlan(pf, PFINFO_IDX, dvc->outer_hdr.vid);
 	} else {
@@ -477,7 +479,7 @@ static int set_dvlan_store(struct mce_pf *pf, struct mce_hw *hw, char *buf,
 		hw->ops->set_vlan_strip(hw, netdev->features);
 	}
 
-	return count;
+	return 0;
 }
 
 DECLEAR_DEBUGFS_OPS(set_dvlan, NULL, set_dvlan_show, set_dvlan_store);
@@ -516,7 +518,7 @@ static int priv_header_store(struct mce_pf *pf, struct mce_hw *hw, char *buf,
 		hw->ops->set_dma_tso_cnts_en(hw, pf->priv_h.en);
 		hw->ops->set_max_pktlen(hw, netdev->mtu);
 	}
-	return count;
+	return 0;
 }
 
 DECLEAR_DEBUGFS_OPS(priv_header, NULL, priv_header_show, priv_header_store);
@@ -534,11 +536,11 @@ static int mbx_event_debug_store(struct mce_pf *pf, struct mce_hw *hw,
 		mce_broadcast_event_to_vf(pf, event_id, 1000);
 	} else if (nr_vf < 128) {
 		mce_mbx_send_event_to_vf(&pf->hw, nr_vf, event_id, 1000);
-	} else { /* to fw */
+	} else { // to fw
 		mce_mbx_send_event(&pf->hw.fw_mbx, event_id, 1000);
 	}
 
-	return count;
+	return 0;
 }
 
 DECLEAR_DEBUGFS_OPS(mbx_event_debug, NULL, NULL, mbx_event_debug_store);
@@ -547,8 +549,8 @@ static int rxring_info_show(struct mce_pf *pf, struct mce_hw *hw, char *buf,
 			    int buf_sz)
 {
 	struct mce_vsi *vsi = mce_get_main_vsi(pf);
-	struct mce_rx_desc_up *rx_desc = NULL;
 	struct mce_ring *rx_ring = NULL;
+	struct mce_rx_desc_up *rx_desc = NULL;
 	int s_id, e_id;
 	int ret = 0, i;
 #define __DMA_REG_RX_DESC_HEAD (0x3c)
@@ -603,7 +605,8 @@ static int rxring_info_store(struct mce_pf *pf, struct mce_hw *hw, char *buf,
 	pf->d_ringinfo.rxring_start = s_id;
 	pf->d_ringinfo.rxring_end = e_id;
 	pf->d_ringinfo.rxring_valid = true;
-	return count;
+
+	return 0;
 }
 
 DECLEAR_DEBUGFS_OPS(rxring_info, NULL, rxring_info_show, rxring_info_store);
@@ -617,8 +620,8 @@ static int txring_info_show(struct mce_pf *pf, struct mce_hw *hw, char *buf,
 			    int buf_sz)
 {
 	struct mce_vsi *vsi = mce_get_main_vsi(pf);
-	struct mce_tx_buf *tx_buf = NULL;
 	struct mce_ring *tx_ring = NULL;
+	struct mce_tx_buf *tx_buf = NULL;
 	struct mce_tx_desc *eop_desc;
 	int s_id, e_id;
 	int ret = 0, i;
@@ -672,7 +675,7 @@ static int txring_info_show(struct mce_pf *pf, struct mce_hw *hw, char *buf,
 		if (eop_desc) {
 			ret += sprintf(buf + ret, "next_to_watch:\n");
 			ret += __print_desc(buf + ret, eop_desc,
-					sizeof(*eop_desc));
+					    sizeof(*eop_desc));
 			ret += sprintf(buf + ret, "\n");
 		} else {
 			ret += sprintf(buf + ret, "next_to_watch: no\n");
@@ -697,7 +700,8 @@ static int txring_info_store(struct mce_pf *pf, struct mce_hw *hw, char *buf,
 	pf->d_ringinfo.txring_start = s_id;
 	pf->d_ringinfo.txring_end = e_id;
 	pf->d_ringinfo.txring_valid = true;
-	return count;
+
+	return 0;
 }
 
 DECLEAR_DEBUGFS_OPS(txring_info, NULL, txring_info_show, txring_info_store);
@@ -733,7 +737,7 @@ static int rx_wrr_store(struct mce_pf *pf, struct mce_hw *hw, char *buf,
 
 	memcpy(hw->vmark, vmark, sizeof(vmark));
 
-	return count;
+	return 0;
 }
 
 DECLEAR_DEBUGFS_OPS(rx_wrr, NULL, rx_wrr_show, rx_wrr_store);
@@ -741,8 +745,8 @@ DECLEAR_DEBUGFS_OPS(rx_wrr, NULL, rx_wrr_show, rx_wrr_store);
 static int ring_mbx_show(struct mce_pf *pf, struct mce_hw *hw, char *buf,
 			 int buf_sz)
 {
-	bool en = false;
 	int ret = 0;
+	bool en = false;
 
 	en = !!test_bit(MCE_FLAG_MBX_CTRL_ENA, pf->flags);
 	ret += sprintf(buf + ret, "ring mbx ctrl enable: %s\n",
@@ -780,7 +784,7 @@ static int ring_mbx_store(struct mce_pf *pf, struct mce_hw *hw, char *buf,
 		set_bit(MCE_FLAG_MBX_DATA_ENA, pf->flags);
 	}
 
-	return count;
+	return 0;
 }
 
 DECLEAR_DEBUGFS_OPS(ring_mbx, NULL, ring_mbx_show, ring_mbx_store);
@@ -788,8 +792,8 @@ DECLEAR_DEBUGFS_OPS(ring_mbx, NULL, ring_mbx_show, ring_mbx_store);
 static int mbx_debug_show(struct mce_pf *pf, struct mce_hw *hw, char *buf,
 			  int buf_sz)
 {
-	struct mce_mbx_info *mbx = &hw->fw_mbx;
 	int i, ret = 0;
+	struct mce_mbx_info *mbx = &hw->fw_mbx;
 
 	ret += sprintf(buf,
 		"%s: tx_event:%d tx_event_err:%d, tx_req:%d tx_shm_lock_timeout:%d\n\t"
@@ -805,8 +809,7 @@ static int mbx_debug_show(struct mce_pf *pf, struct mce_hw *hw, char *buf,
 		mbx = &hw->vf_mbx[i];
 
 		ret += sprintf(buf + ret,
-			"%s: tx_event:%d tx_event_err:%d, tx_req:%d "
-			"tx_shm_lock_timeout:%d\n\t"
+			"%s: tx_event:%d tx_event_err:%d, tx_req:%d tx_shm_lock_timeout:%d\n\t"
 			"rx_resp:%d rx_req_shm_lock_err:%d rx_resp_shm_lock_err:%d\n",
 			mbx->name, mbx->stats.tx_event_cnt,
 			mbx->stats.tx_event_err_cnt, mbx->stats.tx_req_cnt,
@@ -829,7 +832,8 @@ static int tx_drop_en_store(struct mce_pf *pf, struct mce_hw *hw, char *buf,
 		return -EINVAL;
 
 	pf->tx_drop_en = debug_tx;
-	return count;
+
+	return 0;
 }
 
 DECLEAR_DEBUGFS_OPS(tx_drop_en, NULL, NULL, tx_drop_en_store);
@@ -886,55 +890,28 @@ static int autoneg_show(struct mce_pf *pf, struct mce_hw *hw, char *buf,
 static int autoneg_store(struct mce_pf *pf, struct mce_hw *hw, char *buf,
 			 size_t count)
 {
-	int err = -EINVAL;
 	long enable = 0;
+	int err = -EINVAL;
 
 	if (kstrtol(buf, 10, &enable))
 		return -EINVAL;
 
 	err = mce_mbx_set_autoneg(hw, !!enable);
-	return err ? err : count;
+	return err;
 }
 
 DECLEAR_DEBUGFS_OPS(autoneg, NULL, autoneg_show, autoneg_store);
-
-static int disable_40_100g_card_25g_and_below_show(struct mce_pf *pf,
-						   struct mce_hw *hw, char *buf,
-						   int buf_sz)
-{
-	return snprintf(buf, buf_sz, "%d\n",
-			READ_ONCE(hw->disable_40_100g_card_25g_and_below));
-}
-
-static int disable_40_100g_card_25g_and_below_store(struct mce_pf *pf,
-						    struct mce_hw *hw, char *buf,
-						    size_t count)
-{
-	long enable;
-
-	if (kstrtol(buf, 10, &enable) || (enable != 0 && enable != 1))
-		return -EINVAL;
-
-	WRITE_ONCE(hw->disable_40_100g_card_25g_and_below, !!enable);
-	return count;
-}
-
-DECLEAR_DEBUGFS_OPS(disable_40_100g_card_25g_and_below, NULL,
-		    disable_40_100g_card_25g_and_below_show,
-		    disable_40_100g_card_25g_and_below_store);
 
 static int is_valid_si(int si_main, int si_pre, int si_post1, int si_post2,
 		       int si_post3)
 {
 	if (si_main > 63 || si_pre > 63 || si_post1 > 63 || si_post2 > 63 ||
-	    si_post3 > 63) {
+	    si_post3 > 63)
 		return 0;
-	}
 
 	if (si_main < -63 || si_pre < -63 || si_post1 < -63 || si_post2 < -63 ||
-	    si_post3 < -63) {
+	    si_post3 < -63)
 		return 0;
-	}
 	return 1;
 }
 
@@ -959,13 +936,13 @@ static int snprintf_si(char *buf, int buf_sz, signed char port_si[4][6])
 
 static int si_show(struct mce_pf *pf, struct mce_hw *hw, char *buf, int buf_sz)
 {
+	int j, err, cnt = 0;
+	signed char port_si[4][6];
 	static const char * const serdes_str[] = {
 		[SERDES_25G_100G] = "SERDES_25G_100G",
 		[SERDES_10G_40G] = "SERDES_10G_40G",
 		[SERDES_1G] = "SERDES_1G",
 	};
-	signed char port_si[4][6];
-	int j, err, cnt = 0;
 
 	if (mce_get_port_si(hw, port_si))
 		return sprintf(buf, " IO Error\n");
@@ -1019,7 +996,7 @@ static int si_store(struct mce_pf *pf, struct mce_hw *hw, char *buf,
 			return -EINVAL;
 		}
 
-		for (i = 0; i < 5; i++) {
+		for (i = 0; i < 4; i++) {
 			if (is_valid_si(port_si[i][0], port_si[i][1],
 					port_si[i][2], port_si[i][3],
 					port_si[i][4]) == 0) {
@@ -1050,7 +1027,7 @@ static int si_store(struct mce_pf *pf, struct mce_hw *hw, char *buf,
 	}
 
 	err = mce_set_port_si(hw, port_si);
-	return err ? err : count;
+	return err;
 }
 
 DECLEAR_DEBUGFS_OPS(si, NULL, si_show, si_store);
@@ -1096,85 +1073,18 @@ static int sfp_tx_disable_show(struct mce_pf *pf, struct mce_hw *hw, char *buf,
 static int sfp_tx_disable_store(struct mce_pf *pf, struct mce_hw *hw, char *buf,
 				size_t count)
 {
-	int err = -EINVAL;
 	long enable = 0;
+	int err = -EINVAL;
 
 	if (kstrtol(buf, 10, &enable))
 		return -EINVAL;
 
 	err = mce_mbx_set_phy_func(hw, PHY_FUN_SFP_TX_DISABLE, !!enable, 0);
-	return err ? err : count;
+	return err;
 }
 
 DECLEAR_DEBUGFS_OPS(sfp_tx_disable, NULL, sfp_tx_disable_show,
 		    sfp_tx_disable_store);
-
-/* Export per-RX-ring page and traffic counters in a stable, machine-readable
- * form. The counters are cumulative from ring creation; userspace computes
- * interval deltas when it needs rates or reuse ratios.
- */
-static int rx_page_stats_show(struct mce_pf *pf, struct mce_hw *hw,
-			      char *buf, int buf_sz)
-{
-	struct mce_vsi *vsi = mce_get_main_vsi(pf);
-	int cnt = 0;
-	u16 i;
-
-	for (i = 0; i < vsi->num_rxq; i++) {
-		struct mce_ring_stats *ring_stats;
-		int pp_stats_supported = 0;
-		struct mce_ring *rx_ring;
-		int pp_release = 0;
-		unsigned int start;
-		u32 pp_hold = 0;
-		u64 bytes;
-		u64 pkts;
-
-		rx_ring = READ_ONCE(vsi->rx_rings[i]);
-		if (!rx_ring)
-			continue;
-
-		ring_stats = READ_ONCE(rx_ring->ring_stats);
-		if (!ring_stats)
-			continue;
-
-		do {
-			start = u64_stats_fetch_begin(&ring_stats->syncp);
-			pkts = ring_stats->stats.pkts;
-			bytes = ring_stats->stats.bytes;
-		} while (u64_stats_fetch_retry(&ring_stats->syncp, start));
-
-		if (cnt >= buf_sz)
-			break;
-
-		cnt += scnprintf(buf + cnt, buf_sz - cnt,
-				 "queue=%u packets=%llu bytes=%llu "
-				 "alloc_page_ok=%llu alloc_page_failed=%llu "
-				 "page_reuse_ok=%llu page_reuse_reserved=%llu "
-				 "page_reuse_refcnt=%llu page_reuse_offset=%llu "
-				 "pp_alloc_ok=%llu pp_alloc_fail=%llu "
-				 "pp_recycle=%llu pp_put=%llu pp_re_poll=%llu "
-				 "page_pool_stats_supported=%d page_pool_hold=%u "
-				 "page_pool_release=%d\n",
-				 i, pkts, bytes,
-				 READ_ONCE(ring_stats->rx_stats.alloc_page_ok),
-				 READ_ONCE(ring_stats->rx_stats.alloc_page_failed),
-				 READ_ONCE(ring_stats->rx_stats.page_reuse_ok),
-				 READ_ONCE(ring_stats->rx_stats.page_reuse_reserved),
-				 READ_ONCE(ring_stats->rx_stats.page_reuse_refcnt),
-				 READ_ONCE(ring_stats->rx_stats.page_reuse_offset),
-				 READ_ONCE(ring_stats->rx_stats.pp_alloc_ok),
-				 READ_ONCE(ring_stats->rx_stats.pp_alloc_fail),
-				 READ_ONCE(ring_stats->rx_stats.pp_recycle),
-				 READ_ONCE(ring_stats->rx_stats.pp_put),
-				 READ_ONCE(ring_stats->rx_stats.pp_re_poll),
-				 pp_stats_supported, pp_hold, pp_release);
-	}
-
-	return cnt;
-}
-
-DECLEAR_DEBUGFS_OPS(rx_page_stats, NULL, rx_page_stats_show, NULL);
 
 static int prbs_show(struct mce_pf *pf, struct mce_hw *hw, char *buf,
 		     int buf_sz)
@@ -1186,20 +1096,19 @@ static int prbs_show(struct mce_pf *pf, struct mce_hw *hw, char *buf,
 static int prbs_store(struct mce_pf *pf, struct mce_hw *hw, char *buf,
 		      size_t count)
 {
-	int err = -EINVAL;
 	long prbs = 0;
+	int err = -EINVAL;
 
 	if (kstrtol(buf, 10, &prbs))
 		return -EINVAL;
 	if (prbs != 0 && prbs != 8081 && prbs != 9 && prbs != 15 &&
 	    prbs != 23 && prbs != 31) {
-		dev_err(mce_pf_to_dev(pf),
-			"invalid input: valid value is:0,9,15,23,31,8081\n");
+		pr_info("invalid input: valid value is:0,9,15,23,31,8081\n");
 		return -EINVAL;
 	}
 
 	err = mce_mbx_set_phy_func(hw, PHY_FUN_PRBS, prbs, 0);
-	return err ? err : count;
+	return err;
 }
 
 DECLEAR_DEBUGFS_OPS(prbs, NULL, prbs_show, prbs_store);
@@ -1218,14 +1127,14 @@ static int link_traing_show(struct mce_pf *pf, struct mce_hw *hw, char *buf,
 static int link_traing_store(struct mce_pf *pf, struct mce_hw *hw, char *buf,
 			     size_t count)
 {
-	int err = -EINVAL;
 	long enable = 0;
+	int err = -EINVAL;
 
 	if (kstrtol(buf, 10, &enable))
 		return -EINVAL;
 
 	err = mce_mbx_set_link_traning_en(hw, enable);
-	return err ? err : count;
+	return err;
 }
 
 DECLEAR_DEBUGFS_OPS(link_traing, NULL, link_traing_show, link_traing_store);
@@ -1234,7 +1143,7 @@ static int pf_reset_store(struct mce_pf *pf, struct mce_hw *hw, char *buf,
 			  size_t count)
 {
 	set_bit(MCE_FLAG_PF_RESET_ENA, pf->flags);
-	return count;
+	return 0;
 }
 
 DECLEAR_DEBUGFS_OPS(pf_reset, NULL, NULL, pf_reset_store);
@@ -1268,7 +1177,7 @@ static int pci_store(struct mce_pf *pf, struct mce_hw *hw, char *buf,
 		return -EINVAL;
 
 	err = mce_mbx_set_phy_func(hw, PHY_FUN_PCI_LANE, gen, lanes);
-	return err ? err : count;
+	return err;
 }
 
 DECLEAR_DEBUGFS_OPS(pci, NULL, pci_show, pci_store);
@@ -1293,8 +1202,8 @@ static int pri2buf_store(struct mce_pf *pf, struct mce_hw *hw, char *buf,
 {
 	struct mce_dcb *dcb = pf->dcb;
 	struct mce_pfc_cfg *pfccfg = &dcb->cur_pfccfg;
-	int pri2buf[MCE_MAX_PRIORITY];
 	int cnt, i;
+	int pri2buf[MCE_MAX_PRIORITY];
 
 	if (!test_bit(MCE_FLAG_RX_BUFFER_MANUALLY, pf->flags))
 		return -EINVAL;
@@ -1311,7 +1220,7 @@ static int pri2buf_store(struct mce_pf *pf, struct mce_hw *hw, char *buf,
 		pfccfg->rx_pri2buf[i] = pri2buf[i];
 	}
 
-	return count;
+	return 0;
 }
 
 DECLEAR_DEBUGFS_OPS(pri2buf, NULL, pri2buf_show, pri2buf_store);
@@ -1334,7 +1243,7 @@ static int buffer_size_show(struct mce_pf *pf, struct mce_hw *hw, char *buf,
 		       pfccfg->fifo_depth[2] * 64, pfccfg->fifo_depth[3] * 64,
 		       pfccfg->fifo_depth[4] * 64, pfccfg->fifo_depth[5] * 64,
 		       pfccfg->fifo_depth[6] * 64, pfccfg->fifo_depth[7] * 64);
-	/* setup the new rx setup */
+
 	return ret;
 }
 
@@ -1344,8 +1253,9 @@ static int buffer_size_store(struct mce_pf *pf, struct mce_hw *hw, char *buf,
 	struct mce_dcb *dcb = pf->dcb;
 	struct mce_pfc_cfg *pfccfg = &dcb->cur_pfccfg;
 	int fifo[MCE_MAX_PRIORITY];
-	int tmp = 0, cnt;
 	int sum = 0, i;
+	int tmp = 0, cnt;
+
 	/* at least 1024 */
 	if (!test_bit(MCE_FLAG_RX_BUFFER_MANUALLY, pf->flags))
 		return -EINVAL;
@@ -1378,7 +1288,7 @@ static int buffer_size_store(struct mce_pf *pf, struct mce_hw *hw, char *buf,
 
 	hw->ops->setup_rx_buffer(hw);
 
-	return count;
+	return 0;
 }
 
 DECLEAR_DEBUGFS_OPS(buffer_size, NULL, buffer_size_show, buffer_size_store);
@@ -1401,7 +1311,7 @@ static int tx_debug_store(struct mce_pf *pf, struct mce_hw *hw, char *buf,
 		return -EINVAL;
 
 	pf->debug_tx = debug_tx;
-	return count;
+	return 0;
 }
 
 DECLEAR_DEBUGFS_OPS(tx_debug, NULL, tx_debug_show, tx_debug_store);
@@ -1435,7 +1345,7 @@ static int vport_store(struct mce_pf *pf, struct mce_hw *hw, char *buf,
 		return -EINVAL;
 	pf->default_vport = d_vport;
 	hw->vf.ops->set_vf_default_vport(hw, d_vport);
-	return count;
+	return 0;
 }
 
 DECLEAR_DEBUGFS_OPS(default_vport, NULL, vport_show, vport_store);
@@ -1451,8 +1361,8 @@ static int axi_mhz_states_show(struct mce_pf *pf, struct mce_hw *hw, char *buf,
 static int axi_mhz_states_store(struct mce_pf *pf, struct mce_hw *hw, char *buf,
 				size_t count)
 {
-	u32 axi_mhz = 0;
 	int err = 0;
+	u32 axi_mhz = 0;
 
 	if (kstrtou32(buf, 0, &axi_mhz))
 		return -EINVAL;
@@ -1461,7 +1371,7 @@ static int axi_mhz_states_store(struct mce_pf *pf, struct mce_hw *hw, char *buf,
 	if (err)
 		return err;
 
-	return count;
+	return 0;
 }
 
 DECLEAR_DEBUGFS_OPS(axi_mhz, NULL, axi_mhz_states_show, axi_mhz_states_store);
@@ -1480,8 +1390,8 @@ static int rdma_prio_show(struct mce_pf *pf, struct mce_hw *hw, char *buf,
 			  int buf_sz)
 {
 	struct iidc_core_dev_info *cdev_info = pf->cdev_infos;
-	char string[30];
 	int cnt = 0;
+	char string[30];
 
 	if (!cdev_info)
 		return -ENODEV;
@@ -1498,8 +1408,8 @@ static int rdma_prio_store(struct mce_pf *pf, struct mce_hw *hw, char *buf,
 	struct iidc_core_dev_info *cdev_info = pf->cdev_infos;
 	struct mce_vsi *vsi = mce_get_main_vsi(pf);
 	struct net_device *netdev;
-	struct iidc_event *event;
 	u16 valid = 0;
+	struct iidc_event *event;
 
 	netdev = mce_get_main_net_dev(pf);
 	if (!cdev_info)
@@ -1516,7 +1426,7 @@ static int rdma_prio_store(struct mce_pf *pf, struct mce_hw *hw, char *buf,
 
 	if (valid & 0x80) {
 		dev_err(mce_pf_to_dev(pf),
-			"never use prio 7, reserved for qp1\n");
+			"never use prio 7, reseved for qp1\n");
 		return -EINVAL;
 	}
 
@@ -1537,7 +1447,7 @@ static int rdma_prio_store(struct mce_pf *pf, struct mce_hw *hw, char *buf,
 	mce_recover_dcb(pf);
 	mce_reset_vf(netdev);
 
-	return count;
+	return 0;
 }
 
 DECLEAR_DEBUGFS_OPS(rdma_prio, NULL, rdma_prio_show, rdma_prio_store);
@@ -1551,18 +1461,6 @@ static int debugfs_cdev_name_show(struct mce_pf *pf, struct mce_hw *hw,
 }
 
 DECLEAR_DEBUGFS_OPS(cdev_name, NULL, debugfs_cdev_name_show, NULL);
-
-static int fdir_usage_show(struct mce_pf *pf, struct mce_hw *hw,
-			   char *buf, int buf_sz)
-{
-	int cnt = 0;
-
-	cnt += SNPRINTF("fdir flow engine: unsupported\n");
-
-	return cnt;
-}
-
-DECLEAR_DEBUGFS_OPS(fdir_usage, NULL, fdir_usage_show, NULL);
 
 DECLEAR_DEBUGFS_OPS(rx_states, NULL, debugfs_rx_states_show,
 		    mce_debugfs_queue_write);
@@ -1583,77 +1481,77 @@ DECLEAR_DEBUGFS_OPS(hwets_states, NULL, hwets_states_show, NULL);
 #define PMA_OFF(off) ((((off) - 0x6000) << 2))
 
 struct dst_info {
-	u8 __iomem *addr_base;
+	char *addr_base;
 	bool is_pma;
 	bool is_soc;
 	int max_size;
 };
 
-static u8 __iomem *dst_to_addr(struct mce_hw *hw, const char *dst_name,
-			       struct dst_info *dst)
+static char *dst_to_addr(struct mce_hw *hw, const char *dst_name,
+			 struct dst_info *dst)
 {
 	memset(dst, 0, sizeof(*dst));
 
-	if (!strcmp(dst_name, "bar0")) {
+	if (strcmp(dst_name, "bar0") == 0) {
 		if (hw->bar_1th) {
 			dst->addr_base = hw->bar_1th;
 			dst->max_size = pci_resource_len(hw->pdev, 0);
 		}
-	} else if (!strcmp(dst_name, "bar2")) {
+	} else if (strcmp(dst_name, "bar2") == 0) {
 		if (hw->bar_2th) {
 			dst->addr_base = hw->bar_2th;
 			dst->max_size = pci_resource_len(hw->pdev, 2);
 		}
-	} else if (!strcmp(dst_name, "bar4")) {
+	} else if (strcmp(dst_name, "bar4") == 0) {
 		if (hw->bar_3th) {
 			dst->addr_base = hw->bar_3th;
 			dst->max_size = pci_resource_len(hw->pdev, 4);
 		}
-	} else if (!strcmp(dst_name, "rdma")) {
+	} else if (strcmp(dst_name, "rdma") == 0) {
 		if (hw->rdma_bar_base) {
 			dst->addr_base = hw->rdma_bar_base;
 			dst->max_size = 1 * 1024 * 1024;
 		}
-	} else if (!strcmp(dst_name, "rpu")) {
+	} else if (strcmp(dst_name, "rpu") == 0) {
 		if (hw->npu_bar_base) {
 			dst->addr_base = hw->npu_bar_base;
 			dst->max_size = 16 * 1024 * 1024;
 		}
-	} else if (!strcmp(dst_name, "pma")) {
+	} else if (strcmp(dst_name, "pma") == 0) {
 		if (hw->eth_bar_base) {
 			dst->addr_base = hw->eth_bar_base + 0x50000;
 			dst->is_pma = 1;
 			dst->max_size = 0x10000;
 		}
-	} else if (!strcmp(dst_name, "pcs")) {
+	} else if (strcmp(dst_name, "pcs") == 0) {
 		if (hw->eth_bar_base) {
 			dst->addr_base = hw->eth_bar_base + PCS_OFF;
 			dst->max_size = 0x7400;
 		}
-	} else if (!strcmp(dst_name, "cesoc")) {
+	} else if (strcmp(dst_name, "cesoc") == 0) {
 		if (hw->eth_bar_base) {
 			dst->addr_base = hw->eth_bar_base + PCS_OFF + 0x6800;
 			dst->max_size = 0x400;
 		}
-	} else if (!strcmp(dst_name, "cemdio")) {
+	} else if (strcmp(dst_name, "cemdio") == 0) {
 		if (hw->eth_bar_base) {
 			dst->addr_base = hw->eth_bar_base + PCS_OFF + 0x6c00;
 			dst->max_size = 0x400;
 		}
-	} else if (!strcmp(dst_name, "cean")) {
+	} else if (strcmp(dst_name, "cean") == 0) {
 		if (hw->eth_bar_base) {
 			dst->addr_base = hw->eth_bar_base + PCS_OFF + 0x7000;
 			dst->max_size = 0x400;
 		}
-	} else if (!strcmp(dst_name, "cemac")) {
+	} else if (strcmp(dst_name, "cemac") == 0) {
 		if (hw->eth_bar_base) {
 			dst->addr_base = hw->eth_bar_base + PCS_OFF + 0x4000;
 			dst->max_size = 0x2800;
 		}
-	} else if (!strcmp(dst_name, "soc")) {
+	} else if (strcmp(dst_name, "soc") == 0) {
 		dst->is_soc = true;
 		dst->max_size = 0x60000000;
-	} else if (!strcmp(dst_name, "nic")) {
+	} else if (strcmp(dst_name, "nic") == 0) {
 		if (hw->eth_bar_base) {
 			dst->addr_base = hw->eth_bar_base;
 			dst->max_size = pci_resource_len(hw->pdev, 4);
@@ -1665,18 +1563,19 @@ static u8 __iomem *dst_to_addr(struct mce_hw *hw, const char *dst_name,
 static int reg_rw_store(struct mce_pf *pf, struct mce_hw *hw, char *buf,
 			size_t count)
 {
-	int err = 0, reg_off = 0, reg_v = 0, reg_cnt = 1, cnt, i;
 	struct device *dev = mce_pf_to_dev(pf);
-	struct dst_info dst_base;
-	u8 __iomem *reg_base_addr;
 	char dst_name[32];
+	unsigned int reg_off = 0, reg_v = 0;
+	int err = 0, reg_cnt = 1, cnt, i;
+	char *reg_base_addr;
+	struct dst_info dst_base;
 
 	pf->debugfs_reg_rd_has_output = false;
 
 	if (strstr(buf, "help")) {
 		goto err_quit_usage;
 	} else if (strstr(buf, "rd")) {
-		cnt = sscanf(buf, "%s rd 0x%x %d", dst_name, &reg_off,
+		cnt = sscanf(buf, "%31s rd 0x%x %d", dst_name, &reg_off,
 			     &reg_cnt);
 		if (cnt < 2) {
 			err = -EINVAL;
@@ -1730,7 +1629,7 @@ static int reg_rw_store(struct mce_pf *pf, struct mce_hw *hw, char *buf,
 		pf->debugfs_buf_msg_size = cnt;
 		pf->debugfs_reg_rd_has_output = true;
 	} else if (strstr(buf, "wr")) {
-		cnt = sscanf(buf, "%s wr 0x%x 0x%x", dst_name, &reg_off,
+		cnt = sscanf(buf, "%31s wr 0x%x 0x%x", dst_name, &reg_off,
 			     &reg_v);
 		if (cnt != 3) {
 			err = -EINVAL;
@@ -1770,7 +1669,7 @@ static int reg_rw_store(struct mce_pf *pf, struct mce_hw *hw, char *buf,
 		goto err_quit_usage;
 	}
 
-	return count;
+	return 0;
 err_quit_usage:
 	dev_info(dev,
 		 "Usage:\n\t<dst> rd <reg_off:hex> [cnt]\n\t"
@@ -1817,7 +1716,7 @@ static int dump_v_store(struct mce_pf *pf, struct mce_hw *hw, char *buf,
 	if (mce_mbx_set_dump(hw, dump_v))
 		return -EIO;
 
-	return count;
+	return 0;
 }
 
 DECLEAR_DEBUGFS_OPS(dump_v, NULL, get_dump_buf, dump_v_store);
@@ -1862,10 +1761,10 @@ static ssize_t mce_emit_cpumask_cpulist(char *buf, size_t size,
 					const struct cpumask *mask)
 {
 	ssize_t len = 0;
+	int cpu;
 	int range_start = -1;
 	int prev_cpu = -1;
 	bool first = true;
-	int cpu;
 
 	for_each_cpu(cpu, mask) {
 		if (range_start < 0) {
@@ -1917,8 +1816,8 @@ static int q_vector_affinity_show(struct mce_pf *pf, struct mce_hw *hw,
 				  char *buf, int buf_sz)
 {
 	struct mce_vsi *vsi = mce_get_main_vsi(pf);
-	int cnt = 0;
 	int i;
+	int cnt = 0;
 
 	if (!vsi)
 		return SNPRINTF("main vsi unavailable\n");
@@ -1929,12 +1828,8 @@ static int q_vector_affinity_show(struct mce_pf *pf, struct mce_hw *hw,
 
 	mce_for_each_q_vector(vsi, i) {
 		struct mce_q_vector *q_vector = vsi->q_vectors[i];
-		const struct cpumask *effective_mask = NULL;
-		const struct cpumask *irq_mask = NULL;
 		u16 tx_base = 0, rx_base = 0;
-		char effective_cpulist[128];
-		char qvec_cpulist[128];
-		char irq_cpulist[128];
+		char cpulist[128];
 		char tx_range[32];
 		char rx_range[32];
 		int irq_num = -1;
@@ -1943,35 +1838,17 @@ static int q_vector_affinity_show(struct mce_pf *pf, struct mce_hw *hw,
 			continue;
 
 		mce_vsi_get_q_vector_q_base(vsi, i, &tx_base, &rx_base);
-		mce_emit_cpumask_cpulist(qvec_cpulist, sizeof(qvec_cpulist),
+		mce_emit_cpumask_cpulist(cpulist, sizeof(cpulist),
 					 &q_vector->affinity_mask);
 		mce_emit_q_range(tx_range, sizeof(tx_range), tx_base,
 				 q_vector->num_ring_tx);
 		mce_emit_q_range(rx_range, sizeof(rx_range), rx_base,
 				 q_vector->num_ring_rx);
-		if (vsi->irqs_ready) {
+		if (vsi->irqs_ready)
 			irq_num = mce_get_irq_num(pf, vsi->base_vector + i);
-			irq_mask = irq_get_affinity_mask(irq_num);
-			effective_mask = irq_get_affinity_mask(irq_num);
-		}
 
-		if (irq_mask)
-			mce_emit_cpumask_cpulist(irq_cpulist, sizeof(irq_cpulist),
-						 irq_mask);
-		else
-			scnprintf(irq_cpulist, sizeof(irq_cpulist), "none");
-
-		if (effective_mask)
-			mce_emit_cpumask_cpulist(effective_cpulist,
-						 sizeof(effective_cpulist),
-						 effective_mask);
-		else
-			scnprintf(effective_cpulist, sizeof(effective_cpulist), "none");
-
-		cnt += SNPRINTF("vec=%d irq=%d txq=%s rxq=%s qvec_cpus=%s irq_cpus=%s "
-				"effective_cpus=%s %s\n",
-				i, irq_num, tx_range, rx_range, qvec_cpulist,
-				irq_cpulist, effective_cpulist,
+		cnt += SNPRINTF("vec=%d irq=%d txq=%s rxq=%s cpus=%s %s\n", i,
+				irq_num, tx_range, rx_range, cpulist,
 				q_vector->name[0] ? q_vector->name : "-");
 		if (cnt >= buf_sz - 1)
 			break;
@@ -1999,16 +1876,18 @@ static int vf_rate_info_store(struct mce_pf *pf, struct mce_hw *hw, char *buf,
 			      size_t count)
 {
 	u32 qos_ms;
+	int ret;
 
 	if (!test_bit(MCE_FLAG_SRIOV_ENA, pf->flags))
 		return -EPERM;
 
-	if (kstrtou32(buf, 10, &qos_ms))
+	ret = kstrtouint(buf, 10, &qos_ms);
+	if (ret)
 		return -EINVAL;
 
 	hw->vf_rate_qos.interal = qos_ms % 100;
 	mce_set_bw_limit_init(pf);
-	return count;
+	return 0;
 }
 
 DECLEAR_DEBUGFS_OPS(vf_rate_info, NULL, vf_rate_info_show, vf_rate_info_store);
@@ -2036,7 +1915,6 @@ static void debugfs_command_help(struct device *dev, char *cmd_buf)
  * @buf: where to find the user's data
  * @count: the length of the user's data
  * @ppos: file position offset
- * Returns: The result of the operation.
  */
 static ssize_t mce_debugfs_command_write(struct file *filp,
 					 const char __user *buf, size_t count,
@@ -2147,9 +2025,10 @@ void mce_debugfs_pf_init(struct mce_pf *pf)
 		struct net_device *netdev = pf->vsi[0]->netdev;
 
 		if (netdev) {
-			pf->mce_debugfs_eth_symlink = debugfs_create_symlink(netdev_name(netdev),
-									     mce_debugfs_root,
-									pci_name(pf->hw.pdev));
+			pf->mce_debugfs_eth_symlink =
+				debugfs_create_symlink(netdev_name(netdev),
+						       mce_debugfs_root,
+						       pci_name(pf->hw.pdev));
 		}
 	}
 
@@ -2171,11 +2050,9 @@ void mce_debugfs_pf_init(struct mce_pf *pf)
 	DEBUGFS_CREATE_FILE(temperature, 0644);
 	DEBUGFS_CREATE_FILE(pf_sriov_en_st, 0644);
 	DEBUGFS_CREATE_FILE(autoneg, 0644);
-	DEBUGFS_CREATE_FILE(disable_40_100g_card_25g_and_below, 0644);
 	DEBUGFS_CREATE_FILE(si, 0644);
 	DEBUGFS_CREATE_FILE(sfp, 0644);
 	DEBUGFS_CREATE_FILE(sfp_tx_disable, 0644);
-	DEBUGFS_CREATE_FILE(rx_page_stats, 0444);
 	DEBUGFS_CREATE_FILE(prbs, 0644);
 	DEBUGFS_CREATE_FILE(link_traing, 0644);
 	DEBUGFS_CREATE_FILE(pf_reset, 0644);
@@ -2185,7 +2062,6 @@ void mce_debugfs_pf_init(struct mce_pf *pf)
 	DEBUGFS_CREATE_FILE(tx_debug, 0600);
 	DEBUGFS_CREATE_FILE(fd_rx_debug, 0600);
 	DEBUGFS_CREATE_FILE(fd_query_rule, 0600);
-	DEBUGFS_CREATE_FILE(fdir_usage, 0444);
 	DEBUGFS_CREATE_FILE(default_vport, 0600);
 	DEBUGFS_CREATE_FILE(cdev_name, 0600);
 	DEBUGFS_CREATE_FILE(command, 0600);

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0
-/* Copyright (c) 2024-2026 Mucse Corporation. */
+/* Copyright(c) 2024 - 2026 Mucse Corporation. */
 
 #include "mce.h"
 #include "mce_tc_lib.h"
@@ -10,8 +10,6 @@
 #include "mce_switch.h"
 #include "mce_fdir_flow.h"
 #include "mce_profile_mask.h"
-
-#if IS_ENABLED(CONFIG_NET_CLS_FLOWER)
 
 struct mce_profile_options_mask {
 	u64 options;
@@ -233,7 +231,7 @@ struct mce_profile_select_db {
 };
 
 static struct mce_profile_select_db mce_profile_bitmask[] = {
-	{ MCE_PTYPE_UNKNOWN, mce_dummy_todo,
+	{ MCE_PTYPE_UNKNOW, mce_dummy_todo,
 	  ARRAY_SIZE(mce_dummy_todo) }, /* 0 */
 	{ MCE_PTYPE_L2_ONLY, mce_l2_eth, ARRAY_SIZE(mce_l2_eth) }, /* 1 */
 	{ MCE_PTYPE_TUN_INNER_L2_ONLY, mce_l2_eth,
@@ -262,7 +260,7 @@ static struct mce_profile_select_db mce_profile_bitmask[] = {
 	  ARRAY_SIZE(mce_ipv4_esp) }, /* 13 */
 	{ MCE_PTYPE_IPV4_PAY, mce_ipv4_pay,
 	  ARRAY_SIZE(mce_ipv4_pay) }, /* 14 */
-	{ 0, NULL }, /* 15 */
+	{ 0, 0 }, /* 15 */
 	{ MCE_PTYPE_IPV6_FRAG, mce_ipv6_frag,
 	  ARRAY_SIZE(mce_ipv6_frag) }, /* 16 */
 	{ MCE_PTYPE_IPV6_TCP_SYNC, mce_ipv6_tcp_sync,
@@ -277,7 +275,7 @@ static struct mce_profile_select_db mce_profile_bitmask[] = {
 	  ARRAY_SIZE(mce_ipv6_esp) }, /* 21 */
 	{ MCE_PTYPE_IPV6_PAY, mce_ipv6_pay,
 	  ARRAY_SIZE(mce_ipv6_pay) }, /* 22 */
-	{ 0, NULL }, /* 23 */
+	{ 0, 0 }, /* 23 */
 	{ MCE_PTYPE_GTP_U_INNER_IPV4_PAY, mce_ipv4_pay,
 	  ARRAY_SIZE(mce_ipv4_pay) }, /* 24 */
 	{ MCE_PTYPE_GTP_U_INNER_IPV4_TCP, mce_ipv4_tcp,
@@ -324,7 +322,7 @@ static struct mce_profile_select_db mce_profile_bitmask[] = {
 	  ARRAY_SIZE(mce_ipv4_esp) }, /* 45 */
 	{ MCE_PTYPE_TUN_INNER_IPV4_PAY, mce_ipv4_pay,
 	  ARRAY_SIZE(mce_ipv4_pay) }, /* 46 */
-	{ 0, NULL }, /* 47 */
+	{ 0, 0 }, /* 47 */
 	{ MCE_PTYPE_TUN_INNER_IPV6_FRAG, mce_ipv6_frag,
 	  ARRAY_SIZE(mce_ipv6_frag) }, /* 48 */
 	{ MCE_PTYPE_TUN_INNER_IPV6_TCP_SYNC, mce_ipv6_tcp_sync,
@@ -339,14 +337,14 @@ static struct mce_profile_select_db mce_profile_bitmask[] = {
 	  ARRAY_SIZE(mce_ipv6_esp) }, /* 53 */
 	{ MCE_PTYPE_TUN_INNER_IPV6_PAY, mce_ipv6_pay,
 	  ARRAY_SIZE(mce_ipv6_pay) }, /* 54 */
-	{ 0, NULL }, /* 55 */
+	{ 0, 0 }, /* 55 */
 	{ MCE_PTYPE_TUN_IPV4_VXLAN, mce_ipv4_vxlan,
 	  ARRAY_SIZE(mce_ipv4_vxlan) }, /* 56 */
 	{ MCE_PTYPE_TUN_IPV4_GENEVE, mce_ipv4_geneve,
 	  ARRAY_SIZE(mce_ipv4_geneve) }, /* 57 */
 	{ MCE_PTYPE_TUN_IPV4_GRE, mce_ipv4_nvgre,
 	  ARRAY_SIZE(mce_ipv4_nvgre) }, /* 58 */
-	{ 0, NULL }, /* 59 */
+	{ 0, 0 }, /* 59 */
 	{ MCE_PTYPE_TUN_IPV6_VXLAN, mce_ipv6_vxlan,
 	  ARRAY_SIZE(mce_ipv6_vxlan) }, /* 60 */
 	{ MCE_PTYPE_TUN_IPV6_GENEVE, mce_ipv6_geneve,
@@ -543,10 +541,10 @@ struct mce_field_mask_select_db {
 
 static struct mce_field_mask_select_db mce_field_mask_db[] = {
 	{ MCE_ETH_META, mce_eth_mask, ARRAY_SIZE(mce_eth_mask) },
-	{ 0, NULL, 0 },
+	{ 0, 0, 0 },
 	{ MCE_IPV4_META, mce_ipv4_mask, ARRAY_SIZE(mce_ipv4_mask) },
 	{ MCE_IPV6_META, mce_ipv6_mask, ARRAY_SIZE(mce_ipv6_mask) },
-	{ 0, NULL, 0 },
+	{ 0, 0, 0 },
 	{ MCE_UDP_META, mce_udp_mask, ARRAY_SIZE(mce_udp_mask) },
 	{ MCE_TCP_META, mce_tcp_mask, ARRAY_SIZE(mce_tcp_mask) },
 	{ MCE_SCTP_META, mce_sctp_mask, ARRAY_SIZE(mce_sctp_mask) },
@@ -583,24 +581,12 @@ int mce_check_conflct_filed_bitmask(struct mce_hw_profile *profile,
 	return 0;
 }
 
-static bool mce_fdir_profile_bitmask_match(struct mce_hw_profile *profile,
-					   struct mce_field_bitmask_info *mask_info)
-{
-	if (!profile->mask_info && !mask_info)
-		return true;
-
-	if (!profile->mask_info || !mask_info)
-		return false;
-
-	return !mce_check_conflct_filed_bitmask(profile, mask_info);
-}
-
-int mce_prof_bitmask_alloc(struct mce_hw *hw,
+u32 mce_prof_bitmask_alloc(struct mce_hw *hw,
 			   struct mce_fdir_handle *handle,
 			   struct mce_field_bitmask_info *mask_info)
 {
 	struct mce_field_bitmask_block *block;
-	u64 field_bitmask_opt = 0;
+	u32 field_bitmask_opt = 0;
 	int i = 0, j = 0;
 
 	for (i = 0; i < mask_info->used_block; i++) {
@@ -622,7 +608,8 @@ int mce_prof_bitmask_alloc(struct mce_hw *hw,
 				handle->field_mask[j].used = 1;
 				handle->field_mask[j].ref_count++;
 				field_bitmask_opt |= BIT(j);
-				hw->ops->fd_field_bitmask_setup(hw, &handle->field_mask[j], j);
+				hw->ops->fd_field_bitmask_setup(hw, &handle->field_mask[j],
+								j);
 				break;
 			}
 		}
@@ -641,12 +628,12 @@ static u64 mce_fdir_get_profile_field_mask(struct mce_fdir_filter *filter)
 	int i, j, bit;
 
 	profile_db = &mce_profile_bitmask[profile_id];
-	bit_num = __user_popcount(options);
+	bit_num = (int)__user_popcount(options);
 	fd_logd(LOG_FDIR_DEBUG, "profile_id:0x%x options:0x%llx bit_num:%d\n",
 		profile_id, options, bit_num);
 
 	for (i = 0; i < bit_num; i++) {
-		bit = __ffs64(options);
+		bit = (int)__ffs64(options);
 		if (bit < 0)
 			break;
 		for (j = 0; j < profile_db->sup_options_num; j++) {
@@ -687,26 +674,6 @@ int mce_conflict_profile_check(struct mce_fdir_handle *handle,
 	return 0;
 }
 
-bool mce_fdir_profile_mask_conflict(struct mce_fdir_handle *handle,
-				    struct mce_fdir_filter *filter)
-{
-	struct mce_hw_profile *profile;
-	u64 field_mask;
-
-	if (!handle || !filter || filter->profile_id >= 64)
-		return true;
-
-	profile = handle->profiles[filter->profile_id];
-	if (!profile || !profile->ref_cnt)
-		return false;
-
-	field_mask = mce_fdir_get_profile_field_mask(filter);
-	if (profile->fied_mask != field_mask)
-		return true;
-
-	return !mce_fdir_profile_bitmask_match(profile, filter->mask_info);
-}
-
 int mce_check_field_bitmask_valid(struct mce_lkup_meta *meta)
 {
 	union mce_flow_hdr *mask = &meta->mask;
@@ -718,7 +685,7 @@ int mce_check_field_bitmask_valid(struct mce_lkup_meta *meta)
 	u8 *ptr = NULL;
 	u16 block = 0;
 
-	if (meta->type >= MCE_META_TYPE_MAX)
+	if (type >= MCE_META_TYPE_MAX)
 		return 0;
 
 	field_opt = mce_field_mask_db[type].options_list;
@@ -756,16 +723,17 @@ int mce_fdir_field_mask_init(struct mce_lkup_meta *meta, u16 meta_num,
 			     struct mce_field_bitmask_info *mask_info)
 {
 	struct mce_field_bitmask_block *block_mask = NULL;
-	u16 field_size = 0, *fv, block = 0, type = 0;
 	const struct mce_field_mask *field_opt;
 	const char all_zero[256] = {};
 	union mce_flow_hdr *mask;
 	int i = 0, j = 0, k = 0;
+	u32 mask_wide = 0;
+	u16 field_size = 0, *fv, block = 0, type = 0;
 	u8 *ptr = NULL;
 
 	/* ipv6-[3] ipv6[2] ipv6[1]--- ipv6-sip[0] */
 	/*                        |< 96 >|  32     */
-	/*                        |   6   |   2    */
+	/*			  |   6   |   2    */
 	/*                        | 128          | */
 	/* 13 12 11 10 | 9 8 |765 432  | 1	0 |*/
 	block_mask = mask_info->field_bitmask;
@@ -795,40 +763,43 @@ int mce_fdir_field_mask_init(struct mce_lkup_meta *meta, u16 meta_num,
 				block_mask->mask = fv[0];
 				block_mask++;
 				block++;
-			} else {
-				u32 mask_wide = field_opt->mask_wide / 2;
+				continue;
+			}
+			mask_wide = field_opt->mask_wide / 2;
 
-				for (k = 0; k < mask_wide; k++) {
-					if (fv[k] == 0xffff) {
-						fd_logd(LOG_FDIR_DEBUG,
-							"type:%d mask=0xffff\n",
-						     type);
-						continue;
-					}
-
+			for (k = 0; k < mask_wide; k++) {
+				if (fv[k] == 0xffff) {
 					fd_logd(LOG_FDIR_DEBUG,
-						"type:%d field_opt->mask_wide %d fv 0x%.2x\n",
-					     type, field_opt->mask_wide, fv[k]);
-					block_mask->options =
-						field_opt->mask_options;
-					block_mask->key_off =
-						field_opt->key_off + k * 2;
-					fd_logd(LOG_FDIR_DEBUG,
-						"type:%d base_key_off %d k %d\n",
-					     type, block_mask->key_off, k);
-					if (k > 1 &&
-					    field_opt->mask_options == MCE_OPT_IPV6_SIP)
-						block_mask->key_off += 12;
-					if (k > 1 &&
-					    field_opt->mask_options == MCE_OPT_IPV6_DIP)
-						block_mask->key_off += 20;
-					fd_logd(LOG_FDIR_DEBUG,
-						"type:%d block_mask->key_off 0x%.2x\n",
-					     type, block_mask->key_off);
-					block_mask->mask = fv[k];
-					block_mask++;
-					block++;
+						"type:%d mask=0xffff\n",
+					     type);
+					continue;
 				}
+
+				fd_logd(LOG_FDIR_DEBUG,
+					"type:%d field_opt->mask_wide %d fv 0x%.2x\n",
+				     type, field_opt->mask_wide, fv[k]);
+				block_mask->options =
+					field_opt->mask_options;
+				block_mask->key_off =
+					field_opt->key_off + k * 2;
+				fd_logd(LOG_FDIR_DEBUG,
+					"type:%d base_key_off %d k %d\n",
+				     type, block_mask->key_off, k);
+				if (k > 1) {
+					if (field_opt->mask_options ==
+					    MCE_OPT_IPV6_SIP) {
+						block_mask->key_off += 12;
+					}
+					if (field_opt->mask_options ==
+					    MCE_OPT_IPV6_DIP)
+						block_mask->key_off += 20;
+				}
+				fd_logd(LOG_FDIR_DEBUG,
+					"type:%d block_mask->key_off 0x%.2x\n",
+				     type, block_mask->key_off);
+				block_mask->mask = fv[k];
+				block_mask++;
+				block++;
 			}
 		}
 	}
@@ -901,8 +872,8 @@ int mce_fdir_remove_profile(struct mce_hw *hw,
 				if (handle->field_mask[j].ref_count == 0) {
 					memset(&handle->field_mask[j], 0,
 					       sizeof(struct mce_fdir_field_mask));
-					hw->ops->fd_field_bitmask_setup(hw,
-								&handle->field_mask[j], j);
+					hw->ops->fd_field_bitmask_setup(hw, &handle->field_mask[j],
+									j);
 				}
 			}
 		}
@@ -957,7 +928,8 @@ int mce_fdir_restore_hw_profile(struct mce_pf *pf,
 		return 0;
 
 	if (mask_info->ref_cnt)
-		hw->ops->fd_profile_field_bitmask_update(hw, profile_id, profile->bitmask_options);
+		hw->ops->fd_profile_field_bitmask_update(hw, profile_id,
+							profile->bitmask_options);
 
 	for (i = 0; i < 32; i++) {
 		if (handle->field_mask[i].used)
@@ -966,4 +938,3 @@ int mce_fdir_restore_hw_profile(struct mce_pf *pf,
 	return 0;
 }
 
-#endif /* CONFIG_NET_CLS_FLOWER */

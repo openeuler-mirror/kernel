@@ -1,10 +1,18 @@
 // SPDX-License-Identifier: GPL-2.0
-/* Copyright (c) 2024-2026 Mucse Corporation. */
+/* Copyright(c) 2024 - 2026 Mucse Corporation. */
 
 #include <linux/netdevice.h>
+#include <linux/ptp_classify.h>
+#include <linux/io.h>
+#include <linux/delay.h>
+#include <linux/clk.h>
+
 #include "mce.h"
+#include "mce_n20/mce_hw_n20.h"
 #include "mce_ptp.h"
 #include "mce_txrx_lib.h"
+
+//#define DEBUG_PTP_TX_TIMESTAMP
 
 static int mce_ptp_adjfine(struct ptp_clock_info *ptp, long scaled_ppm)
 {
@@ -20,31 +28,15 @@ static int mce_ptp_adjfine(struct ptp_clock_info *ptp, long scaled_ppm)
 	return 0;
 }
 
-static int mce_ptp_adjfreq(struct ptp_clock_info *ptp, s32 ppb)
-{
-	long scaled_ppm;
-
-	/* We want to calculate
-	 *
-	 *    scaled_ppm = ppb * 2^16 / 1000
-	 *
-	 * which simplifies to
-	 *
-	 *    scaled_ppm = ppb * 2^13 / 125
-	 */
-	scaled_ppm = ((long)ppb << 13) / 125;
-	return mce_ptp_adjfine(ptp, scaled_ppm);
-}
-
 static int mce_ptp_adjtime(struct ptp_clock_info *ptp, s64 delta)
 {
 	struct mce_pf *pf =
 		container_of(ptp, struct mce_pf, ptp_clock_ops);
 	struct mce_hw *hw = &pf->hw;
-	u32 quotient, reminder;
 	unsigned long flags;
-	int neg_adj = 0;
 	u32 sec, nsec;
+	u32 quotient, reminder;
+	int neg_adj = 0;
 
 	if (delta < 0) {
 		neg_adj = 1;
@@ -99,10 +91,6 @@ static int mce_ptp_settime(struct ptp_clock_info *ptp,
 static int mce_ptp_feature_enable(struct ptp_clock_info *ptp,
 				  struct ptp_clock_request *rq, int on)
 {
-	(void)ptp;
-	(void)rq;
-	(void)on;
-
 	/*TODO add support for enable the option 1588 feature PPS Auxiliary */
 	return -EOPNOTSUPP;
 }
@@ -119,13 +107,11 @@ int mce_ptp_set_ts_config(struct mce_pf *pf, struct ifreq *ifr)
 {
 	struct mce_hw *hw = &pf->hw;
 	struct hwtstamp_config config;
-	unsigned long flags;
-	int err;
 
 	if (!(pf->flags2 & MCE_FLAG2_PTP_ENABLED)) {
 		dev_err(&pf->pdev->dev, "No support for HW time stamping\n");
 		pf->ptp_tx_en = 0;
-		pf->ptp_rx_en = 0;
+		pf->ptp_tx_en = 0;
 
 		return -EOPNOTSUPP;
 	}
@@ -144,12 +130,7 @@ int mce_ptp_set_ts_config(struct mce_pf *pf, struct ifreq *ifr)
 	    config.tx_type != HWTSTAMP_TX_ON)
 		return -ERANGE;
 
-	spin_lock_irqsave(&pf->ptp_lock, flags);
-	err = hw->ops->ptp_set_ts_config(hw, &config);
-	if (!err)
-		pf->tstamp_config = config;
-	spin_unlock_irqrestore(&pf->ptp_lock, flags);
-	if (err)
+	if (hw->ops->ptp_set_ts_config(hw, &config))
 		return -ERANGE;
 
 	pf->ptp_rx_en = ((config.rx_filter == HWTSTAMP_FILTER_NONE) ? 0 : 1);
@@ -158,13 +139,15 @@ int mce_ptp_set_ts_config(struct mce_pf *pf, struct ifreq *ifr)
 	dev_info(&pf->pdev->dev,
 		 "ptp config rx filter 0x%.2x tx_type 0x%.2x rx_en[%d] tx_en[%d]\n",
 		config.rx_filter, config.tx_type, pf->ptp_rx_en, pf->ptp_tx_en);
+	memcpy(&pf->tstamp_config, &config, sizeof(config));
+
 	return copy_to_user(ifr->ifr_data, &config, sizeof(config)) ? -EFAULT : 0;
 }
 
-/* maybe use axi_mhz ? */
+// maybe use axi_mhz ?
 #define FRQU_NOW (500000000)
 /* structure describing a PTP hardware clock */
-/* initernal ops for ptp */
+// initernal ops for ptp
 static struct ptp_clock_info mce_ptp_clock_ops = {
 	.owner = THIS_MODULE,
 	.name = "mce_ptp",
@@ -172,57 +155,22 @@ static struct ptp_clock_info mce_ptp_clock_ops = {
 	.n_alarm = 0,
 	.n_ext_ts = 0,
 	.n_per_out = 0,
+	/* will be overwritten in stmmac_ptp_register */
 	.n_pins = 0,
 	/* should be 0 if not set */
-	.adjfreq = mce_ptp_adjfreq,
+	.adjfine = mce_ptp_adjfine,
 	.adjtime = mce_ptp_adjtime,
 
 	.gettime64 = mce_ptp_gettime,
 	.settime64 = mce_ptp_settime,
-
 	.enable = mce_ptp_feature_enable,
 };
-
-static int mce_ptp_init_hw(struct mce_pf *pf)
-{
-	struct mce_hw *hw = &pf->hw;
-	struct hwtstamp_config config;
-	struct timespec64 now;
-	unsigned long flags;
-	int err;
-
-	ktime_get_real_ts64(&now);
-
-	spin_lock_irqsave(&pf->ptp_lock, flags);
-	config = pf->tstamp_config;
-	err = hw->ops->ptp_init_counter(hw);
-	if (!err)
-		err = hw->ops->ptp_init_systime(hw, (u32)now.tv_sec,
-					  now.tv_nsec);
-	if (!err)
-		err = hw->ops->ptp_set_ts_config(hw, &config);
-	spin_unlock_irqrestore(&pf->ptp_lock, flags);
-
-	return err;
-}
-
-int mce_ptp_restore(struct mce_pf *pf)
-{
-	if (!(pf->flags2 & MCE_FLAG2_PTP_ENABLED))
-		return 0;
-
-	/* Hardware reset clears the PHC counter. Reinitialize it from
-	 * CLOCK_REALTIME, then restore the packet timestamping filters.
-	 */
-	return mce_ptp_init_hw(pf);
-}
 
 /* register it */
 /* it is only belong to pf, since we can support 1 hardware ptp each pf */
 int mce_ptp_register(struct mce_pf *pf)
 {
 	struct mce_hw *hw = &pf->hw;
-	int ret;
 
 	pf->ptp_tx_en = 0;
 	pf->ptp_rx_en = 0;
@@ -231,54 +179,40 @@ int mce_ptp_register(struct mce_pf *pf)
 	hw->clk_ptp_rate = FRQU_NOW;
 
 	spin_lock_init(&pf->ptp_lock);
-	ret = mce_ptp_init_hw(pf);
-	if (ret)
-		return ret;
-
 	pf->flags2 |= MCE_FLAG2_PTP_ENABLED;
+	if (!pf->pdev)
+		pr_debug("pdev dev is null\n");
+
 	pf->ptp_clock = ptp_clock_register(&pf->ptp_clock_ops, &pf->pdev->dev);
+	if (!pf->ptp_clock)
+		pci_err(pf->pdev, "ptp clock register failed\n");
+
 	if (IS_ERR(pf->ptp_clock)) {
-		ret = PTR_ERR(pf->ptp_clock);
 		pci_err(pf->pdev, "ptp_clock_register failed\n");
 		pf->ptp_clock = NULL;
-		pf->flags2 &= ~MCE_FLAG2_PTP_ENABLED;
-		return ret;
+	} else {
+		pci_info(pf->pdev, "registered PTP clock\n");
 	}
-	if (!pf->ptp_clock) {
-		pf->flags2 &= ~MCE_FLAG2_PTP_ENABLED;
-		return -ENODEV;
-	}
-	pf->ptp_rx_en = pf->tstamp_config.rx_filter != HWTSTAMP_FILTER_NONE;
-	pf->ptp_tx_en = pf->tstamp_config.tx_type == HWTSTAMP_TX_ON;
-	pci_info(pf->pdev, "registered PTP clock\n");
 	pf_logd(LOG_PTP_WORK, "%s ptp register, clk rate:%lld\n", __func__,
-		hw->clk_ptp_rate);
+		pf->clk_ptp_rate);
 	return 0;
 }
 
 void mce_ptp_unregister(struct mce_pf *pf)
 {
-	cancel_delayed_work_sync(&pf->tx_hwtstamp_work);
-	if (pf->ptp_tx_skb) {
-		dev_kfree_skb_any(pf->ptp_tx_skb);
-		pf->ptp_tx_skb = NULL;
-	}
-	clear_bit_unlock(MCE_PTP_TX_IN_PROGRESS, pf->state);
-	pf->ptp_tx_en = 0;
-	pf->ptp_rx_en = 0;
-	pf->flags2 &= ~MCE_FLAG2_PTP_ENABLED;
-
+	/*1. stop the ptp module*/
 	if (pf->ptp_clock) {
 		ptp_clock_unregister(pf->ptp_clock);
 		pf->ptp_clock = NULL;
+		pr_debug("Removed PTP HW clock successfully on %s\n",
+			 "mce_ptp");
 	}
 }
 
 void mce_tx_hwtstamp_work(struct work_struct *work)
 {
 	struct mce_pf *pf =
-		container_of(to_delayed_work(work), struct mce_pf,
-			     tx_hwtstamp_work);
+		container_of(work, struct mce_pf, tx_hwtstamp_work);
 	struct mce_hw *hw = &pf->hw;
 
 	/* 1. read port belone timestatmp status reg */
@@ -295,8 +229,8 @@ void mce_tx_hwtstamp_work(struct work_struct *work)
 		hw->ops->ptp_tx_state(hw));
 
 	if (hw->ops->ptp_tx_state(hw)) {
-		struct skb_shared_hwtstamps shhwtstamps;
 		struct sk_buff *skb = pf->ptp_tx_skb;
+		struct skb_shared_hwtstamps shhwtstamps;
 		u64 txstmp = 0;
 		/* read and add nsec, sec turn to nsec*/
 		hw->ops->ptp_tx_stamp(hw, &sec, &nanosec);
@@ -304,6 +238,7 @@ void mce_tx_hwtstamp_work(struct work_struct *work)
 		 * that the timestamp need to update via set tx_hwts_clear-reg
 		 * from high to low
 		 */
+		//printk("get tx time %llx %llx\n", sec, nanosec);
 		txstmp = nanosec & PTP_HWTX_TIME_VALUE_MASK;
 		txstmp += (sec & PTP_HWTX_TIME_VALUE_MASK) * 1000000000ULL;
 
@@ -333,7 +268,19 @@ void mce_tx_hwtstamp_work(struct work_struct *work)
 		dev_warn(&pf->pdev->dev, "clearing Tx timestamp hang\n");
 	} else {
 		/* reschedule to check later */
-		schedule_delayed_work(&pf->tx_hwtstamp_work, 1);
+		schedule_work(&pf->tx_hwtstamp_work);
+	}
+}
+
+static void __maybe_unused print_desc(u8 *buf, int len)
+{
+	int i;
+
+	pr_info("desc is %d:\n", len);
+
+	for (i = 0; i < len; i = i + 4) {
+		pr_info("%02x %02x %02x %02x\n", *(buf + i), *(buf + 1 + i),
+			*(buf + 2 + i), *(buf + 3 + i));
 	}
 }
 
@@ -341,9 +288,9 @@ void mce_tx_hwtstamp_work(struct work_struct *work)
 void mce_ptp_get_rx_hwstamp(struct mce_pf *pf, struct mce_rx_desc_up *desc,
 			    struct sk_buff *skb)
 {
-	struct skb_shared_hwtstamps *hwtstamps = NULL;
-	u64 tsvalueh = 0, tsvaluel = 0;
 	u64 ns = 0;
+	u64 tsvalueh = 0, tsvaluel = 0;
+	struct skb_shared_hwtstamps *hwtstamps = NULL;
 
 	if (!skb || !pf->ptp_rx_en) {
 		dev_warn(&pf->pdev->dev,
@@ -352,6 +299,8 @@ void mce_ptp_get_rx_hwstamp(struct mce_pf *pf, struct mce_rx_desc_up *desc,
 		return;
 	}
 
+	//if (!desc->timestamp_l)
+//		return;
 	if (likely(!(desc->cmd & cpu_to_le32(MCE_RXD_STAT_PTP))))
 		return;
 	hwtstamps = skb_hwtstamps(skb);
@@ -365,6 +314,14 @@ void mce_ptp_get_rx_hwstamp(struct mce_pf *pf, struct mce_rx_desc_up *desc,
 	 */
 	tsvalueh = le32_to_cpu(desc->timestamp_h_vlan_tag2);
 	tsvaluel = le32_to_cpu(desc->timestamp_l);
+	//printk("get rx %llx %llx\n", tsvalueh, tsvaluel);
+	/*
+	 * if ((tsvaluel == 0) || (tsvaluel == 0)) {
+	 * print_desc((u8 *)desc, sizeof(*desc));
+	 * print_desc((u8 *)skb->data, le16_to_cpu(desc->data_len));
+	 * printk("--\n");
+	 * }
+	 */
 
 	ns = tsvaluel & MCE_RX_NSEC_MASK;
 	ns += ((tsvalueh & MCE_RX_SEC_MASK) * 1000000000ULL);

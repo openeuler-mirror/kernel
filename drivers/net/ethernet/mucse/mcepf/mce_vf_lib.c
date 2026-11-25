@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0
-/* Copyright (c) 2024-2026 Mucse Corporation. */
+/* Copyright(c) 2024 - 2026 Mucse Corporation. */
 
 #include <linux/bitops.h>
 #include "mce.h"
@@ -28,7 +28,7 @@ int _vfnum(struct mce_hw *hw, int vfid)
  * @mac: MAC address to check
  * @vlan_id: target VLAN ID to check against
  *
- * Returns: 0 on success, -EEXIST if conflict found.
+ * Returns 0 on success, -EEXIST if conflict found.
  */
 int mce_check_vf_mac_conflict(struct mce_pf *pf, int vf_id, u8 *mac,
 			      u16 vlan_id)
@@ -266,8 +266,7 @@ int mce_vf_force_close_and_wait_done(struct mce_pf *pf)
 	/* 5000 ms */
 	timeout_us = 5000 * __MCE_TIMEOUT_STEP_1MS;
 	while (timeout_us) {
-		usleep_range(__MCE_TIMEOUT_STEP_1MS,
-			     2 * __MCE_TIMEOUT_STEP_1MS);
+		usleep_range(__MCE_TIMEOUT_STEP_1MS, __MCE_TIMEOUT_STEP_1MS);
 		mce_for_each_vf_id(pf, vfid) {
 			vf_mbx = &pf->hw.vf_mbx[vfid];
 			vfinfo = vf_mbx->vfinfo;
@@ -334,8 +333,8 @@ static int mce_vf_find_vlan_loc(struct mce_pf *pf, int vf_id,
 
 int mce_vf_setup_flr_vlan(struct mce_pf *pf, int vf_id, u16 vlan_id)
 {
-	struct mce_vf *vf = mce_pf_to_vf(pf);
 	struct mce_hw *hw = &pf->hw;
+	struct mce_vf *vf = mce_pf_to_vf(pf);
 	int loc, avail_id;
 
 	loc = mce_vf_find_vlan_loc(pf, vf_id, vlan_id);
@@ -346,6 +345,7 @@ int mce_vf_setup_flr_vlan(struct mce_pf *pf, int vf_id, u16 vlan_id)
 				vf->vfinfo[vf_id].vf_vlan[loc].pf_used = true;
 				return 0;
 			}
+
 		} else {
 			if (!vf->vfinfo[vf_id].vf_vlan[loc].vf_used) {
 				vf->vfinfo[vf_id].vf_vlan[loc].vf_used = true;
@@ -359,7 +359,7 @@ int mce_vf_setup_flr_vlan(struct mce_pf *pf, int vf_id, u16 vlan_id)
 		return -1;
 	}
 
-	avail_id = find_first_zero_bit(vf->vfinfo[vf_id].avail_vlan,
+	avail_id = (int)find_first_zero_bit(vf->vfinfo[vf_id].avail_vlan,
 				       MCE_MAX_VF_VLAN_WHITE_LISTS);
 	if (avail_id >= MCE_MAX_VF_VLAN_WHITE_LISTS) {
 		dev_info(mce_hw_to_dev(hw),
@@ -376,6 +376,8 @@ int mce_vf_setup_flr_vlan(struct mce_pf *pf, int vf_id, u16 vlan_id)
 		vf->vfinfo[vf_id].vf_vlan[avail_id].vf_used = true;
 	vf->t_info.entry = avail_id;
 	vf->t_info.vlanid = vlan_id;
+	//dev_info(mce_hw_to_dev(hw), "add vlan: vf:%d vid:%d loc:%d\n",
+	//	 vf_id, vlan_id, avail_id);
 	mce_vf_set_veb_misc_rule(hw, vf_id, VEB_POLICY_TYPE_UC_ADD_VLAN);
 
 	return 0;
@@ -383,8 +385,8 @@ int mce_vf_setup_flr_vlan(struct mce_pf *pf, int vf_id, u16 vlan_id)
 
 int mce_vf_del_flr_vlan(struct mce_pf *pf, int vf_id, u16 vlan_id)
 {
-	struct mce_vf *vf = mce_pf_to_vf(pf);
 	struct mce_hw *hw = &pf->hw;
+	struct mce_vf *vf = mce_pf_to_vf(pf);
 	int loc;
 
 	loc = mce_vf_find_vlan_loc(pf, vf_id, vlan_id);
@@ -415,8 +417,8 @@ int mce_vf_del_flr_vlan(struct mce_pf *pf, int vf_id, u16 vlan_id)
 
 int mce_vf_setup_veb_vlan(struct mce_pf *pf, int vf_id, u16 vlan_id)
 {
-	struct mce_vf *vf = mce_pf_to_vf(pf);
 	struct mce_hw *hw = &pf->hw;
+	struct mce_vf *vf = mce_pf_to_vf(pf);
 
 	vf->t_info.vlanid = vlan_id;
 	mce_vf_set_veb_misc_rule(hw, vf_id, VEB_POLICY_TYPE_VEB_ADD_VLAN);
@@ -425,8 +427,8 @@ int mce_vf_setup_veb_vlan(struct mce_pf *pf, int vf_id, u16 vlan_id)
 
 int mce_vf_del_veb_vlan(struct mce_pf *pf, int vf_id, u16 vlan_id)
 {
-	struct mce_vf *vf = mce_pf_to_vf(pf);
 	struct mce_hw *hw = &pf->hw;
+	struct mce_vf *vf = mce_pf_to_vf(pf);
 
 	vf->t_info.vlanid = vlan_id;
 	mce_vf_set_veb_misc_rule(hw, vf_id, VEB_POLICY_TYPE_VEB_DEL_VLAN);
@@ -435,8 +437,8 @@ int mce_vf_del_veb_vlan(struct mce_pf *pf, int vf_id, u16 vlan_id)
 
 int mce_vf_setup_true_promisc(struct mce_pf *pf)
 {
-	struct mce_vf *vf = mce_pf_to_vf(pf);
 	struct mce_hw *hw = &pf->hw;
+	struct mce_vf *vf = mce_pf_to_vf(pf);
 	int i;
 
 	/* turn on pf true promisc */
@@ -457,8 +459,8 @@ int mce_vf_setup_true_promisc(struct mce_pf *pf)
 
 int mce_vf_del_true_promisc(struct mce_pf *pf)
 {
-	struct mce_vf *vf = mce_pf_to_vf(pf);
 	struct mce_hw *hw = &pf->hw;
+	struct mce_vf *vf = mce_pf_to_vf(pf);
 	int i;
 
 	/* turn on pf true promisc */
@@ -487,6 +489,8 @@ static int mce_vf_ena_spoofchk(struct mce_pf *pf, int vfid)
 	struct mce_hw *hw = &pf->hw;
 
 	hw->vf.ops->set_vf_spoofchk_mac(hw, vfid, true, false);
+	//hw->vf.ops->set_vf_spoofchk_vlan(hw, vfid, true,
+	//				 MCE_VF_ANTI_VLAN_HOLD);
 
 	return 0;
 }
@@ -496,6 +500,8 @@ static int mce_vf_dis_spoofchk(struct mce_pf *pf, int vfid)
 	struct mce_hw *hw = &pf->hw;
 
 	hw->vf.ops->set_vf_spoofchk_mac(hw, vfid, false, false);
+	//hw->vf.ops->set_vf_spoofchk_vlan(hw, vfid, false,
+	//				 MCE_VF_ANTI_VLAN_HOLD);
 	return 0;
 }
 
@@ -504,7 +510,6 @@ static int mce_vf_dis_spoofchk(struct mce_pf *pf, int vfid)
  * @pf: associated to the pf
  * @vfid: config vf number
  * @enable: whether to enable or disable the spoof checking
- * Returns: The result of the operation.
  */
 int mce_vf_apply_spoofchk(struct mce_pf *pf, int vfid, bool enable)
 {
@@ -522,7 +527,6 @@ int mce_vf_apply_spoofchk(struct mce_pf *pf, int vfid, bool enable)
  * @pf: associated to the pf
  * @vfid: config vf number
  * @enable: whether to enable or disable the spoof checking
- * Returns: The result of the operation.
  */
 int mce_vf_set_trusted(struct mce_pf *pf, int vfid, bool enable)
 {
@@ -530,7 +534,7 @@ int mce_vf_set_trusted(struct mce_pf *pf, int vfid, bool enable)
 	int err = 0;
 
 	hw->vf.ops->set_vf_trusted(hw, vfid, enable);
-	/* TODO: when trust on, the spoof mac/VLAN enable bit should clear */
+	/* TODO: when trust on, the spoof mac/van enble bit should clear */
 	return err;
 }
 
@@ -538,8 +542,8 @@ int mce_vf_resync_mc_list(struct mce_pf *pf, bool to_pfvf)
 {
 	struct mce_vsi *vsi = mce_get_main_vsi(pf);
 	struct net_device *netdev = vsi->netdev;
-	struct mce_hw *hw = &pf->hw;
 	struct netdev_hw_addr *ha;
+	struct mce_hw *hw = &pf->hw;
 
 	if (netdev_mc_empty(netdev))
 		return 0;
@@ -571,8 +575,8 @@ int mce_vf_resync_mc_list(struct mce_pf *pf, bool to_pfvf)
 
 int mce_vf_resync_vlan_list(struct mce_pf *pf, bool to_pfvf)
 {
-	struct mce_vlan_list_entry *vlan_entry = NULL;
 	struct mce_hw *hw = &pf->hw;
+	struct mce_vlan_list_entry *vlan_entry = NULL;
 	u16 vid;
 
 	list_for_each_entry(vlan_entry, &hw->vlan_list_head, vlan_node) {
@@ -646,6 +650,8 @@ static int mce_set_veb_vm_add_macvlan_macaddr_with_act_rule(struct mce_hw *hw,
 		return -ENOMEM;
 	}
 	/* find a free entry */
+	//entry = hw->vf_macvlan_addr_offset + vfid +
+	//	vf->t_info.index * MCE_VEB_MAX_VF_MACVLAN_NUMS;
 	hw->ops->update_fltr_macaddr(hw, vf->t_info.macaddr, entry, true);
 	hw->vf.ops->set_vf_update_vm_macaddr(hw, vf->t_info.macaddr, entry,
 					     true);
@@ -721,6 +727,8 @@ static int mce_set_veb_vm_del_macvlan_macaddr_with_act_rule(struct mce_hw *hw,
 	struct list_head *pos;
 	int entry = -1;
 
+	//entry = hw->vf_macvlan_addr_offset + vfid +
+	//	vf->t_info.index * MCE_VEB_MAX_VF_MACVLAN_NUMS;
 	list_for_each(pos, &hw->tuple4_policy.l) {
 		policy = list_entry(pos, struct tuple4_policy, l);
 		if (!policy->free && policy->vf == vfid) {
@@ -733,7 +741,7 @@ static int mce_set_veb_vm_del_macvlan_macaddr_with_act_rule(struct mce_hw *hw,
 		}
 	}
 	if (entry == -1) {
-		dev_err(mce_pf_to_dev(pf), "del not exist mac-vlan?\n");
+		dev_err(mce_pf_to_dev(pf), "del not exsit mac-vlan?\n");
 		return -EINVAL;
 	}
 	hw->ops->update_fltr_macaddr(hw, vf->t_info.macaddr, entry, false);
@@ -872,7 +880,6 @@ int mce_vf_set_veb_misc_rule(struct mce_hw *hw, int vfid,
  * mce_add_pf_macvlan_fltr - Add a PF MACVLAN filter to the VEB table
  * @hw: hardware structure
  * @mac: MAC address to add (addrB in macvtap scenario)
- * @ifindex: network interface index associated with the MACVLAN entry
  *
  * Adds a secondary MAC address for the PF to the VEB table using the
  * dynamic MACVLAN entry pool. This is needed when the PF is passed to

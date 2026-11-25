@@ -1,10 +1,9 @@
 /* SPDX-License-Identifier: GPL-2.0 */
-/* Copyright (c) 2024-2026 Mucse Corporation. */
+/* Copyright(c) 2024 - 2026 Mucse Corporation. */
 
 #ifndef _MCE_PARSE_H_
 #define _MCE_PARSE_H_
 
-#if IS_ENABLED(CONFIG_NET_CLS_FLOWER)
 struct mce_fdir_handle;
 struct mce_tc_flower_fltr;
 enum mce_flow_item_type;
@@ -80,6 +79,5 @@ int mce_parse_arfs_tcp(struct mce_lkup_meta *meta, const struct flow_keys *fk,
 int mce_compose_init_item_type(u8 **compose);
 int mce_compose_deinit_item_type(u8 *compose);
 int mce_compose_set_item_type(u8 *compose, enum mce_flow_item_type type);
-#endif /* CONFIG_NET_CLS_FLOWER */
 
 #endif

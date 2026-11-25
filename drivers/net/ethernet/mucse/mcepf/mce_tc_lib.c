@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0
-/* Copyright (c) 2024-2026 Mucse Corporation. */
+/* Copyright(c) 2024 - 2026 Mucse Corporation. */
 
 #include "mce.h"
 #include "mce_fdir.h"
@@ -12,33 +12,12 @@
 #include "mce_eswitch.h"
 #include "mce_fdir_flow.h"
 #include <net/gre.h>
-#if IS_ENABLED(CONFIG_VXLAN)
-#include <net/vxlan.h>
-#endif
-#if IS_ENABLED(CONFIG_GENEVE)
-#include <net/geneve.h>
-#endif
+#include <net/gtp.h>
 #include "mce_profile_mask.h"
 #include "mce_netdev.h"
 
-#define GTP1U_PORT 2152
-
-#if IS_ENABLED(CONFIG_NET_CLS_FLOWER)
 #define MCE_TC_METADATA_LKUP_IDX 0
 
-static void mce_tc_free_fdir_filter(struct mce_fdir_filter *filter)
-{
-	if (!filter)
-		return;
-
-	if (filter->mask_info) {
-		kfree(filter->mask_info->field_bitmask);
-		kfree(filter->mask_info);
-	}
-	kfree(filter);
-}
-
-#if IS_ENABLED(CONFIG_NET_CLS_FLOWER)
 /**
  * mce_is_tunnel_fltr - is this a tunnel filter
  * @f: Pointer to tc-flower filter
@@ -53,7 +32,6 @@ static bool __maybe_unused mce_is_tunnel_fltr(struct mce_tc_flower_fltr *f)
 		f->tunnel_type == TNL_GRETAP ||
 		f->tunnel_type == TNL_GTPU || f->tunnel_type == TNL_GTPC);
 }
-#endif /* CONFIG_NET_CLS_FLOWER */
 
 struct mce_vsi *mce_locate_vsi_using_queue(struct mce_vsi *vsi,
 					   int queue)
@@ -82,7 +60,6 @@ void *mce_get_engine_handle(struct mce_pf *pf, enum mce_flow_module type)
 int mce_init_flow_engine(struct mce_pf *pf, enum mce_flow_module module)
 {
 	struct device *dev = mce_pf_to_dev(pf);
-	int err;
 
 	if (module >= MCE_FLOW_MAX) {
 		dev_err(dev, "%s module:%d init flow engine failed.\n",
@@ -113,25 +90,16 @@ int mce_init_flow_engine(struct mce_pf *pf, enum mce_flow_module module)
 	if (module == MCE_FLOW_FDIR) {
 		memcpy(pf->flow_engine[module], &mce_fdir_engine,
 		       sizeof(struct mce_flow_engine_module));
-		err = pf->flow_engine[module]->init(pf, &pf->flow_engine[module]->handle);
-		if (err) {
-			kfree(pf->flow_engine[module]);
-			pf->flow_engine[module] = NULL;
-			return err;
-		}
+		pf->flow_engine[module]->init(pf,
+					      &pf->flow_engine[module]->handle);
 		set_bit(MCE_FLAGS_FDIR_FLOW_ENA, pf->flags);
 	}
 
 	if (module == MCE_FLOW_ESWITCH) {
 		memcpy(pf->flow_engine[module], &mce_eswitch_engine,
 		       sizeof(struct mce_flow_engine_module));
-		err = pf->flow_engine[module]->init(pf,
+		pf->flow_engine[module]->init(pf,
 					      &pf->flow_engine[module]->handle);
-		if (err) {
-			kfree(pf->flow_engine[module]);
-			pf->flow_engine[module] = NULL;
-			return err;
-		}
 	}
 	return 0;
 }
@@ -162,10 +130,9 @@ void mce_deinit_flow_engine(struct mce_pf *pf, enum mce_flow_module module)
  * Validates the tc forward action and determines the destination VSI and queue
  * for the forward action.
  */
-static int __always_unused
-mce_tc_forward_action(struct mce_vsi *vsi,
-		      struct mce_tc_flower_fltr *tc_fltr,
-			      struct mce_vsi **dest_vsi)
+static int __always_unused mce_tc_forward_action(struct mce_vsi *vsi,
+						 struct mce_tc_flower_fltr *tc_fltr,
+	struct mce_vsi **dest_vsi)
 {
 	struct mce_vsi *ch_vsi = NULL;
 	struct mce_pf *pf = vsi->back;
@@ -353,7 +320,6 @@ static int mce_tc_fill_tunnel_outer(struct mce_tc_flower_fltr *tc_fltr,
  * @hw: pointer to HW structure
  * @flags: TC flower field flags
  * @tc_fltr: pointer to TC flower filter
- * @filter: destination FDIR filter
  * @handle: mce_fdir_handle struct
  * @rule_info: pointer to information about rule
  * @fd_compose: compose list
@@ -378,13 +344,9 @@ static int mce_tc_flower_fill_rules(struct mce_hw *hw, u32 flags,
 	u16 block_size = 0;
 	u32 meta_num = 0;
 
-#if IS_ENABLED(CONFIG_NET_CLS_FLOWER)
 	u16 vlan_tpid = 0;
-#endif /* CONFIG_NET_CLS_FLOWER */
 
-#if IS_ENABLED(CONFIG_NET_CLS_FLOWER)
 	rule_info->vlan_type = vlan_tpid;
-#endif /* CONFIG_NET_CLS_FLOWER */
 
 	if (test_bit(TNL_INNER_EN, hw->l2_fltr_flags))
 		tc_fltr->parsed_inner = true;
@@ -394,8 +356,9 @@ static int mce_tc_flower_fill_rules(struct mce_hw *hw, u32 flags,
 		mce_sw_type_from_tunnel(tc_fltr->tunnel_type);
 	if (tc_fltr->tunnel_type != TNL_TC_LAST) {
 		is_tunnel = true;
-		meta_num = mce_tc_fill_tunnel_outer(tc_fltr, flags, meta, &inset, is_tunnel, handle,
-						    fd_compose, &field_bitmask_num, pf->fdir_mode);
+		meta_num = mce_tc_fill_tunnel_outer(tc_fltr, flags, meta,
+						    &inset, is_tunnel, handle,
+			fd_compose, &field_bitmask_num, pf->fdir_mode);
 		if (!tc_fltr->parsed_inner && !!meta_num)
 			goto only_parse_outer;
 	}
@@ -517,16 +480,17 @@ int mce_add_tc_flower_adv_fltr(struct mce_vsi *vsi,
 {
 	struct mce_adv_rule_info rule_info = {};
 	struct mce_fdir_handle *handle = NULL;
-	struct mce_fdir_filter *filter = NULL;
 	struct mce_pf *pf = vsi->back;
+	struct mce_fdir_filter *filter = NULL;
 	struct mce_hw *hw = &pf->hw;
 	u32 flags = tc_fltr->flags;
 	struct mce_vsi *ch_vsi;
+	int ret = 0;
 	u8 *fd_compose = NULL;
 	u16 prof_id = 0;
-	int ret = 0;
 
-	handle = (struct mce_fdir_handle *)mce_get_engine_handle(pf, MCE_FLOW_FDIR);
+	handle = (struct mce_fdir_handle *)mce_get_engine_handle(pf,
+								MCE_FLOW_FDIR);
 	if (!handle)
 		return -EINVAL;
 	if (mce_compose_init_item_type(&fd_compose))
@@ -544,42 +508,14 @@ int mce_add_tc_flower_adv_fltr(struct mce_vsi *vsi,
 	if (!mce_fdir_find_prof_id(pf, fd_compose, &prof_id, tc_fltr)) {
 		dev_err(hw->dev, "fdir cannot find profile id\n");
 		ret = -EINVAL;
-		goto err_free_filter;
+		goto err_exit;
 	}
 
 	filter->profile_id = prof_id;
-	if (mce_fdir_profile_mask_conflict(handle, filter)) {
-		if (mce_is_arfs_using_perfect_flow(pf, prof_id)) {
-			dev_err(hw->dev,
-				"aRFS using perfect profile %u, cannot change input set\n",
-				prof_id);
-#if IS_ENABLED(CONFIG_NET_CLS_FLOWER)
-			NL_SET_ERR_MSG_MOD(tc_fltr->extack,
-					   "aRFS is using this profile, cannot change input set");
-#endif
-			ret = -EBUSY;
-		} else {
-			dev_err(hw->dev,
-				"fdir profile %u already uses a different input set\n",
-				prof_id);
-#if IS_ENABLED(CONFIG_NET_CLS_FLOWER)
-			NL_SET_ERR_MSG_MOD(tc_fltr->extack,
-					   "profile already uses a different input set");
-#endif
-			ret = -EOPNOTSUPP;
-		}
-		goto err_free_filter;
-	}
-
 	hw_logd(LOG_FDIR_INFO,
 		"%s: profile id:0x%x fltr->flags:0x%llx options:0x%llx\n",
 		__func__, filter->profile_id, tc_fltr->flags, filter->options);
 	ret = pf->flow_engine[MCE_FLOW_FDIR]->create(pf, filter, tc_fltr);
-	goto err_exit;
-
-err_free_filter:
-	mce_tc_free_fdir_filter(filter);
-	tc_fltr->filter = NULL;
 err_exit:
 	mce_compose_deinit_item_type(fd_compose);
 	return ret;
@@ -706,7 +642,6 @@ static int mce_tc_set_ipv6(struct flow_match_ipv6_addrs *match,
 	return 0;
 }
 
-#if IS_ENABLED(CONFIG_NET_CLS_FLOWER)
 /**
  * mce_is_tnl_gtp - detect if tunnel type is GTP or not
  * @tunnel_dev: ptr to tunnel device
@@ -748,7 +683,7 @@ static bool mce_is_tnl_gtp(struct net_device *tunnel_dev,
  * mce_tc_tun_get_type - get the tunnel type
  * @tunnel_dev: ptr to tunnel device
  * @rule: ptr to flow_rule
- * @fltr: flower rule
+ * #fltr: flower rule
  *
  * This function detects appropriate tunnel_type if specified device is
  * tunnel device such as vxlan/geneve othertwise it tries to detect
@@ -768,6 +703,7 @@ int mce_tc_tun_get_type(struct net_device *tunnel_dev,
 #endif
 	if (netif_is_gretap(tunnel_dev) || netif_is_ip6gretap(tunnel_dev))
 		return TNL_GRETAP;
+
 	/* detect possibility of GTP tunnel type based on input */
 	if (mce_is_tnl_gtp(tunnel_dev, rule))
 		return TNL_GTPU;
@@ -784,9 +720,7 @@ static bool mce_is_tunnel_supported(struct net_device *dev,
 	ret = mce_tc_tun_get_type(dev, rule, fltr);
 	return ret != TNL_LAST;
 }
-#endif /* CONFIG_NET_CLS_FLOWER */
 
-#if IS_ENABLED(CONFIG_NET_CLS_FLOWER)
 static bool mce_is_tunnel_supported_rule(struct flow_rule *rule)
 {
 	return (flow_rule_match_key(rule,
@@ -812,6 +746,7 @@ mce_get_tunnel_device(struct net_device *dev, struct flow_rule *rule,
 		    mce_is_tunnel_supported(act->dev, rule, fltr))
 			return act->dev;
 	}
+
 	if (mce_is_tunnel_supported_rule(rule))
 		return dev;
 
@@ -886,20 +821,14 @@ static int mce_tc_tun_parse(struct net_device *filter_dev,
 			      struct mce_tc_flower_fltr *fltr,
 			      struct mce_tc_flower_lyr_2_4_hdrs *headers)
 {
-#if IS_ENABLED(CONFIG_NET_CLS_FLOWER)
 	struct flow_rule *rule = flow_cls_offload_flow_rule(f);
-#endif
 	enum mce_tunnel_type tunnel_type;
 	struct mce_pf *pf = vsi->back;
 	struct device *dev;
 	int err = 0;
 
 	dev = mce_pf_to_dev(pf);
-#if IS_ENABLED(CONFIG_NET_CLS_FLOWER)
 	tunnel_type = mce_tc_tun_get_type(filter_dev, rule, fltr);
-#else
-	tunnel_type = TNL_LAST;
-#endif
 
 	if (tunnel_type == TNL_VXLAN || tunnel_type == TNL_GTPU ||
 	    tunnel_type == TNL_GTPC || tunnel_type == TNL_GENEVE ||
@@ -942,9 +871,6 @@ static int mce_parse_gtp_type(struct flow_match_ports match,
 		dst_port = be16_to_cpu(match.key->dst);
 
 		switch (dst_port) {
-#ifndef GTP1U_PORT
-#define GTP1U_PORT 2152
-#endif
 		case GTP1U_PORT:
 			break;
 		case MCE_GTPC_PORT:
@@ -1001,7 +927,6 @@ mce_parse_tunnel_attr(struct net_device *filter_dev,
 			return -EINVAL;
 	}
 
-#if IS_ENABLED(CONFIG_NET_CLS_FLOWER)
 	if (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_ENC_IP)) {
 		struct flow_match_ip match;
 
@@ -1019,7 +944,6 @@ mce_parse_tunnel_attr(struct net_device *filter_dev,
 			headers->l3_mask.ttl = match.mask->ttl;
 		}
 	}
-	#endif /* CONFIG_NET_CLS_FLOWER */
 
 	if ((fltr->tunnel_type == TNL_VXLAN ||
 	     fltr->tunnel_type == TNL_GENEVE) &&
@@ -1055,7 +979,6 @@ mce_parse_tunnel_attr(struct net_device *filter_dev,
 
 	return 0;
 }
-	#endif /* CONFIG_NET_CLS_FLOWER */
 
 /**
  * mce_parse_cls_flower - Parse TC flower filters provided by kernel
@@ -1109,6 +1032,7 @@ static int mce_parse_cls_flower(struct net_device *filter_dev,
 		NL_SET_ERR_MSG_MOD(fltr->extack, "Unsupported key used");
 		return -EOPNOTSUPP;
 	}
+
 	tunnel_dev = mce_get_tunnel_device(filter_dev, rule, fltr);
 	if (tunnel_dev) {
 		int err;
@@ -1194,10 +1118,8 @@ static int mce_parse_cls_flower(struct net_device *filter_dev,
 		if (is_vlan_dev(filter_dev)) {
 			match.key = &key;
 			match.key->vlan_id = vlan_dev_vlan_id(filter_dev);
-#if IS_ENABLED(CONFIG_NET_CLS_FLOWER)
 			match.key->vlan_tpid =
 				vlan_dev_vlan_proto(filter_dev);
-#endif /* CONFIG_NET_CLS_FLOWER */
 			match.key->vlan_priority = 0;
 			match.mask = &mask;
 			memset(match.mask, 0xff, sizeof(*match.mask));
@@ -1222,15 +1144,13 @@ static int mce_parse_cls_flower(struct net_device *filter_dev,
 		if (match.mask->vlan_priority) {
 			fltr->flags |= MCE_TC_FLWR_FIELD_VLAN_PRIO;
 			headers->vlan_hdr.vlan_prio =
-				be16_encode_bits(match.key->vlan_priority, VLAN_PRIO_MASK);
+				be16_encode_bits(match.key->vlan_priority,
+						 VLAN_PRIO_MASK);
 		}
-#if IS_ENABLED(CONFIG_NET_CLS_FLOWER)
 		if (match.mask->vlan_tpid)
 			headers->vlan_hdr.vlan_tpid = match.key->vlan_tpid;
-#endif /* CONFIG_NET_CLS_FLOWER */
 	}
 
-#if IS_ENABLED(CONFIG_NET_CLS_FLOWER)
 	if (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_CVLAN)) {
 		struct flow_match_vlan match;
 
@@ -1251,10 +1171,10 @@ static int mce_parse_cls_flower(struct net_device *filter_dev,
 		if (match.mask->vlan_priority) {
 			fltr->flags |= MCE_TC_FLWR_FIELD_CVLAN_PRIO;
 			headers->cvlan_hdr.vlan_prio =
-				be16_encode_bits(match.key->vlan_priority, VLAN_PRIO_MASK);
+				be16_encode_bits(match.key->vlan_priority,
+						 VLAN_PRIO_MASK);
 		}
 	}
-#endif /* CONFIG_NET_CLS_FLOWER */
 
 	if (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_CONTROL)) {
 		struct flow_match_control match;
@@ -1284,7 +1204,6 @@ static int mce_parse_cls_flower(struct net_device *filter_dev,
 			return -EINVAL;
 	}
 
-#if IS_ENABLED(CONFIG_NET_CLS_FLOWER)
 	if (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_IP)) {
 		struct flow_match_ip match;
 
@@ -1309,7 +1228,6 @@ static int mce_parse_cls_flower(struct net_device *filter_dev,
 			headers->l3_mask.ttl = match.mask->ttl;
 		}
 	}
-#endif /* CONFIG_NET_CLS_FLOWER */
 
 	if (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_PORTS)) {
 		struct flow_match_ports match;
@@ -1332,7 +1250,6 @@ static int mce_parse_cls_flower(struct net_device *filter_dev,
 	return 0;
 }
 
-#if IS_ENABLED(CONFIG_NET_CLS_FLOWER)
 /**
  * mce_handle_tclass_action - Support directing to a traffic class or queue
  * @vsi: Pointer to VSI
@@ -1364,22 +1281,20 @@ static int mce_handle_tclass_action(struct mce_vsi *vsi,
 		if (fltr->action.fltr_act != MCE_DROP_PACKET)
 			fltr->action.fltr_act = MCE_FWD_TO_Q;
 		fltr->action.fwd.q.queue = queue;
-	} else if ((nrx - TC_H_MIN_PRIORITY) < num_tc) {
+		return 0;
+	}
+
+	if ((nrx - TC_H_MIN_PRIORITY) < num_tc) {
 		NL_SET_ERR_MSG_MOD(fltr->extack,
-				   "Unable to add filter because user specified not support hw_tc as forward action");
-		return -EINVAL;
-	} else {
-		NL_SET_ERR_MSG_MOD(fltr->extack,
-				   "Unable to add filter because user specified neither queue nor hw_tc as forward action");
+				   "Unable to add filter: user specified unsupported hw_tc");
 		return -EINVAL;
 	}
 
-	return 0;
+	NL_SET_ERR_MSG_MOD(fltr->extack,
+			   "Unable to add filter: user specified neither queue nor hw_tc");
+	return -EINVAL;
 }
 
-#endif
-
-#if IS_ENABLED(CONFIG_NET_CLS_FLOWER)
 static bool mce_tc_is_dev_uplink(struct net_device *dev,
 				 struct mce_tc_flower_fltr *fltr)
 {
@@ -1419,9 +1334,7 @@ static int mce_tc_setup_redirect_action(struct net_device *filter_dev,
 
 	return 0;
 }
-#endif
 
-#if IS_ENABLED(CONFIG_NET_CLS_FLOWER)
 static int __maybe_unused mce_tc_setup_drop_action(struct net_device *filter_dev,
 						   struct mce_tc_flower_fltr *fltr)
 {
@@ -1446,7 +1359,6 @@ static int __maybe_unused mce_tc_setup_drop_action(struct net_device *filter_dev
 
 	return 0;
 }
-#endif /* CONFIG_NET_CLS_FLOWER */
 
 static int mce_eswitch_tc_parse_action(struct net_device *filter_dev,
 				       struct mce_tc_flower_fltr *fltr,
@@ -1517,7 +1429,9 @@ mce_parse_tc_flower_actions(struct net_device *filter_dev,
 			fltr->action.fltr_act = MCE_DROP_PACKET;
 		}
 		if (act->id == FLOW_ACTION_VLAN_POP) {
-			/* Support VLAN pop; netdev configures VLAN status. */
+			/* only support pop 1 vlan， this need setup by netdev
+			 * vlan status.
+			 */
 			fltr->action.pop_vlan = true;
 		}
 	}
@@ -1540,9 +1454,9 @@ static int mce_tc_eswitch_fill_rules(struct mce_hw *hw, u32 flags,
 	struct mce_flow_ptype_match *support;
 	struct mce_lkup_meta *meta = NULL;
 	u64 inset = 0, lk_lists;
-	bool is_tunnel = false;
-	int ret = 0, i, j;
 	u32 meta_num = 0;
+	int ret = 0, i, j;
+	bool is_tunnel = false;
 
 	/* eswitch unsupport parser inner mode */
 	tc_fltr->parsed_inner = false;
@@ -1624,13 +1538,11 @@ only_parse_outer:
 	}
 
 	if (support->hw_type == MCE_ESW_MODE_LEGACY) {
-		*filter =
-			mce_meta_to_eswitch_legacy(hw, tc_fltr, handle, meta_num,
-						   false, is_tunnel);
+		*filter = mce_meta_to_eswitch_legacy(hw, tc_fltr, handle,
+						     meta_num, false, is_tunnel);
 	} else {
-		*filter =
-			mce_meta_to_eswitch_switchdev(hw, tc_fltr, handle, meta_num,
-						      false, is_tunnel);
+		*filter = mce_meta_to_eswitch_switchdev(hw, tc_fltr, handle,
+							meta_num, false, is_tunnel);
 	}
 
 	if (!*filter)
@@ -1646,9 +1558,9 @@ only_parse_outer:
 static int mce_eswitch_add_tc_fltr(struct mce_vsi *vsi,
 				   struct mce_tc_flower_fltr *tc_fltr)
 {
+	struct mce_adv_rule_info rule_info = {};
 	struct mce_eswitch_handle *handle = NULL;
 	struct mce_eswitch_filter *filter = NULL;
-	struct mce_adv_rule_info rule_info = {};
 	struct mce_pf *pf = vsi->back;
 	struct mce_hw *hw = &pf->hw;
 	u32 flags = tc_fltr->flags;
@@ -1660,7 +1572,8 @@ static int mce_eswitch_add_tc_fltr(struct mce_vsi *vsi,
 		return -EINVAL;
 	}
 
-	handle = (struct mce_eswitch_handle *)mce_get_engine_handle(pf, MCE_FLOW_ESWITCH);
+	handle = (struct mce_eswitch_handle *)mce_get_engine_handle(pf,
+								   MCE_FLOW_ESWITCH);
 	if (!handle)
 		return -EINVAL;
 
@@ -1691,15 +1604,9 @@ static int mce_add_switch_fltr(struct mce_vsi *vsi,
 	if (mce_is_eswitch_mode_switchdev(vsi->back))
 		return mce_eswitch_add_tc_fltr(vsi, fltr);
 
-#if IS_ENABLED(CONFIG_NET_CLS_FLOWER)
 	if (fltr->action.fltr_act == MCE_FWD_TO_QGRP)
 		return -EOPNOTSUPP;
-#endif /* CONFIG_NET_CLS_FLOWER */
-#if IS_ENABLED(CONFIG_NET_CLS_FLOWER)
 	return mce_add_tc_flower_adv_fltr(vsi, fltr);
-#else
-	return -EOPNOTSUPP;
-#endif /* CONFIG_NET_CLS_FLOWER */
 }
 
 /**
@@ -1847,10 +1754,13 @@ static int mce_del_tc_fltr(struct mce_vsi *vsi,
 	struct mce_pf *pf = vsi->back;
 	int err = 0;
 
-	if (fltr->f_module == MCE_FLOW_ESWITCH)
-		err = pf->flow_engine[MCE_FLOW_ESWITCH]->destroy(pf, fltr->efilter, fltr);
-	else
-		err = pf->flow_engine[MCE_FLOW_FDIR]->destroy(pf, fltr->filter, fltr);
+	if (fltr->f_module == MCE_FLOW_ESWITCH) {
+		err = pf->flow_engine[MCE_FLOW_ESWITCH]->destroy(pf, fltr->efilter,
+								fltr);
+	} else {
+		err = pf->flow_engine[MCE_FLOW_FDIR]->destroy(pf, fltr->filter,
+							     fltr);
+	}
 
 	if (err) {
 		if (err == -ENOENT) {
@@ -1887,9 +1797,7 @@ int mce_del_cls_flower(struct mce_vsi *vsi,
 		return 0;
 	}
 
-#if IS_ENABLED(CONFIG_NET_CLS_FLOWER)
 	fltr->extack = cls_flower->common.extack;
-#endif
 	err = mce_del_tc_fltr(vsi, fltr);
 	if (err)
 		return err;
@@ -1902,4 +1810,3 @@ int mce_del_cls_flower(struct mce_vsi *vsi,
 
 	return 0;
 }
-#endif /* CONFIG_NET_CLS_FLOWER */

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0
-/* Copyright (c) 2024-2026 Mucse Corporation. */
+/* Copyright(c) 2024 - 2026 Mucse Corporation. */
 
 #include "mce.h"
 #include "mce_fdir.h"
@@ -10,16 +10,14 @@
 #include "mce_vf_lib.h"
 #include "mce_tc_lib.h"
 
-#if IS_ENABLED(CONFIG_NET_CLS_FLOWER)
-
 /* L2 */
-static enum mce_flow_item_type eswitch_pattern_eth[] = {
+enum mce_flow_item_type eswitch_pattern_eth[] = {
 	MCE_FLOW_ITEM_TYPE_ETH,
 	MCE_FLOW_ITEM_TYPE_END,
 };
 
 /* IPV4-VXLAN */
-static enum mce_flow_item_type eswitch_pattern_eth_ipv4_vxlan[] = {
+enum mce_flow_item_type eswitch_pattern_eth_ipv4_vxlan[] = {
 	MCE_FLOW_ITEM_TYPE_ETH, MCE_FLOW_ITEM_TYPE_IPV4,
 	MCE_FLOW_ITEM_TYPE_UDP, MCE_FLOW_ITEM_TYPE_VXLAN,
 	MCE_FLOW_ITEM_TYPE_END,
@@ -223,9 +221,9 @@ static int mce_eswitch_flow_engine_init(struct mce_pf *pf, void **handle)
 	if (!eswitch_handle)
 		return -ENOMEM;
 
-	eswitch_handle->max_eswitch_rule = MCE_ESWITCH_RULES_ENTRIES;
-	eswitch_handle->max_switchdev_rule = MCE_ESWITCH_RULES_SWITCHDEV_ENTRIES;
-	eswitch_handle->max_legacy_rule = MCE_ESWITCH_RULES_LEGACY_ENTRIES;
+	eswitch_handle->max_eswitch_rule = MCE_ESWITCH_RULES_ENTRYS;
+	eswitch_handle->max_switchdev_rule = MCE_ESWITCH_RULES_SWITCHDEV_ENTRYS;
+	eswitch_handle->max_legacy_rule = MCE_ESWITCH_RULES_LEGACY_ENTRYS;
 	INIT_LIST_HEAD(&eswitch_handle->eswitch_legacy_head);
 	INIT_LIST_HEAD(&eswitch_handle->eswitch_switchdev_head);
 	/* init eswitch uplink bcmc rules */
@@ -233,7 +231,7 @@ static int mce_eswitch_flow_engine_init(struct mce_pf *pf, void **handle)
 	filter.options = MCE_OPT_DMAC;
 	memset(filter.lkup_pattern.formatted.dst_mac, 0xff, ETH_ALEN);
 	filter.rule_loc =
-		MCE_ESWITCH_ACTION_ENTRIES - MCE_ESWITCH_RULES_BCMC_ENTRIES;
+		MCE_ESWITCH_ACTION_ENTRYS - MCE_ESWITCH_RULES_BCMC_ENTRYS;
 	filter.lkup_pattern.formatted.svport_id = MCE_MAX_VF_NUM;
 	filter.lkup_pattern.dvport_id = MCE_MAX_VF_NUM;
 	hw->eswitch.ops->eswitch_update_legacy(hw, &filter, true);
@@ -252,7 +250,7 @@ static void mce_eswitch_flow_engine_deinit(struct mce_pf *pf,
 	kfree(handle);
 	memset(&filter, 0, sizeof(filter));
 	filter.rule_loc =
-		MCE_ESWITCH_ACTION_ENTRIES - MCE_ESWITCH_RULES_BCMC_ENTRIES;
+		MCE_ESWITCH_ACTION_ENTRYS - MCE_ESWITCH_RULES_BCMC_ENTRYS;
 	hw->eswitch.ops->eswitch_update_legacy(hw, &filter, false);
 }
 
@@ -266,6 +264,8 @@ mce_eswitch_entry_lookup(struct list_head *list_head,
 		if (!memcmp((u8 *)&filter->lkup_pattern,
 			    (u8 *)&entry->lkup_pattern,
 			    sizeof(struct mce_eswitch_pattern))) {
+			// mce_eswitch_print_filter_info(&filter->lkup_pattern);
+			// mce_eswitch_print_filter_info(&entry->lkup_pattern);
 			return entry;
 		}
 	}
@@ -297,19 +297,19 @@ static int mce_eswitch_macvlan_program(struct mce_pf *pf,
 			kfree(filter);
 			return -EEXIST;
 		}
-		rule_loc = find_first_zero_bit(handle->avail_legacy,
+		rule_loc = (int)find_first_zero_bit(handle->avail_legacy,
 					       handle->max_legacy_rule);
 		set_bit(rule_loc, handle->avail_legacy);
 		/* calc real loc in switch table */
 		filter->rule_loc = handle->max_eswitch_rule - 1 -
-				   MCE_ESWITCH_RULES_BCMC_ENTRIES - rule_loc;
+				   MCE_ESWITCH_RULES_BCMC_ENTRYS - rule_loc;
 		hw->eswitch.ops->eswitch_update_legacy(hw, filter, true);
 		fltr->dest_vsi->bcmc_ref_cnf++;
 
-		if (fltr->dest_vsi->bcmc_ref_cnf == 1) {
+		if (fltr->dest_vsi->bcmc_ref_cnf == 1)
 			hw->eswitch.ops->eswitch_update_bcmc_redir(hw,
-								fltr->dest_vsi->vport_id, true);
-		}
+								fltr->dest_vsi->vport_id,
+								true);
 		list_add_tail(&filter->fltr_node, &handle->eswitch_legacy_head);
 
 	} else {
@@ -319,15 +319,15 @@ static int mce_eswitch_macvlan_program(struct mce_pf *pf,
 			return -EEXIST;
 		}
 		rule_loc = handle->max_eswitch_rule - 1 -
-			   MCE_ESWITCH_RULES_BCMC_ENTRIES - entry->rule_loc;
+			   MCE_ESWITCH_RULES_BCMC_ENTRYS - entry->rule_loc;
 		clear_bit(rule_loc, handle->avail_legacy);
 		hw->eswitch.ops->eswitch_update_legacy(hw, entry, false);
 		if (fltr->dest_vsi->bcmc_ref_cnf)
 			fltr->dest_vsi->bcmc_ref_cnf--;
-		if (fltr->dest_vsi->bcmc_ref_cnf == 0) {
+		if (fltr->dest_vsi->bcmc_ref_cnf == 0)
 			hw->eswitch.ops->eswitch_update_bcmc_redir(hw,
-								fltr->dest_vsi->vport_id, false);
-		}
+								fltr->dest_vsi->vport_id,
+								false);
 		list_del(&entry->fltr_node);
 		kfree(entry);
 	}
@@ -339,7 +339,15 @@ static int mce_eswitch_eswitch_program(struct mce_pf *pf,
 				       struct mce_tc_flower_fltr *fltr,
 				       bool add)
 {
-	return -EOPNOTSUPP;
+	struct mce_eswitch_handle *handle = NULL;
+	struct mce_eswitch_filter *entry;
+
+	handle = (struct mce_eswitch_handle *)mce_get_engine_handle(pf, MCE_FLOW_ESWITCH);
+
+	entry = mce_eswitch_entry_lookup(&handle->eswitch_switchdev_head,
+					 filter);
+
+	return 0;
 }
 
 static int mce_eswitch_flow_create(struct mce_pf *pf, void *p_filter,
@@ -347,11 +355,15 @@ static int mce_eswitch_flow_create(struct mce_pf *pf, void *p_filter,
 {
 	struct mce_eswitch_filter *filter =
 		(struct mce_eswitch_filter *)p_filter;
+	struct mce_eswitch_handle *handle = NULL;
+
+	handle = (struct mce_eswitch_handle *)mce_get_engine_handle(pf, MCE_FLOW_ESWITCH);
 
 	if (filter->eswitch_type == MCE_ESW_MODE_LEGACY)
-		return mce_eswitch_macvlan_program(pf, filter, fltr, true);
+		mce_eswitch_macvlan_program(pf, filter, fltr, true);
 	else
-		return mce_eswitch_eswitch_program(pf, filter, fltr, true);
+		mce_eswitch_eswitch_program(pf, filter, fltr, true);
+	return 0;
 }
 
 static int mce_eswitch_flow_delete(struct mce_pf *pf, void *p_filter,
@@ -359,11 +371,15 @@ static int mce_eswitch_flow_delete(struct mce_pf *pf, void *p_filter,
 {
 	struct mce_eswitch_filter *filter =
 		(struct mce_eswitch_filter *)p_filter;
+	struct mce_eswitch_handle *handle = NULL;
+
+	handle = (struct mce_eswitch_handle *)mce_get_engine_handle(pf, MCE_FLOW_ESWITCH);
 
 	if (filter->eswitch_type == MCE_ESW_MODE_LEGACY)
-		return mce_eswitch_macvlan_program(pf, filter, fltr, false);
+		mce_eswitch_macvlan_program(pf, filter, fltr, false);
 	else
-		return mce_eswitch_eswitch_program(pf, filter, fltr, false);
+		mce_eswitch_eswitch_program(pf, filter, fltr, false);
+	return 0;
 }
 
 struct mce_flow_engine_module mce_eswitch_engine = {
@@ -374,4 +390,3 @@ struct mce_flow_engine_module mce_eswitch_engine = {
 	.type = MCE_FLOW_ESWITCH,
 };
 
-#endif /* CONFIG_NET_CLS_FLOWER */

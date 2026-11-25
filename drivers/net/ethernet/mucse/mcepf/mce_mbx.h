@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0 */
-/* Copyright (c) 2024-2026 Mucse Corporation. */
+/* Copyright(c) 2024 - 2026 Mucse Corporation. */
 
 #ifndef _MCE_MBX_H_
 #define _MCE_MBX_H_
@@ -29,6 +29,14 @@ enum F_VF_RESET_DATA_RESP {
 	F_VF_RESET_AXI_MHZ,
 	F_VF_NR_PF,
 	F_VF_STATE,
+	//F_VF_PFC_BASE,
+	//F_VF_PFC_COUNT = 11,
+	//F_VF_VALID_PRIO = 13,
+	//F_VF_FCS_STATE,
+	//F_VF_SPOOF_STATE,
+	//F_VF_TRUST_STATE,
+	//F_VF_RDMA_STATE,
+	//F_VF_PFC_STATE,
 	F_VF_RESET_RESP_CNT, /* must be the last */
 };
 
@@ -80,17 +88,17 @@ union req_cmd {
 		unsigned char flag_vf2cm3_req : 1; /* VF->CM3 req */
 		unsigned char flag_cm32vf_req : 1; /* CM3->VF req */
 	};
-} __packed __aligned(4);
+} __attribute__((aligned(4), packed));
 
 struct mbx_req {
 	union req_cmd cmd;
 	unsigned int data[(64 - sizeof(union req_cmd)) / 4];
-} __packed __aligned(4);
+} __attribute__((aligned(4), packed));
 
 struct mbx_resp {
 	union req_cmd cmd;
 	unsigned int data[(64 - sizeof(union req_cmd)) / 4];
-} __packed __aligned(4);
+} __attribute__((aligned(4), packed));
 
 enum MBX_ERR_CODE {
 	MBX_EOK = 0, /* There is no error */
@@ -108,9 +116,9 @@ enum MBX_ERR_CODE {
 	MBX_ENOSUPPORTED = 41, /* not implemented */
 	MBX_ENOSYS = 42, /* Function not implemented */
 	MBX_ETIMEOUT = 43, /* Timed out */
-	MBX_EINTERNAL = 44, /* internal error */
+	MBX_EINTERNAL = 44, /* internal erro */
 	MBX_ENOBUFS = 45, /* No buffer space is available */
-	MBX_EVERIFY = 46, /* verify failed */
+	MBX_EVERIFY = 46, /* verify faild */
 	MBX_ERANGE = 47, /* range invalid */
 	MBX_ENODEV = 48 /* invalid arg, not find device */
 };
@@ -199,8 +207,8 @@ int mce_mbx_req_read_resp_out(struct mce_mbx_info *mbx, struct mbx_resp *resp);
 typedef void(mbx_event_req_cb)(struct mce_mbx_info *mbx, int event_id);
 typedef void(mbx_req_with_data_cb)(struct mce_mbx_info *mbx,
 				   struct mbx_req *req);
-int mce_mbx_clean_all_incoming_req(struct mce_hw *hw,
-				   mbx_event_req_cb *event_cb,
+int mce_mbx_clean_all_incomming_req(struct mce_hw *hw,
+				    mbx_event_req_cb *event_cb,
 				    mbx_req_with_data_cb *req_cb);
 int mce_mbx_send_resp_isr(struct mce_mbx_info *mbx, struct mbx_resp *resp);
 int mce_mbx_vector_set(struct mce_mbx_info *mbx, int nr_vector, bool enable);

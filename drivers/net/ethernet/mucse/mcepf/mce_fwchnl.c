@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0
-/* Copyright (c) 2024-2026 Mucse Corporation. */
+/* Copyright(c) 2024 - 2026 Mucse Corporation. */
 
 #include <linux/wait.h>
 #include <linux/sem.h>
@@ -15,6 +15,9 @@
 #define MBX_REQ_1MS 1000
 #define MBX_REQ_1S (1000 * MBX_REQ_1MS)
 
+/* sentinel returned when a SOC register read fails */
+#define MCE_REG_READ_FAILED 0xdeadbeaf
+
 #define mce_wait_reg_timeout_ms(reg, cond, timeout_ms)       \
 	({                                                   \
 		unsigned int _v;                             \
@@ -28,10 +31,10 @@
 				ret = -ETIMEDOUT;            \
 				break;                       \
 			}                                    \
-			if (!mce_context_can_sleep()) {     \
+			if (!mce_context_can_sleep()) {      \
 				udelay(10);                  \
 			} else {                             \
-				usleep_range(10, 20);        \
+				usleep_range(10, 10);        \
 			}                                    \
 			timeout_us -= 10;                    \
 		}                                            \
@@ -63,15 +66,15 @@ int mce_soc_ioread32(struct mce_hw *hw, int soc_addr, unsigned int *value)
 		}
 	}
 
-	*value = 0xdeadbeaf;
+	*value = MCE_REG_READ_FAILED;
 	return -EIO;
 }
 
 int mce_soc_iowrite32(struct mce_hw *hw, int soc_addr, unsigned int value)
 {
 	union mbx_fw_cmd_req_data req_data;
-	struct mbx_resp resp = {};
 	int err = 0, try_cnt = 3;
+	struct mbx_resp resp = {};
 
 	memset(&req_data, 0, sizeof(req_data));
 
@@ -92,9 +95,9 @@ int mce_soc_iowrite32(struct mce_hw *hw, int soc_addr, unsigned int value)
 int mce_soc_modify32(struct mce_hw *hw, int soc_addr, unsigned int mask,
 		     unsigned int value)
 {
-	union mbx_fw_cmd_req_data req_data;
-	struct mbx_resp resp = {};
 	int err = 0, try_cnt = 3;
+	struct mbx_resp resp = {};
+	union mbx_fw_cmd_req_data req_data;
 
 	memset(&req_data, 0, sizeof(req_data));
 
@@ -112,14 +115,14 @@ int mce_soc_modify32(struct mce_hw *hw, int soc_addr, unsigned int mask,
 	return -EIO;
 }
 
-int mce_mbx_get_dump(struct mce_hw *hw, int dump_v, void *buf, int bytes,
-		     int *flag, int *version)
+int mce_mbx_get_dump(struct mce_hw *hw, u32 dump_v, void *buf, int bytes,
+		     u32 *flag, u32 *version)
 {
-	union mbx_fw_cmd_req_data req_data;
+	int ret = 0, try_cnt = 3;
 	struct mbx_resp resp = {};
+	union mbx_fw_cmd_req_data req_data;
 	union mbx_fw_cmd_resp_data *resp_data =
 		(union mbx_fw_cmd_resp_data *)resp.data;
-	int ret = 0, try_cnt = 3;
 	dma_addr_t dma_phy = 0;
 	char *dma_buf = NULL;
 
@@ -177,14 +180,14 @@ quit:
 	return ret;
 }
 
-int mce_mbx_set_dump(struct mce_hw *hw, int dump_v)
+int mce_mbx_set_dump(struct mce_hw *hw, u32 dump_v)
 {
-	union mbx_fw_cmd_req_data req_data;
 	int err = 0, try_cnt = 3;
+	union mbx_fw_cmd_req_data req_data;
 
 	memset(&req_data, 0, sizeof(req_data));
 
-	req_data.set_dump.flag = dump_v;
+	req_data.set_dump.flag = (int)dump_v;
 
 	while (try_cnt--) {
 		err = mce_mbx_send_req(&hw->fw_mbx, SET_DUMP, req_data.data,
@@ -211,16 +214,16 @@ int mce_mbx_axi_mhz_get(struct mce_hw *hw)
 {
 	int v = mce_soc_ioread32_noshm(hw, MCE_LG_SOC_AXI_MHZ);
 
-	if (v == 0 || v == 0xdeadbeaf)
+	if (v == 0 || v == (int)MCE_REG_READ_FAILED)
 		return hw->axi_mhz;
-
-	return v;
+	else
+		return v;
 }
 
 int mce_mbx_ifup_down(struct mce_hw *hw, bool up)
 {
-	union mbx_fw_cmd_req_data req_data;
 	int err = 0, cnt = 5;
+	union mbx_fw_cmd_req_data req_data;
 
 	memset(&req_data, 0, sizeof(req_data));
 	req_data.ifup.up = !!up;
@@ -237,8 +240,8 @@ int mce_mbx_ifup_down(struct mce_hw *hw, bool up)
 
 int mce_mbx_set_phy_func(struct mce_hw *hw, int func, int arg0, int arg1)
 {
-	union mbx_fw_cmd_req_data req_data;
 	int err = 0, retrycnt = 5;
+	union mbx_fw_cmd_req_data req_data;
 
 	memset(&req_data, 0, sizeof(req_data));
 
@@ -323,11 +326,11 @@ int mce_mbx_set_force_speed(struct mce_hw *hw, enum FORCE_SPEED speed_type)
 static int mce_mbx_sfp_read(struct mce_hw *hw, int sfp_i2c_addr, int sfp_reg,
 			    char *buf, int bytes)
 {
-	union mbx_fw_cmd_req_data req_data;
+	int err = 0, trycnt = 3;
 	struct mbx_resp resp = {};
+	union mbx_fw_cmd_req_data req_data;
 	union mbx_fw_cmd_resp_data *resp_data =
 		(union mbx_fw_cmd_resp_data *)resp.data;
-	int err = 0, trycnt = 3;
 
 	memset(&req_data, 0, sizeof(req_data));
 
@@ -336,7 +339,7 @@ static int mce_mbx_sfp_read(struct mce_hw *hw, int sfp_i2c_addr, int sfp_reg,
 
 	req_data.sfp_read.nr_phy = hw->pfvfnum.pf;
 	req_data.sfp_read.cnt = bytes;
-	req_data.sfp_read.sfp_i2c_adr = sfp_i2c_addr; /* 0xA0 0xA2 0xAC */
+	req_data.sfp_read.sfp_i2c_adr = sfp_i2c_addr; // 0xA0 0xA2 0xAC
 	req_data.sfp_read.reg = sfp_reg;
 
 	while (trycnt--) {
@@ -380,8 +383,8 @@ int mce_read_sfp_module_eeprom(struct mce_hw *hw, int sfp_i2c_addr, int sfp_reg,
 int mce_write_sfp_module_eeprom(struct mce_hw *hw, int sfp_i2c_addr,
 				int sfp_reg, short val)
 {
-	union mbx_fw_cmd_req_data req_data;
 	int err = 0, trycnt = 3;
+	union mbx_fw_cmd_req_data req_data;
 
 	memset(&req_data, 0, sizeof(req_data));
 
@@ -404,8 +407,8 @@ int mce_write_sfp_module_eeprom(struct mce_hw *hw, int sfp_i2c_addr,
 
 int mce_mbx_dump_eeprom(struct mce_hw *hw, int offset, char *buf, int bytes)
 {
-	union mbx_fw_cmd_req_data req_data;
 	int err = 0, trycnt = 3;
+	union mbx_fw_cmd_req_data req_data;
 	dma_addr_t dma_phy;
 	char *dma_buf;
 
@@ -443,9 +446,9 @@ int mce_mbx_dump_eeprom(struct mce_hw *hw, int offset, char *buf, int bytes)
 int mce_fw_update_firmware(struct mce_hw *hw, int partition, const u8 *fw_bin,
 			   int bytes)
 {
-	union mbx_fw_cmd_req_data req_data;
-	struct mbx_resp resp = {};
 	int err = 0, try_cnt = 3;
+	struct mbx_resp resp = {};
+	union mbx_fw_cmd_req_data req_data;
 	dma_addr_t dma_phy;
 	char *dma_buf;
 
@@ -463,7 +466,7 @@ int mce_fw_update_firmware(struct mce_hw *hw, int partition, const u8 *fw_bin,
 	req_data.eeprom.bytes = bytes;
 	req_data.eeprom.ddr_lo = (unsigned int)(dma_phy & 0xFFFFFFFF);
 	req_data.eeprom.ddr_hi = (unsigned int)((dma_phy >> 32) & 0xFFFFFFFF);
-	req_data.eeprom.partition = partition;
+	req_data.eeprom.partion = partition;
 
 	while (try_cnt--) {
 		err = mce_mbx_send_req(&hw->fw_mbx, FW_EEPROM, req_data.data,
@@ -481,12 +484,14 @@ int mce_fw_update_firmware(struct mce_hw *hw, int partition, const u8 *fw_bin,
 	return (err) ? -EIO : 0;
 }
 
-/* Read register value without lock protection. */
+/*
+ * read register value without lock protect
+ */
 int mce_soc_ioread32_noshm(struct mce_hw *hw, int soc_reg)
 {
-	u8 __iomem *p_reg = hw->eth_bar_base + 0x33000 + 0x14;
-	u8 __iomem *p_dat = hw->eth_bar_base + 0x33000 + 0x18;
-	int err, ret = 0xdeadbeaf;
+	int err, ret = (int)MCE_REG_READ_FAILED;
+	char *p_reg = hw->eth_bar_base + 0x33000 + 0x14;
+	char *p_dat = hw->eth_bar_base + 0x33000 + 0x18;
 
 	soc_reg = soc_reg & ~3;
 
@@ -500,7 +505,7 @@ int mce_soc_ioread32_noshm(struct mce_hw *hw, int soc_reg)
 			__func__, soc_reg, err);
 		goto quit;
 	}
-	/* wait request done: p_reg BIT(1) = 1 */
+	// wait request done: p_reg BIT(1) = 1
 	if (mce_wait_reg_timeout_ms(p_reg, (_v & BIT(1)), MBX_REQ_1MS * 40) ==
 	    0) {
 		ret = raw_rd32(p_dat);
@@ -516,9 +521,9 @@ quit:
 
 int mce_soc_iowrite32_noshm(struct mce_hw *hw, int soc_reg, int v)
 {
-	u8 __iomem *p_reg = hw->eth_bar_base + 0x33000 + 0x14;
-	u8 __iomem *p_dat = hw->eth_bar_base + 0x33000 + 0x18;
 	int ret = -EIO;
+	char *p_reg = hw->eth_bar_base + 0x33000 + 0x14;
+	char *p_dat = hw->eth_bar_base + 0x33000 + 0x18;
 
 	soc_reg = soc_reg & ~3;
 
@@ -526,7 +531,7 @@ int mce_soc_iowrite32_noshm(struct mce_hw *hw, int soc_reg, int v)
 	raw_wr32(v, p_dat);
 	raw_wr32(soc_reg | BIT(0), p_reg);
 	ret = mce_mbx_send_event(&hw->fw_mbx, EVT_REG_OP, 0);
-	/* wait request done: p_reg BIT(1) = 1 */
+	// wait request done: p_reg BIT(1) = 1
 	if (mce_wait_reg_timeout_ms(p_reg, (_v & BIT(1)), MBX_REQ_1MS * 40) ==
 	    0)
 		ret = 0;
@@ -537,8 +542,8 @@ int mce_soc_iowrite32_noshm(struct mce_hw *hw, int soc_reg, int v)
 
 int mce_set_port_si(struct mce_hw *hw, int port_si[4][6])
 {
-	union mbx_fw_cmd_req_data req_data;
 	int err = 0, i, j, try_cnt = 3;
+	union mbx_fw_cmd_req_data req_data;
 
 	if (!port_si || !hw)
 		return -EINVAL;
@@ -565,8 +570,8 @@ int mce_set_port_si(struct mce_hw *hw, int port_si[4][6])
 int mce_get_flash_si(struct mce_hw *hw, enum SERDES_SPEED serdes_type,
 		     signed char port_si[4][6])
 {
-	union mbx_fw_cmd_req_data req_data;
 	int err = 0, i, j, try_cnt = 3;
+	union mbx_fw_cmd_req_data req_data;
 	struct mbx_resp resp = {};
 	union mbx_fw_cmd_resp_data *resp_data =
 		(union mbx_fw_cmd_resp_data *)resp.data;
@@ -629,8 +634,8 @@ int mce_get_pf_sriov_en_status(struct mce_hw *hw, int *status)
 
 int mce_get_port_si(struct mce_hw *hw, signed char port_si[4][6])
 {
-	union mbx_fw_cmd_req_data req_data;
 	int err = 0, try_cnt = 3, i, j;
+	union mbx_fw_cmd_req_data req_data;
 	struct mbx_resp resp = {};
 	union mbx_fw_cmd_resp_data *resp_data =
 		(union mbx_fw_cmd_resp_data *)resp.data;
@@ -657,12 +662,12 @@ int mce_get_port_si(struct mce_hw *hw, signed char port_si[4][6])
 
 int mce_fw_get_capability(struct mce_hw *hw, struct port_abilities *ablity)
 {
+	int err;
 	union mbx_fw_cmd_req_data req_data;
+	int try_cnt = 3;
 	struct mbx_resp resp = {};
 	union mbx_fw_cmd_resp_data *resp_data =
 		(union mbx_fw_cmd_resp_data *)resp.data;
-	int try_cnt = 3;
-	int err;
 
 	req_data.get_port_ablity.whoami = I_AM_DRV;
 
@@ -753,13 +758,13 @@ int mce_mbx_set_vf_max_queue_cnt(struct mce_hw *hw, u32 vf_max_queue_cnt)
 
 void mce_mbx_fw_req_isr(struct mce_mbx_info *mbx, struct mbx_req *req)
 {
-	int opcode __maybe_unused = req->cmd.opcode;
-	enum MBX_REQ_STAT stat = RESP_OR_ACK;
 	struct mbx_resp resp = {};
+	enum MBX_REQ_STAT stat = RESP_OR_ACK;
+	int opcode __maybe_unused = req->cmd.opcode;
 
 	resp.cmd.v = req->cmd.v;
 	resp.cmd.err_code = 0;
-	resp.cmd.flag_no_resp = 1; /* default no resp */
+	resp.cmd.flag_no_resp = 1; // default no resp
 
 	mbx_logd(LOG_MBX_IN_REQ,
 		 "%s: req-opcode:%d 0x%08x 0x%08x 0x%08x 0x%08x\n", mbx->name,

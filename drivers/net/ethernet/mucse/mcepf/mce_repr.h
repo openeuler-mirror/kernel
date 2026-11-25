@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0 */
-/* Copyright (c) 2024-2026 Mucse Corporation. */
+/* Copyright(c) 2024 - 2026 Mucse Corporation. */
 
 #ifndef _MCE_REPR_H_
 #define _MCE_REPR_H_
@@ -28,8 +28,7 @@ struct mce_repr {
 	/* info about slow path rule */
 	struct mce_rule_query_data sp_rule;
 	struct sk_buff *skb;
-	/* Protects the representor receive pseudo-ring and list. */
-	spinlock_t rx_lock;
+	spinlock_t rx_lock; /* protects rx pring */
 	u64 write_index, read_index;
 	u64 rx_pring_size;
 	struct list_head list;
@@ -39,11 +38,13 @@ struct mce_repr {
 
 #if IS_ENABLED(CONFIG_NET_DEVLINK)
 int mce_repr_poll(struct napi_struct *napi, int weight);
+#endif
+#if IS_ENABLED(CONFIG_NET_DEVLINK)
 void mce_repr_rx_packet(struct mce_pf *pf, int repr_port,
 			struct mce_ring *rx_ring,
 			struct mce_rx_desc_up *rx_desc,
 			struct sk_buff *skb);
-#endif
+#endif /* CONFIG_NET_DEVLINK */
 int mce_repr_add_for_all_vfs(struct mce_pf *pf);
 void mce_repr_rem_from_all_vfs(struct mce_pf *pf);
 #if IS_ENABLED(CONFIG_NET_DEVLINK)

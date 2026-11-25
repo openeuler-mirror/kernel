@@ -1,15 +1,17 @@
 /* SPDX-License-Identifier: GPL-2.0 */
-/* Copyright (c) 2024-2026 Mucse Corporation. */
+/* Copyright(c) 2024 - 2026 Mucse Corporation. */
 
 #ifndef _MCE_H_
 #define _MCE_H_
 
 #include <linux/types.h>
 #include <linux/mutex.h>
+#include <linux/cdev.h>
+#include <linux/kref.h>
+#include <linux/rwsem.h>
 #include <linux/errno.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
-#include <linux/cdev.h>
 #include <linux/firmware.h>
 #include <linux/netdevice.h>
 #include <linux/compiler.h>
@@ -31,6 +33,11 @@
 #include <linux/bitmap.h>
 #include <linux/bitops.h>
 #include <linux/bitfield.h>
+#include <asm/barrier.h>
+#ifndef smp_mb__after_atomic
+/* Compatibility with kernels predating this barrier helper (e.g. 3.10). */
+#define smp_mb__after_atomic() smp_mb()
+#endif
 #include <linux/hashtable.h>
 #include <linux/log2.h>
 #include <linux/ip.h>
@@ -46,21 +53,33 @@
 #include <linux/filter.h>
 #include <net/xdp_sock.h>
 #include <net/ipv6.h>
+#if IS_ENABLED(CONFIG_NET_DEVLINK)
 #include <net/devlink.h>
+#endif /* CONFIG_NET_DEVLINK */
 #include <linux/dim.h>
+#include "mce_wrap.h"
 #if IS_ENABLED(CONFIG_GNSS)
 #include <linux/gnss.h>
-#endif
+#else /* !HAVE_GNSS_MODULE || !IS_ENABLED(CONFIG_GNSS) */
+#endif /* HAVE_GNSS_MODULE && IS_ENABLED(CONFIG_GNSS) */
+#include <linux/bpf.h>
+#include <linux/filter.h>
+#include <net/xdp.h>
 #include <linux/log2.h>
 #include <linux/net_tstamp.h>
-#include <linux/ptp_clock_kernel.h>
-#include <net/dsfield.h>
-#include <net/udp_tunnel.h>
 #include "mce_type.h"
 #include "mce_txrx.h"
 #include <linux/auxiliary_bus.h>
+
 #include "mce_ptp.h"
 
+#if IS_ENABLED(CONFIG_VXLAN)
+#include <net/vxlan.h>
+#endif
+#if IS_ENABLED(CONFIG_GENEVE)
+#include <net/geneve.h>
+#endif
+#include <net/udp_tunnel.h>
 #include <net/pkt_cls.h>
 #include <net/tc_act/tc_mirred.h>
 #include <net/tc_act/tc_gact.h>
@@ -69,8 +88,6 @@
 #include <linux/atomic.h>
 #include <linux/jiffies.h>
 #include "mce_fdir.h"
-#include "mce_fdir_flow.h"
-#include "mce_tc_lib.h"
 #include "mce_sriov.h"
 #include "./mucse_auxiliary/mce_idc.h"
 #include "mce_repr.h"
@@ -78,7 +95,13 @@
 
 #define DRIVER_NAME "mcepf"
 
+struct mce_pf;
+struct mce_cdev_ctx;
+
 extern const struct file_operations mce_fops;
+int mce_cdev_register(struct mce_pf *pf, struct class *class, dev_t devt,
+		      int index);
+void mce_cdev_unregister(struct mce_pf *pf, struct class *class, dev_t devt);
 #define MCE_MAC_STATS_EN 1
 
 #define MAX_MCE_DEVICES 256
@@ -141,6 +164,9 @@ extern const struct file_operations mce_fops;
 
 /* VSI */
 #define MCE_NO_VSI (0xffff)
+#ifndef MAX_DEFAULT_VECTORS
+#define MAX_DEFAULT_VECTORS (64)
+#endif /* MAX_DEFAULT_VECTORS */
 #define MIN_DEFAULT_VECTORS (1)
 
 #define MCE_RES_VALID_BIT (0x8000)
@@ -179,16 +205,10 @@ struct per_head_v6 {
 #define MCE_MAX_DSCP (64)
 #define MCE_MAX_QGS (128)
 #define MCE_MAX_VLAN (4096)
-#define MCE_MAX_XDP_QS (256)
-#define MCE_XDP_QUEUE_OFFSET (256)
-
-/* XDP return codes */
-#define MCE_XDP_PASS     0
-#define MCE_XDP_CONSUMED BIT(0)
-#define MCE_XDP_TX       BIT(1)
-#define MCE_XDP_REDIR    BIT(2)
 /* each qg has 4 queues fixed */
 #define MCE_MAX_QCNT_IN_QG (4)
+
+/* read or write reg*/
 
 #define rd32(rdev, off) readl((rdev)->eth_bar_base + (off))
 #define wr32(rdev, off, val) writel((val), (rdev)->eth_bar_base + (off))
@@ -245,10 +265,10 @@ static inline unsigned int md32(struct mce_hw *hw, int reg, unsigned int mask,
 						__func__, (err_str), _v); \
 				break;                                    \
 			}                                                 \
-			if (!mce_context_can_sleep()) {                  \
+			if (!mce_context_can_sleep()) {                   \
 				udelay(10);                               \
 			} else {                                          \
-				usleep_range(10, 20);                     \
+				usleep_range(10, 10);                     \
 			}                                                 \
 			timeout_us -= 10;                                 \
 		}                                                         \
@@ -397,14 +417,14 @@ enum mce_dvlan_type {
 struct mce_vlan_hdr {
 	u16 vid;
 	enum mce_dvlan_type type;
-} __packed;
+} __attribute__((packed));
 
 struct mce_dvlan_ctrl {
 	int en;
 	struct mce_vlan_hdr outer_hdr;
 	struct mce_vlan_hdr inner_hdr;
 	int cnt;
-} __packed;
+} __attribute__((packed));
 
 enum mce_fc_mode {
 	MCE_FC_NONE = 0,
@@ -423,6 +443,29 @@ struct mce_flow_control {
 	enum mce_fc_mode req_mode; /* FC mode requested by caller */
 	enum mce_fc_mode old_mode;
 	u32 auto_pause;
+};
+
+enum mce_mdd_src {
+	MCE_MDD_SRC_NONE = 0,
+	MCE_MDD_SRC_TX_PQM,
+	MCE_MDD_SRC_TX_TCLAN,
+	MCE_MDD_SRC_TX_TDPU,
+	MCE_MDD_SRC_RX
+};
+
+struct mce_mdd_event {
+	struct list_head list;
+	enum mce_mdd_src src;
+	u8 pf_num;
+	u16 vf_num;
+	u8 event;
+	u16 queue;
+};
+
+struct mce_mdd_reporter {
+	struct devlink_health_reporter *reporter;
+	u16 count;
+	struct list_head event_list;
 };
 
 /* CEE or IEEE 802.1Qaz ETS Configuration data */
@@ -497,8 +540,7 @@ enum mce_dcb_flags {
 enum mce_prio_mode { MCE_DSCP_MODE, MCE_PCP_MODE };
 
 struct mce_dcb {
-	/* Protects DCB configuration state and hardware updates. */
-	struct mutex dcb_mutex;
+	struct mutex dcb_mutex; /* protects dcb config updates */
 	struct mce_pf *back;
 	/* when DSCP mapping defined by user set its bit to 1 */
 	DECLARE_BITMAP(dscp_mapped, MCE_MAX_DSCP);
@@ -517,9 +559,11 @@ struct mce_dcb {
 	struct ieee_pfc pfc_os;
 	struct ieee_ets ets_os;
 	struct mce_pfc_cfg backup_pfccfg;
+	/* Per-QG ceiling selected by TC, in Mbps; 0 means unlimited. */
+	u32 tc_max_rate[MCE_MAX_PRIORITY];
 };
 
-/* ring debug information */
+/* ring debug infomation */
 struct mce_d_ringinfo {
 	u16 txring_start;
 	u16 txring_end;
@@ -527,24 +571,24 @@ struct mce_d_ringinfo {
 	u16 rxring_end;
 	bool txring_valid;
 	bool rxring_valid;
-} __packed;
+} __attribute__((packed));
 
-/* desc debug information */
+/* desc debug infomation */
 struct mce_d_descinfo {
 	u16 txring_idx;
 	u16 txdesc_idx;
 	u16 rxring_idx;
 	u16 rxdesc_idx;
-} __packed;
+} __attribute__((packed));
 
-/* te queue debug information */
+/* te queue debug infomation */
 struct mce_d_tx_queue {
 	u16 s_id;
 	u16 e_id;
 	bool en;
 	bool permit;
 	u16 r_id;
-} __packed;
+} __attribute__((packed));
 
 struct mce_priv_header {
 	int en;
@@ -562,10 +606,27 @@ struct mce_switchdev_info {
 	bool is_running;
 };
 
-struct filp_node {
-	struct list_head linkage;
-	struct file *filp;
-	struct pid *pid;
+/*
+ * Character-device context.  It has an independent lifetime from the PF so
+ * that open file descriptors and coherent DMA mappings can never dereference
+ * a freed PF after device removal.
+ */
+struct mce_cdev_ctx {
+	struct kref ref;
+	struct rw_semaphore op_sem;
+	spinlock_t state_lock;
+	struct mutex dma_lock;
+	struct mce_pf *pf;
+	struct cdev *cdev;
+	struct device *dma_dev;
+	int index;
+	int open_count;
+	bool open_exclusive;
+	bool open_inhibit;
+	u8 *dma_buf;
+	dma_addr_t dma_phy;
+	int dma_size;
+	atomic_t dma_map_count;
 };
 
 struct mce_pf {
@@ -582,10 +643,16 @@ struct mce_pf {
 	struct net_device *aux_op_upper;	/* upper device context for pending op */
 
 #if IS_ENABLED(CONFIG_NET_DEVLINK)
+	struct devlink_region *nvm_region;
+	struct devlink_region *sram_region;
+	struct devlink_region *devcaps_region;
 	/* devlink port data */
 	struct devlink_port devlink_port;
+	struct mce_mdd_reporter mdd_reporter;
 #endif /* CONFIG_NET_DEVLINK */
 	unsigned int default_addend;
+	u64 clk_ptp_rate; /*uint is HZ 1MHz＝1 000 000Hz*/
+	u8 __iomem *ptp_addr;
 	int gmac4;
 	u32 sub_second_inc;
 	u32 systime_flags;
@@ -593,21 +660,8 @@ struct mce_pf {
 	u16 bridge_mode;
 	u32 tx_timeout_recovery_level;
 	char name[32];
-	/* add for cdev */
-	struct cdev cdev;
-	int index;
-	/* Protects character-device DMA buffer access and lifetime. */
-	struct mutex cdev_dma_lock;
-	/* Serializes character-device operations with device removal. */
-	struct mutex cdev_lock;
-	/* Waits for open character-device files during removal. */
-	wait_queue_head_t cdev_wait;
-	int open_count;
-	int open_exclusive;
-	int open_inhibit;
-	struct list_head filp_list;
-	/* Protects character-device open state and file list updates. */
-	spinlock_t spinlock_cdev;
+	/* Character-device state has an independent lifetime from the PF. */
+	struct mce_cdev_ctx *cdev_ctx;
 
 	bool force;
 	u16 max_pf_txqs; /* Total Tx queues PF wide */
@@ -642,6 +696,12 @@ struct mce_pf {
 	struct dentry *mce_debugfs_eth_symlink;
 #endif /* CONFIG_DEBUG_FS */
 
+	/* count of tc_flower filters specific to channel (aka where filter
+	 * action is "hw_tc <tc_num>")
+	 */
+	u16 num_dmac_chnl_fltrs;
+	struct hlist_head tc_flower_fltr_list;
+
 	struct msix_entry *msix_entries;
 	struct mce_res_tracker *irq_tracker;
 
@@ -652,14 +712,6 @@ struct mce_pf {
 	struct mce_hw_stats prev_stats;
 	struct mce_mac_stats mac_stats;
 	struct mce_hw hw;
-
-#if IS_ENABLED(CONFIG_NET_CLS_FLOWER)
-	/* TC flower filters and Flow Director flow-engine state. */
-	u16 num_dmac_chnl_fltrs;
-	struct hlist_head tc_flower_fltr_list;
-	struct mce_flow_engine_module *flow_engine[MCE_FLOW_MAX];
-	u32 fdir_mode;
-#endif
 
 	unsigned long serv_tmr_period;
 	unsigned long serv_tmr_prev;
@@ -684,7 +736,7 @@ struct mce_pf {
 
 	u32 msg_enable;
 
-	/* UDP tunnel offload port tables owned by the PF netdev. */
+	struct udp_tunnel_nic_shared udp_tunnel_shared;
 	struct udp_tunnel_nic_info udp_tunnel_nic;
 
 	struct mce_flow_control fc;
@@ -700,7 +752,7 @@ struct mce_pf {
 	struct mce_dvlan_ctrl dvlan_ctrl;
 
 	/* add for ptp */
-	struct delayed_work tx_hwtstamp_work;
+	struct work_struct tx_hwtstamp_work;
 	struct ptp_clock *ptp_clock;
 	struct ptp_clock_info ptp_clock_ops;
 	struct sk_buff *ptp_tx_skb;
@@ -716,6 +768,8 @@ struct mce_pf {
 	u64 tx_hwtstamp_timeouts;
 	u32 ptp_default_int;
 	u32 ptp_default_dec;
+	struct mce_flow_engine_module *flow_engine[MCE_FLOW_MAX];
+	enum mce_fdir_mode_type fdir_mode;
 
 	u32 pcie_restore_cnt;
 	struct mce_d_ringinfo d_ringinfo;
@@ -733,10 +787,8 @@ struct mce_pf {
 	int mbx_ring_id;
 	bool tun_inner;
 	struct mce_priv_header priv_h;
-	bool is_checksummed;
-	u8 *cdev_dma_buf;
-	dma_addr_t cdev_dma_phy;
-	int cdev_dma_size;
+	bool is_checksumed;
+	struct device *hwmon_dev;
 	char *debugfs_buf;
 	int debugfs_buf_bytes;
 	int debugfs_buf_msg_size;
@@ -746,6 +798,8 @@ struct mce_pf {
 	bool debugfs_reg_rd_has_output;
 	u32 cline_size; /* cpu cache line size */
 	bool dis_irq_affinity;
+	int tso_prio;
+	int tso_len;
 	__be32 ipv4_addr;
 
 };
@@ -841,11 +895,6 @@ struct mce_vsi {
 	u32 tx_busy;
 	u32 rx_buf_failed;
 	u32 rx_page_failed;
-	u64 rx_page_alloc_ok;
-	u64 rx_page_reuse_ok;
-	u64 rx_page_reuse_reserved;
-	u64 rx_page_reuse_refcnt;
-	u64 rx_page_reuse_offset;
 	u64 tx_linearize;
 	/* VSI stats */
 	struct rtnl_link_stats64 net_stats;
@@ -861,7 +910,7 @@ struct mce_vsi {
 
 	/* aRFS members only allocated for the PF VSI */
 #define MCE_MAX_RFS_FILTERS 0xFFFF
-#define MCE_MAX_ARFS_LIST 1024
+#define MCE_MAX_ARFS_LIST 512
 #define MCE_ARFS_LST_MASK (MCE_MAX_ARFS_LIST - 1)
 	struct hlist_head *arfs_fltr_list;
 	struct mce_arfs_active_fltr_cntrs *arfs_fltr_cntrs;

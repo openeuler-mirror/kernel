@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0
-/* Copyright (c) 2024-2026 Mucse Corporation. */
+/* Copyright(c) 2024 - 2026 Mucse Corporation. */
 
 #include <linux/module.h>
 #include <linux/inetdevice.h>
 #include <linux/namei.h>
 #include <linux/bitmap.h>
 #include <linux/if_macvlan.h>
+//#include <linux/cacheinfo.h>
 #include "mce.h"
 #include "mce_irq.h"
 #include "mce_lib.h"
@@ -18,12 +19,15 @@
 #include "mce_virtchnl.h"
 #include "mce_devlink.h"
 #include "mce_dcb.h"
+#include "mce_fdir_flow.h"
 #include "mce_tc_lib.h"
 #include "mce_version.h"
 #include "mce_npu.h"
-#include "mce_ptp.h"
 
 /* Device IDs */
+#ifndef PCI_VENDOR_ID_MUCSE
+#define PCI_VENDOR_ID_MUCSE 0x8848
+#endif /* PCI_VENDOR_ID_MUCSE */
 #define PCI_DEVICE_ID_N20_25G 0x8500
 #define PCI_DEVICE_ID_N20_100G 0x8501
 #define PCI_DEVICE_ID_N20_40G 0x8502
@@ -41,7 +45,7 @@ static struct class *mce_class;
 static DECLARE_BITMAP(cdev_bitmap, MAX_MCE_DEVICES);
 
 MODULE_AUTHOR("Mucse Corporation, <mucse@mucse.com>");
-MODULE_DESCRIPTION("Mucse(R) N20/B850 25/40/100 Gigabit PCI Express Network Driver");
+MODULE_DESCRIPTION("Mucse(R) 1/10/25/40/100 Gigabit PCI Express Network Driver");
 MODULE_LICENSE("GPL");
 MODULE_VERSION(DRV_VERSION);
 
@@ -68,33 +72,22 @@ MODULE_PARM_DESC(remove_ibdev_script, "script to run after mrdma remove ibdev, d
 
 static unsigned int tun_inner;
 module_param(tun_inner, uint, 0444);
-MODULE_PARM_DESC(tun_inner, "parse tunnel packet by inner layer"
-			    "(0: outer layer, 1: inner layer, default: 0)");
+MODULE_PARM_DESC(tun_inner, "parse tunnel packet by inner layer(0: outer layer, 1: inner layer, default: 0)");
 
 static unsigned int fdir_mode;
 module_param(fdir_mode, uint, 0444);
 MODULE_PARM_DESC(fdir_mode,
-		 "fdir mode(0:exact no macvlan, 1:sign no macvlan, "
-		 "2:exact only macvlan, 3:sign only macvlan, default: 0)");
-
-bool mce_arfs_enable;
-module_param_named(arfs, mce_arfs_enable, bool, 0444);
-MODULE_PARM_DESC(arfs, "enable accelerated RFS using FDIR (default: 0)");
-
-bool mce_rx_page_pool_en;
-module_param_named(rx_page_pool, mce_rx_page_pool_en, bool, 0644);
-MODULE_PARM_DESC(rx_page_pool,
-		 "enable page_pool based RX buffer management (default: 0)");
+		 "fdir mode(0:exact no macvlan, 1:sign no macvlan, 2:exact only macvlan, 3:sign only macvlan, default: 0)");
 
 static struct pci_device_id mce_pci_tbl[] = {
 	{ PCI_DEVICE(PCI_VENDOR_ID_MUCSE, PCI_DEVICE_ID_N20_25G),
-	  .driver_data = board_n20 }, /* n20 */
+	  .driver_data = board_n20 }, // n20
 	{ PCI_DEVICE(PCI_VENDOR_ID_MUCSE, PCI_DEVICE_ID_N20_100G),
 	  .driver_data = board_n20 },
 	{ PCI_DEVICE(PCI_VENDOR_ID_MUCSE, PCI_DEVICE_ID_N20_40G),
 	  .driver_data = board_n20 },
 	{ PCI_DEVICE(PCI_VENDOR_ID_MUCSE, PCI_DEVICE_ID_B850_25G),
-	  .driver_data = board_n20 }, /* n20 */
+	  .driver_data = board_n20 }, // n20
 	{ PCI_DEVICE(PCI_VENDOR_ID_MUCSE, PCI_DEVICE_ID_B850_100G),
 	  .driver_data = board_n20 },
 	{ PCI_DEVICE(PCI_VENDOR_ID_MUCSE, PCI_DEVICE_ID_B850_40G),
@@ -104,10 +97,11 @@ static struct pci_device_id mce_pci_tbl[] = {
 };
 MODULE_DEVICE_TABLE(pci, mce_pci_tbl);
 
-static struct workqueue_struct *mce_wq;
+struct workqueue_struct *mce_wq;
 static bool mce_pcie_support_mrdma(struct mce_pf *pf);
 static void mce_free_irq_msix_misc(struct mce_pf *pf);
 static int mce_req_irq_msix_misc(struct mce_pf *pf);
+static void mce_deinit_hw(struct mce_pf *pf);
 
 /**
  * mce_service_task_schedule - schedule the service task to wake up
@@ -138,7 +132,7 @@ static void mce_service_task_complete(struct mce_pf *pf)
  * mce_service_task_stop - stop service task and cancel works
  * @pf: board private structure
  *
- * Return: 0 if the MCE_SERVICE_DIS bit was not already set,
+ * Return 0 if the MCE_SERVICE_DIS bit was not already set,
  * 1 otherwise.
  */
 static int mce_service_task_stop(struct mce_pf *pf)
@@ -149,15 +143,13 @@ static int mce_service_task_stop(struct mce_pf *pf)
 
 	if (pf->serv_tmr.function) {
 		pf->serv_tmr_ticks = 0;
-		del_timer_sync(&pf->serv_tmr);
+		timer_delete_sync(&pf->serv_tmr);
 	}
 
 	if (pf->serv_task.func)
 		cancel_work_sync(&pf->serv_task);
-#if IS_REACHABLE(CONFIG_PTP_1588_CLOCK)
-	if (pf->tx_hwtstamp_work.work.func)
-		cancel_delayed_work_sync(&pf->tx_hwtstamp_work);
-#endif
+	if (pf->tx_hwtstamp_work.func)
+		cancel_work_sync(&pf->tx_hwtstamp_work);
 
 	clear_bit(MCE_SERVICE_SCHED, pf->state);
 	return ret;
@@ -169,8 +161,8 @@ static void mce_handle_pcie_soc_fatal(struct mce_pf *pf)
 {
 #define __PCIE_FATAL_TIMEOUT_MS 30
 	struct mce_vsi *vsi = mce_get_main_vsi(pf);
-	u32 val, timeout = __PCIE_FATAL_TIMEOUT_MS;
 	struct mce_hw *hw = &pf->hw;
+	u32 val, timeout = __PCIE_FATAL_TIMEOUT_MS;
 	u16 vid = 0xffff;
 
 	/* need this to rebuild the PCIe bdf for ep */
@@ -190,7 +182,7 @@ static void mce_handle_pcie_soc_fatal(struct mce_pf *pf)
 		if (val != (u32)-1)
 			break;
 		timeout--;
-		udelay(5000); /* busy-wait: called from timer softirq, cannot sleep */
+		mdelay(5); /* busy-wait: called from timer softirq, cannot sleep */
 	}
 
 	if (timeout < __PCIE_FATAL_TIMEOUT_MS) {
@@ -246,14 +238,14 @@ static void mce_handle_pcie_soc_fatal(struct mce_pf *pf)
 
 static void __maybe_unused mce_monitor_msix_vector(struct mce_pf *pf)
 {
+	struct mce_hw *hw = &pf->hw;
+	u32 val, i;
 	struct mce_vsi *vsi = pf->vsi[0];
 	struct mce_q_vector *q_vector;
-	struct mce_hw *hw = &pf->hw;
-	u32 base_off = hw->vector_offset;
 	int base = vsi->base_vector;
-	struct mce_ring *ring;
-	u32 val, i;
+	u32 base_off = hw->vector_offset;
 	int v_idx;
+	struct mce_ring *ring;
 
 	if (test_bit(MCE_VSI_DOWN, vsi->state))
 		return;
@@ -298,8 +290,8 @@ static void mce_handle_drop_intr(struct mce_pf *pf)
 		if (!q_vector)
 			continue;
 
-		/* If ticks do not change, check whether the software ring is
-		 * cleaned and used to judge if TX interrupts were dropped.
+		/* if ticks no changed, need check software ring cleaned and used
+		 * to judge if tx intrrupts dropped
 		 */
 		if (q_vector->ticks == q_vector->old_ticks) {
 			mce_rc_for_each_ring(tx_ring, q_vector->tx) {
@@ -324,7 +316,7 @@ static void mce_handle_drop_intr(struct mce_pf *pf)
  */
 static void mce_service_timer(struct timer_list *t)
 {
-	struct mce_pf *pf = from_timer(pf, t, serv_tmr);
+	struct mce_pf *pf = container_of(t, typeof(*pf), serv_tmr);
 
 	mce_handle_drop_intr(pf);
 	mce_handle_pcie_soc_fatal(pf);
@@ -341,7 +333,6 @@ static void mce_service_timer(struct timer_list *t)
  * @vsi: VSI to be checked
  *
  * returns true if filter state has changed, false otherwise.
- * Returns: The result of the operation.
  */
 static bool mce_vsi_fltr_changed(struct mce_vsi *vsi)
 {
@@ -354,7 +345,6 @@ static bool mce_vsi_fltr_changed(struct mce_vsi *vsi)
  * @vsi: ptr to the VSI
  *
  * Push any outstanding VSI filter changes through the AdminQ.
- * Returns: The result of the operation.
  */
 static int mce_vsi_sync_fltr(struct mce_vsi *vsi)
 {
@@ -405,9 +395,11 @@ static int mce_vsi_sync_fltr(struct mce_vsi *vsi)
 				hw->ops->set_mc_promisc(hw, false);
 
 			if (test_bit(MCE_FLAG_SRIOV_ENA, pf->flags))
-				hw->vf.ops->set_vf_set_vlan_promisc(hw, PFINFO_IDX, false);
+				hw->vf.ops->set_vf_set_vlan_promisc(hw, PFINFO_IDX,
+								   false);
 			else
-				hw->vf.ops->set_vf_set_vlan_promisc(hw, PFINFO_IDX, true);
+				hw->vf.ops->set_vf_set_vlan_promisc(hw, PFINFO_IDX,
+								   true);
 		}
 	}
 
@@ -465,13 +457,13 @@ static void mce_process_vflr_event(struct mce_pf *pf)
 
 static int mrdma_run_script(char *script, struct mce_pf *pf, char *queue)
 {
-	struct pci_dev *pdev = pf->pdev;
 	char *envp[1] = { NULL };
-	struct inode *inode;
 	char bdf_str[32];
-	char *argv[4] = { script, bdf_str, queue, NULL };
-	struct path path;
+	char *argv[4] = { script, bdf_str, queue, NULL};
 	int ret;
+	struct pci_dev *pdev = pf->pdev;
+	struct path path;
+	struct inode *inode;
 
 	if (test_bit(MCE_REMOVED, pf->state))
 		return -ESHUTDOWN;
@@ -513,32 +505,50 @@ static int mrdma_run_script(char *script, struct mce_pf *pf, char *queue)
 
 static void mce_sync_mrdma_subtask(struct mce_pf *pf)
 {
+	struct mce_hw *hw = &pf->hw;
 	struct iidc_core_dev_info *cdev_info = pf->cdev_infos;
 	struct net_device *netdev = mce_get_main_net_dev(pf);
 	struct mce_vsi *vsi = mce_get_main_vsi(pf);
-	struct mce_hw *hw = &pf->hw;
-	bool mrdma_true = false;
 	char queue[10];
 	int i;
 
 	if (test_bit(MCE_REMOVED, pf->state))
 		return;
 
+	/* Pair with SR-IOV's flag/barrier before sending VF reset events. */
+	set_bit(MCE_FLAG_RDMA_SCRIPT_DOING, pf->flags);
+	smp_mb__after_atomic();
+
+	/* No script runs while the PF is down, but RDMA steering still
+	 * needs to reflect auxiliary driver state.  Keep the change flag
+	 * for the normal script/priority synchronization when PF is up.
+	 */
+	if (test_bit(MCE_VSI_DOWN, vsi->state) &&
+	    !test_bit(MCE_FLAG_SRIOV_DOING, pf->flags) &&
+	    test_bit(MCE_FLAG_MRDMA_CHANGED, pf->flags) &&
+	    hw->ops->update_rdma_status)
+		hw->ops->update_rdma_status(hw,
+					    pf->m_status == MRDMA_INSMOD);
+
 	sprintf(queue, "%d ", vsi->num_txq_real);
 
-	/* only call script port not down */
-	if (!test_bit(MCE_VSI_DOWN, vsi->state) && (!test_bit(MCE_FLAG_SRIOV_DOING, pf->flags))) {
+	// if we missed some state, force call script to sync
+	//if (test_bit(MCE_FLAG_SRIOV_DOING, pf->flags))
+	//	pf->force = true;
+
+	// only call script port not down
+	if (!test_bit(MCE_VSI_DOWN, vsi->state) && !test_bit(MCE_FLAG_SRIOV_DOING, pf->flags)) {
 		if (pf->m_status_req != pf->m_status || pf->force) {
-			set_bit(MCE_FLAG_RDMA_SCRIPT_DOING, pf->flags);
 			/* for next use */
+			//pf->force = false;
 			pf->m_status_req = pf->m_status;
 			/* first call mtu setup */
 			if (pf->m_status == MRDMA_INSMOD) {
 				/* if mrdma insmod, check valid mtu */
 				if (pf->valid_mtu > NORMAL_MTU) {
 					/* mtu 9600 */
-					netdev_info(netdev,
-						    "mtu limit %d with mrdma\n", NORMAL_MTU);
+					netdev_info(netdev, "mtu limit %d with mrdma\n",
+						    NORMAL_MTU);
 					rtnl_lock();
 					set_bit(MCE_VSI_HOLD_VALID_MTU, vsi->state);
 					netdev->netdev_ops->ndo_change_mtu(netdev, NORMAL_MTU);
@@ -560,19 +570,23 @@ static void mce_sync_mrdma_subtask(struct mce_pf *pf)
 			else
 				mrdma_run_script(remove_ibdev_script, pf,
 						 queue);
-			clear_bit(MCE_FLAG_RDMA_SCRIPT_DOING, pf->flags);
 		}
+		// if mrdma status changed, setup mrdma
 		if (!test_and_clear_bit(MCE_FLAG_MRDMA_CHANGED, pf->flags))
-			return;
+			goto sync_done;
 
+		// if mrdma in
 		if (pf->m_status == MRDMA_INSMOD) {
-			mrdma_true = true;
+			// for each vsi, reset valid_prio
 			mce_for_each_vsi(pf, i) {
 				if (!pf->vsi[i])
 					continue;
+				// if mrdam on, force prio 7 to mrdma
 				pf->vsi[i]->valid_prio &= 0x7f;
 			}
-			dev_info(mce_pf_to_dev(pf), "mrdma insmode\n");
+			//mrdma_run_script(add_ibdev_script, netdev->name, queue);
+			//call mrdma script
+			pr_info("mrdma insmode\n");
 		} else {
 			/* if mrdma removed, nic use all prio */
 			mce_for_each_vsi(pf, i) {
@@ -580,17 +594,22 @@ static void mce_sync_mrdma_subtask(struct mce_pf *pf)
 					continue;
 				pf->vsi[i]->valid_prio = 0xff;
 			}
-			/* rdma use null valid_prio */
-			/* should echo again */
+			// rdma use null valid_prio
+			// should echo again
 			if (cdev_info)
 				cdev_info->valid_prio = 0;
+			//mrdma_run_script(remove_ibdev_script, netdev->name, queue);
 		}
-		/* echo valid_prio to all vfs */
+		// echo valid_prio to all vfs
 		mce_reset_vf(netdev);
 
 		if (hw->ops->update_rdma_status)
-			hw->ops->update_rdma_status(hw, mrdma_true);
+			hw->ops->update_rdma_status(hw,
+					    pf->m_status == MRDMA_INSMOD);
 	}
+
+sync_done:
+	clear_bit(MCE_FLAG_RDMA_SCRIPT_DOING, pf->flags);
 }
 
 static void mce_process_aux_op_subtask(struct mce_pf *pf)
@@ -650,29 +669,30 @@ void mce_reset_prev_stats(struct mce_pf *pf)
 
 void mce_reset_hw(struct mce_hw *hw)
 {
-#if IS_REACHABLE(CONFIG_PTP_1588_CLOCK)
 	struct mce_pf *pf = container_of(hw, struct mce_pf, hw);
-	bool restore_ptp = pf->flags2 & MCE_FLAG2_PTP_ENABLED;
-#endif
 
 	/* all regs will cleared when reset hw */
 	hw->ops->reset_hw(hw);
 	hw->ops->init_hw(hw);
-	/* Initialize PTP hardware when PTP misc IRQ support is present. */
+	/* TODO:setup ptp , this only test for ptp intrrupt,
+	 * remove in future.
+	 */
 	if (hw->func_caps.common_cap.mac_misc_irq & BIT(MCE_MAC_MISC_IRQ_PTP))
 		hw->ops->set_init_ptp(hw);
-#if IS_REACHABLE(CONFIG_PTP_1588_CLOCK)
-	if (restore_ptp && mce_ptp_restore(pf))
-		dev_warn(hw->dev, "failed to restore PTP after reset\n");
-#endif
 	hw->vf.ops->set_vf_rebase_ring_base(hw);
+
+	/* init_hw clears RDMA steering; restore it after every NIC reset,
+	 * including PF reset and the reset during SR-IOV disable.
+	 */
+	if (hw->ops->update_rdma_status)
+		hw->ops->update_rdma_status(hw, pf->m_status == MRDMA_INSMOD);
 }
 
 static void mce_vlan_restore_fltr(struct mce_hw *hw)
 {
 	struct mce_pf *pf = container_of(hw, struct mce_pf, hw);
-	bool sriov_on = !!test_bit(MCE_FLAG_SRIOV_ENA, pf->flags);
 	struct mce_vlan_list_entry *vlan_entry = NULL;
+	bool sriov_on = !!test_bit(MCE_FLAG_SRIOV_ENA, pf->flags);
 	u16 vid;
 
 	list_for_each_entry(vlan_entry, &hw->vlan_list_head, vlan_node) {
@@ -696,6 +716,21 @@ static void mce_mac_restore_fltr(struct mce_hw *hw)
 	spin_unlock_bh(&hw->mac_hash_lock);
 }
 
+static void mce_fdir_flow_restore_fltr(struct mce_hw *hw)
+{
+	struct mce_pf *pf = container_of(hw, struct mce_pf, hw);
+	struct mce_fdir_handle *handle = NULL;
+	struct mce_tc_flower_fltr *fltr;
+
+	if (!test_bit(MCE_FLAGS_FDIR_FLOW_ENA, pf->flags))
+		return;
+	handle = (struct mce_fdir_handle *)mce_get_engine_handle(pf,
+								 MCE_FLOW_FDIR);
+	hw->ops->fd_init_hw(hw, handle);
+	hlist_for_each_entry(fltr, &pf->tc_flower_fltr_list, tc_flower_node)
+		pf->flow_engine[MCE_FLOW_FDIR]->restore(pf, fltr);
+}
+
 static void mce_udp_tunnel_restore_fltr(struct mce_hw *hw)
 {
 	hw->ops->restore_udp_tnl(hw, TNL_VXLAN);
@@ -703,39 +738,17 @@ static void mce_udp_tunnel_restore_fltr(struct mce_hw *hw)
 	hw->ops->restore_udp_tnl(hw, TNL_VXLAN_GPE);
 }
 
-#if IS_ENABLED(CONFIG_NET_CLS_FLOWER)
-static void mce_fdir_flow_restore_fltr(struct mce_hw *hw)
-{
-	struct mce_pf *pf = container_of(hw, struct mce_pf, hw);
-	struct mce_fdir_handle *handle;
-	struct mce_tc_flower_fltr *fltr;
-
-	if (!test_bit(MCE_FLAGS_FDIR_FLOW_ENA, pf->flags))
-		return;
-
-	handle = mce_get_engine_handle(pf, MCE_FLOW_FDIR);
-	if (!handle)
-		return;
-
-	hw->ops->fd_init_hw(hw, handle);
-	hlist_for_each_entry(fltr, &pf->tc_flower_fltr_list,
-			     tc_flower_node)
-		pf->flow_engine[MCE_FLOW_FDIR]->restore(pf, fltr);
-}
-#endif
-
 void mce_restore_hw(struct mce_hw *hw)
 {
 	/* fdir fltr restore */
 	mce_fdir_del_fltrs(hw, false);
 	mce_fdir_restore_fltr(hw);
-#if IS_ENABLED(CONFIG_NET_CLS_FLOWER)
-	mce_fdir_flow_restore_fltr(hw);
-#endif
 	/* vlan fltr restore */
 	mce_vlan_restore_fltr(hw);
 	/* uc/mc fltr restore */
 	mce_mac_restore_fltr(hw);
+	/* fdir flow fltr restore */
+	mce_fdir_flow_restore_fltr(hw);
 	/* pf macvlan fltr restore */
 	mce_restore_pf_macvlan_fltr(hw);
 	/* tcpsync fltr restore */
@@ -750,8 +763,8 @@ static int mce_reset_pf(struct mce_pf *pf)
 
 static void mce_pf_reset_subtask(struct mce_pf *pf)
 {
-	struct mce_netdev_priv *np;
 	struct net_device *netdev;
+	struct mce_netdev_priv *np;
 	struct mce_vsi *vsi;
 	struct mce_hw *hw;
 	int ret;
@@ -770,7 +783,6 @@ static void mce_pf_reset_subtask(struct mce_pf *pf)
 	rtnl_lock();
 	mce_vsi_close(vsi);
 	rtnl_unlock();
-	mce_reset_clear_arfs(vsi);
 	mce_reset_hw(hw);
 	mce_reset_prev_stats(pf);
 	mce_restore_hw(hw);
@@ -787,9 +799,6 @@ static void mce_pf_reset_subtask(struct mce_pf *pf)
 	/* need keep this */
 	pci_set_master(pf->pdev);
 	msleep(MCE_PCIE_POST_MASTER_WAIT_MS);
-	ret = mce_rebuild_arfs(pf);
-	if (ret)
-		netdev_warn(netdev, "failed to rebuild aRFS after reset: %d\n", ret);
 	rtnl_lock();
 	mce_vsi_open(vsi);
 	rtnl_unlock();
@@ -804,15 +813,17 @@ static void mce_pf_reset_subtask(struct mce_pf *pf)
 	 * mce_handle_pcie_soc_fatal timer callback, which would
 	 * race with the linkwatch_event just scheduled by mce_vsi_open
 	 */
+	//pf->pcie_restore_cnt = raw_rd32(hw->eth_bar_base + 0x33000 +
+	//				MCE_SOC_PCIE_RESTORE_CNT_REG);
 	clear_bit(MCE_FLAG_PF_RESET_ENA, pf->flags);
 	netdev_info(netdev, "mce pf reset subtask done!\n");
 }
 
 static void __maybe_unused mce_print_link_message(struct mce_pf *pf)
 {
-	struct net_device *netdev = pf->vsi[0]->netdev;
 	struct mce_hw *hw = &pf->hw;
 	struct mce_port_info *pi = hw->port_info;
+	struct net_device *netdev = pf->vsi[0]->netdev;
 	const char *speed;
 	const char *fc;
 
@@ -878,8 +889,8 @@ static void __maybe_unused mce_print_link_message(struct mce_pf *pf)
 static void mce_link_state_subtask(struct mce_pf *pf)
 {
 	struct mce_vsi *vsi = pf->vsi[0];
-	struct net_device *netdev = vsi->netdev;
 	struct mce_hw *hw = &pf->hw;
+	struct net_device *netdev = vsi->netdev;
 	struct mce_port_info *pi = hw->port_info;
 
 	if (test_bit(MCE_VSI_DOWN, vsi->state)) {
@@ -903,14 +914,18 @@ static void mce_link_state_subtask(struct mce_pf *pf)
 	if (pi->link_up) {
 		if (netif_carrier_ok(netdev))
 			return;
+		//netif_tx_lock(netdev);
 		netif_carrier_on(netdev);
 		netif_tx_wake_all_queues(netdev);
+		//netif_tx_unlock(netdev);
 		mce_vsi_start_hw_transmit(vsi);
 	} else {
 		if (!netif_carrier_ok(netdev))
 			return;
+		//netif_tx_lock(netdev);
 		netif_carrier_off(netdev);
 		netif_tx_stop_all_queues(netdev);
+		//netif_tx_unlock(netdev);
 		mce_vsi_close_hw_transmit(vsi);
 	}
 force_link_down:
@@ -926,7 +941,7 @@ static void mce_recover_ets_task(struct mce_pf *pf)
 	const struct dcbnl_rtnl_ops *dcbnl_ops = netdev->dcbnl_ops;
 	struct mce_dcb *dcb = pf->dcb;
 	struct mce_hw *hw = &pf->hw;
-	bool tool_flags;
+	bool tool_flags = false;
 
 	if (test_bit(MCE_VSI_DOWN, pf->vsi[0]->state))
 		return;
@@ -949,17 +964,11 @@ static void mce_recover_ets_task(struct mce_pf *pf)
 	}
 
 	dcbnl_ops->ieee_setets(netdev, &dcb->ets_os);
-	set_bit(MCE_FLAG_DCB_TOOLS, dcb->flags);
-	rtnl_unlock();
-
 	if (tool_flags)
 		set_bit(MCE_FLAG_DCB_TOOLS, dcb->flags);
+	rtnl_unlock();
 }
-#else
-static inline void mce_recover_ets_task(struct mce_pf *pf)
-{
-}
-#endif
+#endif /* CONFIG_DCB */
 
 /**
  * mce_service_task - manage and run subtasks
@@ -974,10 +983,15 @@ static void mce_service_task(struct work_struct *work)
 	mce_process_vflr_event(pf);
 	mce_process_aux_op_subtask(pf);
 	mce_sync_mrdma_subtask(pf);
+	// mce_monitor_msix_vector(pf);
+	// mce_handle_pcie_soc_fatal(pf);
 	mce_pf_reset_subtask(pf);
 	mce_link_state_subtask(pf);
+#ifdef CONFIG_DCB
 	mce_recover_ets_task(pf);
-	mce_sync_arfs_fltrs(pf);
+#endif /* CONFIG_DCB */
+	//mce_check_tx_hang(pf);
+	// mce_sync_arfs_fltrs(pf);
 	/* Clear MCE_SERVICE_SCHED flag to allow scheduling next event */
 	mce_service_task_complete(pf);
 
@@ -1049,6 +1063,11 @@ static void mce_get_port_speed_list(struct mce_hw *hw,
 			pi->sup_speed_list &= ~MCE_FW_LINK_SPEED_25GB;
 	}
 
+	if (!ability->sfp_c0_c1_valid) {
+		pi->adv_speed_list = MCE_FW_LINK_SPEED_UNKNOWN;
+		return;
+	}
+
 	force_speed = ability->force_speed_by_user;
 	if (force_speed) {
 		switch (force_speed) {
@@ -1069,11 +1088,6 @@ static void mce_get_port_speed_list(struct mce_hw *hw,
 			break;
 		}
 	} else {
-		if (!ability->sfp_c0_c1_valid) {
-			pi->adv_speed_list = MCE_FW_LINK_SPEED_UNKNOWN;
-			return;
-		}
-
 		if (ability->speed_1g)
 			pi->adv_speed_list |= MCE_FW_LINK_SPEED_1000MB;
 		if (ability->speed_10g)
@@ -1289,7 +1303,6 @@ void mce_get_port_phy_ability(struct mce_hw *hw)
 	struct mce_port_info *pi = hw->port_info;
 	u32 *module_type;
 	u16 speed_list;
-	bool autoneg;
 	u32 parse_v;
 
 	hw->ops->update_fw_stat(hw);
@@ -1320,19 +1333,9 @@ void mce_get_port_phy_ability(struct mce_hw *hw)
 	mce_get_port_module_type_by_sgmii(hw, sup, true, speed_list,
 					  module_type);
 
-	autoneg = adv->is_backplane ? !!hw->fw_stat.stat0.autoneg :
-					 !adv->force_speed_by_user;
-	if (adv->force_speed_by_user) {
-		pi->adv_module_type = pi->sup_module_type;
-	} else if (autoneg || !hw->fw_stat.stat0.linkup) {
-		pi->adv_speed_list = pi->sup_speed_list;
-		pi->adv_module_type = pi->sup_module_type;
-	}
-
 	hw_logd(LOG_LINK_INFO,
-		"%s phy ability original value:%x, disable 40/100G card 25G and below:%d max_speed:%d\n",
-		__func__, parse_v,
-		READ_ONCE(hw->disable_40_100g_card_25g_and_below),
+		"%s phy ability original value:%x, force remove sub speed:%d max_speed:%d\n",
+		__func__, parse_v, MCE_FW_FORCE_REMOVE_40_100G_SUB_SPEED,
 		hw->max_speed);
 	hw_logd(LOG_LINK_INFO,
 		"%s media_type:0x%x sup_speed_list:0x%x sup_module_type:0x%x\n",
@@ -1383,16 +1386,16 @@ static int mce_init_hw(struct mce_hw *hw)
 	case board_n20:
 		hw->eth_bar_base = hw->bar_3th;
 		if (!hw->eth_bar_base) {
-			dev_err(dev, "pcim_iomap bar4 failed!\n");
+			dev_err(dev, "pcim_iomap bar4 faild!\n");
 			err = -EIO;
 			goto err_ioremap_eth;
 		}
 		if (hw->bar_3th_sz >= 2 * 1024 * 1024) {
 			hw->rdma_bar_base =
 				hw->eth_bar_base + (1 * 1024 * 1024);
+			dev_info(dev, "RDMA: ETH(bar4) PA:%016llx\n",
+				 (uint64_t)(hw->rdma_bar_base));
 			hw->rdma_bar_phy = hw->bar_3th_phy + (1 * 1024 * 1024);
-			dev_info(dev, "RDMA: ETH(bar4) PA:%pa\n",
-				 &hw->rdma_bar_phy);
 		}
 
 		hw->axi_mode = AXI_NO_FORCE;
@@ -1414,7 +1417,7 @@ static int mce_init_hw(struct mce_hw *hw)
 		    hw->func_caps.common_cap.npu_capable) {
 			hw->npu_bar_base = hw->bar_1th;
 			if (!hw->npu_bar_base) {
-				dev_err(dev, "pcim_iomap bar0 failed!\n");
+				dev_err(dev, "pcim_iomap bar0 faild!\n");
 				err = -EIO;
 				goto err_ioremap_npu;
 			}
@@ -1481,9 +1484,6 @@ static int mce_init_hw(struct mce_hw *hw)
 		hw->tnl[TNL_GENEVE].tbl[i].default_port = 6081;
 	}
 
-	hw->disable_40_100g_card_25g_and_below =
-		MCE_DISABLE_40_100G_CARD_25G_AND_BELOW_DEFAULT;
-
 	return err;
 err_free_port_info:
 	devm_kfree(dev, hw->port_info);
@@ -1496,7 +1496,7 @@ err_ioremap_eth:
 	return err;
 }
 
-static bool mce_need_dis_irq_affinity(struct mce_pf __always_unused *pf)
+static bool mce_need_dis_irq_affinity(struct mce_pf *pf)
 {
 	return false;
 }
@@ -1529,6 +1529,7 @@ void mce_set_pf_caps(struct mce_pf *pf)
 	pf->max_vfs = common_cap->max_vfs;
 	pf->mbox_irq_base = common_cap->mbox_irq_base;
 	pf->num_mbox_irqs = common_cap->num_mbox_irqs;
+	//pf->rdma_irq_base = common_cap->rdma_irq_base;
 	pf->num_rdma_irqs = common_cap->num_rdma_irqs;
 	if (pf->pcie_irq_mode == MCE_PCIE_IRQ_MODE_MSIX) {
 		pf->qvec_irq_base = common_cap->qvec_irq_base;
@@ -1553,7 +1554,7 @@ void mce_set_pf_caps(struct mce_pf *pf)
 		set_bit(MCE_FLAG_IRQ_MSIX_CAPABLE, pf->flags);
 	if (common_cap->pcie_irq_capable & BIT(MCE_PCIE_IRQ_MODE_MSI))
 		set_bit(MCE_FLAG_IRQ_MSI_CAPABLE, pf->flags);
-	if (common_cap->pcie_irq_capable & BIT(MCE_FLAG_IRQ_LEGACY_CAPABLE))
+	if (common_cap->pcie_irq_capable & BIT(MCE_PCIE_IRQ_MODE_LEGACY))
 		set_bit(MCE_FLAG_IRQ_LEGACY_CAPABLE, pf->flags);
 
 	if (test_bit(MCE_FLAG_SRIOV_ENA, pf->flags))
@@ -1571,11 +1572,10 @@ void mce_set_pf_caps(struct mce_pf *pf)
 
 static int mce_init_devlink(struct mce_pf *pf)
 {
-	int err;
+	int err = 0;
 
 	mce_devlink_register(pf);
 	err = mce_devlink_register_params(pf);
-
 	if (err)
 		return err;
 
@@ -1697,23 +1697,101 @@ static int mcepf_inetaddr_event(struct notifier_block *nb, unsigned long event,
 	return NOTIFY_OK;
 }
 
+/*
+ * struct vlan_dev_priv is private to net/8021q before v3.13; use the
+ * public vlan_dev_real_dev() on kernels that do not expose the accessor.
+ */
+#if IS_ENABLED(CONFIG_VLAN_8021Q)
+#define mce_vlan_real_dev(dev)	(vlan_dev_priv(dev)->real_dev)
+#endif /* CONFIG_VLAN_8021Q */
+
 static int mcepf_netdev_event(struct notifier_block *this, unsigned long event,
 			      void *ptr)
 {
 	struct net_device *netdev = netdev_notifier_info_to_dev(ptr);
-	struct vlan_dev_priv *vlan = NULL;
+#if IS_ENABLED(CONFIG_VLAN_8021Q)
+	struct net_device *real_dev = NULL;
+#endif
 	struct mce_netdev_priv *np;
 	struct mce_pf *pf = NULL;
 	u16 vid = 0;
 
+	/*
+	 * Detect macvtap devices registered on top of MCE PF netdevs.
+	 * When a macvtap is created with a different MAC than the PF,
+	 * auto-program the macvtap MAC into the VEB table so VFs can
+	 * communicate with the VM behind the macvtap.
+	 */
+	if ((event == NETDEV_REGISTER || event == NETDEV_UNREGISTER ||
+	     event == NETDEV_CHANGEADDR) &&
+	    netdev->type == ARPHRD_ETHER &&
+	    netdev->rtnl_link_ops &&
+	    strcmp(netdev->rtnl_link_ops->kind, "macvtap") == 0) {
+		struct net_device *lower = macvlan_dev_real_dev(netdev);
+
+		if (lower && netif_is_mce(lower)) {
+			np = netdev_priv(lower);
+			if (np && np->vsi && np->vsi->back) {
+				pf = np->vsi->back;
+
+				if (event == NETDEV_REGISTER) {
+					/* Only add if macvtap MAC differs
+					 * from PF MAC
+					 */
+					if (!ether_addr_equal(netdev->dev_addr,
+							      lower->dev_addr)) {
+						dev_info(mce_pf_to_dev(pf),
+							 "macvtap %s (MAC %pM) registered on %s, adding to VEB\n",
+							 netdev_name(netdev),
+							 netdev->dev_addr,
+							 netdev_name(lower));
+						mce_add_pf_macvlan_fltr(&pf->hw,
+									netdev->dev_addr,
+									netdev->ifindex);
+					} else {
+						dev_info(mce_pf_to_dev(pf),
+							 "macvtap %s MAC matches PF %s, skip VEB add\n",
+							 netdev_name(netdev),
+							 netdev_name(lower));
+					}
+				} else if (event == NETDEV_CHANGEADDR) {
+					dev_info(mce_pf_to_dev(pf),
+						 "macvtap %s MAC changed to %pM on %s, updating VEB\n",
+						 netdev_name(netdev),
+						 netdev->dev_addr,
+						 netdev_name(lower));
+					mce_del_pf_macvlan_by_ifindex(&pf->hw,
+								      netdev->ifindex);
+					if (!ether_addr_equal(netdev->dev_addr,
+							      lower->dev_addr))
+						mce_add_pf_macvlan_fltr(&pf->hw,
+									netdev->dev_addr,
+									netdev->ifindex);
+				} else {
+					dev_info(mce_pf_to_dev(pf),
+						 "macvtap %s (MAC %pM) unregistered from %s, removing from VEB\n",
+						 netdev_name(netdev),
+						 netdev->dev_addr,
+						 netdev_name(lower));
+					mce_del_pf_macvlan_fltr(&pf->hw,
+								netdev->dev_addr);
+				}
+			}
+		}
+		return NOTIFY_OK;
+	}
+
+#if IS_ENABLED(CONFIG_VLAN_8021Q)
 	if (is_vlan_dev(netdev)) {
-		vlan = vlan_dev_priv(netdev);
-		if (!netif_is_mce(vlan->real_dev))
+		real_dev = mce_vlan_real_dev(netdev);
+		if (!real_dev || !netif_is_mce(real_dev))
 			return NOTIFY_OK;
-		np = netdev_priv(vlan->real_dev);
+		np = netdev_priv(real_dev);
 		if (np && np->vsi && np->vsi->back)
 			pf = np->vsi->back;
-	} else {
+	} else
+#endif /* CONFIG_VLAN_8021Q */
+	{
 		if (!netif_is_mce(netdev))
 			return NOTIFY_OK;
 		np = netdev_priv(netdev);
@@ -1731,6 +1809,72 @@ static int mcepf_netdev_event(struct notifier_block *this, unsigned long event,
 #ifdef CONFIG_DEBUG_FS
 		mce_debugfs_eth_link_rename(pf, netdev_name(netdev));
 #endif
+		break;
+	}
+	case NETDEV_CHANGEUPPER: {
+		struct netdev_notifier_changeupper_info *info = ptr;
+		struct net_device *upper = info->upper_dev;
+		bool linking = info->linking;
+
+		if (!upper)
+			break;
+
+		dev_info(mce_pf_to_dev(pf), "CHANGEUPPER: netdev=%s, upper=%s, linking=%d\n",
+			 netdev_name(netdev), upper ? netdev_name(upper) : "NULL", linking);
+
+		if (upper && netif_is_bond_master(upper)) {
+			if (linking) {
+				/* Skip if already linked to this bond */
+				if (pf->bond_upper == upper && pf->bond_linked) {
+					dev_info(mce_pf_to_dev(pf), "%s already in bond %s, skip\n",
+						 netdev_name(netdev), netdev_name(upper));
+					break;
+				}
+
+				/* Switching to different bond: aux stays unplugged */
+				if (pf->bond_upper && pf->bond_linked &&
+				    pf->bond_upper != upper) {
+					dev_info(mce_pf_to_dev(pf), "%s switched from bond %s to bond %s\n",
+						 netdev_name(netdev), netdev_name(pf->bond_upper),
+							netdev_name(upper));
+				}
+
+				/* Join bond (or switch to new bond) - schedule async aux unplug */
+				if (!pf->bond_linked) {
+					dev_info(mce_pf_to_dev(pf), "%s joined bond %s, scheduling aux unplug\n",
+						 netdev_name(netdev), netdev_name(upper));
+					if (mce_pcie_support_mrdma(pf)) {
+						pf->aux_op_pending = MCE_AUX_OP_UNPLUG;
+						pf->aux_op_upper = upper;
+						set_bit(MCE_FLAG_AUX_OP_PENDING, pf->flags);
+						mce_service_task_schedule(pf);
+					}
+				}
+
+				pf->bond_upper = upper;
+				pf->bond_linked = true;
+			} else {
+				/* Skip if not linked to this bond */
+				if (pf->bond_upper != upper || !pf->bond_linked) {
+					dev_info(mce_pf_to_dev(pf), "%s not in bond %s, skip\n",
+						 netdev_name(netdev), netdev_name(upper));
+					break;
+				}
+
+				/* Leave bond - schedule async aux plug */
+				dev_info(mce_pf_to_dev(pf), "%s left bond %s, scheduling aux plug\n",
+					 netdev_name(netdev), netdev_name(upper));
+				if (mce_pcie_support_mrdma(pf)) {
+					pf->aux_op_pending = MCE_AUX_OP_PLUG;
+					pf->aux_op_upper = NULL;
+					set_bit(MCE_FLAG_AUX_OP_PENDING, pf->flags);
+					mce_service_task_schedule(pf);
+				}
+
+				pf->bond_upper = NULL;
+				pf->bond_linked = false;
+			}
+		}
 		break;
 	}
 	case NETDEV_REGISTER: {
@@ -1779,10 +1923,12 @@ static int mce_init_pf(struct mce_pf *pf)
 	pf->aux_op_pending = MCE_AUX_OP_NONE;
 	pf->aux_op_upper = NULL;
 
-#if IS_REACHABLE(CONFIG_PTP_1588_CLOCK)
-	INIT_DELAYED_WORK(&pf->tx_hwtstamp_work, mce_tx_hwtstamp_work);
-	pf->tx_timeout_factor = 10; /* 10s for ptp timeout */
+#if IS_ENABLED(CONFIG_PTP_1588_CLOCK)
+	/* setup ptp address */
+	INIT_WORK(&pf->tx_hwtstamp_work, mce_tx_hwtstamp_work);
 #endif
+	pf->ptp_addr = pf->hw.eth_bar_base + 0x64000;
+	pf->tx_timeout_factor = 10; // 10s for ptp timeout
 
 	/* setup service timer and periodic service task */
 	timer_setup(&pf->serv_tmr, mce_service_timer, 0);
@@ -1796,11 +1942,12 @@ static int mce_init_pf(struct mce_pf *pf)
 	}
 	INIT_WORK(&pf->serv_task, mce_service_task);
 	clear_bit(MCE_SERVICE_SCHED, pf->state);
+	//clear_bit(MCE_FLAG_SW_DIM_ENA, pf->flags);
 	set_bit(MCE_FLAG_SW_DIM_ENA, pf->flags);
+	//set_bit(MCE_FLAG_HW_DIM_ENA, pf->flags);
 	set_bit(MCE_FLAG_RX_BUFFER_MANUALLY, pf->flags);
 	clear_bit(MCE_FLAG_PF_ANTISPOOF, pf->flags);
-	pf->fdir_mode = fdir_mode;
-	INIT_HLIST_HEAD(&pf->tc_flower_fltr_list);
+	//set_bit(MCE_FLAG_DCB_TOOLS, pf->flags);
 
 	memset(&pf->fc, 0x0, sizeof(struct mce_flow_control));
 
@@ -1819,6 +1966,8 @@ static int mce_init_pf(struct mce_pf *pf)
 
 	set_bit(MCE_FLAG_DDP_EXTRA_ENA, pf->flags);
 	hw->ops->set_ddp_extra_en(hw, true);
+	/* init fdir mode*/
+	pf->fdir_mode = fdir_mode;
 	pf->pcie_restore_cnt = raw_rd32(hw->eth_bar_base + 0x33000 +
 					MCE_SOC_PCIE_RESTORE_CNT_REG);
 	return 0;
@@ -1830,23 +1979,30 @@ static int mce_init_pf(struct mce_pf *pf)
  */
 static void mce_deinit_pf(struct mce_pf *pf)
 {
-#if IS_ENABLED(CONFIG_NET_CLS_FLOWER)
-	struct mce_tc_flower_fltr *fltr;
-	struct hlist_node *tmp;
+	// mce_service_task_stop(pf);
+	{
+		struct mce_tc_flower_fltr *fltr;
+		struct hlist_node *tmp;
 
-	hlist_for_each_entry_safe(fltr, tmp, &pf->tc_flower_fltr_list,
-				  tc_flower_node) {
-		hlist_del(&fltr->tc_flower_node);
-		if (pf->flow_engine[MCE_FLOW_FDIR])
-			pf->flow_engine[MCE_FLOW_FDIR]->destroy(pf, fltr->filter,
-							       fltr);
-		kfree(fltr);
+		/* Clean up remaining tc flower filter list entries */
+		hlist_for_each_entry_safe(fltr, tmp,
+					  &pf->tc_flower_fltr_list,
+					  tc_flower_node) {
+			hlist_del(&fltr->tc_flower_node);
+			if (fltr->f_module == MCE_FLOW_ESWITCH)
+				pf->flow_engine[MCE_FLOW_ESWITCH]->destroy(pf, fltr->efilter,
+									   fltr);
+			else
+				pf->flow_engine[MCE_FLOW_FDIR]->destroy(pf, fltr->filter,
+									 fltr);
+			kfree(fltr);
+		}
 	}
 	mce_deinit_flow_engine(pf, MCE_FLOW_FDIR);
-#endif
 	mutex_destroy(&pf->sw_mutex);
 	mutex_destroy(&pf->adev_mutex);
 
+	// mce_debugfs_pf_exit(pf);
 	mce_pf_deinit_dcb(pf);
 }
 
@@ -1854,7 +2010,7 @@ static void mce_deinit_pf(struct mce_pf *pf)
  * mce_pf_vsi_setup - Set up a PF VSI
  * @pf: board private structure
  *
- * Returns: pointer to the successfully allocated VSI software struct
+ * Returns pointer to the successfully allocated VSI software struct
  * on success, otherwise returns NULL on failure.
  */
 static struct mce_vsi *mce_pf_vsi_setup(struct mce_pf *pf)
@@ -1880,7 +2036,7 @@ static void mce_setup_default_vport(struct mce_pf *pf)
  * mce_setup_pf_sw - Setup the HW switch on startup or after reset
  * @pf: board private structure
  *
- * Returns: 0 on success, negative value on failure
+ * Returns 0 on success, negative value on failure
  */
 static int mce_setup_pf_sw(struct mce_pf *pf)
 {
@@ -1914,24 +2070,26 @@ unroll_vsi_setup:
 	return status;
 }
 
-static void mce_mailbox_incoming_event_irq_handler(struct mce_mbx_info *mbx,
-						   int event_id)
+static void mce_mailbox_incomming_event_irq_handler(struct mce_mbx_info *mbx,
+						    int event_id)
 {
-	/* event request */
-	if (mbx->is_vf_mbx) { /* VF2PF */
+	// struct mce_hw *hw = mbx->hw;
+
+	// event request
+	if (mbx->is_vf_mbx) { // VF2PF
 		mce_mbx_vf_event_req_isr(mbx, event_id);
-	} else { /* FW2PF */
+	} else { // FW2PF
 		mce_mbx_fw_event_req_isr(mbx, event_id);
 	}
 }
 
-static void mce_mailbox_incoming_req_irq_handler(struct mce_mbx_info *mbx,
-						 struct mbx_req *req)
+static void mce_mailbox_incomming_req_irq_handler(struct mce_mbx_info *mbx,
+						  struct mbx_req *req)
 {
-	/* req with data */
-	if (mbx->is_vf_mbx) { /* VF2PF */
+	// req with data
+	if (mbx->is_vf_mbx) { // VF2PF
 		mce_mbx_vf_req_isr(mbx, req);
-	} else { /* FW2PF */
+	} else { // FW2PF
 		mce_mbx_fw_req_isr(mbx, req);
 	}
 }
@@ -1940,20 +2098,19 @@ static void mce_mailbox_incoming_req_irq_handler(struct mce_mbx_info *mbx,
  * mce_misc_intr - misc interrupt handler
  * @irq: interrupt number
  * @data: pointer to a q_vector
- * Returns: The result of the operation.
  */
 irqreturn_t mce_misc_intr(int __always_unused irq, void *data)
 {
-	bool misc_irq_pending = false;
 	struct mce_pf *pf = data;
 	struct mce_hw *hw = &pf->hw;
+	bool misc_irq_pending = false;
 	int type_idx = 0;
 
 	pf_logd(LOG_MISC_IRQ, "%s: %s irq:%d\n", __func__, pf->int_name, irq);
 
-	mce_mbx_clean_all_incoming_req(&pf->hw,
-				       mce_mailbox_incoming_event_irq_handler,
-					mce_mailbox_incoming_req_irq_handler);
+	mce_mbx_clean_all_incomming_req(&pf->hw,
+					mce_mailbox_incomming_event_irq_handler,
+					mce_mailbox_incomming_req_irq_handler);
 
 	mce_for_each_misc_irq(type_idx) {
 		if (mce_get_misc_irq_evt(hw, type_idx)) {
@@ -1970,7 +2127,6 @@ irqreturn_t mce_misc_intr(int __always_unused irq, void *data)
  * mce_misc_intr_thread_fn - misc interrupt thread function
  * @irq: interrupt number
  * @data: pointer to a q_vector
- * Returns: The result of the operation.
  */
 static irqreturn_t mce_misc_intr_thread_fn(int __always_unused irq, void *data)
 {
@@ -1984,7 +2140,6 @@ static irqreturn_t mce_misc_intr_thread_fn(int __always_unused irq, void *data)
  * This sets up the handler for MSIX 0, which is used to manage the
  * non-queue interrupts, e.g. AdminQ and errors. This is not used
  * when in MSI or Legacy interrupt mode.
- * Returns: The result of the operation.
  */
 static int mce_req_irq_msix_misc(struct mce_pf *pf)
 {
@@ -2034,12 +2189,6 @@ static int create_cdev(struct mce_pf *pf)
 	int idx;
 	int rv;
 
-	spin_lock_init(&pf->spinlock_cdev);
-	mutex_init(&pf->cdev_dma_lock);
-	mutex_init(&pf->cdev_lock);
-	init_waitqueue_head(&pf->cdev_wait);
-	INIT_LIST_HEAD(&pf->filp_list);
-
 	idx = pf->bd_number * 2 + pf->nr_pf;
 	if (idx >= MAX_MCE_DEVICES) {
 		dev_err(&pdev->dev, "cdev index %d exceeds MAX_MCE_DEVICES\n",
@@ -2052,23 +2201,13 @@ static int create_cdev(struct mce_pf *pf)
 			idx, pf->bd_number, pf->nr_pf);
 		return -EBUSY;
 	}
-	pf->index = idx;
 
-	cdev_init(&pf->cdev, &mce_fops);
-	pf->cdev.owner = THIS_MODULE;
-	rv = cdev_add(&pf->cdev, MKDEV(mce_major, pf->index), 1);
+	rv = mce_cdev_register(pf, mce_class, MKDEV(mce_major, idx), idx);
 	if (rv) {
-		dev_err(&pdev->dev, "cdev_add() failed %d\n", rv);
-		kobject_put(&pf->cdev.kobj);
-		clear_bit(pf->index, cdev_bitmap);
-		return -ENODEV;
-	}
-	if (IS_ERR(device_create(mce_class, NULL, MKDEV(mce_major, pf->index),
-				 NULL, "%s", pf->name))) {
-		dev_err(&pdev->dev, "device_create(mce%u) failed\n", pf->index);
-		cdev_del(&pf->cdev);
-		clear_bit(pf->index, cdev_bitmap);
-		return -ENODEV;
+		dev_err(&pdev->dev, "failed to register cdev %d: %d\n",
+			idx, rv);
+		clear_bit(idx, cdev_bitmap);
+		return rv;
 	}
 
 	return 0;
@@ -2076,24 +2215,14 @@ static int create_cdev(struct mce_pf *pf)
 
 static int destroy_cdev(struct mce_pf *pf)
 {
-	spin_lock(&pf->spinlock_cdev);
-	pf->open_inhibit = 1;
-	spin_unlock(&pf->spinlock_cdev);
-	device_destroy(mce_class, MKDEV(mce_major, MINOR(pf->cdev.dev)));
-	cdev_del(&pf->cdev);
-	clear_bit(pf->index, cdev_bitmap);
+	int idx;
 
-	wait_event(pf->cdev_wait, !READ_ONCE(pf->open_count));
-	mutex_lock(&pf->cdev_dma_lock);
-	if (pf->cdev_dma_buf) {
-		dma_free_coherent(&pf->pdev->dev, pf->cdev_dma_size,
-				  pf->cdev_dma_buf, pf->cdev_dma_phy);
-		pf->cdev_dma_buf = NULL;
-		pf->cdev_dma_size = 0;
-	}
-	mutex_unlock(&pf->cdev_dma_lock);
-	mutex_destroy(&pf->cdev_dma_lock);
-	mutex_destroy(&pf->cdev_lock);
+	if (!pf->cdev_ctx)
+		return 0;
+
+	idx = pf->cdev_ctx->index;
+	mce_cdev_unregister(pf, mce_class, MKDEV(mce_major, idx));
+	clear_bit(idx, cdev_bitmap);
 
 	return 0;
 }
@@ -2108,8 +2237,8 @@ static int mce_get_card_number(struct pci_dev *pdev)
 {
 	int i;
 
-	static struct card_bus cards[64];
 	static int card_idx;
+	static struct card_bus cards[64];
 
 	for (i = 0; i < card_idx; i++) {
 		if (cards[i].domain == pci_domain_nr(pdev->bus) &&
@@ -2153,7 +2282,7 @@ misc_share_ring_irq:
  * @pdev: PCI device information struct
  * @id: pci device id
  *
- * Returns: 0 on success, negative on failure
+ * Returns 0 on success, negative on failure
  */
 static int mce_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 {
@@ -2186,6 +2315,7 @@ static int mce_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 		}
 	}
 
+	pci_enable_pcie_error_reporting(pdev);
 	pci_set_master(pdev);
 
 	pf->pdev = pdev;
@@ -2193,7 +2323,6 @@ static int mce_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	set_bit(MCE_DOWN, pf->state);
 
 	hw = &pf->hw;
-	pdev->dev_flags |= PCI_DEV_FLAGS_NO_D3;
 	pci_save_state(pdev);
 
 	hw->back = pf;
@@ -2234,12 +2363,12 @@ static int mce_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 		dev_err(dev, "mce_init_hw failed: %d", err);
 		goto err_init_pf;
 	}
-	mce_udp_tunnel_prepare(pf);
 
 	err = mce_init_devlink(pf);
 	if (err)
 		goto err_init_pf;
 
+	mce_udp_tunnel_prepare(pf);
 	hw->ops->set_fd_fltr_guar(hw);
 	if (!pf->num_alloc_vsi)
 		pf->num_alloc_vsi = 1;
@@ -2278,7 +2407,8 @@ static int mce_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	err = mce_req_irq_msix_misc(pf);
 	if (err) {
 		dev_err(dev, "setup of misc vector failed: %d", err);
-		goto err_setup_pf_sw;
+		/* Only the VSI needs releasing; the misc IRQ was never set up. */
+		goto err_release_vsi;
 	}
 
 	/* ready to go, so clear down state bit */
@@ -2329,8 +2459,6 @@ static int mce_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 err_init_cdev:
 	if (mce_pcie_support_mrdma(pf))
 		mce_unplug_aux_dev(pf);
-	mce_remove_arfs(pf);
-	mce_vsi_release_all(pf);
 err_netdev_reg:
 	/* Both notifiers are registered at this point, clean them up in reverse order */
 	unregister_inetaddr_notifier(&pf->inet_nb);
@@ -2341,6 +2469,8 @@ err_register_inet_notifier:
 	unregister_netdevice_notifier(&pf->nb);
 err_register_notifier:
 	mce_free_irq_msix_misc(pf);
+err_release_vsi:
+	mce_vsi_release_all(pf);
 err_setup_pf_sw:
 	set_bit(MCE_DOWN, pf->state);
 	mce_clear_interrupt_scheme(pf);
@@ -2353,6 +2483,7 @@ err_init_vsi_stats:
 	pf->vsi = NULL;
 err_init_pf:
 	mce_deinit_pf(pf);
+	mce_deinit_hw(pf);
 err_init_hw:
 	pci_clear_master(pdev);
 	pci_release_mem_regions(pdev);
@@ -2362,21 +2493,16 @@ err_regions:
 }
 
 /**
- * mce_unmap_all_hw_addr - Release device register memory maps
+ * mce_unmap_all_hw_addr - Clear the device register base pointers
  * @pf: pointer to the PF structure
- *
- * Release all PCI memory maps and regions.
  */
 static void mce_unmap_all_hw_addr(struct mce_pf *pf)
 {
-	struct pci_dev *pdev = pf->pdev;
 	struct mce_hw *hw = &pf->hw;
 
 	hw->eth_bar_base = NULL;
 	hw->rdma_bar_base = NULL;
 	hw->npu_bar_base = NULL;
-	pci_clear_master(pdev);
-	pci_release_mem_regions(pdev);
 }
 
 static void mce_release_mac_fltr(struct mce_pf *pf)
@@ -2388,15 +2514,14 @@ static void mce_release_mac_fltr(struct mce_pf *pf)
 }
 
 /**
- * mce_deinit_hw - Release device register memory maps
+ * mce_deinit_hw - Release hardware resources
  * @pf: pointer to the PF structure
- *
  */
 static void mce_deinit_hw(struct mce_pf *pf)
 {
-	struct mce_vlan_list_entry *vlan_l, *v_tmp;
-	struct mce_fdir_fltr *f_rule, *f_tmp;
 	struct mce_hw *hw = &pf->hw;
+	struct mce_fdir_fltr *f_rule, *f_tmp;
+	struct mce_vlan_list_entry *vlan_l, *v_tmp;
 	struct list_head *pos, *q;
 
 	/* free tuple4_policy list */
@@ -2442,9 +2567,8 @@ static void mce_remove(struct pci_dev *pdev)
 {
 	struct mce_pf *pf = pci_get_drvdata(pdev);
 
-	mutex_lock(&pf->cdev_lock);
 	set_bit(MCE_REMOVED, pf->state);
-	mutex_unlock(&pf->cdev_lock);
+	destroy_cdev(pf);
 	unregister_netdevice_notifier(&pf->nb);
 	unregister_inetaddr_notifier(&pf->inet_nb);
 
@@ -2480,20 +2604,108 @@ static void mce_remove(struct pci_dev *pdev)
 	pf->aux_op_upper = NULL;
 
 	mce_deinit_devlink(pf);
-	mce_remove_arfs(pf);
 	mce_vsi_release_all(pf);
 
 	devm_kfree(&pdev->dev, pf->vsi_stats);
 	pf->vsi_stats = NULL;
 	mce_deinit_pf(pf);
-	destroy_cdev(pf);
 	mce_clear_interrupt_scheme(pf);
 	mce_deinit_hw(pf);
+	pci_clear_master(pdev);
+	pci_release_mem_regions(pdev);
 	pci_wait_for_pending_transaction(pdev);
+	pci_disable_pcie_error_reporting(pdev);
 	pci_disable_device(pdev);
 
 	dev_info(&pdev->dev, DRIVER_NAME " PCI remove");
 }
+
+/*
+ * PCIe AER Error Recovery Callbacks
+ *
+ * When the upstream Root Port detects an uncorrectable PCIe error (e.g.
+ * ACS Violation during NIC link retraining), the AER framework walks the
+ * bus and calls these on each affected device.  Without them the device
+ * is marked "can't recover" and may be left in an undefined state.
+ *
+ * The callbacks must NOT schedule a full PF reset (which could trigger
+ * another retraining).  They only need to restore PCIe config state and
+ * re-enable the hardware enough for the driver to resume operation.
+ */
+
+static pci_ers_result_t __maybe_unused mce_pcie_error_detected(struct pci_dev *pdev,
+						pci_channel_state_t error)
+{
+	struct mce_pf *pf = pci_get_drvdata(pdev);
+	struct net_device *netdev = pf->vsi[0]->netdev;
+
+	netdev_info(netdev, "AER: error_detected state=%d\n", error);
+
+	if (error == pci_channel_io_perm_failure) {
+		netdev_err(netdev, "AER: permanent failure, disconnect\n");
+		return PCI_ERS_RESULT_DISCONNECT;
+	}
+
+	/* Stop all traffic - the link is frozen.  The driver's own
+	 * PF reset will run later; for now just tell the AER framework
+	 * that we need a slot reset.
+	 */
+	netif_device_detach(netdev);
+
+	return PCI_ERS_RESULT_NEED_RESET;
+}
+
+static pci_ers_result_t __maybe_unused mce_pcie_slot_reset(struct pci_dev *pdev)
+{
+	struct mce_pf *pf = pci_get_drvdata(pdev);
+	struct mce_hw *hw = &pf->hw;
+	struct net_device *netdev = pf->vsi[0]->netdev;
+
+	netdev_info(netdev, "AER: slot_reset\n");
+
+	/* Restore PCIe configuration - this also sends Config Writes
+	 * from the RC carrying the correct Requester ID so the NIC
+	 * can re-capture it before any TLP is generated.
+	 */
+	pci_restore_state(pdev);
+
+	/* Re-initialise MSI-X; the link reset may have disrupted the
+	 * MSI-X table in the NIC BAR.
+	 */
+	if (pf->pcie_irq_mode == MCE_PCIE_IRQ_MODE_MSIX) {
+		int err = mce_get_msix_vector(hw);
+
+		if (err)
+			netdev_err(netdev,
+				   "AER: MSI-X reload failed: %d\n", err);
+		else
+			pci_save_state(pdev);
+	}
+
+	return PCI_ERS_RESULT_RECOVERED;
+}
+
+static void __maybe_unused mce_pcie_resume(struct pci_dev *pdev)
+{
+	struct mce_pf *pf = pci_get_drvdata(pdev);
+	struct net_device *netdev = pf->vsi[0]->netdev;
+
+	netdev_info(netdev, "AER: resume - reattaching device\n");
+
+	/* Enable Bus Master now that the Requester ID is established
+	 * and the Root Port ACS context is rebuilt.
+	 */
+	pci_set_master(pdev);
+
+	/* Re-attach netdev, NAPI will resume */
+	netif_device_attach(netdev);
+}
+
+static const struct pci_error_handlers mce_err_handler __maybe_unused = {
+	.error_detected = mce_pcie_error_detected,
+	.slot_reset     = mce_pcie_slot_reset,
+	.resume         = mce_pcie_resume,
+};
 
 /**
  * mce_shutdown - Shutdown the device in preparation for a reboot
@@ -2512,11 +2724,9 @@ static struct pci_driver mce_driver = {
 	.id_table = mce_pci_tbl,
 	.probe = mce_probe,
 	.remove = mce_remove,
-	/* .err_handler = &mce_err_handler, */
+	//.err_handler = &mce_err_handler,
 	.shutdown = mce_shutdown,
-#ifdef CONFIG_PCI_IOV
 	.sriov_configure = mce_sriov_configure,
-#endif
 };
 
 static int __init mce_init_module(void)

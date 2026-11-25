@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0 */
-/* Copyright (c) 2024-2026 Mucse Corporation. */
+/* Copyright(c) 2024 - 2026 Mucse Corporation. */
 
 #ifndef _MCE_VF_LIB_H_
 #define _MCE_VF_LIB_H_
@@ -115,6 +115,7 @@ struct vf_info {
 	int pf_vlan_entry; /* When set, guest VLAN config not allowed. */
 	u16 tx_rate;
 	int link_enable;
+	/* Read by mce_vf_notify_link_state() on every kernel. */
 	int link_state;
 	u8 spoofchk_enabled;
 	u8 trusted;
@@ -189,6 +190,8 @@ int mce_vf_del_veb_vlan(struct mce_pf *pf, int vf_id, u16 vlan_id);
 int mce_vf_setup_true_promisc(struct mce_pf *pf);
 int mce_vf_del_true_promisc(struct mce_pf *pf);
 int mce_vf_setup_rqa_tcp_sync_en(struct mce_pf *pf, bool on);
+// int mce_vf_set_veb_misc_rule(struct mce_hw *hw, int vfid,
+//			       enum veb_policy_type ptype);
 int mce_check_vf_no_ready_for_cfg(struct vf_info *vfinfo);
 void mce_vf_force_open_and_no_wait(struct mce_pf *pf);
 int mce_vf_force_close_and_wait_done(struct mce_pf *pf);

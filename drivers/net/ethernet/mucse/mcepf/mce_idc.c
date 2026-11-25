@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0
-/* Copyright (c) 2024-2026 Mucse Corporation. */
+/* Copyright(c) 2024 - 2026 Mucse Corporation. */
 
 #include "mce.h"
 #include "mce_lib.h"
+
+struct iidc_core_dev_info my_cdev_info;
+struct iidc_auxiliary_dev my_aux_dev;
 
 static void mce_adev_release_cb(struct device *dev)
 {
@@ -34,12 +37,12 @@ int mce_plug_aux_dev(struct mce_pf *pf)
 	struct iidc_core_dev_info *cdev_info = NULL;
 	struct iidc_auxiliary_dev *iadev = NULL;
 	struct auxiliary_device *adev = NULL;
-	struct iidc_qos_params *qos_info;
-	const char *name = "mrdma_roce";
 	struct mce_dcb *dcb = pf->dcb;
 	struct mce_ets_cfg *etscfg = &dcb->cur_etscfg;
 	int ret = 0;
+	struct iidc_qos_params *qos_info;
 	int i;
+	const char *name = "mrdma_roce";
 
 	if (pf->cdev_infos)
 		return 0;
@@ -229,8 +232,8 @@ mce_get_auxiliary_drv(struct iidc_core_dev_info *cdev_info)
 static int
 mce_send_event_to_aux(struct iidc_core_dev_info *cdev_info, void *data)
 {
-	struct iidc_auxiliary_drv *iadrv;
 	struct iidc_event *event = data;
+	struct iidc_auxiliary_drv *iadrv;
 	struct mce_pf *pf;
 	int me_lock = 0;
 
@@ -266,11 +269,6 @@ mce_send_event_to_aux(struct iidc_core_dev_info *cdev_info, void *data)
 
 	return 0;
 }
-
-/*  */
-/*  */
-/*  */
-/*  */
 
 /**
  * mce_send_event_to_auxs - send event to all auxiliary drivers
@@ -319,7 +317,6 @@ void mce_send_event_to_auxs(struct mce_pf *pf, struct iidc_event *event)
 		qos_info->num_tc = etscfg->curtcs;
 		memcpy(qos_info->dscp_map, dcb->dscp_map, MCE_MAX_DSCP);
 	}
-	/* copy to info */
 	event->info.port_qos = cdev_info->qos_info;
 
 	if (bitmap_weight(event->type, IIDC_EVENT_NBITS) != 1) {

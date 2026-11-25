@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0 */
-/* Copyright (c) 2024-2026 Mucse Corporation. */
+/* Copyright(c) 2024 - 2026 Mucse Corporation. */
 
 #ifndef _MCE_PATTERN_H_
 #define _MCE_PATTERN_H_
@@ -76,7 +76,7 @@
 	 MCE_OPT_GTP_C_TEID | MCE_OPT_GTP_U_TEID)
 #define MCE_TUNNEL_VLAN_OPT_MASK (MCE_TUNNEL_OPT | MCE_OPT_VLAN_VID)
 /* hw packet predecode compose code */
-#define MCE_PTYPE_UNKNOWN (0b000000)
+#define MCE_PTYPE_UNKNOW (0b000000)
 #define MCE_PTYPE_L2_ONLY (0b000001)
 #define MCE_PTYPE_TUN_INNER_L2_ONLY (0b000010)
 #define MCE_PTYPE_TUN_OUTER_L2_ONLY (0b000011)
@@ -246,7 +246,6 @@ enum mce_flow_item_type {
 	 BIT_ULL(MCE_FLOW_ITEM_TYPE_GENEVE) |                                 \
 	 BIT_ULL(MCE_FLOW_ITEM_TYPE_NVGRE) |                                  \
 	 BIT_ULL(MCE_FLOW_ITEM_TYPE_GTPC) | BIT_ULL(MCE_FLOW_ITEM_TYPE_GTPU))
-#if IS_ENABLED(CONFIG_NET_CLS_FLOWER)
 
 struct mce_eswitch_filter;
 
@@ -271,7 +270,7 @@ struct mce_flow_engine_module {
 	flow_engine_init_t init; /* Init module manage resource info */
 	flow_engine_uinit_t uinit; /* release all manage flow rule */
 	// flow_engine_parse_t parse; /* check pattern hw can support */
-	flow_engine_create_t create; /* create redirect flow action */
+	flow_engine_create_t create; /* create redit flow action */
 	flow_engine_destroy_t destroy; /* destroy the rule by add before */
 	flow_engine_query_t query;
 	flow_engine_restore_t restore;
@@ -640,6 +639,5 @@ struct mce_flow_ptype_match {
 
 extern struct mce_flow_engine_module mce_fdir_engine;
 extern struct mce_flow_engine_module mce_eswitch_engine;
-#endif /* CONFIG_NET_CLS_FLOWER */
 
 #endif /* _MCE_PATTERN_H_ */

@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0 */
-/* Copyright (c) 2024-2026 Mucse Corporation. */
+/* Copyright(c) 2024 - 2026 Mucse Corporation. */
 
 #ifndef _MCE_SWITCH_H_
 #define _MCE_SWITCH_H_
@@ -52,11 +52,12 @@ struct mce_rule_query_data {
 	u16 vsi_handle;
 };
 
-	/* This structure allows to pass info about lb_en and lan_en
-	 * flags to mce_add_adv_rule. Values in act would be used
-	 * only if act_valid was set to true, otherwise dflt
-	 * values would be used.
-	 */
+/*
+ * This structure allows to pass info about lb_en and lan_en
+ * flags to mce_add_adv_rule. Values in act would be used
+ * only if act_valid was set to true, otherwise dflt
+ * values would be used.
+ */
 struct mce_adv_rule_flags_info {
 	u32 act;
 	u8 act_valid; /* indicate if flags in act are valid */
@@ -105,8 +106,6 @@ enum mce_sw_tun_type {
 	MCE_SW_TUN_MPLS_UDP,
 };
 
-#if IS_ENABLED(CONFIG_NET_CLS_FLOWER)
-
 struct mce_adv_rule_info {
 	/* Store metadata values in rule info */
 	enum mce_sw_tun_type tun_type;
@@ -120,13 +119,13 @@ struct mce_adv_rule_info {
 	struct mce_adv_rule_flags_info flags_info;
 };
 
-#define MCE_ESWITCH_ACTION_ENTRIES 32
-#define MCE_ESWITCH_RULES_ENTRIES MCE_ESWITCH_ACTION_ENTRIES
-#define MCE_ESWITCH_RULES_SWITCHDEV_ENTRIES 12
-#define MCE_ESWITCH_RULES_BCMC_ENTRIES 1
-#define MCE_ESWITCH_RULES_LEGACY_ENTRIES                                  \
-	(MCE_ESWITCH_RULES_ENTRIES - MCE_ESWITCH_RULES_SWITCHDEV_ENTRIES - \
-	 MCE_ESWITCH_RULES_BCMC_ENTRIES)
+#define MCE_ESWITCH_ACTION_ENTRYS 32
+#define MCE_ESWITCH_RULES_ENTRYS MCE_ESWITCH_ACTION_ENTRYS
+#define MCE_ESWITCH_RULES_SWITCHDEV_ENTRYS 12
+#define MCE_ESWITCH_RULES_BCMC_ENTRYS 1
+#define MCE_ESWITCH_RULES_LEGACY_ENTRYS                                  \
+	(MCE_ESWITCH_RULES_ENTRYS - MCE_ESWITCH_RULES_SWITCHDEV_ENTRYS - \
+	 MCE_ESWITCH_RULES_BCMC_ENTRYS)
 
 struct mce_eswitch_pattern {
 	struct {
@@ -167,10 +166,10 @@ struct mce_eswitch_handle {
 	u16 max_switchdev_rule;
 	struct mce_lkup_meta meta_db[2][MCE_META_TYPE_MAX];
 	struct list_head eswitch_legacy_head;
-	DECLARE_BITMAP(avail_legacy, MCE_ESWITCH_RULES_LEGACY_ENTRIES);
+	DECLARE_BITMAP(avail_legacy, MCE_ESWITCH_RULES_LEGACY_ENTRYS);
 
 	struct list_head eswitch_switchdev_head;
-	DECLARE_BITMAP(avail_switchdev, MCE_ESWITCH_RULES_SWITCHDEV_ENTRIES);
+	DECLARE_BITMAP(avail_switchdev, MCE_ESWITCH_RULES_SWITCHDEV_ENTRYS);
 };
 
 struct mce_flow_ptype_match *
@@ -186,5 +185,4 @@ mce_meta_to_eswitch_switchdev(struct mce_hw *hw,
 			      struct mce_tc_flower_fltr *tc_fltr,
 			      struct mce_eswitch_handle *handle, u16 meta_num,
 			      bool is_ipv6, bool is_tunnel);
-#endif /* CONFIG_NET_CLS_FLOWER */
 #endif /* _MCE_SWITCH_H_ */

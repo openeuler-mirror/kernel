@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0 */
-/* Copyright (c) 2024-2026 Mucse Corporation. */
+/* Copyright(c) 2024 - 2026 Mucse Corporation. */
 
 #ifndef _MCE_FDIR_H_
 #define _MCE_FDIR_H_
@@ -48,7 +48,7 @@ struct mce_fdir_v6 {
 struct mce_fdir_eth {
 	u8 dst[ETH_ALEN];
 	u8 src[ETH_ALEN];
-	u16 type;
+	__be16 type;
 };
 
 struct mce_fdir_fltr {
@@ -77,3 +77,4 @@ int mce_handle_acl_filter(struct mce_hw *hw, struct mce_fdir_fltr *rule,
 			  bool add);
 
 #endif /* _MCE_FDIR_H_ */
+

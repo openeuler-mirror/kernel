@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0 */
-/* Copyright (c) 2024-2026 Mucse Corporation. */
+/* Copyright(c) 2024 - 2026 Mucse Corporation. */
 
 #ifndef _MCE_ESWITCH_H_
 #define _MCE_ESWITCH_H_
@@ -13,9 +13,10 @@ int mce_eswitch_configure(struct mce_pf *pf);
 void mce_eswitch_release(struct mce_pf *pf);
 bool mce_is_eswitch_mode_switchdev(struct mce_pf *pf);
 int mce_eswitch_mode_get(struct devlink *devlink, u16 *mode);
-int mce_eswitch_mode_set(struct devlink *devlink, u16 mode,
-			 struct netlink_ext_ack *extack);
 int mce_eswitch_free_vfs(struct mce_pf *pf);
+int
+mce_eswitch_mode_set(struct devlink *devlink, u16 mode,
+		     struct netlink_ext_ack *extack);
 #else
 struct devlink;
 static inline bool mce_is_support_eswitch(struct mce_pf *pf)
@@ -47,12 +48,6 @@ static inline int mce_eswitch_mode_get(struct devlink *devlink, u16 *mode)
 	return 0;
 }
 
-static inline int mce_eswitch_mode_set(struct devlink *devlink, u16 mode,
-				       struct netlink_ext_ack *extack)
-{
-	return -EOPNOTSUPP;
-}
-
 static inline int mce_eswitch_free_vfs(struct mce_pf *pf)
 {
 	return 0;
@@ -61,3 +56,4 @@ static inline int mce_eswitch_free_vfs(struct mce_pf *pf)
 #endif /* CONFIG_NET_DEVLINK */
 
 #endif /* _MCE_ESWITCH_H_ */
+

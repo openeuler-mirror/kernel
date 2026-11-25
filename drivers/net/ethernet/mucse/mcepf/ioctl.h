@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0 */
-/* Copyright (c) 2024-2026 Mucse Corporation. */
+/* Copyright(c) 2024 - 2026 Mucse Corporation. */
 
 #ifndef MCE_IOCTL_H
 #define MCE_IOCTL_H
@@ -16,45 +16,21 @@
 #define MCE_IOCTL_GET_DEVINFO _IOW(MCE_IOCTL_BASE, 6, struct mce_ioctl_devinfo)
 #define MCE_IOCTL_DMA_OP _IOW(MCE_IOCTL_BASE, 7, struct mce_dma_op)
 #define MCE_IOCTL_REG_OP _IOW(MCE_IOCTL_BASE, 8, struct mce_reg_op)
-#define MCE_IOCTL_SETVLAN_TO_Q _IOW(MCE_IOCTL_BASE, 9, struct mce_vlan_to_q_setup)
+#define MCE_IOCTL_SETVLAN_TO_Q _IOW(MCE_IOCTL_BASE, 9, struct mce_reg_op)
 #define MCE_IOCTL_DMA_BUF_RW _IOW(MCE_IOCTL_BASE, 10, struct mce_dma_buf_rw)
 #define MCE_IOCTL_SETDCB_STATE _IOW(MCE_IOCTL_BASE, 11, struct mce_dma_buf_rw)
 #define MCE_IOCTL_SETPF_SPEED _IOW(MCE_IOCTL_BASE, 12, struct mce_pf_speed)
 #define MCE_IOCTL_SETSP_TIMEOUT _IOW(MCE_IOCTL_BASE, 13, struct mce_pf_speed)
 #define MCE_IOCTL_SET_RDMA_PRI _IOW(MCE_IOCTL_BASE, 14, struct mce_rdma_pri)
 #define MCE_IOCTL_SETPRIV_EN _IOW(MCE_IOCTL_BASE, 15, struct mce_pri_en_setup)
-
-/* Char device mmap offset encoding for PCI register space mapping.
- *
- * When the flag bit (31) is set in the mmap offset (byte offset),
- * the offset is interpreted as a register region mmap request
- * instead of the default coherent DMA buffer mapping.
- *
- * Encoding:
- *   bit 31     = mmap flag (must be set)
- *   bits 30-28 = register region index
- *   bits 27-0  = byte offset within the region
- *
- * Register regions:
- *   0 = MCE_MMAP_REG_ETH   - Ethernet register space (eth_bar)
- *   1 = MCE_MMAP_REG_RDMA  - RDMA register space (rdma_bar)
- *   2 = MCE_MMAP_REG_NPU   - NPU register space (npu_bar, if available)
- *
- * Example (userspace):
- *   Map eth_bar, offset 0x1000, size 4096
- *   unsigned long off = MCE_CDEV_MMAP(MCE_MMAP_REG_ETH, 0x1000);
- *   addr = mmap(NULL, 4096, PROT_READ|PROT_WRITE, MAP_SHARED, fd, off);
- */
-#define MCE_CDEV_MMAP_FLAG		BIT(31)
-#define MCE_CDEV_MMAP_REGION(off)	(((off) >> 28) & 0x7)
-#define MCE_CDEV_MMAP_OFF(off)		((off) & ((1UL << 28) - 1))
-#define MCE_CDEV_MMAP(reg, off)		(MCE_CDEV_MMAP_FLAG | \
-					 ((reg) << 28) | \
-					 ((off) & ((1UL << 28) - 1)))
-
-#define MCE_MMAP_REG_ETH	0
-#define MCE_MMAP_REG_RDMA	1
-#define MCE_MMAP_REG_NPU	2
+#define MCE_IOCTL_SET_DCB_TOOLS_CONTROL \
+	_IOW(MCE_IOCTL_BASE, 16, struct mce_dcb_tools_control)
+#define MCE_IOCTL_GET_DCB_TOOLS_CONTROL \
+	_IOR(MCE_IOCTL_BASE, 17, struct mce_dcb_tools_control)
+#define MCE_IOCTL_SET_TC_RATE_LIMIT \
+	_IOW(MCE_IOCTL_BASE, 18, struct mce_tc_rate_limit)
+#define MCE_IOCTL_GET_TC_RATE_LIMIT \
+	_IOR(MCE_IOCTL_BASE, 19, struct mce_tc_rate_limit)
 
 struct mce_dscp_setup {
 	int flag;
@@ -73,6 +49,15 @@ struct mce_pri_en_setup {
 
 struct mce_dcb_state {
 	int flags;
+};
+
+struct mce_dcb_tools_control {
+	int enable;
+};
+
+struct mce_tc_rate_limit {
+	/* Each TC's value applies independently to all its QGs, in Mbps. */
+	__u32 max_rate[IEEE_8021QAZ_MAX_TCS]; /* 0 means unlimited */
 };
 
 struct mce_vlan_to_q_setup {
@@ -152,8 +137,8 @@ struct mce_dma_op {
 #define DMA_OP_FREE 1
 #define DMA_OP_FREE 1
 	int bytes;
-	int dma_phy_lo;
-	int dma_phy_hi;
+	__u32 dma_phy_lo;
+	__u32 dma_phy_hi;
 };
 
 struct mce_dma_buf_rw {

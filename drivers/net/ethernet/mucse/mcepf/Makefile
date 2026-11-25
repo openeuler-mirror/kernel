@@ -1,9 +1,16 @@
 # SPDX-License-Identifier: GPL-2.0
+# Copyright(c) 2024 - 2026 Mucse Corporation.
 #
-# Mucse N20/B850 PF Ethernet driver
+# Makefile for the Mucse(R) N20/B850 PCI Express ethernet driver (PF)
 #
 
 obj-$(CONFIG_MCEPF) += mcepf.o
+
+# The mucse-provided auxiliary bus module; enabled via Kconfig when the
+# target kernel has no auxiliary bus of its own
+obj-$(CONFIG_AUXILIARY_BUS_MUCSE) += mucse_auxiliary/
+
+ccflags-y += -I$(src)
 
 # This driver targets the in-tree kernel APIs directly.  Do not add an
 # out-of-tree compatibility layer here.
@@ -46,3 +53,5 @@ mcepf-$(CONFIG_RFS_ACCEL) += mce_arfs.o
 
 mcepf-$(CONFIG_DEBUG_FS) += mce_debugfs.o mce_debugfs_regs.o
 mcepf-$(CONFIG_PTP_1588_CLOCK) += mce_n20/mce_hw_ptp.o mce_ptp.o
+
+mcepf-y += mce_wrap.o

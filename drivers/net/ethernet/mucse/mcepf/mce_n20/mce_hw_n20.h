@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0 */
-/* Copyright (c) 2024-2026 Mucse Corporation. */
+/* Copyright(c) 2024 - 2026 Mucse Corporation. */
 
 #ifndef _MCE_HW_N20_H_
 #define _MCE_HW_N20_H_
@@ -98,8 +98,6 @@
 
 #define N20_MAC_SA_HI _MAC_F_(0x14)
 #define N20_MAC_SA_LO _MAC_F_(0x10)
-#define DEFAULT_THRES 0x1000
-#define PAUSE_TIMER_ALDONE_THRES _MAC_F_(0x40)
 
 #define N20_M_JUMBO_LENGTH _MAC_F_(0xc)
 #define N20_M_PAUSE_TIMER _MAC_F_(0x1c)
@@ -538,10 +536,8 @@
 #define N20_ETH_REG_BASE 0x80000
 #define _ETH_F_(off) (N20_ETH_REG_BASE + (off))
 
-#define N20_ETH_PROG_REG_LO(i, j) \
-	(_ETH_F_(0x2000) + (i) * 0x200 + 0x8 * (j))
-#define N20_ETH_PROG_REG_HI(i, j) \
-	(_ETH_F_(0x2000) + (i) * 0x200 + 0x8 * (j) + 0x4)
+#define N20_ETH_PROG_REG_LO(i, j) (_ETH_F_(0x2000) + (i) * 0x200 + 0x8 * (j))
+#define N20_ETH_PROG_REG_HI(i, j) (_ETH_F_(0x2000) + (i) * 0x200 + 0x8 * (j) + 0x4)
 
 #define N20_ETH_RX_DEBUG0 _ETH_F_(0x6400)
 #define N20_ETH_RX_DEBUG4 _ETH_F_(0x6410)
@@ -590,21 +586,21 @@
 #define N20_ETH_PTP_TX_CLEAR _ETH_F_(0x4c0)
 
 #define N20_ETH_L2_CTRL0 _ETH_F_(0x8010)
-#define F_L2_FILTER_EN BIT(31) /* ETH 0x8010 flags */
-#define F_DMAC_FILTER_EN BIT(30) /* ETH 0x8010 flags */
-#define F_ANTI_SPOOF_SMAC_FLR_EN BIT(29) /* ETH 0x8010 flags */
-#define F_ANTI_SPOOF_VTAG_FLR_EN BIT(28) /* ETH 0x8010 flags */
-#define F_VLAN_FILTER_EN BIT(26) /* ETH 0x8010 flags */
-#define F_UC_HASH_EN BIT(24) /* ETH 0x8010 flags */
-#define F_MC_HASH_EN BIT(23) /* ETH 0x8010 flags */
-#define F_BC_BYPASS_EN BIT(20) /* ETH 0x8010 flags */
-#define F_DN_ANTI_SPOOF_SMAC_FILTER_EN BIT(19) /* ETH 0x8010 flags */
-#define F_DN_ANTI_SPOOF_VTAG_FILTER_EN BIT(18) /* ETH 0x8010 flags */
-#define F_DN_ANTI_SPOOF_DMAC_FILTER_EN BIT(17) /* ETH 0x8010 flags */
-#define F_VEPA_SW_EN BIT(7) /* ETH 0x8010 flags */
-#define F_DN2UP_FLR_EN BIT(6) /* ETH 0x8010 flags */
-#define F_UC_SEL BIT(2) /* ETH 0x8010 flags */
-#define F_MC_SEL BIT(3) /* ETH 0x8010 flags */
+#define F_L2_FILTER_EN                 BIT(31)
+#define F_DMAC_FILTER_EN               BIT(30)
+#define F_ANTI_SPOOF_SMAC_FLR_EN       BIT(29)
+#define F_ANTI_SPOOF_VTAG_FLR_EN       BIT(28)
+#define F_VLAN_FILTER_EN               BIT(26)
+#define F_UC_HASH_EN                   BIT(24)
+#define F_MC_HASH_EN                   BIT(23)
+#define F_BC_BYPASS_EN                 BIT(20)
+#define F_DN_ANTI_SPOOF_SMAC_FILTER_EN BIT(19)
+#define F_DN_ANTI_SPOOF_VTAG_FILTER_EN BIT(18)
+#define F_DN_ANTI_SPOOF_DMAC_FILTER_EN BIT(17)
+#define F_VEPA_SW_EN                   BIT(7)
+#define F_DN2UP_FLR_EN                 BIT(6)
+#define F_UC_SEL                       BIT(2)
+#define F_MC_SEL                       BIT(3)
 #define N20_ETH_L2_CTRL0_DEFAULT_CFG                                       \
 	(F_ANTI_SPOOF_VTAG_FLR_EN | F_ANTI_SPOOF_SMAC_FLR_EN |             \
 	 F_DN_ANTI_SPOOF_SMAC_FILTER_EN | F_DN_ANTI_SPOOF_VTAG_FILTER_EN | \
@@ -622,6 +618,10 @@
 #define F_T4_UP_TUNNEL_MASK_MATCH BIT(13)
 #define F_T4_UP_VLAN_MATCH_MASK BIT(12)
 #define F_T4_UP_IPORT_MATCH_MASK BIT(10)
+/*
+ * F_T4_UP_TUNNEL_MASK_MATCH, F_T4_DN_TUNNEL_MASK_MATCH,
+ * F_T4_DN_IPORT_MATCH_MASK and F_T4_UP_IPORT_MATCH_MASK are excluded.
+ */
 #define F_T4_T10_CONFIG_MASK \
 	(F_T10_MATCH_EN | F_T10_MASK_MATCH | F_T4_UP_MASK_MATCH | \
 	 F_T4_DN_MASK_MATCH)
@@ -740,8 +740,8 @@
  */
 #define N20_ETH_RXFIFO_N_LEAVEL(n) _ETH_F_(0xe560 + ((n) * 0x4))
 #define N20_ETH_PAUSE_CTRL _ETH_F_(0xe580)
-#define F_RX_PAUSE_EN BIT(0) /* ETH 0xe580 flags */
-#define F_TX_PAUSE_EN BIT(1) /* ETH 0xe580 flags */
+#define F_RX_PAUSE_EN BIT(0)
+#define F_TX_PAUSE_EN BIT(1)
 #define F_DSCP_MODE_EN BIT(2)
 #define N20_ETH_RXMUX_CTRL _ETH_F_(0xe584)
 #define N20_ETH_RXMUX_WRR(i) _ETH_F_(0xe590 + 0x4 * (i))
@@ -785,6 +785,8 @@
 #define N20_ETH_VEB_VLAN_PVF(i) _ETH_FLR_F_(0x1800 + 4 * (i))
 #define N20_ETH_VEB_ACT_PVF(i) _ETH_FLR_F_(0x2800 + 4 * (i))
 #define F_SET_VM_MATCH_INDEX(reg, val) MODIFY_BITFIELD(reg, val, 10, 8)
+#define F_VM_ACT_RDMA_EN BIT(7)
+#define F_VM_ACT_RC_EN BIT(4)
 #define F_FORWARD_TO_SWITCH_EN BIT(5)
 
 #define N20_ETH_FLTR_DMAC_RAL(i) _ETH_FLR_F_(0x5000 + (4 * (i)))
@@ -823,18 +825,18 @@
 #define _ETH_VPORT_F_(off) (N20_ETH_VPORT_ATTR_BASE + (off))
 
 #define N20_ETH_VPORT_ATTR_TABLE(i) _ETH_VPORT_F_(0x0000 + (4 * (i)))
-#define F_VPORT_TRUE_PROMISC_EN BIT(31) /* ETH 0x0000 flags */
-#define F_VPORT_LIMIT_LEN_EN BIT(30) /* ETH 0x0000 flags */
+#define F_VPORT_TRUE_PROMISC_EN BIT(31)
+#define F_VPORT_LIMIT_LEN_EN BIT(30)
 #define F_SET_VPORT_MAX_LEN(val, len) \
-	MODIFY_BITFIELD(val, len, 14, 16) /* ETH 0xe100 flags */
+	MODIFY_BITFIELD(val, len, 14, 16)
 #define F_SET_VPORT_DEFAULT_RING(val, len) \
-	MODIFY_BITFIELD(val, len, 9, 7) /* ETH 0xe100 flags */
-#define F_VPORT_TUN_SELECT_INNER BIT(6) /* ETH 0x0000 flags */
-#define F_VPORT_TUN_SELECT_INNER_OUTER_EN BIT(5) /* ETH 0x0000 flags */
-#define F_VPORT_MC_PROMISC_EN BIT(4) /* ETH 0x0000 flags */
-#define F_VPORT_UC_PROMISC_EN BIT(3) /* ETH 0x0000 flags */
-#define F_VPORT_VLAN_PROMISC_EN BIT(2) /* ETH 0x0000 flags */
-#define F_VPORT_DROP BIT(0) /* ETH 0x0000 flags */
+	MODIFY_BITFIELD(val, len, 9, 7)
+#define F_VPORT_TUN_SELECT_INNER BIT(6)
+#define F_VPORT_TUN_SELECT_INNER_OUTER_EN BIT(5)
+#define F_VPORT_MC_PROMISC_EN BIT(4)
+#define F_VPORT_UC_PROMISC_EN BIT(3)
+#define F_VPORT_VLAN_PROMISC_EN BIT(2)
+#define F_VPORT_DROP BIT(0)
 #define N20_ETH_VPORT_BITMAP_MEM0(i) _ETH_VPORT_F_(0x1000 + 4 * (i))
 #define N20_ETH_VPORT_BITMAP_MEM1(i) _ETH_VPORT_F_(0x2000 + 4 * (i))
 #define N20_ETH_VPORT_BITMAP_MEM2(i) _ETH_VPORT_F_(0x3000 + 4 * (i))
@@ -992,7 +994,6 @@
 #define VF2PF_REQ_ST0 (0x2500)
 
 /* ============ PTP ==== */
-
 #define N20_MAC_PAUSE_TIMER 0x1c
 #define BYPASS_PTP_TIMER_EN BIT(28)
 #define N20_PTP_CFG_1 (0x283c)
@@ -1023,7 +1024,7 @@
 
 /* pause fifo */
 #define N20_FIFO0_DFT_DEEP (8192 - 112)
-#define N20_UP_DEEP_FOR_FIFO (0x100)
+#define N20_UP_DEEP_FOR_FIFO (0x300)
 
 #define N20_RDMA_REG_FUNC_SIZE (0x1C)
 #define N20_RDMA_REG_PF_ID_ADDR (0x60)
@@ -1046,4 +1047,6 @@
 #define N20_RDMA_BTH(i) (0x20000 + (i))
 void n20_enable_proc(struct mce_hw *hw);
 void n20_disable_proc(struct mce_hw *hw);
+void n20_switch_loopback(struct mce_hw *hw, bool enable, int src_nr_port,
+			 int dst_nr_port);
 #endif /*_MCE_HW_N20_H_*/

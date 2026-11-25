@@ -1,30 +1,30 @@
 // SPDX-License-Identifier: GPL-2.0
-/* Copyright (c) 2024-2026 Mucse Corporation. */
+/* Copyright(c) 2024 - 2026 Mucse Corporation. */
 
 #include "mce.h"
 #include "mce_fdir.h"
 #include "mce_ethtool_fdir.h"
-
-static const struct in6_addr zero_ipv6_addr_mask = {
-	.in6_u = {
-		.u6_addr8 = {
-			0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-			0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-		},
-	},
-};
 
 /* calls to mce_flow_add_prof require the number of segments in the array
  * for segs_cnt. In this code that is one more than the index.
  */
 #define TNL_SEG_CNT(_TNL_) ((_TNL_) + 1)
 
+static struct in6_addr zero_ipv6_addr_mask = {
+	.in6_u = {
+		.u6_addr8 = {
+			0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+			0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+		}
+	}
+};
+
 /**
  * mce_fltr_to_ethtool_flow - convert filter type values to ethtool
  * flow type values
  * @flow: filter type to be converted
  *
- * Returns: the corresponding ethtool flow type.
+ * Returns the corresponding ethtool flow type.
  */
 static int mce_fltr_to_ethtool_flow(enum mce_fltr_ptype flow)
 {
@@ -57,7 +57,7 @@ static int mce_fltr_to_ethtool_flow(enum mce_fltr_ptype flow)
  * mce_ethtool_flow_to_fltr - convert ethtool flow type to filter enum
  * @eth: Ethtool flow type to be converted
  *
- * Returns: flow enum
+ * Returns flow enum
  */
 static enum mce_fltr_ptype mce_ethtool_flow_to_fltr(int eth)
 {
@@ -90,7 +90,7 @@ static enum mce_fltr_ptype mce_ethtool_flow_to_fltr(int eth)
  * @hw: hardware structure that contains filter list
  * @cmd: ethtool command data structure to receive the filter data
  *
- * Returns: 0 on success and -EINVAL on failure
+ * Returns 0 on success and -EINVAL on failure
  */
 int mce_get_ethtool_fdir_entry(struct mce_hw *hw,
 			       struct ethtool_rxnfc *cmd)
@@ -114,8 +114,10 @@ int mce_get_ethtool_fdir_entry(struct mce_hw *hw,
 
 	switch (fsp->flow_type) {
 	case ETHER_FLOW:
-		fsp->h_u.ether_spec.h_proto = cpu_to_be16(rule->eth.type);
-		fsp->m_u.ether_spec.h_proto = cpu_to_be16(rule->eth_mask.type);
+		fsp->h_u.ether_spec.h_proto =
+			cpu_to_be16(rule->eth.type);
+		fsp->m_u.ether_spec.h_proto =
+			cpu_to_be16(rule->eth_mask.type);
 		memcpy(fsp->h_u.ether_spec.h_dest, rule->eth.dst,
 		       sizeof(fsp->h_u.ether_spec.h_dest));
 		memcpy(fsp->m_u.ether_spec.h_dest, rule->eth_mask.dst,
@@ -155,13 +157,13 @@ int mce_get_ethtool_fdir_entry(struct mce_hw *hw,
 		fsp->h_u.usr_ip6_spec.l4_4_bytes = rule->ip.v6.l4_header;
 		fsp->h_u.usr_ip6_spec.tclass = rule->ip.v6.tc;
 		fsp->h_u.usr_ip6_spec.l4_proto = rule->ip.v6.proto;
-		memcpy(fsp->h_u.usr_ip6_spec.ip6src, rule->ip.v6.src_ip,
+		memcpy(fsp->h_u.tcp_ip6_spec.ip6src, rule->ip.v6.src_ip,
 		       sizeof(struct in6_addr));
-		memcpy(fsp->h_u.usr_ip6_spec.ip6dst, rule->ip.v6.dst_ip,
+		memcpy(fsp->h_u.tcp_ip6_spec.ip6dst, rule->ip.v6.dst_ip,
 		       sizeof(struct in6_addr));
-		memcpy(fsp->m_u.usr_ip6_spec.ip6src, rule->mask.v6.src_ip,
+		memcpy(fsp->m_u.tcp_ip6_spec.ip6src, rule->mask.v6.src_ip,
 		       sizeof(struct in6_addr));
-		memcpy(fsp->m_u.usr_ip6_spec.ip6dst, rule->mask.v6.dst_ip,
+		memcpy(fsp->m_u.tcp_ip6_spec.ip6dst, rule->mask.v6.dst_ip,
 		       sizeof(struct in6_addr));
 		fsp->m_u.usr_ip6_spec.l4_4_bytes = rule->mask.v6.l4_header;
 		fsp->m_u.usr_ip6_spec.tclass = rule->mask.v6.tc;
@@ -176,9 +178,11 @@ int mce_get_ethtool_fdir_entry(struct mce_hw *hw,
 		       sizeof(struct in6_addr));
 		fsp->h_u.tcp_ip6_spec.psrc = rule->ip.v6.src_port;
 		fsp->h_u.tcp_ip6_spec.pdst = rule->ip.v6.dst_port;
-		memcpy(fsp->m_u.tcp_ip6_spec.ip6src, rule->mask.v6.src_ip,
+		memcpy(fsp->m_u.tcp_ip6_spec.ip6src,
+		       rule->mask.v6.src_ip,
 		       sizeof(struct in6_addr));
-		memcpy(fsp->m_u.tcp_ip6_spec.ip6dst, rule->mask.v6.dst_ip,
+		memcpy(fsp->m_u.tcp_ip6_spec.ip6dst,
+		       rule->mask.v6.dst_ip,
 		       sizeof(struct in6_addr));
 		fsp->m_u.tcp_ip6_spec.psrc = rule->mask.v6.src_port;
 		fsp->m_u.tcp_ip6_spec.pdst = rule->mask.v6.dst_port;
@@ -208,7 +212,7 @@ int mce_get_ethtool_fdir_entry(struct mce_hw *hw,
  * @cmd: ethtool command data structure
  * @rule_locs: ethtool array passed in from OS to receive filter IDs
  *
- * Returns: 0 as expected for success by ethtool
+ * Returns 0 as expected for success by ethtool
  */
 int mce_get_fdir_fltr_ids(struct mce_hw *hw,
 			  struct ethtool_rxnfc *cmd,
@@ -241,9 +245,7 @@ release_lock:
 
 /**
  * mce_ntuple_check_ip4_seg - Check valid fields are provided for filter
- * @hw: hardware structure
  * @tcp_ip4_spec: mask data from ethtool
- * Returns: The result of the operation.
  */
 static int mce_ntuple_check_ip4_seg(struct mce_hw *hw,
 				    struct ethtool_tcpip4_spec *tcp_ip4_spec)
@@ -251,8 +253,7 @@ static int mce_ntuple_check_ip4_seg(struct mce_hw *hw,
 	/* make sure we don't have any empty rule */
 	if (!tcp_ip4_spec->psrc && !tcp_ip4_spec->ip4src &&
 	    !tcp_ip4_spec->pdst && !tcp_ip4_spec->ip4dst) {
-		dev_err(hw->dev,
-			"The parameters of the 4-tuple cannot all be empty\n");
+		dev_err(hw->dev, "The parameters of the 4-tuple cannot all be empty\n");
 		return -EINVAL;
 	}
 	/* filtering on TOS not supported */
@@ -266,9 +267,7 @@ static int mce_ntuple_check_ip4_seg(struct mce_hw *hw,
 
 /**
  * mce_ntuple_check_ip4_usr_seg - Check valid fields are provided for filter
- * @hw: hardware structure
  * @usr_ip4_spec: ethtool userdef packet offset
- * Returns: The result of the operation.
  */
 static int mce_ntuple_check_ip4_usr_seg(struct mce_hw *hw,
 					struct ethtool_usrip4_spec *usr_ip4_spec)
@@ -299,13 +298,12 @@ static int mce_ntuple_check_ip4_usr_seg(struct mce_hw *hw,
 
 /**
  * mce_ntuple_check_ip6_seg - Check valid fields are provided for filter
- * @hw: hardware structure
  * @tcp_ip6_spec: mask data from ethtool
- * Returns: The result of the operation.
  */
 static int mce_ntuple_check_ip6_seg(struct mce_hw *hw,
 				    struct ethtool_tcpip6_spec *tcp_ip6_spec)
 {
+	/* make sure we don't have any empty rule */
 	if (!memcmp(tcp_ip6_spec->ip6src, &zero_ipv6_addr_mask,
 		    sizeof(struct in6_addr)) &&
 	    !memcmp(tcp_ip6_spec->ip6dst, &zero_ipv6_addr_mask,
@@ -314,6 +312,7 @@ static int mce_ntuple_check_ip6_seg(struct mce_hw *hw,
 		dev_err(hw->dev, "ip6 empty rules are not valid\n");
 		return -EINVAL;
 	}
+	/* filtering on TC not supported */
 	if (tcp_ip6_spec->tclass) {
 		dev_err(hw->dev, "filtering on TC not supported\n");
 		return -EOPNOTSUPP;
@@ -324,36 +323,38 @@ static int mce_ntuple_check_ip6_seg(struct mce_hw *hw,
 
 /**
  * mce_ntuple_check_ip6_usr_seg - Check valid fields are provided for filter
- * @hw: hardware structure
  * @usr_ip6_spec: ethtool userdef packet offset
- * Returns: The result of the operation.
  */
-static int mce_ntuple_check_ip6_usr_seg(struct mce_hw *hw,
-					struct ethtool_usrip6_spec *usr_ip6_spec)
+static int
+mce_ntuple_check_ip6_usr_seg(struct mce_hw *hw,
+			     struct ethtool_usrip6_spec *usr_ip6_spec)
 {
+	/* filtering on Layer 4 bytes not supported */
 	if (usr_ip6_spec->l4_4_bytes) {
 		dev_err(hw->dev, "Layer 4 bytes not supported\n");
 		return -EOPNOTSUPP;
 	}
+	/* filtering on TC not supported */
 	if (usr_ip6_spec->tclass) {
 		dev_err(hw->dev, "filtering on TC not supported\n");
 		return -EOPNOTSUPP;
 	}
+	/* empty rules are not valid */
 	if (!memcmp(usr_ip6_spec->ip6src, &zero_ipv6_addr_mask,
 		    sizeof(struct in6_addr)) &&
 	    !memcmp(usr_ip6_spec->ip6dst, &zero_ipv6_addr_mask,
-		    sizeof(struct in6_addr)) && !usr_ip6_spec->l4_proto) {
-		dev_err(hw->dev, "ip6 empty rules are not valid\n");
-		return -EINVAL;
+		    sizeof(struct in6_addr))) {
+		if (!usr_ip6_spec->l4_proto) {
+			dev_err(hw->dev, "ip6 empty rules are not valid\n");
+			return -EINVAL;
+		}
 	}
 
 	return 0;
 }
-
 /**
- * mce_ntuple_check_ether_input - Validate Ethernet fields for an ntuple filter.
+ * mce_ntuple_check_ether_input
  * @eth_spec: mask data from ethtool
- * Returns: The result of the operation.
  */
 static int mce_ntuple_check_ether_input(struct ethhdr *eth_spec)
 {
@@ -375,7 +376,6 @@ static bool mce_ethtool_fdir_vfid_is_pf(int vfid)
  * @vsi: pointer to target VSI
  * @fsp: pointer to ethtool Rx flow specification
  * @input: filter structure
- * Returns: The result of the operation.
  */
 static int mce_set_fdir_input_set(struct mce_vsi *vsi,
 				  struct ethtool_rx_flow_spec *fsp,
@@ -409,8 +409,7 @@ static int mce_set_fdir_input_set(struct mce_vsi *vsi,
 
 		if (input->vfid > pf->num_vfs) {
 			dev_err(hw->dev,
-				"Failed to add filter, The VF number:%d cannot exceed "
-				"the PF had turn on:%d\n",
+				"Failed to add filter, The VF number:%d cannot exceed the PF had turn on:%d\n",
 				input->vfid - 1, pf->num_vfs);
 			return -EINVAL;
 		}
@@ -503,10 +502,13 @@ action_drop:
 		       sizeof(struct in6_addr));
 		input->ip.v6.l4_header = fsp->h_u.usr_ip6_spec.l4_4_bytes;
 		input->ip.v6.tc = fsp->h_u.usr_ip6_spec.tclass;
+
+		/* if no protocol requested, use IPPROTO_NONE */
 		if (!fsp->m_u.usr_ip6_spec.l4_proto)
 			input->ip.v6.proto = IPPROTO_NONE;
 		else
 			input->ip.v6.proto = fsp->h_u.usr_ip6_spec.l4_proto;
+
 		memcpy(input->mask.v6.dst_ip, fsp->m_u.usr_ip6_spec.ip6dst,
 		       sizeof(struct in6_addr));
 		memcpy(input->mask.v6.src_ip, fsp->m_u.usr_ip6_spec.ip6src,
@@ -529,7 +531,8 @@ action_drop:
 		memcpy(input->eth_mask.src, fsp->m_u.ether_spec.h_source,
 		       ETH_ALEN);
 		input->eth.type = be16_to_cpu(fsp->h_u.ether_spec.h_proto);
-		input->eth_mask.type = be16_to_cpu(fsp->m_u.ether_spec.h_proto);
+		input->eth_mask.type =
+			be16_to_cpu(fsp->m_u.ether_spec.h_proto);
 		break;
 	default:
 		/* not doing un-parsed flow types */
@@ -553,8 +556,8 @@ static struct vf_info *mce_get_vfinfo(struct mce_pf *pf, int rule_vfid)
 	/* sriov on use vf->vfinfo */
 	if (test_bit(MCE_FLAG_SRIOV_ENA, pf->flags))
 		return &vf->vfinfo[PFINFO_IDX];
-
-	return &pf->pfinfo;
+	else
+		return &pf->pfinfo;
 }
 
 static int __mce_handle_l2_filter(struct mce_hw *hw,
@@ -568,7 +571,8 @@ static int __mce_handle_l2_filter(struct mce_hw *hw,
 	vfinfo = mce_get_vfinfo(pf, rule->vfid);
 
 	if (add) {
-		avail_id = find_first_zero_bit(vfinfo->avail_etype, MCE_MAX_ETYPE_CNT);
+		avail_id = (int)find_first_zero_bit(vfinfo->avail_etype,
+					       MCE_MAX_ETYPE_CNT);
 		if (avail_id >= MCE_MAX_ETYPE_CNT) {
 			if (mce_ethtool_fdir_vfid_is_pf(rule->vfid)) {
 				dev_info(mce_hw_to_dev(hw),
@@ -603,7 +607,7 @@ static int __mce_handle_ntuple_filter(struct mce_hw *hw,
 
 	vfinfo = mce_get_vfinfo(pf, rule->vfid);
 	if (add) {
-		avail_id = find_first_zero_bit(hw->avail_tuple5,
+		avail_id = (int)find_first_zero_bit(hw->avail_tuple5,
 					       MCE_ACL_MAX_TUPLE5_CNT);
 		if (avail_id >= MCE_ACL_MAX_TUPLE5_CNT) {
 			if (mce_ethtool_fdir_vfid_is_pf(rule->vfid)) {
@@ -654,14 +658,14 @@ int mce_handle_acl_filter(struct mce_hw *hw,
  * @vsi: pointer to target VSI
  * @cmd: command to add or delete the filter
  *
- * Returns: 0 on success and negative values for failure
+ * Returns 0 on success and negative values for failure
  */
 int mce_add_ntuple_ethtool(struct mce_vsi *vsi,
 			   struct ethtool_rxnfc *cmd)
 {
 	struct ethtool_rx_flow_spec *fsp = NULL;
-	struct mce_hw *hw = &vsi->back->hw;
 	struct mce_fdir_fltr *input = NULL;
+	struct mce_hw *hw = &vsi->back->hw;
 	struct device *dev = hw->dev;
 	int ret = 0;
 
@@ -671,8 +675,7 @@ int mce_add_ntuple_ethtool(struct mce_vsi *vsi,
 		return -EINVAL;
 	}
 	if (fsp->location >= hw->func_caps.fd_fltr_guar) {
-		dev_err(dev, "Failed to add filter. "
-			"The maximum number of flow director filters has been reached.\n");
+		dev_err(dev, "Failed to add filter. The maximum number of flow director filters has been reached.\n");
 		return -ENOSPC;
 	}
 
@@ -716,22 +719,21 @@ free_input:
  * @vsi: pointer to target VSI
  * @cmd: command to add or delete the filter
  *
- * Returns: 0 on success and negative values for failure
+ * Returns 0 on success and negative values for failure
  */
 int mce_del_ntuple_ethtool(struct mce_vsi *vsi,
 			   struct ethtool_rxnfc *cmd)
 {
+	struct mce_hw *hw = &vsi->back->hw;
 	struct ethtool_rx_flow_spec *fsp =
 			(struct ethtool_rx_flow_spec *)&cmd->fs;
 	struct mce_fdir_fltr *old_fltr = NULL;
-	struct mce_hw *hw = &vsi->back->hw;
 
-	if (!hw->fdir_active_fltr)
+	if (hw->fdir_active_fltr == 0)
 		return -EINVAL;
 
 	if (fsp->location >= hw->func_caps.fd_fltr_guar) {
-		dev_err(hw->dev, "Failed to add filter. "
-			"The maximum number of flow director filters has been reached.\n");
+		dev_err(hw->dev, "Failed to add filter. The maximum number of flow director filters has been reached.\n");
 		return -ENOSPC;
 	}
 

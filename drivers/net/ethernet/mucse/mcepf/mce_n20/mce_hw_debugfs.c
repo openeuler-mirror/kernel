@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0
-/* Copyright (c) 2024-2026 Mucse Corporation. */
+/* Copyright(c) 2024 - 2026 Mucse Corporation. */
 
 #include "../mce.h"
 #include "../mce_base.h"
@@ -8,15 +8,15 @@
 
 static void n20_dump_rings_regs(struct mce_hw *hw)
 {
+	struct mce_pf *pf = hw->back;
+	struct mce_vsi *vsi = NULL;
 	struct mce_ring *tx_ring = NULL;
 	struct mce_ring *rx_ring = NULL;
-	struct mce_pf *pf = hw->back;
 	struct device *dev = hw->dev;
-	struct mce_vsi *vsi = NULL;
+	u16 q_idx = 0;
 	u32 head_val = 0;
 	u32 tail_val = 0;
 	u32 drop_val = 0;
-	u16 q_idx = 0;
 
 	if (!pf)
 		return;
@@ -36,8 +36,7 @@ static void n20_dump_rings_regs(struct mce_hw *hw)
 		head_val = ring_rd32(tx_ring, N20_DMA_REG_TX_DESC_HEAD);
 		tail_val = ring_rd32(tx_ring, N20_DMA_REG_TX_DESC_TAIL);
 		dev_info(dev,
-			 "\tTxq-%-3u (0x%08x)-head : 0x%08x (%4u),\t"
-			 "(0x%08x)-tail : 0x%08x (%4u)\n",
+			 "\tTxq-%-3u (0x%08x)-head : 0x%08x (%4u),\t(0x%08x)-tail : 0x%08x (%4u)\n",
 			 tx_ring->q_index,
 			 N20_RING_OFF(tx_ring->q_index) +
 				 N20_DMA_REG_TX_DESC_HEAD,
@@ -376,16 +375,187 @@ static void n20_dump_opp_regs(struct mce_hw *hw)
 		 N20_ETH_TX_DBG_STATE_STATUS, val, val);
 }
 
+static void __maybe_unused n20_dump_hw_pfc_regs(struct mce_hw *hw)
+{
+	struct device *dev = hw->dev;
+	struct mce_pf *pf = (struct mce_pf *)(hw->back);
+	struct mce_dcb *dcb = pf->dcb;
+	u32 val = 0;
+	int i;
+
+	/* show fifo status */
+	if (test_bit(MCE_PFC_EN, dcb->flags)) {
+		dev_info(dev, "\tPFC is enabled\n");
+	} else {
+		dev_info(dev, "\tPFC is disabled\n");
+	}
+	dev_info(dev, "Debug pfc :\n");
+
+	for (i = 0; i < N20_HW_FIFO_CNT; i++) {
+		val = rd32(hw, N20_ETH_TXADDR_N_RAM(i));
+		dev_info(dev, "tx %d fifo head %d tail %d\n", i, val >> 16,
+			 val & 0xffff);
+		val = rd32(hw, N20_ETH_RXADDR_N_RAM(i));
+		dev_info(dev, "rx %d fifo head %d tail %d\n", i, val >> 16,
+			 val & 0xffff);
+		val = rd32(hw, N20_ETH_RXFIFO_N_LEAVEL(i));
+		dev_info(dev, "rx %d downline %d highline %d\n", i,
+			 val >> 16, val & 0xffff);
+	}
+	/* show fifo map */
+	val = rd32(hw, N20_ETH_TX_UP2FIFO_MAP);
+	for (i = 0; i < N20_HW_FIFO_CNT; i++)
+		dev_info(dev, "tx map pri %d to fifo %d\n", i,
+			 (val >> (i * 4)) & 0xf);
+	val = rd32(hw, N20_ETH_RX_UP2FIFO_MAP);
+	for (i = 0; i < N20_HW_FIFO_CNT; i++)
+		dev_info(dev, "rx map pri %d to fifo %d\n", i,
+			 (val >> (i * 4)) & 0xf);
+	/* show rx mode */
+	val = rd32(hw, N20_ETH_RXMUX_CTRL);
+	if (val & BIT(1))
+		dev_info(dev, "rx rr enabled\n");
+	if (val & BIT(0)) {
+		dev_info(dev, "rx wrr enabled\n");
+		dev_info(dev, "wrr_timer %d\n", (val >> 2) & 0xffffff);
+		for (i = 0; i < 8; i++) {
+			val = rd32(hw, N20_ETH_RXMUX_WRR(i));
+			dev_info(dev, "rx[%d] %d\n", i, val);
+		}
+	}
+	/* show dma fifo map */
+	val = rd32(hw, N20_PFC_FIFO_DEPTH(0));
+	dev_info(dev, "dma fifo1 0 -depth %d %d\n", (val >> 16) & 0x3fff,
+		 val & 0x3fff);
+	val = rd32(hw, N20_PFC_FIFO_DEPTH(1));
+	dev_info(dev, "dma fifo3 2 -depth %d %d\n", (val >> 16) & 0x3fff,
+		 val & 0x3fff);
+	val = rd32(hw, N20_PFC_FIFO_DEPTH(2));
+	dev_info(dev, "dma fifo5 4 -depth %d %d\n", (val >> 16) & 0x3fff,
+		 val & 0x3fff);
+	val = rd32(hw, N20_PFC_FIFO_DEPTH(3));
+	dev_info(dev, "dma fifo7 6 -depth %d %d\n", (val >> 16) & 0x3fff,
+		 val & 0x3fff);
+	val = rd32(hw, N20_PFC_FIFO_SELECT);
+	for (i = 0; i < MCE_MAX_PRIORITY; i++) {
+		dev_info(dev, "pri %d en %s map to fifo %d\n", i,
+			 (val >> (i * 4)) & 0x8 ? "ON" : "OFF",
+			 (val >> (i * 4)) & 0x7);
+	}
+	dev_info(dev, "dma_pfc_control:\n");
+	/* TODO: */
+
+	dev_info(dev, "rdma pfc:\n");
+	/* show rdma pfifo setup */
+	for (i = 0; i < N20_HW_FIFO_CNT; i++) {
+		val = rdma_rd32(hw,
+				N20_RDMA_DCNQCN_OFF(N20_RDMA_CFG_PRIO(i)));
+		dev_info(dev, "rdma %d pfifo val %d\n", i, val);
+	}
+	for (i = 0; i < N20_HW_FIFO_CNT; i++) {
+		val = rdma_rd32(hw,
+				N20_RDMA_DCNQCN_OFF(N20_RDMA_FIFO_FULL_TH(i)));
+		dev_info(dev, "rdma %d fifo full %d\n", i, val);
+	}
+}
+
+static void __maybe_unused n20_dump_hw_ets_regs(struct mce_hw *hw)
+{
+	struct device *dev = hw->dev;
+	struct mce_pf *pf = (struct mce_pf *)(hw->back);
+	struct mce_dcb *dcb = pf->dcb;
+	struct mce_ets_cfg *etscfg = &dcb->cur_etscfg;
+	u32 val = 0;
+	int i;
+	struct mce_vsi *vsi = pf->vsi[0];
+
+	if (test_bit(MCE_ETS_EN, dcb->flags)) {
+		dev_info(dev, "\tETS is enabled\n");
+	} else {
+		dev_info(dev, "\tETS is disabled\n");
+	}
+	dev_info(dev, "Debug ETS nic :\n");
+
+	for (i = 0; i < MCE_MAX_PRIORITY; i++)
+		dev_info(dev, "prio_table[%d] : %d\n", i,
+			 etscfg->prio_table[i]);
+
+	dev_info(dev, "q_base is %d\n", vsi->num_tc_offset);
+
+	for (i = 0; i < MCE_MAX_TC_CNT_NIC; i++) {
+		val = rd32(hw, N20_DMA_TC_BW(i));
+		dev_info(dev, "tc %d bw percent %d burst_len %d\n", i,
+			 val & 0x7f, 2 ^ ((val >> 12) & 7));
+	}
+	val = rd32(hw, N20_DMA_TC_CTRL);
+	if (val & BIT(31)) {
+		dev_info(dev, "tc is enable\n");
+		dev_info(dev, "tc mode is %s\n",
+			 val & BIT(30) ? "bps" : "not bps");
+		dev_info(dev, "tc mode is %s\n",
+			 val & BIT(29) ? "pps" : "not pps");
+		dev_info(dev, "len consider crc:%s\n",
+			 val & BIT(28) ? "yes" : "no");
+		dev_info(dev, "tc valid : 0x%x\n", (val >> 8) & 0xff);
+		dev_info(dev, "tc mode : %s\n",
+			 val & BIT(0) ? "sp" : "ets");
+	} else {
+		dev_info(dev, "tc is disable\n");
+	}
+
+	val = rd32(hw, N20_DMA_TC_TIMEOUT);
+	dev_info(dev, "sp timeout %d, ets timeout %d\n", val >> 16,
+		 val & 0xffff);
+
+	dev_info(dev, "qg info:\n");
+
+	for (i = 0; i < pf->max_pf_txqs / MCE_MAX_QCNT_IN_QG; i++) {
+		val = rd32(hw, N20_DMA_TC_QG_CTRL(i));
+		dev_info(dev, "qg %i ctrl %x\n", i, val);
+		dev_info(dev, "qg %i %s, queue valid %x\n", i,
+			 (val & F_RESTRIC_BYTE) ? "enable" : "disable",
+			 (val >> 8) & 0xf);
+		val = rd32(hw, N20_DMA_TC_QG_BPS_CIR(i));
+		dev_info(dev, "qg %i bps cir %d\n", i, val);
+		val = rd32(hw, N20_DMA_TC_QG_BPS_PIR(i));
+		dev_info(dev, "qg %i bps pir %d\n", i, val);
+	}
+
+	for (i = 0; i < pf->max_pf_txqs; i++) {
+		val = rd32(hw, N20_DMA_REG_TX_PRIO_LVL + 0x100 * i);
+		dev_info(dev, "hw idx %d, map to tc %d with %s\n", i,
+			 fls((val & 0xff0000) >> 16) - 1,
+			 (val & BIT(31)) ? "enable" : "disable");
+	}
+
+	dev_info(dev, "Debug ETS rdma :\n");
+	for (i = 0; i < MCE_MAX_TC_CNT_RDMA; i++) {
+		val = rdma_rd32(hw,
+				N20_RDMA_DCNQCN_OFF(N20_RDMA_CFG_PRIO_TC(i)));
+		dev_info(dev, "pri %d to tc %d\n", i, val);
+		val = rdma_rd32(hw,
+				N20_RDMA_DCNQCN_OFF(N20_RDMA_BYTES_TC(i)));
+		dev_info(dev, "tc %d max bytes %d\n", i, val);
+	}
+	val = rdma_rd32(hw, N20_RDMA_DCNQCN_OFF(N20_RDMA_TOTAL_BYTE));
+	dev_info(dev, "total bytes %d\n", val);
+	val = rdma_rd32(hw, N20_RDMA_DCNQCN_OFF(N20_RDMA_TC_MODE));
+	dev_info(dev, "tc en %s, mode %x\n", (val & BIT(8)) ? "on" : "off",
+		 val);
+	val = rdma_rd32(hw, N20_RDMA_DCNQCN_OFF(N20_RDMA_TC_TIME));
+	dev_info(dev, "time cnt %d\n", val);
+}
+
 static void __maybe_unused n20_dump_tc_regs(struct mce_hw *hw)
 {
 	struct mce_pf *pf = (struct mce_pf *)(hw->back);
+	struct mce_vsi *vsi = pf->vsi[0];
+	struct mce_dcb *dcb = pf->dcb;
 	struct mce_ets_cfg *etscfg = NULL;
 	struct mce_pfc_cfg *pfccfg = NULL;
-	struct mce_vsi *vsi = pf->vsi[0];
 	struct mce_tc_cfg *tccfg = NULL;
-	int q_base = vsi->num_tc_offset;
-	struct mce_dcb *dcb = pf->dcb;
 	struct device *dev = hw->dev;
+	int q_base = vsi->num_tc_offset;
 	int qg_base = 0;
 	u8 i = 0;
 	u8 j = 0;
@@ -407,14 +577,10 @@ static void __maybe_unused n20_dump_tc_regs(struct mce_hw *hw)
 
 	for (i = 0; i < 8; i++) {
 		dev_info(dev,
-			 "\tdscp-%02u: %u, "
-			 "dscp-%02u: %u, "
-			 "dscp-%02u: %u, "
-			 "dscp-%02u: %u, "
-			 "dscp-%02u: %u, "
-			 "dscp-%02u: %u, "
-			 "dscp-%02u: %u, "
-			 "dscp-%02u: %u\n",
+			 "\tdscp-%02u: %u, dscp-%02u: %u,\n"
+			 "dscp-%02u: %u, dscp-%02u: %u,\n"
+			 "dscp-%02u: %u, dscp-%02u: %u,\n"
+			 "dscp-%02u: %u, dscp-%02u: %u\n",
 			 ((i * 8) + 0), dcb->dscp_map[(i * 8) + 0],
 			 ((i * 8) + 1), dcb->dscp_map[(i * 8) + 1],
 			 ((i * 8) + 2), dcb->dscp_map[(i * 8) + 2],
@@ -443,17 +609,16 @@ static void __maybe_unused n20_dump_tc_regs(struct mce_hw *hw)
 				if (pfccfg->pfcena & (1 << i))
 					dev_info(dev,
 						 "\t\t\tpriority:%u - pfc on\n",
-						i);
+						 i);
 				else
 					dev_info(dev,
 						 "\t\t\tpriority:%u - pfc off\n",
-						i);
+						 i);
 				dev_info(dev,
 					 "\t\t\tpriority:%u - q_base %u, q_cnt %u\n",
-					i,
-					q_base * j +
-						tccfg->pfc_txq_base[j][i],
-					tccfg->pfc_txq_count[j][i]);
+					 i,
+					 q_base * j + tccfg->pfc_txq_base[j][i],
+					 tccfg->pfc_txq_count[j][i]);
 			}
 		}
 	} else {
@@ -468,8 +633,8 @@ static void __maybe_unused n20_dump_tc_regs(struct mce_hw *hw)
 					 i);
 			dev_info(dev,
 				 "\t\t\tpriority:%u - q_base %u, q_cnt %u\n",
-				i, tccfg->pfc_txq_base[0][i],
-				tccfg->pfc_txq_count[0][i]);
+				 i, tccfg->pfc_txq_base[0][i],
+				 tccfg->pfc_txq_count[0][i]);
 		}
 	}
 
@@ -491,13 +656,13 @@ static void __maybe_unused n20_dump_tc_regs(struct mce_hw *hw)
 
 		switch (etscfg->tsatable[i]) {
 		case IEEE_8021QAZ_TSA_ETS:
-			strcpy(tsa, "ets");
+			strscpy(tsa, "ets", sizeof(tsa));
 			break;
 		case IEEE_8021QAZ_TSA_STRICT:
-			strcpy(tsa, "sp");
+			strscpy(tsa, "sp", sizeof(tsa));
 			break;
 		default:
-			strcpy(tsa, "xxx");
+			strscpy(tsa, "xxx", sizeof(tsa));
 			break;
 		}
 
@@ -523,18 +688,43 @@ static void __maybe_unused n20_dump_tc_regs(struct mce_hw *hw)
 			continue;
 
 		for (j = 0; j < tccfg->tc_qgs[t]; j++) {
-			/*  */
 			k = j + qg_base;
 			dev_info(dev,
-				 "\t\tqueue_group: %-3u "
-				 "q_cnt: %-3u "
-				 "minrate: %-3u(Mb) "
-				 "maxrate: %-3u(Mb)\n",
+				 "\t\tqueue_group: %-3u q_cnt: %-3u\n"
+				 "minrate: %-3u(Mb) maxrate: %-3u(Mb)\n",
 				 k, tccfg->qg_qs[k], tccfg->min_rate[k],
 				 tccfg->max_rate[k]);
 		}
 		qg_base += tccfg->tc_qgs[t];
 	}
+#if 0
+	if (test_bit(MCE_MQPRIO_CHANNEL, dcb->flags))
+		dev_info(dev, "\tMQPRIO_CHANNEL is enabled\n");
+	else
+		dev_info(dev, "\tMQPRIO_CHANNEL is disabled\n");
+
+	for (i = 0; i < MCE_MAX_PRIORITY; i++) {
+		u8 ht = tccfg->prio_tc[i];
+		u8 nt = tccfg->prio_ntc[i];
+		dev_info(dev,
+			 "\t\tprio: %u hwtc: %u qg:%-3u (%-3uqs) "
+			 "minrate: %-3u(Mb) maxrate: %-3u(Mb) "
+			 "ntc:%u q_base: %-3u q_cnt:%-3u ",
+			 i, ht, ht, tccfg->qg_qs[ht],
+			 tccfg->min_rate[ht],
+			 tccfg->max_rate[ht],
+			 nt,
+			 tccfg->ntc_txq_base[nt],
+			 tccfg->ntc_txq_cunt[nt]);
+	}
+
+	for (i = 0; i < TC_MAX_QUEUE; i++)
+		dev_info(dev, "\tdev->prio_tc_map %d -- %d\n", i, netdev->prio_tc_map[i]);
+
+	for (i = 0; i < TC_MAX_QUEUE; i++)
+		dev_info(dev, "\ttc %d tc_to_txq.offset %d tc_to_txq.count %d\n", i,
+		  netdev->tc_to_txq[i].offset, netdev->tc_to_txq[i].count);
+#endif
 }
 
 static void n20_dump_db_regs(struct mce_hw *hw)
@@ -593,7 +783,7 @@ static void n20_dump_db_regs(struct mce_hw *hw)
 	}
 }
 
-static u32 mce_switch_debug_cmd(struct mce_hw *hw, u32 cmd)
+static uint32_t mce_switch_debug_cmd(struct mce_hw *hw, uint32_t cmd)
 {
 	u32 ctrl = 0;
 
@@ -611,26 +801,22 @@ static void n20_dump_switch_regs(struct mce_hw *hw)
 	int i = 0;
 
 	mce_switch_debug_cmd(hw, 0 << 24);
-	dev_info(dev, "switch eswitch[0] match 0x%.2x\n",
-		 rd32(hw, 0x93900));
+	dev_info(dev, "switch eswitch[0] match 0x%.2x\n", rd32(hw, 0x93900));
 	mce_switch_debug_cmd(hw, 1 << 24);
-	dev_info(dev, "switch eswitch[1] match 0x%.2x\n",
-		 rd32(hw, 0x93900));
+	dev_info(dev, "switch eswitch[1] match 0x%.2x\n", rd32(hw, 0x93900));
 	mce_switch_debug_cmd(hw, 2 << 24);
-	dev_info(dev, "switch eswitch[2] match 0x%.2x\n",
-		 rd32(hw, 0x93900));
+	dev_info(dev, "switch eswitch[2] match 0x%.2x\n", rd32(hw, 0x93900));
 	mce_switch_debug_cmd(hw, 3 << 24);
-	dev_info(dev, "switch eswitch[2] match 0x%.2x\n",
-		 rd32(hw, 0x93900));
+	dev_info(dev, "switch eswitch[2] match 0x%.2x\n", rd32(hw, 0x93900));
 
 	for (i = 0; i < 16; i++) {
 		mce_switch_debug_cmd(hw, i << 20);
-		dev_info(dev, "switch legacy[%d] up match 0x%.2x\n", i,
+		dev_info(dev, "switch legdy[%d] up match 0x%.2x\n", i,
 			 rd32(hw, 0x93904));
 	}
 	for (i = 0; i < 16; i++) {
 		mce_switch_debug_cmd(hw, i << 16);
-		dev_info(dev, "switch legacy[%d] down match 0x%.2x\n", i,
+		dev_info(dev, "switch legdy[%d] down match 0x%.2x\n", i,
 			 rd32(hw, 0x93908));
 	}
 }

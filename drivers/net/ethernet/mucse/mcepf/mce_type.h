@@ -1,12 +1,16 @@
 /* SPDX-License-Identifier: GPL-2.0 */
-/* Copyright (c) 2024-2026 Mucse Corporation. */
+/* Copyright(c) 2024 - 2026 Mucse Corporation. */
 
 #ifndef _MCE_TYPE_H_
 #define _MCE_TYPE_H_
 #include <linux/spinlock.h>
 
 #include "mce_vf_lib.h"
+#include "mce_profile_mask.h"
 #include "mce_txrx.h"
+
+// #define MCE_TX_WB_COAL
+// #define MCE_RX_WB_COAL
 
 #define MCE_MAX_RSS_KEY_SIZE 64
 #define MCE_MAX_RSS_INDIR_TABLE_SIZE 512
@@ -16,12 +20,6 @@
 
 struct mce_ring;
 struct mce_fdir_fltr;
-struct mce_fdir_filter;
-struct mce_fdir_field_mask;
-struct mce_fdir_handle;
-struct mce_hw_profile;
-struct mce_eswitch_filter;
-struct mce_flow_engine_module;
 struct mce_hw;
 struct mce_ets_cfg;
 struct mce_dcb;
@@ -98,7 +96,7 @@ enum mce_tunnel_type {
 	TNL_VXLAN_GPE,
 	TNL_IPSEC,
 	TNL_ALL,
-	TNL_LAST = 0xFF, /* must be last */
+	TNL_LAST = 0xFF, // must be last
 };
 
 enum mce_l2_fltr_flag {
@@ -136,11 +134,11 @@ struct mce_ofld_stats {
 };
 
 struct mce_hw_stats {
-	/* NIC  part */
+	// NIC  part
 	u64 l2_filter_drop;
 	u64 dmac_filter_drop;
 
-	/* RDMA part */
+	// RDMA part
 	u64 tx_vport_rdma_unicast_packets;
 	u64 tx_vport_rdma_unicast_bytes;
 	u64 rx_vport_rdma_unicast_packets;
@@ -328,7 +326,7 @@ struct mbx_req_cookie_pool {
 
 #define UP_ALIGH(x, y) (((x) + (y) - 1) / (y))
 
-/* maybe reletive with mtu, do it later? */
+// maybe reletive with mtu, do it later?
 #define MAX_DMA_NEED_FOR_TSO (UP_ALIGH(65536, 1480) * UP_ALIGH(1526, 64))
 
 struct mce_ts_dev_info {
@@ -440,12 +438,9 @@ struct mce_mbx_info {
 
 	char name[60];
 
-	/* Serializes mailbox requests issued through this channel. */
-	struct mutex req_lock;
-	/* Protects PF-to-peer shared-memory request/response access. */
-	spinlock_t req_shm_lock;
-	/* Protects peer-to-PF shared-memory request/response access. */
-	spinlock_t peer_shm_lock;
+	struct mutex req_lock; /* protects mbx requests */
+	spinlock_t req_shm_lock; /* protects req shm */
+	spinlock_t peer_shm_lock; /* protects peer shm */
 
 	bool irq_enabled;
 	bool setup_done;
@@ -455,10 +450,10 @@ struct mce_mbx_info {
 	bool fw2pf_link_change_notify_en;
 	bool fw2pf_sfp_pluginout_notify_en;
 
-	int req_shm_size; /* PF2FW shm size */
-	int peer_shm_size; /* FW2PF shm size */
+	int req_shm_size; // PF2FW shm size
+	int peer_shm_size; // FW2PF shm size
 
-	u8 __iomem *pf2peer_shm; /* peer = fw or vf */
+	u8 __iomem *pf2peer_shm; //peer = fw or vf
 	u8 __iomem *pf2peer_shm_lock;
 	u8 __iomem *pf2peer_ctrl;
 	u32 pf2peer_shm_lock_msk;
@@ -474,7 +469,7 @@ struct mce_mbx_info {
 };
 
 #define mbx_info_reg_bar_off(mbx, reg) \
-	((reg) - ((mbx)->hw->eth_bar_base))
+	((char *)(reg) - (char *)((mbx)->hw->eth_bar_base))
 
 #define MCE_MISC_IRQ_CLEAR_ALL (0xffffffff)
 
@@ -499,8 +494,8 @@ enum mce_misc_irq_flr {
 struct mce_hw_operations {
 	int (*update_fltr_macaddr)(struct mce_hw *hw, u8 *mac_addr, u32 index,
 				   bool active);
-	int (*dump_debug_regs)(struct mce_hw *hw, char *cmd);
-	int (*cfg_txring_bw_lmt)(struct mce_ring *tx_ring, u32 maxrate);
+	int (*dump_debug_regs)(struct mce_hw *hw, char *buf);
+	int (*cfg_txring_bw_lmt)(struct mce_ring *ring, u32 val);
 	void (*reset_hw)(struct mce_hw *hw);
 	void (*init_hw)(struct mce_hw *hw);
 	void (*enable_proc)(struct mce_hw *hw);
@@ -509,34 +504,34 @@ struct mce_hw_operations {
 	void (*disable_axi_tx)(struct mce_hw *hw);
 	void (*enable_axi_rx)(struct mce_hw *hw);
 	void (*disable_axi_rx)(struct mce_hw *hw);
-	void (*cfg_vec2tqirq)(struct mce_hw *hw, u16 vec, u16 tirq);
-	void (*cfg_vec2rqirq)(struct mce_hw *hw, u16 vec, u16 rirq);
-	void (*set_max_pktlen)(struct mce_hw *hw, u32 mtu);
-	void (*get_hw_stats)(struct mce_hw *hw, struct mce_hw_stats *prev_stats,
-			     struct mce_hw_stats *cur_stats);
+	void (*cfg_vec2tqirq)(struct mce_hw *hw, u16 vec, u16 irq);
+	void (*cfg_vec2rqirq)(struct mce_hw *hw, u16 vec, u16 irq);
+	void (*set_max_pktlen)(struct mce_hw *hw, u32 val);
+	void (*get_hw_stats)(struct mce_hw *hw, struct mce_hw_stats *stats,
+			     struct mce_hw_stats *prev_stats);
 	void (*get_mac_stats)(struct mce_hw *hw, struct mce_mac_stats *stats);
 	void (*clr_mac_stats)(struct mce_hw *hw);
 	void (*set_fcs_mode)(struct mce_hw *hw, bool en);
 	void (*set_err_mode)(struct mce_hw *hw);
-	void (*set_rxring_ctx)(struct mce_ring *rx_ring, struct mce_hw *hw);
-	void (*set_txring_ctx)(struct mce_ring *tx_ring, struct mce_hw *hw);
-	void (*enable_rxring_irq)(struct mce_ring *rx_ring);
-	void (*enable_txring_irq)(struct mce_ring *tx_ring);
-	void (*disable_rxring_irq)(struct mce_ring *rx_ring);
-	void (*disable_txring_irq)(struct mce_ring *tx_ring);
+	void (*set_rxring_ctx)(struct mce_ring *ring, struct mce_hw *hw);
+	void (*set_txring_ctx)(struct mce_ring *ring, struct mce_hw *hw);
+	void (*enable_rxring_irq)(struct mce_ring *ring);
+	void (*enable_txring_irq)(struct mce_ring *ring);
+	void (*disable_rxring_irq)(struct mce_ring *ring);
+	void (*disable_txring_irq)(struct mce_ring *ring);
 	void (*enable_txrxring_irq)(struct mce_ring *ring);
 	void (*disable_txrxring_irq)(struct mce_ring *ring);
-	void (*start_rxring)(struct mce_ring *rx_ring);
-	void (*stop_rxring)(struct mce_ring *rx_ring);
-	void (*start_txring)(struct mce_ring *tx_ring);
-	void (*stop_txring)(struct mce_ring *tx_ring);
-	void (*set_rxring_intr_coal)(struct mce_ring *rx_ring);
-	void (*set_txring_intr_coal)(struct mce_ring *tx_ring);
-	void (*set_rxring_hw_dim)(struct mce_ring *rx_ring, bool enable);
-	void (*set_txring_hw_dim)(struct mce_ring *tx_ring, bool enable);
+	void (*start_rxring)(struct mce_ring *ring);
+	void (*stop_rxring)(struct mce_ring *ring);
+	void (*start_txring)(struct mce_ring *ring);
+	void (*stop_txring)(struct mce_ring *ring);
+	void (*set_rxring_intr_coal)(struct mce_ring *ring);
+	void (*set_txring_intr_coal)(struct mce_ring *ring);
+	void (*set_rxring_hw_dim)(struct mce_ring *ring, bool en);
+	void (*set_txring_hw_dim)(struct mce_ring *ring, bool en);
 	void (*set_vlan_filter)(struct mce_hw *hw, netdev_features_t features);
-	void (*add_vlan_filter)(struct mce_hw *hw, u16 vid);
-	void (*del_vlan_filter)(struct mce_hw *hw, u16 vid);
+	void (*add_vlan_filter)(struct mce_hw *hw, u16 vlan);
+	void (*del_vlan_filter)(struct mce_hw *hw, u16 vlan);
 	void (*set_vlan_strip)(struct mce_hw *hw, netdev_features_t features);
 	void (*set_rx_csum_chk_err_mask)(struct mce_hw *hw, bool on);
 	void (*set_rss_hash)(struct mce_hw *hw, netdev_features_t features);
@@ -544,23 +539,20 @@ struct mce_hw_operations {
 	void (*set_rss_hash_type)(struct mce_hw *hw);
 	int (*set_rss_table)(struct mce_hw *hw, u16 q_cnt);
 	void (*set_ucmc_hash_type_fltr)(struct mce_hw *hw);
-	void (*set_uc_filter)(struct mce_hw *hw, bool enable);
+	void (*set_uc_filter)(struct mce_hw *hw, bool en);
 	void (*add_uc_filter)(struct mce_hw *hw, u16 hash_v);
 	void (*del_uc_filter)(struct mce_hw *hw, u16 hash_v);
-	void (*set_mc_filter)(struct mce_hw *hw, bool enable);
+	void (*set_mc_filter)(struct mce_hw *hw, bool en);
 	void (*add_mc_filter)(struct mce_hw *hw, u16 hash_v);
 	void (*del_mc_filter)(struct mce_hw *hw, u16 hash_v);
 	void (*clr_mc_filter)(struct mce_hw *hw);
-	void (*set_mc_promisc)(struct mce_hw *hw, bool enable);
-	void (*set_rx_promisc)(struct mce_hw *hw, bool enable);
-	void (*add_ntuple_filter)(struct mce_hw *hw, struct mce_fdir_fltr *rule);
-	void (*del_ntuple_filter)(struct mce_hw *hw, struct mce_fdir_fltr *rule);
-	void (*add_udp_tnl)(struct mce_hw *hw, enum mce_tunnel_type tnl_type,
-			    u16 port);
-	void (*del_udp_tnl)(struct mce_hw *hw, enum mce_tunnel_type tnl_type,
-			    u16 port);
-	void (*restore_udp_tnl)(struct mce_hw *hw,
-				enum mce_tunnel_type tnl_type);
+	void (*set_mc_promisc)(struct mce_hw *hw, bool en);
+	void (*set_rx_promisc)(struct mce_hw *hw, bool en);
+	void (*add_ntuple_filter)(struct mce_hw *hw, struct mce_fdir_fltr *fltr);
+	void (*del_ntuple_filter)(struct mce_hw *hw, struct mce_fdir_fltr *fltr);
+	void (*add_udp_tnl)(struct mce_hw *hw, enum mce_tunnel_type, u16 vlan);
+	void (*del_udp_tnl)(struct mce_hw *hw, enum mce_tunnel_type, u16 vlan);
+	void (*restore_udp_tnl)(struct mce_hw *hw, enum mce_tunnel_type);
 	void (*set_pause)(struct mce_hw *hw, int mtu);
 	void (*set_pause_en_only)(struct mce_hw *hw);
 	void (*enable_tc)(struct mce_hw *hw, struct mce_dcb *dcb);
@@ -603,18 +595,16 @@ struct mce_hw_operations {
 	void (*update_rdma_status)(struct mce_hw *hw, bool en);
 
 	/* ptp ops */
-	void (*ptp_get_systime)(struct mce_hw *hw, u64 *systime);
-	int (*ptp_init_counter)(struct mce_hw *hw);
+	void (*ptp_get_systime)(struct mce_hw *hw, u64 *val);
 	int (*ptp_init_systime)(struct mce_hw *hw, u32 sec, u32 nsec);
-	int (*ptp_adjust_systime)(struct mce_hw *hw, u32 sec, u32 nsec,
-				  int add_sub);
-	int (*ptp_adjfine)(struct mce_hw *hw, long scaled_ppm);
+	int (*ptp_adjust_systime)(struct mce_hw *hw, u32 sec, u32 nsec, int scale);
+	int (*ptp_adjfine)(struct mce_hw *hw, long scale);
 	int (*ptp_set_ts_config)(struct mce_hw *hw,
 				 struct hwtstamp_config *config);
 	int (*ptp_tx_state)(struct mce_hw *hw);
 	int (*ptp_tx_stamp)(struct mce_hw *hw, u64 *sec, u64 *nsec);
 
-	/* Flow Director profile and table operations. */
+	/* fdir ops */
 	int (*fd_update_entry_table)(struct mce_hw *hw, int loc, u32 *meta);
 	int (*fd_query_entry_table)(struct mce_hw *hw, int loc);
 	int (*fd_update_hash_table)(struct mce_hw *hw, bool en, u16 loc,
@@ -625,11 +615,11 @@ struct mce_hw_operations {
 	int (*fd_query_ex_hash_table)(struct mce_hw *hw, u32 fdir_hash);
 	int (*fd_verificate_sign_rule)(struct mce_hw *hw,
 				       struct mce_fdir_filter *filter, u16 loc,
-					       u32 fdir_hash);
+				       u32 fdir_hash);
 	int (*fd_clear_sign_rule)(struct mce_hw *hw, u32 fdir_hash);
 	void (*fd_field_bitmask_setup)(struct mce_hw *hw,
 				       struct mce_fdir_field_mask *options,
-					       u16 loc);
+				       u16 loc);
 	void (*fd_profile_field_bitmask_update)(struct mce_hw *hw,
 						u16 profile_id, u32 options);
 	int (*fd_profile_update)(struct mce_hw *hw,
@@ -638,7 +628,6 @@ struct mce_hw_operations {
 			  struct mce_fdir_handle *fdir_handle);
 	int (*fd_deinit_hw)(struct mce_hw *hw);
 	int (*fd_clear_hw)(struct mce_hw *hw);
-
 	int (*set_txring_trig_intr)(struct mce_ring *tx_ring);
 	void (*mbx_init_vf)(struct mce_hw *hw, struct mce_mbx_info *mbx,
 			    int nr_vf);
@@ -712,10 +701,13 @@ struct mce_eswitch_operations {
 	/* hw */
 	void (*eswitch_en)(struct mce_hw *hw, bool en);
 	void (*eswitch_update_legacy)(struct mce_hw *hw,
-				      struct mce_eswitch_filter *filter, bool add);
+				      struct mce_eswitch_filter *filter,
+				      bool add);
 	void (*eswitch_update_switchdev)(struct mce_hw *hw,
-					 struct mce_eswitch_filter *filter, bool add);
-	void (*eswitch_update_bcmc_redir)(struct mce_hw *hw, int vfid, bool add);
+					 struct mce_eswitch_filter *filter,
+					 bool add);
+	void (*eswitch_update_bcmc_redir)(struct mce_hw *hw, int vfid,
+					  bool add);
 };
 
 struct mce_eswitch_info {
@@ -783,7 +775,7 @@ struct mce_mac_hnode {
 };
 
 enum ZIP_SPEED {
-	UNKNOWN_SPEED = 0,
+	UNKOWN_SPEED = 0,
 	Z_SPEED_10M = 1,
 	Z_SPEED_100M = 2,
 	Z_SPEED_1G = 3,
@@ -799,7 +791,7 @@ union dm_stat {
 		u32 linkup : 1;
 		u32 sfp_mod_abs : 1;
 		u32 s_speed : 3;
-#define UNKNOWN_SPEED 0
+#define UNKOWN_SPEED 0
 #define Z_SPEED_10M 1
 #define Z_SPEED_100M 2
 #define Z_SPEED_1G 3
@@ -835,7 +827,7 @@ union dm_stat {
 		u32 configed_fec : 3;
 		u32 pxe_ablity : 1;
 		u32 pxe_enabled : 1;
-		u32 pxe_fw_available : 1;
+		u32 pxe_fw_availble : 1;
 		u32 qsfp_resetl_rs0 : 1;
 		u32 rev1 : 3;
 		u32 magic : 4;
@@ -859,7 +851,7 @@ union nic_stat {
 	u32 v;
 } __packed;
 
-#define MCE_DISABLE_40_100G_CARD_25G_AND_BELOW_DEFAULT 1
+#define MCE_FW_FORCE_REMOVE_40_100G_SUB_SPEED 1
 
 /* support link speed */
 #define MCE_FW_LINK_SPEED_10MB BIT(0)
@@ -1111,7 +1103,7 @@ struct tuple4_policy {
 struct mce_hw {
 	struct mce_hw_operations *ops;
 	u8 __iomem *npu_bar_base;
-	u8 __iomem *eth_bar_base; /* bar2 */
+	u8 __iomem *eth_bar_base; // bar2
 	u8 __iomem *rdma_bar_base;
 	resource_size_t rdma_bar_phy;
 	u8 __iomem *vector_bar_base;
@@ -1138,7 +1130,6 @@ struct mce_hw {
 	int speed_limit;
 	int sp_timeout;
 	int max_speed;
-	bool disable_40_100g_card_25g_and_below;
 
 	u16 vendor_id;
 	u16 device_id;
@@ -1259,13 +1250,19 @@ int mce_vf_set_veb_misc_rule(struct mce_hw *hw, int vfid,
 			     enum veb_policy_type ptype);
 
 extern unsigned int mce_loglevel;
-extern bool mce_rx_page_pool_en;
 
-/* Without PREEMPT_COUNT, preemptible() cannot test whether sleeping is safe. */
+/*
+ * preemptible() is spelled out instead of called: it only moved to
+ * <linux/preempt.h> in v4.2 and older kernels keep it in
+ * <linux/kernel.h>, which this header's include chain does not
+ * guarantee.  The expression matches the kernel definition.
+ * Without PREEMPT_COUNT, preempt_count() is a constant 0 and cannot
+ * test whether sleeping is safe, hence the fallback.
+ */
 static inline bool mce_context_can_sleep(void)
 {
 #ifdef CONFIG_PREEMPT_COUNT
-	return preemptible();
+	return preempt_count() == 0 && !irqs_disabled();
 #else
 	return !in_interrupt() && !irqs_disabled();
 #endif
@@ -1286,14 +1283,16 @@ enum MCE_NET_LOG {
 	LOG_NET_DEV_EVENT,
 	LOG_FDIR_INFO,
 	LOG_FDIR_DEBUG,
-	LOG_ARFS,
 	LOG_NET_MAX, /* must be last one */
 };
 
-#define logd(bit, fmt, args...)				\
-	do {							\
-		if (BIT(bit) & mce_loglevel)			\
-			pr_debug(fmt, ##args);		\
+#define TRACE() pr_info("%s: %d\n", __func__, __LINE__)
+
+#define logd(bit, fmt, args...)                \
+	do {                                   \
+		if (BIT(bit) & mce_loglevel) { \
+			pr_info(fmt, ##args);   \
+		}                              \
 	} while (0)
 
 #define fd_logd(bit, fmt, args...) \
@@ -1327,12 +1326,12 @@ enum MCE_NET_LOG {
 		}                                            \
 	} while (0)
 
-static inline bool mce_log_enabled(unsigned int bit)
-{
-	return BIT(bit) & mce_loglevel;
-}
-
-#define logd_if(bit) mce_log_enabled(bit)
+#define logd_if(bit, input...)				\
+	do {						\
+		if (BIT(bit) & mce_loglevel) {		\
+			input				\
+		}					\
+	} while (0)
 
 static inline int mce_get_phy_ablity(struct mce_hw *hw,
 				     struct mce_phy_ability *ablity)
