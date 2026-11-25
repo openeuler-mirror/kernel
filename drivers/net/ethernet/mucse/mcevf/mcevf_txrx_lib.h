@@ -1,6 +1,4 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
-/* Copyright (C) 2020-2026 Mucse Corporation. */
-
 #ifndef _MCEVF_TXRX_LIB_H_
 #define _MCEVF_TXRX_LIB_H_
 
@@ -15,7 +13,7 @@
 
 /* Ring common attribute*/
 #define MCEVF_TXD_COUNT (1024) // tx desc count
-#define MCEVF_RXD_COUNT (4096) // rx desc count
+#define MCEVF_RXD_COUNT (1024) // rx desc count
 #define MCEVF_DESC_SIZE (32)
 #define MCEVF_PKT_TIMEOUT_TX (30)
 #define MCEVF_PKT_TIMEOUT_RX (30)
@@ -41,10 +39,10 @@ enum l4_type {
 	L4TYPE_TCP,
 	L4TYPE_SCTP,
 	L4TYPE_ICMP,
-	L4TYPE_ICMPV6,
+	L4TYPE_ICMPv6,
 	L4TYPE_PAY,
-	L4TYPE_PTPV1,
-	L4TYPE_PTPV2,
+	L4TYPE_PTPv1,
+	L4TYPE_PTPv2,
 	L4TYPE_ESP,
 	L4TYPE_802_3,
 	L4TYPE_WPI,
@@ -53,8 +51,8 @@ enum l4_type {
 
 enum l3_type {
 	L3TYPE_RES = 0,
-	L3TYPE_IPV4,
-	L3TYPE_IPV6,
+	L3TYPE_IPv4,
+	L3TYPE_IPv6,
 	L3TYPE_ARP,
 };
 
@@ -76,11 +74,11 @@ enum tunnel_type {
 	INNER_UDP_ENCAP_ESP,
 };
 
-#define FORM_DESC(var, cmd, width, offset)                        \
-	((var) = (((var) & ~((~(~0UL << (width))) << (offset))) | \
-		(((cmd) & ~(~0UL << (width))) << (offset))))
+#define FORM_DESC(var, cmd, width, offset)                           \
+	(var = (((var) & (~((~((~(0UL)) << (width))) << (offset)))) | \
+		(((cmd) & (~((~(0UL)) << (width)))) << (offset))))
 #define GET_DESC(var, width, offset) \
-	(((var) & (~(~0UL << (width)) << (offset))) >> (offset))
+	(((var) & ((~((~(0UL)) << (width))) << (offset))) >> (offset))
 
 /* tx desc config */
 #define SET_CMD_EOP(var) FORM_DESC(var, 1, 1, 0)

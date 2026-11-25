@@ -1,13 +1,11 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
-/* Copyright (C) 2020-2026 Mucse Corporation. */
-
 #ifndef _MCEVF_LIB_H_
 #define _MCEVF_LIB_H_
 
 #include "mcevf.h"
 
-#define __VLAN_ALLOWED(protocol)                           \
-	(!!((protocol) == htons(ETH_P_8021Q) || \
+#define __VLAN_ALLOWED(protocol)			       \
+	(!!((protocol) == htons(ETH_P_8021Q) ||	       \
 	    (protocol) == htons(ETH_P_8021AD)))
 
 #define MCEVF_INSERT_VLAN_CNT(pf) ((pf)->dvlan_ctrl.cnt)
@@ -43,12 +41,13 @@ static inline void __mcevf_tx_skb_dump(const struct sk_buff *skb,
 	has_mac = skb_mac_header_was_set(skb);
 	has_trans = skb_transport_header_was_set(skb);
 
-	pr_debug("queue_mapping=%u skbaddr=%p vlan_tagged=%d vlan_proto=0x%04x\n"
+	printk(KERN_DEBUG
+	       "queue_mapping=%u skbaddr=%p vlan_tagged=%d vlan_proto=0x%04x\n"
 	       "vlan_tci=0x%04x protocol=0x%04x\n"
 	       "skb->head=%u skb->data=%u skb->tail=%u skb->end=%u\n"
 	       "skb->datalen=%u skb_len=%u skb->truesize=%u headroom=%u headlen=%u tailroom=%u\n"
 	       "mac=(%d,%d) net=(%d,%d) trans=%d\n"
-	       "shinfo(txflags=%u nr_frags=%u gso(size=%u type=%u segs=%u))\n"
+	       "shinfo(txflags=%u nr_frags=%u gso(size=%hu type=%u segs=%hu))\n"
 	       "csum(0x%x ip_summed=%u complete_sw=%u valid=%u level=%u)\n"
 	       "hash(0x%x sw=%u l4=%u) proto=0x%04x pkttype=%u iif=%d\n",
 	       skb->queue_mapping, skb, skb_vlan_tag_present(skb),
@@ -66,8 +65,8 @@ static inline void __mcevf_tx_skb_dump(const struct sk_buff *skb,
 	       skb->l4_hash, ntohs(skb->protocol), skb->pkt_type,
 	       skb->skb_iif);
 	if (dev)
-		pr_debug("%sdev name=%s feat=0x%pNF\n", level, dev->name,
-			 &dev->features);
+		printk(KERN_DEBUG "%sdev name=%s feat=0x%pNF\n", level,
+		       dev->name, &dev->features);
 
 	seg_len = min_t(int, skb_headlen(skb), len);
 	if (seg_len)
@@ -94,7 +93,7 @@ static inline void __mcevf_tx_skb_dump(const struct sk_buff *skb,
 	}
 
 	if (full_pkt && skb_has_frag_list(skb)) {
-		pr_debug("skb fraglist:\n");
+		printk(KERN_DEBUG "skb fraglist:\n");
 		skb_walk_frags(skb, list_skb)
 			__mcevf_tx_skb_dump(list_skb, true);
 	}

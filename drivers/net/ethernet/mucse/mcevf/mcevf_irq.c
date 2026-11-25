@@ -1,6 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0
-/* Copyright(c) 2020 - 2026 Mucse Corporation. */
-
+// SPDX-License-Identifier: GPL-2.0-only
 #include "mcevf.h"
 #include "mcevf_lib.h"
 #include "mcevf_irq.h"
@@ -18,7 +16,8 @@ static void __mcevf_update_dim(u16 total_events, u64 packets, u64 bytes,
 	 * frequent case of an idle queue being switched to by the
 	 * scheduler. The 1,000 here means 1,000 milliseconds.
 	 */
-	if (ktime_to_ms(ktime_sub(dim_sample.time, dim->start_sample.time)) >= 1000)
+	if (ktime_to_ms(ktime_sub(dim_sample.time, dim->start_sample.time)) >=
+	    1000)
 		dim->state = DIM_START_MEASURE;
 
 	net_dim(dim, dim_sample);
@@ -134,7 +133,6 @@ int mcevf_napi_poll(struct napi_struct *napi, int budget)
 			/* Return budget-1 so that polling stops */
 			return budget - 1;
 		}
-		/* Update DIM while NAPI stays scheduled under sustained load. */
 		mcevf_net_dim(q_vector);
 		return budget;
 	}
@@ -244,7 +242,9 @@ int mcevf_init_interrupt_scheme(struct mcevf_pf *pf)
 	if (vectors < 0)
 		return vectors;
 
-	/* pf->msix_entries is used by IDC. */
+	/* pf->msix_entries is used in idc and needs to be filled on kernel
+	 * with new irq alloc API
+	 */
 	if (mcevf_alloc_and_fill_msix_entries(pf, vectors)) {
 		mcevf_dis_msix(pf);
 		return -ENOMEM;
@@ -252,7 +252,8 @@ int mcevf_init_interrupt_scheme(struct mcevf_pf *pf)
 
 	/* set up vector assignment tracking */
 	pf->irq_tracker = devm_kzalloc(mcevf_pf_to_dev(pf),
-				       struct_size(pf->irq_tracker, list, vectors), GFP_KERNEL);
+				       struct_size(pf->irq_tracker, list,
+						   vectors), GFP_KERNEL);
 	if (!pf->irq_tracker) {
 		mcevf_dis_msix(pf);
 		return -ENOMEM;
@@ -300,8 +301,8 @@ void mcevf_napi_add(struct mcevf_vsi *vsi)
 		return;
 
 	mcevf_for_each_q_vector(vsi, v_idx)
-		netif_napi_add(vsi->netdev, &vsi->q_vectors[v_idx]->napi,
-			       mcevf_napi_poll, NAPI_POLL_WEIGHT);
+		mcevf_netif_napi_add(vsi->netdev, &vsi->q_vectors[v_idx]->napi,
+				     mcevf_napi_poll);
 }
 
 /**
@@ -383,6 +384,7 @@ static int mcevf_vsi_req_single_irq_msix(struct mcevf_vsi *vsi, char *basename,
 			   err);
 		return err;
 	}
+
 	/* register for affinity change notifications */
 	// if (!IS_ENABLED(CONFIG_RFS_ACCEL)) {
 	if (1) {
@@ -393,7 +395,6 @@ static int mcevf_vsi_req_single_irq_msix(struct mcevf_vsi *vsi, char *basename,
 		affinity_notify->release = mcevf_irq_affinity_release;
 		irq_set_affinity_notifier(irq_num, affinity_notify);
 	}
-	irq_set_affinity_hint(irq_num, &q_vector->affinity_mask);
 
 	return 0;
 }
@@ -418,12 +419,14 @@ int mcevf_vsi_req_irq_msix(struct mcevf_vsi *vsi, char *basename)
 			goto free_q_irqs;
 	}
 
-	// err = mcevf_set_cpu_rx_rmap(vsi);
-	// if (err) {
-	//	netdev_err(vsi->netdev, "Failed to setup CPU RMAP on VSI %u: %pe\n",
-	//		   vsi->idx, ERR_PTR(err));
-	//	goto free_q_irqs;
-	// }
+#if 0
+	err = mcevf_set_cpu_rx_rmap(vsi);
+	if (err) {
+		netdev_err(vsi->netdev, "Failed to setup CPU RMAP on VSI %u: %pe\n",
+			   vsi->idx, ERR_PTR(err));
+		goto free_q_irqs;
+	}
+#endif
 
 	vsi->irqs_ready = true;
 	return 0;
@@ -435,7 +438,6 @@ free_q_irqs:
 		// if (!IS_ENABLED(CONFIG_RFS_ACCEL))
 		if (1)
 			irq_set_affinity_notifier(irq_num, NULL);
-		irq_set_affinity_hint(irq_num, NULL);
 		devm_free_irq(dev, irq_num, vsi->q_vectors[vector]);
 	}
 	return err;

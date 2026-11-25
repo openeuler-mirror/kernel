@@ -1,6 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0
-/* Copyright(c) 2020 - 2026 Mucse Corporation. */
-
+// SPDX-License-Identifier: GPL-2.0-only
 #include "mcevf.h"
 #include "mcevf_fdir.h"
 #include "mcevf_ethtool_fdir.h"
@@ -233,7 +231,8 @@ static int mcevf_set_fdir_input_set(struct mcevf_vsi *vsi,
 
 		if (ethtool_get_flow_spec_ring_vf(fsp->ring_cookie)) {
 			dev_err(hw->dev,
-				"Failed to add filter. Flow director filters are not supported on VF queues.\n");
+				"Failed to add filter. Flow director "
+				"filters are not supported on VF queues.\n");
 			return -EINVAL;
 		}
 
@@ -352,7 +351,8 @@ int mcevf_add_ntuple_ethtool(struct mcevf_vsi *vsi,
 
 	if (fsp->location >= hw->func_caps.fd_fltr_guar) {
 		dev_err(dev,
-			"Failed to add filter. The maximum number of flow director filters has been reached.\n");
+			"Failed to add filter. "
+			"The maximum number of flow director filters has been reached.\n");
 		return -ENOSPC;
 	}
 
@@ -400,7 +400,7 @@ int mcevf_del_ntuple_ethtool(struct mcevf_vsi *vsi,
 	struct mcevf_fdir_fltr *old_fltr = NULL;
 	bool found = false;
 
-	if (hw->fdir_active_fltr == 0)
+	if (!hw->fdir_active_fltr)
 		return -EINVAL;
 
 	if (fsp->location >= hw->func_caps.fd_fltr_guar) {

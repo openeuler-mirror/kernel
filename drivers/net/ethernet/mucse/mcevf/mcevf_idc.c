@@ -1,9 +1,7 @@
-// SPDX-License-Identifier: GPL-2.0
-/* Copyright(c) 2020 - 2026 Mucse Corporation. */
-
+// SPDX-License-Identifier: GPL-2.0-only
 #include "mcevf.h"
 #include "mcevf_lib.h"
-#include "mcevf_idc.h"
+#include "./mucse_auxiliary/mce_idc.h"
 
 struct iidc_core_dev_info my_cdev_info;
 struct iidc_auxiliary_dev my_aux_dev;

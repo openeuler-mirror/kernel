@@ -1,6 +1,4 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
-/* Copyright (C) 2020-2026 Mucse Corporation. */
-
 #ifndef _MCEVF_TYPE_H_
 #define _MCEVF_TYPE_H_
 
@@ -58,6 +56,8 @@ struct mcevf_ofld_stats {
 	u64 rx_csum_err;
 	u64 rx_csum_unnecessary;
 	u64 rx_csum_none;
+	u64 anti_spoof_mac_dropped;
+	u64 anti_spoof_vlan_dropped;
 };
 
 /* Bus parameters */
@@ -102,12 +102,12 @@ struct mcevf_hw_func_caps {
 
 struct mcevf_mbx_operations {
 	s32 (*init_params)(struct mcevf_hw *hw);
-	s32 (*read)(struct mcevf_hw *hw, u32 *value, u16 reg, bool lock);
-	s32 (*write)(struct mcevf_hw *hw, u32 *value, u16 reg, bool lock);
-	s32 (*read_posted)(struct mcevf_hw *hw, u32 *value, u16 reg, bool lock);
-	s32 (*write_posted)(struct mcevf_hw *hw, u32 *value, u16 reg, bool lock);
-	s32 (*check_for_msg)(struct mcevf_hw *hw, bool lock);
-	s32 (*check_for_ack)(struct mcevf_hw *hw, bool lock);
+	s32 (*read)(struct mcevf_hw *hw, u32 *data, u16 len, bool posted);
+	s32 (*write)(struct mcevf_hw *hw, u32 *data, u16 len, bool posted);
+	s32 (*read_posted)(struct mcevf_hw *hw, u32 *data, u16 len, bool posted);
+	s32 (*write_posted)(struct mcevf_hw *hw, u32 *data, u16 len, bool posted);
+	s32 (*check_for_msg)(struct mcevf_hw *hw, bool reset);
+	s32 (*check_for_ack)(struct mcevf_hw *hw, bool reset);
 	s32 (*configure)(struct mcevf_hw *hw, int nr_vec, bool enable);
 	u32 (*ram_read)(struct mcevf_hw *hw, u8 ram_id, u8 reg_id);
 	void (*ram_write)(struct mcevf_hw *hw, u8 ram_id, u8 reg_id, u32 val);
@@ -133,9 +133,9 @@ struct mcevf_mbx_info {
 	u16 size;
 
 	char name[60];
-	struct mutex req_lock; /* serializes outgoing mailbox requests */
-	spinlock_t req_shm_lock; /* protects request shared memory */
-	spinlock_t peer_shm_lock; /* protects peer shared memory */
+	struct mutex req_lock; /* serializes mailbox requests */
+	spinlock_t req_shm_lock; /* protects VF2PF shared memory access */
+	spinlock_t peer_shm_lock; /* protects PF2VF shared memory access */
 
 	bool irq_enabled;
 	bool setup_done;
@@ -172,9 +172,9 @@ struct mcevf_operations {
 	int (*init_vport_hw_attr)(struct mcevf_hw *hw, bool on);
 	int (*set_unicast_addr)(struct mcevf_hw *hw, u8 *addr);
 
-	void (*cfg_vec2tqirq)(struct mcevf_hw *hw, u16 vec, u16 queue);
-	void (*cfg_vec2rqirq)(struct mcevf_hw *hw, u16 vec, u16 queue);
-	void (*set_max_pktlen)(struct mcevf_hw *hw, u32 max_pktlen);
+	void (*cfg_vec2tqirq)(struct mcevf_hw *hw, u16 q_idx, u16 vec);
+	void (*cfg_vec2rqirq)(struct mcevf_hw *hw, u16 q_idx, u16 vec);
+	void (*set_max_pktlen)(struct mcevf_hw *hw, u32 len);
 	void (*set_vlan_filter)(struct mcevf_hw *hw, netdev_features_t features);
 	void (*add_vlan_filter)(struct mcevf_hw *hw, u16 vlan);
 	void (*del_vlan_filter)(struct mcevf_hw *hw, u16 vlan);
@@ -187,17 +187,17 @@ struct mcevf_operations {
 	void (*set_rss_key)(struct mcevf_hw *hw);
 	void (*set_rss_hash_type)(struct mcevf_hw *hw);
 	void (*set_rss_table)(struct mcevf_hw *hw, u16 size);
-	void (*set_uc_filter)(struct mcevf_hw *hw, bool enable);
-	int (*add_uc_filter)(struct mcevf_hw *hw, const u8 *addr);
-	int (*del_uc_filter)(struct mcevf_hw *hw, const u8 *addr);
-	void (*set_mc_filter)(struct mcevf_hw *hw, bool enable);
-	void (*add_mc_filter)(struct mcevf_hw *hw, const u8 *maddr);
-	void (*del_mc_filter)(struct mcevf_hw *hw, const u8 *addr);
+	void (*set_uc_filter)(struct mcevf_hw *hw, bool en);
+	int (*add_uc_filter)(struct mcevf_hw *hw, const u8 *mac_addr);
+	int (*del_uc_filter)(struct mcevf_hw *hw, const u8 *mac_addr);
+	void (*set_mc_filter)(struct mcevf_hw *hw, bool en);
+	void (*add_mc_filter)(struct mcevf_hw *hw, const u8 *mac_addr);
+	void (*del_mc_filter)(struct mcevf_hw *hw, const u8 *mac_addr);
 	void (*clear_mc_filter)(struct mcevf_hw *hw);
 
-	int (*set_mc_promisc)(struct mcevf_hw *hw, bool enable);
-	int (*set_uc_promisc)(struct mcevf_hw *hw, bool enable);
-	int (*set_vlan_promisc)(struct mcevf_hw *hw, bool enable);
+	int (*set_mc_promisc)(struct mcevf_hw *hw, bool en);
+	int (*set_uc_promisc)(struct mcevf_hw *hw, bool en);
+	int (*set_vlan_promisc)(struct mcevf_hw *hw, bool en);
 	int (*set_pf_promisc_mode)(struct mcevf_hw *hw, u32 flags);
 	void (*add_ntuple_filter)(struct mcevf_hw *hw,
 				  struct mcevf_fdir_fltr *rule);
@@ -205,19 +205,19 @@ struct mcevf_operations {
 				  struct mcevf_fdir_fltr *rule);
 
 	/* ring */
-	void (*set_rxring_ctx)(struct mcevf_ring *ring, struct mcevf_hw *hw);
-	void (*set_txring_ctx)(struct mcevf_ring *ring, struct mcevf_hw *hw);
+	void (*set_rxring_ctx)(struct mcevf_ring *rx_ring, struct mcevf_hw *hw);
+	void (*set_txring_ctx)(struct mcevf_ring *tx_ring, struct mcevf_hw *hw);
 	void (*enable_txrxring_irq)(struct mcevf_ring *ring);
 	void (*disable_txrxring_irq)(struct mcevf_ring *ring);
-	void (*start_rxring)(struct mcevf_ring *ring);
-	void (*stop_rxring)(struct mcevf_ring *ring);
-	void (*start_txring)(struct mcevf_ring *ring);
-	void (*stop_txring)(struct mcevf_ring *ring);
-	void (*set_rxring_intr_coal)(struct mcevf_ring *ring);
-	void (*set_txring_intr_coal)(struct mcevf_ring *ring);
-	void (*set_rxring_hw_dim)(struct mcevf_ring *ring, bool enable);
-	void (*set_txring_hw_dim)(struct mcevf_ring *ring, bool enable);
-	int (*cfg_txring_bw_lmt)(struct mcevf_ring *ring, u32 limit);
+	void (*start_rxring)(struct mcevf_ring *rx_ring);
+	void (*stop_rxring)(struct mcevf_ring *rx_ring);
+	void (*start_txring)(struct mcevf_ring *tx_ring);
+	void (*stop_txring)(struct mcevf_ring *tx_ring);
+	void (*set_rxring_intr_coal)(struct mcevf_ring *rx_ring);
+	void (*set_txring_intr_coal)(struct mcevf_ring *tx_ring);
+	void (*set_rxring_hw_dim)(struct mcevf_ring *rx_ring, bool enable);
+	void (*set_txring_hw_dim)(struct mcevf_ring *tx_ring, bool enable);
+	int (*cfg_txring_bw_lmt)(struct mcevf_ring *tx_ring, u32 maxrate);
 	int (*set_txring_trig_intr)(struct mcevf_ring *tx_ring);
 	u64 (*get_hw_ring_stats)(struct mcevf_ring *ring,
 				 enum mcevf_hw_ring_stats_type type);
@@ -261,7 +261,7 @@ struct mcevf_hw {
 	u8 rss_hfunc;
 	u8 rss_key[MCEVF_MAX_RSS_KEY_SIZE];
 	u16 rss_table[MCEVF_MAX_RSS_INDIR_TABLE_SIZE];
-	u32 rss_hash_type; /* match with FLAG REG N20_RSS_HASH_MRQC */
+	u32 rss_hash_type; /* match whith FLAG REG N20_RSS_HASH_MRQC */
 #define MCEVF_F_HASH_IPV6_SCTP BIT(0)
 #define MCEVF_F_HASH_IPV4_SCTP BIT(1)
 #define MCEVF_F_HASH_IPV6_UDP BIT(2)

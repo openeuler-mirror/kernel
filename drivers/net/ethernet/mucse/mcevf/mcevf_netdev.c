@@ -1,6 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0
-/* Copyright(c) 2020 - 2026 Mucse Corporation. */
-
+// SPDX-License-Identifier: GPL-2.0-only
 #include "mcevf_lib.h"
 #include "mcevf_netdev.h"
 #include "mcevf_txrx.h"
@@ -32,14 +30,15 @@ int mcevf_open_internal(struct net_device *netdev)
 	netif_carrier_off(netdev);
 
 	err = mcevf_vsi_open(vsi);
-	if (err)
+	if (err) {
 		netdev_err(netdev, "Failed to open VSI 0x%04X\n",
 			   vsi->idx);
-	/* Update existing tunnel information. */
+		return err;
+	}
+	/* Update existing tunnels information */
 	udp_tunnel_get_rx_info(netdev);
 	if (netif_msg_ifup(pf))
 		netdev_info(netdev, "open");
-
 	set_bit(MCEVF_FLAG_PF_UPDATE_LINK, pf->flags);
 	set_bit(MCEVF_FLAG_VF_NDO_OPENED, pf->flags);
 	mcevf_service_task_schedule(pf);
@@ -182,42 +181,43 @@ void mcevf_fetch_u64_stats_per_ring(struct mcevf_ring_stats *ring_stat,
  * @rings: rings to work on
  * @count: number of rings
  */
-static void
-mcevf_update_vsi_tx_ring_stats(struct mcevf_vsi *vsi,
-			       struct rtnl_link_stats64 *vsi_stats,
-				 struct mcevf_ring **rings, u16 count)
+static void mcevf_update_vsi_tx_ring_stats(struct mcevf_vsi *vsi,
+					   struct rtnl_link_stats64 *vsi_stats,
+					   struct mcevf_ring **rings, u16 count)
 {
-	struct mcevf_hw *hw = &vsi->back->hw;
+	// struct mcevf_hw *hw = &vsi->back->hw;
 	u16 i;
-
-	if (!rings)
-		return;
 
 	for (i = 0; i < count; i++) {
 		struct mcevf_ring *ring;
 		struct mcevf_ring_stats *ring_stat;
+#if !__MCEVF_GET_RING_STATS_BY_HW
 		u64 pkts, bytes;
-
+#endif
 		ring = READ_ONCE(rings[i]);
-		if (!ring)
-			continue;
 		ring_stat = ring->ring_stats;
-		if (!ring_stat)
-			continue;
-		mcevf_fetch_u64_stats_per_ring(ring_stat, &pkts, &bytes);
+#if __MCEVF_GET_RING_STATS_BY_HW
+		ring_stat->tx_stats.bytes =
+			hw->ops->get_hw_ring_stats(ring, MCEVF_HW_R_STATS_TX_BYTES);
+		ring_stat->tx_stats.unicast =
+			hw->ops->get_hw_ring_stats(ring, MCEVF_HW_R_STATS_TX_UNICAST);
+		ring_stat->tx_stats.multicast =
+			hw->ops->get_hw_ring_stats(ring, MCEVF_HW_R_STATS_TX_MULTICAST);
+		ring_stat->tx_stats.broadcast =
+			hw->ops->get_hw_ring_stats(ring, MCEVF_HW_R_STATS_TX_BROADCAST);
+		ring_stat->tx_stats.pkts = ring_stat->tx_stats.unicast +
+					   ring_stat->tx_stats.multicast +
+					   ring_stat->tx_stats.broadcast;
+		vsi_stats->tx_packets += ring_stat->tx_stats.pkts;
+		vsi_stats->tx_bytes += ring_stat->tx_stats.bytes;
+#else
+		mcevf_fetch_u64_stats_per_ring(ring->ring_stats, &pkts,
+					       &bytes);
 		ring_stat->tx_stats.bytes = bytes;
 		ring_stat->tx_stats.pkts = pkts;
-#if __MCEVF_GET_RING_STATS_BY_HW
-		ring_stat->tx_stats.multicast = hw->ops->get_hw_ring_stats(ring,
-								    MCEVF_HW_R_STATS_TX_MULTICAST);
-		ring_stat->tx_stats.broadcast = hw->ops->get_hw_ring_stats(ring,
-								    MCEVF_HW_R_STATS_TX_BROADCAST);
-		ring_stat->tx_stats.unicast = pkts -
-			ring_stat->tx_stats.multicast -
-			ring_stat->tx_stats.broadcast;
-#endif
 		vsi_stats->tx_packets += pkts;
 		vsi_stats->tx_bytes += bytes;
+#endif
 
 		vsi->tx_restart += ring->ring_stats->tx_stats.restart_q;
 		vsi->tx_busy += ring->ring_stats->tx_stats.tx_busy;
@@ -243,21 +243,16 @@ mcevf_update_vsi_tx_ring_stats(struct mcevf_vsi *vsi,
 void mcevf_update_vsi_ring_stats(struct mcevf_vsi *vsi)
 {
 	struct rtnl_link_stats64 *net_stats;
+#if !__MCEVF_GET_RING_STATS_BY_HW
 	struct rtnl_link_stats64 *stats_prev;
+#endif
 	struct rtnl_link_stats64 *vsi_stats;
-	struct mcevf_hw *hw = &vsi->back->hw;
+	//struct mcevf_hw *hw = &vsi->back->hw;
 	int i;
 
 	vsi_stats = kzalloc(sizeof(*vsi_stats), GFP_ATOMIC);
 	if (!vsi_stats)
 		return;
-
-	spin_lock_bh(&vsi->stats_lock);
-	if (!vsi->tx_rings || !vsi->rx_rings) {
-		spin_unlock_bh(&vsi->stats_lock);
-		kfree(vsi_stats);
-		return;
-	}
 
 	/* reset non-netdev (extended) stats */
 	vsi->tx_restart = 0;
@@ -290,29 +285,35 @@ void mcevf_update_vsi_ring_stats(struct mcevf_vsi *vsi)
 	mcevf_for_each_rxq(vsi, i) {
 		struct mcevf_ring *ring = READ_ONCE(vsi->rx_rings[i]);
 		struct mcevf_ring_stats *ring_stats;
+#if !__MCEVF_GET_RING_STATS_BY_HW
 		u64 pkts, bytes;
+#endif
 
-		if (!ring)
-			continue;
 		ring_stats = ring->ring_stats;
-		if (!ring_stats)
-			continue;
+#if __MCEVF_GET_RING_STATS_BY_HW
+		ring_stats->rx_stats.bytes =
+			hw->ops->get_hw_ring_stats(ring, MCEVF_HW_R_STATS_RX_BYTES);
+		ring_stats->rx_stats.unicast =
+			hw->ops->get_hw_ring_stats(ring, MCEVF_HW_R_STATS_RX_UNICAST);
+		ring_stats->rx_stats.multicast =
+			hw->ops->get_hw_ring_stats(ring, MCEVF_HW_R_STATS_RX_MULTICAST);
+		ring_stats->rx_stats.broadcast =
+			hw->ops->get_hw_ring_stats(ring, MCEVF_HW_R_STATS_RX_BROADCAST);
+		ring_stats->rx_stats.miss_drop =
+			hw->ops->get_hw_ring_stats(ring, MCEVF_HW_R_STATS_RX_MISS_DROP);
+		ring_stats->rx_stats.pkts =
+			ring_stats->rx_stats.unicast +
+			ring_stats->rx_stats.multicast +
+			ring_stats->rx_stats.broadcast;
+		vsi_stats->rx_packets += ring_stats->rx_stats.pkts;
+		vsi_stats->rx_bytes += ring_stats->rx_stats.bytes;
+#else
 		mcevf_fetch_u64_stats_per_ring(ring_stats, &pkts, &bytes);
 		ring_stats->rx_stats.bytes = bytes;
 		ring_stats->rx_stats.pkts = pkts;
-#if __MCEVF_GET_RING_STATS_BY_HW
-		ring_stats->rx_stats.multicast = hw->ops->get_hw_ring_stats(ring,
-								     MCEVF_HW_R_STATS_RX_MULTICAST);
-		ring_stats->rx_stats.broadcast = hw->ops->get_hw_ring_stats(ring,
-								     MCEVF_HW_R_STATS_RX_BROADCAST);
-		ring_stats->rx_stats.miss_drop = hw->ops->get_hw_ring_stats(ring,
-								     MCEVF_HW_R_STATS_RX_MISS_DROP);
-		ring_stats->rx_stats.unicast = pkts -
-			ring_stats->rx_stats.multicast -
-			ring_stats->rx_stats.broadcast;
-#endif
 		vsi_stats->rx_packets += pkts;
 		vsi_stats->rx_bytes += bytes;
+#endif
 		vsi->rx_buf_failed +=
 			ring_stats->rx_stats.alloc_buf_failed;
 		vsi->rx_page_failed +=
@@ -339,6 +340,12 @@ void mcevf_update_vsi_ring_stats(struct mcevf_vsi *vsi)
 	rcu_read_unlock();
 
 	net_stats = &vsi->net_stats;
+#if __MCEVF_GET_RING_STATS_BY_HW
+	net_stats->tx_packets = vsi_stats->tx_packets;
+	net_stats->tx_bytes = vsi_stats->tx_bytes;
+	net_stats->rx_packets = vsi_stats->rx_packets;
+	net_stats->rx_bytes = vsi_stats->rx_bytes;
+#else
 	stats_prev = &vsi->net_stats_prev;
 
 	/* clear prev counters after reset */
@@ -362,7 +369,7 @@ void mcevf_update_vsi_ring_stats(struct mcevf_vsi *vsi)
 	stats_prev->tx_bytes = vsi_stats->tx_bytes;
 	stats_prev->rx_packets = vsi_stats->rx_packets;
 	stats_prev->rx_bytes = vsi_stats->rx_bytes;
-	spin_unlock_bh(&vsi->stats_lock);
+#endif
 	kfree(vsi_stats);
 }
 
@@ -371,8 +378,10 @@ void mcevf_update_vsi_ring_stats(struct mcevf_vsi *vsi)
  * @netdev: network interface device structure
  * @stats: main device statistics structure
  */
-static void mcevf_get_stats64(struct net_device *netdev,
-			      struct rtnl_link_stats64 *stats)
+static
+	void
+	mcevf_get_stats64(struct net_device *netdev,
+			  struct rtnl_link_stats64 *stats)
 {
 	struct mcevf_netdev_priv *np = netdev_priv(netdev);
 	struct rtnl_link_stats64 *vsi_stats;
@@ -572,9 +581,10 @@ static int mcevf_set_mac_address(struct net_device *netdev, void *pi)
 
 	err = hw->ops->set_unicast_addr(hw, mac);
 	if (err) {
-		netdev_err(netdev,
-			   "can't set mac %pM. MAC address conflicts with another VF in the same VLAN or something error at hw (err:%d)\n",
-			   mac, err);
+		netdev_err(
+			netdev,
+			"can't set mac %pM. MAC address conflicts with another VF in the same VLAN or something error at hw (err:%d)\n",
+			mac, err);
 		return err;
 	}
 
@@ -607,6 +617,7 @@ static int mcevf_change_mtu(struct net_device *netdev, int new_mtu)
 		netdev_warn(netdev, "MTU is already %u\n", netdev->mtu);
 		return 0;
 	}
+
 	netdev->mtu = (unsigned int)new_mtu;
 
 	/* if VSI is up, bring it down and then back up */
@@ -638,8 +649,8 @@ static int mcevf_change_mtu(struct net_device *netdev, int new_mtu)
  * @queue_index: Queue ID
  * @maxrate: maximum bandwidth in Mbps
  */
-static int mcevf_set_tx_maxrate(struct net_device *netdev, int queue_index,
-				u32 maxrate)
+static int __maybe_unused mcevf_set_tx_maxrate(struct net_device *netdev,
+					       int queue_index, u32 maxrate)
 {
 	struct mcevf_netdev_priv *np = netdev_priv(netdev);
 	struct mcevf_vsi *vsi = np->vsi;
@@ -678,7 +689,7 @@ static int mcevf_set_tx_maxrate(struct net_device *netdev, int queue_index,
  * @txqueue: Tx queue
  */
 static void mcevf_tx_timeout(struct net_device *netdev,
-			     unsigned int __always_unused txqueue)
+			     unsigned int txqueue)
 {
 	struct mcevf_pf *pf = mcevf_netdev_to_pf(netdev);
 	struct mcevf_vsi *vsi = mcevf_get_main_vsi(pf);
@@ -706,43 +717,27 @@ static void mcevf_tx_timeout(struct net_device *netdev,
 static netdev_features_t mcevf_fix_features(struct net_device *netdev,
 					    netdev_features_t features)
 {
-#ifdef NETIF_F_HW_VLAN_STAG_RX
 	if (!(features & NETIF_F_HW_VLAN_CTAG_RX)) {
-#ifdef NETIF_F_HW_VLAN_CTAG_RX
 		features &= ~NETIF_F_HW_VLAN_STAG_RX;
-#endif
 	}
-#endif
 
-#ifdef NETIF_F_HW_VLAN_STAG_RX
 	if (!(features & NETIF_F_HW_VLAN_STAG_RX)) {
-#ifdef NETIF_F_HW_VLAN_CTAG_RX
 		features &= ~NETIF_F_HW_VLAN_CTAG_RX;
-#endif
 	}
-#endif
 
-#ifdef NETIF_F_HW_VLAN_CTAG_TX
 	if (!(features & NETIF_F_HW_VLAN_CTAG_TX)) {
-#ifdef NETIF_F_HW_VLAN_STAG_RX
 		features &= ~NETIF_F_HW_VLAN_STAG_TX;
-#endif
 	}
-#endif
 
-#ifdef NETIF_F_HW_VLAN_STAG_TX
 	if (!(features & NETIF_F_HW_VLAN_STAG_TX)) {
-#ifdef NETIF_F_HW_VLAN_CTAG_TX
 		features &= ~NETIF_F_HW_VLAN_CTAG_TX;
-#endif
 	}
-#endif
 	return features;
 }
 
 /**
  * mcevf_get_dscp_up - return the UP/TC value for a SKB
- * @dcb: DCB config that contains DSCP to UP/TC mapping
+ * @dcbcfg: DCB config that contains DSCP to UP/TC mapping
  * @skb: SKB to query for info to determine UP/TC
  *
  * This function is to only be called when the PF is in L3 DSCP PFC mode
@@ -789,29 +784,27 @@ static u16 mcevf_select_queue(struct net_device *netdev, struct sk_buff *skb,
 	}
 skip_prio:
 	/* if prio is not valid for this nic, use a valid one */
-	if (test_bit(MCEVF_PFC_EN, dcb->flags) && pf->valid_prio) {
-		u8 prio = skb->priority & 0x7;
-
-		if (!(pf->valid_prio & BIT(prio))) {
-			int first = ffs(pf->valid_prio);
-
-			if (first)
-				prio = first - 1;
+	// only do this if ets or pfc on
+	if (test_bit(MCEVF_PFC_EN, dcb->flags)) {
+		if (!(pf->valid_prio & (1 << skb->priority))) {
+			//printk("prio %d is not valid for nic\n", skb->priority);
+			skb->priority = ffs(pf->valid_prio) - 1;
+			//printk("use new priority %d\n", skb->priority);
 		}
-		skb->priority = prio;
 	}
-	/* Use the target kernel's XPS/hash queue selection. */
+	/* should check nic valid prio */
 	queue = netdev_pick_tx(netdev, skb, sb_dev);
 
+	// if pfc on, we use pfx_txq_base and pfc_txq_count
 	if (test_bit(MCEVF_PFC_EN, dcb->flags)) {
-		u8 prio = skb->priority & 0x7;
-
-		if (tccfg->pfc_txq_count[tc][prio]) {
-			queue = tccfg->pfc_txq_base[tc][prio] +
-				(queue % tccfg->pfc_txq_count[tc][prio]);
+		if (tccfg->pfc_txq_count[tc][skb->priority]) {
+			queue = (tccfg->pfc_txq_base[tc][skb->priority] +
+				 (queue %
+				  tccfg->pfc_txq_count[tc][skb->priority]));
 		} else {
-			netdev_err(netdev, "%d txq_count error %d\n", tc,
-				   tccfg->pfc_txq_count[tc][prio]);
+			pr_warn("%d txq_count error %d\n", tc,
+				tccfg->pfc_txq_count[tc][skb->priority]);
+
 			queue = 0;
 		}
 	}
@@ -832,7 +825,7 @@ static const struct net_device_ops mcevf_netdev_ops = {
 	.ndo_validate_addr = eth_validate_addr,
 	.ndo_set_mac_address = mcevf_set_mac_address,
 	.ndo_change_mtu = mcevf_change_mtu,
-	.ndo_set_tx_maxrate = mcevf_set_tx_maxrate,
+// .ndo_set_tx_maxrate = mcevf_set_tx_maxrate,
 	.ndo_tx_timeout = mcevf_tx_timeout,
 	.ndo_fix_features = mcevf_fix_features,
 	.ndo_select_queue = mcevf_select_queue,
@@ -859,12 +852,7 @@ static void mcevf_set_netdev_features(struct net_device *netdev)
 	fixon_features |= NETIF_F_HW_VLAN_CTAG_FILTER;
 	fixon_features |= NETIF_F_HW_VLAN_STAG_FILTER;
 
-#ifdef NETIF_F_HW_CSUM
 	csumo_features |= NETIF_F_HW_CSUM;
-#else
-	csumo_features |= NETIF_F_IP_CSUM;
-	csumo_features |= NETIF_F_IPV6_CSUM;
-#endif
 	csumo_features |= NETIF_F_SCTP_CRC;
 	csumo_features |= NETIF_F_RXCSUM;
 
@@ -878,32 +866,15 @@ static void mcevf_set_netdev_features(struct net_device *netdev)
 	tso_features |= NETIF_F_TSO6;
 	tso_features |= NETIF_F_GSO_GRE;
 	tso_features |= NETIF_F_GSO_UDP_TUNNEL;
-#ifdef NETIF_F_GSO_GRE_CSUM
 	tso_features |= NETIF_F_GSO_GRE_CSUM;
 	tso_features |= NETIF_F_GSO_UDP_TUNNEL_CSUM;
-#endif
-#ifdef NETIF_F_GSO_PARTIAL
 	tso_features |= NETIF_F_GSO_PARTIAL;
-#endif
-#ifdef NETIF_F_GSO_IPXIP4
 	tso_features |= NETIF_F_GSO_IPXIP4;
 	tso_features |= NETIF_F_GSO_IPXIP6;
-#else
-#ifdef NETIF_F_GSO_IPIP
-	tso_features |= NETIF_F_GSO_IPIP;
-	tso_features |= NETIF_F_GSO_SIT;
-#endif
-#endif /* NETIF_F_GSO_IPXIP4 */
-#ifdef NETIF_F_GSO_UDP_L4
 	tso_features |= NETIF_F_GSO_UDP_L4;
-#endif /* NETIF_F_GSO_UDP_L4 */
 
-#ifndef NETIF_F_GSO_PARTIAL
-	tso_features ^= NETIF_F_GSO_UDP_TUNNEL_CSUM;
-#else
 	netdev->gso_partial_features |= NETIF_F_GSO_UDP_TUNNEL_CSUM;
 	netdev->gso_partial_features |= NETIF_F_GSO_GRE_CSUM;
-#endif
 	/* set features that user can change */
 	netdev->hw_features |= dflt_features;
 	netdev->hw_features |= csumo_features;
@@ -923,14 +894,12 @@ static void mcevf_set_netdev_features(struct net_device *netdev)
 	netdev->vlan_features |= csumo_features;
 	netdev->vlan_features |= tso_features;
 
-#ifdef NETIF_F_HW_TC
 	// netdev->hw_features |= NETIF_F_HW_TC;
-#endif /* NETIF_F_HW_TC */
 
 	/* Leave CRC / FCS stripping enabled by default, but allow the value to
 	 * be changed at runtime
 	 */
-	if (test_bit(MCEVF_FLAG_NETDEV_STATE_FCS_ENA, pf->flags))
+	if (test_and_clear_bit(MCEVF_FLAG_NETDEV_STATE_FCS_ENA, pf->flags))
 		netdev->features |= NETIF_F_RXFCS;
 }
 

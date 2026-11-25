@@ -1,6 +1,4 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
-/* Copyright (C) 2020-2026 Mucse Corporation. */
-
 #ifndef _MCEVF_ETHTOOL_FDIR_H_
 #define _MCEVF_ETHTOOL_FCIR_H_
 

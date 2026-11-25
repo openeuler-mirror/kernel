@@ -1,6 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0
-/* Copyright(c) 2020 - 2026 Mucse Corporation. */
-
+// SPDX-License-Identifier: GPL-2.0-only
 #include <linux/module.h>
 #include "mcevf.h"
 #include "mcevf_irq.h"
@@ -45,13 +43,20 @@ MODULE_DEVICE_TABLE(pci, mcevf_pci_tbl);
 
 static unsigned int tun_inner;
 module_param(tun_inner, uint, 0000);
-MODULE_PARM_DESC(tun_inner,
-		 "parse tunnel packet by inner layer(0: outer layer, 1: inner layer, default: 0)");
+MODULE_PARM_DESC(
+	tun_inner,
+	"parse tunnel packet by inner layer(0: outer layer, 1: inner layer, default: 0)");
 
 static unsigned int probe_with_aux;
 module_param(probe_with_aux, uint, 0000);
 MODULE_PARM_DESC(probe_with_aux,
 		 "probe aux for mrdma(0: no, 1: yes, default: 0)");
+
+bool mcevf_soft_anti_cnts_en;
+module_param_named(soft_anti_cnts_en, mcevf_soft_anti_cnts_en, bool, 0644);
+MODULE_PARM_DESC(
+	soft_anti_cnts_en,
+	"enable software anti-spoof mac/vlan drop accounting (default: 0)");
 
 struct workqueue_struct *mcevf_wq;
 
@@ -110,7 +115,7 @@ static int mcevf_service_task_stop(struct mcevf_pf *pf)
 
 	if (pf->serv_tmr.function) {
 		pf->serv_tmr_ticks = 0;
-		del_timer_sync(&pf->serv_tmr);
+		timer_delete_sync(&pf->serv_tmr);
 	}
 
 	if (pf->serv_task.func)
@@ -141,15 +146,21 @@ static void mcevf_handle_drop_intr(struct mcevf_pf *pf)
 
 		if (!q_vector)
 			continue;
-		/* If ticks have not changed, check whether the software ring has
-		 * been cleaned and used to determine whether Tx interrupts dropped.
+		/* if ticks no changed, need check software ring cleaned and used
+		 * to judge if tx intrrupts dropped
 		 */
 		if (q_vector->ticks == q_vector->old_ticks) {
 			mcevf_rc_for_each_ring(tx_ring, q_vector->tx) {
 				if (!tx_ring)
-					continue;
+					return;
 				if (tx_ring->next_to_clean !=
 				    tx_ring->next_to_use) {
+#if 0
+					dev_info(
+						mcevf_pf_to_dev(pf),
+						"tx drop intr id:%d, retrig one interrupt\n",
+						tx_ring->q_index);
+#endif
 					hw->ops->set_txring_trig_intr(tx_ring);
 					tx_ring->ring_stats->tx_stats
 						.period_intr_drop++;
@@ -167,7 +178,7 @@ static void mcevf_handle_drop_intr(struct mcevf_pf *pf)
  */
 static void mcevf_service_timer(struct timer_list *t)
 {
-	struct mcevf_pf *pf = from_timer(pf, t, serv_tmr);
+	struct mcevf_pf *pf = container_of(t, typeof(*pf), serv_tmr);
 
 	mcevf_handle_drop_intr(pf);
 	mod_timer(&pf->serv_tmr, round_jiffies(pf->serv_tmr_period + jiffies));
@@ -200,6 +211,7 @@ static int mcevf_vsi_sync_fltr(struct mcevf_vsi *vsi)
 	struct net_device *netdev = vsi->netdev;
 	struct mcevf_pf *pf = vsi->back;
 	struct mcevf_hw *hw = &pf->hw;
+	int err = 0;
 
 	if (!vsi->netdev)
 		return -EINVAL;
@@ -213,12 +225,26 @@ static int mcevf_vsi_sync_fltr(struct mcevf_vsi *vsi)
 
 		/* grab the netdev's addr_list_lock */
 		netif_addr_lock_bh(netdev);
-		__dev_uc_sync(netdev, mcevf_add_uc_filter, mcevf_del_uc_filter);
+		err = __dev_uc_sync(netdev, mcevf_add_uc_filter,
+				    mcevf_del_uc_filter);
 		__dev_mc_sync(netdev, mcevf_add_mc_filter, mcevf_del_mc_filter);
 		/* our temp lists are populated. release lock */
 		netif_addr_unlock_bh(netdev);
+
+		/* The mailbox requests can sleep, so the queued unicast
+		 * addresses must be programmed after dropping the address
+		 * list lock.
+		 */
+		mcevf_apply_uc_filters(vsi);
+		if (err) {
+			/* could not queue every address, retry later */
+			set_bit(MCEVF_VSI_UMAC_FLTR_CHANGED, vsi->state);
+		}
 	}
 
+	if (vsi->changed_flags & (IFF_ALLMULTI | IFF_PROMISC)) {
+		// hw->virtchnl.ops->set_notify_promisc_mode(hw, true);
+	}
 	if (vsi->changed_flags & IFF_ALLMULTI) {
 		if (vsi->current_netdev_flags & IFF_ALLMULTI)
 			hw->ops->set_mc_promisc(hw, true);
@@ -240,7 +266,7 @@ static int mcevf_vsi_sync_fltr(struct mcevf_vsi *vsi)
 			hw->ops->set_vlan_promisc(hw, false);
 		}
 	}
-	return 0;
+	return err;
 }
 
 /**
@@ -283,27 +309,6 @@ static void mcevf_sync_vlan_subtask(struct mcevf_pf *pf)
 	hw->ops->set_vlan_strip(hw, netdev->features);
 }
 
-static void mcevf_sync_fcs_subtask(struct mcevf_pf *pf)
-{
-	struct mcevf_vsi *vsi;
-	struct net_device *netdev;
-
-	if (!pf || !test_and_clear_bit(MCEVF_FLAG_PF_UPDATE_FCS, pf->flags))
-		return;
-
-	vsi = mcevf_get_main_vsi(pf);
-	if (!vsi || !vsi->netdev)
-		return;
-
-	netdev = vsi->netdev;
-	rtnl_lock();
-	if (test_bit(MCEVF_FLAG_NETDEV_STATE_FCS_ENA, pf->flags))
-		netdev->features |= NETIF_F_RXFCS;
-	else
-		netdev->features &= ~NETIF_F_RXFCS;
-	rtnl_unlock();
-}
-
 static void mcevf_pf_reset_subtask(struct mcevf_pf *pf)
 {
 	struct mcevf_hw *hw;
@@ -338,7 +343,7 @@ static void mcevf_pf_reset_subtask(struct mcevf_pf *pf)
 			set_bit(MCEVF_FLAG_FORCE_OPEN, pf->flags);
 			netdev_warn(netdev,
 				    "%s force open later because of reset hw failed!\n",
-				__func__);
+				    __func__);
 			return;
 		}
 
@@ -478,7 +483,6 @@ static void mcevf_service_task(struct work_struct *work)
 
 	mcevf_sync_fltr_subtask(pf);
 	mcevf_sync_vlan_subtask(pf);
-	mcevf_sync_fcs_subtask(pf);
 	mcevf_pf_reset_subtask(pf);
 	mcevf_watchdog_subtask(pf);
 	// mcevf_monitor_msix_vector(pf);
@@ -546,7 +550,6 @@ static inline struct mcevf_pf *mcevf_allocate_pf(struct device *dev)
  * @vsi: VSI being changed
  * @new_rx: new number of Rx queues
  * @new_tx: new number of Tx queues
- * @force: force the reconfiguration even if new counts are zero
  *
  * Only change the number of queues if new_tx, or new_rx is non-0.
  *
@@ -573,9 +576,11 @@ int mcevf_vsi_recfg_qs(struct mcevf_vsi *vsi, int new_rx, int new_tx,
 			 "Link is down, queue count change happens when link is brought up\n");
 		goto done;
 	}
+	// rtnl_lock();
 	mcevf_vsi_close(vsi);
 	mcevf_vsi_rebuild(vsi);
-	err = mcevf_vsi_open(vsi);
+	mcevf_vsi_open(vsi);
+	// rtnl_unlock();
 done:
 	return err;
 }
@@ -631,15 +636,30 @@ int mcevf_init_hw(struct mcevf_hw *hw)
 					   pci_resource_len(hw->pdev, bar_id));
 		hw->eth_bar_phy = pci_resource_start(hw->pdev, bar_id);
 		if (!(hw->eth_bar_base)) {
-			dev_err(dev, "pcim_iomap bar%u failed!\n", bar_id);
+			dev_err(dev, "pcim_iomap bar%u faild!\n", bar_id);
 			err = -EIO;
 			goto err_ioremap_eth;
 		}
-		dev_info(dev, "BAR%u PA:%016llx,SIZE:%08llu, VA=0x%016llx",
-			 bar_id, pci_resource_start(hw->pdev, bar_id),
-			 pci_resource_len(hw->pdev, bar_id),
-			 (uint64_t)(hw->eth_bar_base));
-
+		dev_info(dev, "BAR%u PA:%016llx,SIZE:0x%08llx, VA=0x%016lx",
+			 bar_id,
+			 (u64)pci_resource_start(hw->pdev, bar_id),
+			 (u64)pci_resource_len(hw->pdev, bar_id),
+			 (unsigned long)hw->eth_bar_base);
+#if 0
+		bar_id = MCEVF_RDMA_BAR_N20;
+		hw->rdma_bar_base = ioremap(pci_resource_start(hw->pdev, bar_id),
+					    pci_resource_len(hw->pdev, bar_id));
+		if (!(hw->rdma_bar_base)) {
+			dev_err(dev, "pcim_iomap bar%u faild!\n", bar_id);
+			err = -EIO;
+			goto err_ioremap_rdma;
+		}
+		dev_info(dev, "BAR%u PA:%016llx,SIZE:0x%08llx, VA=0x%016lx",
+			 bar_id,
+			 (u64)pci_resource_start(hw->pdev, bar_id),
+			 (u64)pci_resource_len(hw->pdev, bar_id),
+			 (unsigned long)hw->eth_bar_base);
+#endif
 		err = mcevf_get_n20_caps(hw);
 		if (err) {
 			dev_err(dev, "get n20 capabilities failed!");
@@ -700,7 +720,7 @@ static void mcevf_set_pf_caps(struct mcevf_pf *pf)
 
 static int mcevf_init_dcb(struct mcevf_pf *pf)
 {
-	struct mcevf_dcb *dcb = NULL;
+	struct mcevf_dcb *dcb;
 
 	dcb = devm_kzalloc(mcevf_pf_to_dev(pf), sizeof(*pf->dcb), GFP_KERNEL);
 	if (!dcb)
@@ -749,7 +769,6 @@ static int mcevf_init_pf(struct mcevf_pf *pf)
 
 	mutex_init(&hw->fdir_fltr_lock);
 	INIT_LIST_HEAD(&hw->fdir_list_head);
-
 	/* setup service timer and periodic service task */
 	timer_setup(&pf->serv_tmr, mcevf_service_timer, 0);
 	if (pf->drop_intr_timer_en) {
@@ -786,6 +805,7 @@ static int mcevf_init_pf(struct mcevf_pf *pf)
 /**
  * mcevf_pf_vsi_setup - Set up a PF VSI
  * @pf: board private structure
+ * @pi: pointer to the port_info instance
  *
  * Returns pointer to the successfully allocated VSI software struct
  * on success, otherwise returns NULL on failure.
@@ -844,8 +864,8 @@ static irqreturn_t mcevf_misc_intr(int __always_unused irq, void *data)
 {
 	struct mcevf_pf *pf = data;
 
-	mcevf_mbx_clean_all_incoming_req(&pf->hw, mcevf_mbx_pf_event_req_isr,
-					 mcevf_mbx_pf_req_isr);
+	mcevf_mbx_clean_all_incomming_req(&pf->hw, mcevf_mbx_pf_event_req_isr,
+					  mcevf_mbx_pf_req_isr);
 	// none_work:
 	return IRQ_WAKE_THREAD;
 }
@@ -890,9 +910,9 @@ static int mcevf_req_irq_msix_misc(struct mcevf_pf *pf)
 	if (!pf->int_name[0])
 		snprintf(pf->int_name, sizeof(pf->int_name) - 1, "%s-%s:misc",
 			 dev_driver_string(dev), dev_name(dev));
-	err = devm_request_threaded_irq(dev,
-					mcevf_get_irq_num(pf, pf->mbox_irq_base), mcevf_misc_intr,
-		mcevf_misc_intr_thread_fn, 0, pf->int_name, pf);
+	err = devm_request_threaded_irq(dev, mcevf_get_irq_num(pf, pf->mbox_irq_base),
+					mcevf_misc_intr, mcevf_misc_intr_thread_fn,
+					0, pf->int_name, pf);
 	if (err) {
 		dev_err(dev, "devm_request_threaded_irq for %s failed",
 			pf->int_name);
@@ -918,7 +938,7 @@ static void mcevf_notify_pf_probe_info(struct mcevf_hw *hw)
 
 /**
  * mcevf_inetaddr_event - IPv4 address notifier callback
- * @nb: notifier block
+ * @notifier_block: notifier block
  * @event: event type (NETDEV_UP, NETDEV_DOWN)
  * @ptr: pointer to event data (struct in_ifaddr)
  *
@@ -958,11 +978,12 @@ static int mcevf_inetaddr_event(struct notifier_block *nb, unsigned long event,
 		if (hw->virtchnl.ops->set_ipv4_addr) {
 			err = hw->virtchnl.ops->set_ipv4_addr(hw, ipv4_addr);
 			if (err) {
-				netdev_err(netdev,
-					   "IPv4 address %pI4 conflicts with another VF in the same VLAN - configuration rejected (err:%d)\n",
+				netdev_err(
+					netdev,
+					"IPv4 address %pI4 conflicts with another VF in the same VLAN - configuration rejected (err:%d)\n",
 					&ipv4_addr, err);
 				/* Do NOT delete the IP address - just report the conflict */
-				return NOTIFY_DONE;
+				return NOTIFY_BAD;
 			}
 		}
 		break;
@@ -997,10 +1018,15 @@ static void mcevf_unregister_notifier(struct mcevf_pf *pf)
 	unregister_inetaddr_notifier(&pf->nb);
 }
 
+static void mcevf_deinit_pf(struct mcevf_pf *pf);
+static void mcevf_deinit_hw(struct mcevf_pf *pf);
+static void mcevf_free_irq_msix_misc(struct mcevf_pf *pf);
+static void mcevf_remove_mbx_irq(struct mcevf_pf *pf);
+
 /**
  * mcevf_probe - Device initialization routine
  * @pdev: PCI device information struct
- * @id: entry in mcevf_pci_tbl
+ * @ent: entry in mcevf_pci_tbl
  *
  * Returns 0 on success, negative on failure
  */
@@ -1018,10 +1044,8 @@ static int mcevf_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 		return err;
 
 	pf = mcevf_allocate_pf(dev);
-	if (!pf) {
-		err = -ENOMEM;
-		goto err_regions;
-	}
+	if (!pf)
+		return -ENOMEM;
 
 	/* set up for high or low DMA */
 	err = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(64));
@@ -1029,7 +1053,7 @@ static int mcevf_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 		err = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
 		if (err) {
 			dev_err(dev, "DMA configuration failed: 0x%x\n", err);
-			goto err_regions;
+			return err;
 		}
 	}
 
@@ -1067,10 +1091,8 @@ static int mcevf_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	pci_save_state(pdev);
 
 	err = mcevf_init_dcb(pf);
-	if (err) {
-		dev_err(dev, "mcevf_init_dcb failed: %d", err);
-		goto err_init_hw;
-	}
+	if (err)
+		goto err_init_dcb;
 	err = mcevf_init_hw(hw);
 	if (err) {
 		dev_err(dev, "mcevf_init_hw failed: %d", err);
@@ -1127,7 +1149,7 @@ static int mcevf_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	err = mcevf_req_irq_msix_misc(pf);
 	if (err) {
 		dev_err(dev, "setup of misc vector failed: %d", err);
-		goto err_setup_pf_sw;
+		goto err_misc_irq;
 	}
 	/* ready to go, so clear down state bit */
 	clear_bit(MCEVF_DOWN, pf->state);
@@ -1156,6 +1178,10 @@ static int mcevf_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	return 0;
 
 err_netdev_reg:
+	mcevf_service_task_stop(pf);
+	mcevf_remove_mbx_irq(pf);
+	mcevf_free_irq_msix_misc(pf);
+err_misc_irq:
 	mcevf_vsi_release_all(pf);
 err_setup_pf_sw:
 	set_bit(MCEVF_DOWN, pf->state);
@@ -1167,8 +1193,14 @@ err_init_vsi_stats:
 	devm_kfree(dev, pf->vsi);
 	pf->vsi = NULL;
 err_init_pf:
+	mcevf_service_task_stop(pf);
+	mcevf_deinit_pf(pf);
+	mcevf_deinit_hw(pf);
+	mcevf_deinit_dcb(pf);
+	goto err_regions;
 err_init_hw:
 	mcevf_deinit_dcb(pf);
+err_init_dcb:
 	pci_clear_master(pdev);
 	pci_release_mem_regions(pdev);
 err_regions:
