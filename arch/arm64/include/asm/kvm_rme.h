@@ -47,6 +47,9 @@ enum realm_state {
 
 #define REALM_HUGETLB_FOLIO_NUM 509
 
+/* Maximum level of the RMM's RTT (stage-2) translation tables */
+#define RMM_RTT_MAX_LEVEL	3
+
 /* Collect realm mapped folios */
 struct realm_hugetlb_folios {
 	struct list_head page_node;
@@ -84,6 +87,12 @@ struct realm {
 	KABI_EXTEND(struct list_head page_list)
 	KABI_EXTEND(struct list_head hugetlb_page_list)
 	KABI_EXTEND(struct realm_hugetlb_folios *cur_rhf)
+
+	/* PA of the RMM vUMMU object backing the realm UMMU register window */
+	KABI_EXTEND(phys_addr_t vummu_pa)
+	/* SPIs the realm UMMU uses for its event queue and global error IRQs */
+	KABI_EXTEND(unsigned int ummu_event_spi)
+	KABI_EXTEND(unsigned int ummu_gerror_spi)
 };
 
 /**
