@@ -3128,20 +3128,6 @@ int rns_tcc_prewrite_count(struct rns_area *area, u64 *count)
 	return 0;
 }
 
-bool rns_gate_deny(struct rns_chain *chain)
-{
-	unsigned long flags;
-	bool denied;
-
-	spin_lock_irqsave(&rns_tcc_lock, flags);
-	denied = !chain || !chain->handle || chain->retired || chain->area->retired ||
-		chain->area->loader ||
-		((chain->gate.frozen || chain->area->gate.frozen) &&
-		 !rns_replayer_matches_locked(chain));
-	spin_unlock_irqrestore(&rns_tcc_lock, flags);
-	return denied;
-}
-
 /**
  * rns_fork_wait_status - inspect a held scope without admitting a new producer
  * @chain: held original chain
