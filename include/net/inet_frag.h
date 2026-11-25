@@ -102,11 +102,10 @@ struct inet_frag_queue {
 	KABI_REPLACE(u8	mono_delivery_time, u8 tstamp_type)
 	__u8			flags;
 	u16			max_size;
-	unsigned int		truesize;
 	struct fqdir		*fqdir;
 	struct rcu_head		rcu;
 
-	KABI_RESERVE(1)
+	KABI_USE(1, unsigned int truesize)
 	KABI_RESERVE(2)
 };
 
