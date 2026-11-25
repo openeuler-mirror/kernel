@@ -141,7 +141,8 @@ void __init tlbid_data_reset(void)
 		}
 	}
 
-	for_each_possible_cpu(cpu) {
+	/* cpu_domain[] rows are numbered by CPU count, not by CPU id. */
+	for (cpu = 0; cpu < num_possible_cpus(); cpu++) {
 		kfree(tlbid_data.cpu_domain[cpu]);
 		tlbid_data.cpu_domain[cpu] = NULL;
 	}
@@ -265,14 +266,15 @@ int __init parse_tlbid_topology(void)
 	pr_info("ACPI report %d TLBI Domain(s).\n", tlbid_data.nr_acpi_domain);
 
 	/*
-	 * Allocate a sparse table to map the CPU count to domain list sharing
+	 * Allocate a dense table to map the CPU count to domain list sharing
 	 * the same CPU count.
 	 *
 	 * NOTICE: Each domain is assumed to contain all system-wide SMMUs,
 	 * Any broadcast in a specific domain must wait replies from all SMMUs
 	 * before it complete.
 	 */
-	for_each_possible_cpu(cpu) {
+	/* cpu_domain[] rows are numbered by CPU count, not by CPU id. */
+	for (cpu = 0; cpu < num_possible_cpus(); cpu++) {
 		tlbid_data.cpu_domain[cpu] =
 			kcalloc(tlbid_data.nr_acpi_domain,
 				sizeof(struct tlbi_domain), GFP_KERNEL);
