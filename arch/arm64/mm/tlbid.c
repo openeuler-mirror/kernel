@@ -255,7 +255,7 @@ domain0:
  */
 int __init parse_tlbid_topology(void)
 {
-	struct tlbi_domain *src, *dst;
+	struct tlbi_domain *src, *dst, *keep;
 	struct tlbi_target *target;
 	int cpu, err = 0;
 	s32 i;
@@ -304,12 +304,20 @@ int __init parse_tlbid_topology(void)
 	}
 
 	/* Move each domain data onto the right position in sparse table */
+	keep = &tlbid_data.cpu_domain[0][0];
 	for (i = 0; i < tlbid_data.nr_acpi_domain; i++) {
 		src = &tlbid_data.cpu_domain[0][i];
 		cpu = cpumask_weight(&(src->cpumask));
 
-		if (cpu == 1)
+		if (cpu == 1) {
+			if (src != keep) {
+				*keep = *src;
+				cpumask_clear(&src->cpumask);
+				src->id = TLBI_INV_DOMAIN;
+			}
+			keep++;
 			continue;
+		}
 
 		if (cpu == 0) {
 			pr_err("TLBI Domain %d has no CPU\n", i);
