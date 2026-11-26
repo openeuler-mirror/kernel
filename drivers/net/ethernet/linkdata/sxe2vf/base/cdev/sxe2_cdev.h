@@ -4,14 +4,15 @@
  *
  * @file: sxe2_cdev.h
  * @author: Linkdata
- * @date: 2025.02.16
+ * @date: 2026.11.02
  * @brief:
  * @note:
  */
 
 #ifndef __SXE2_CDEV_H__
 #define __SXE2_CDEV_H__
-
+#include <linux/cdev.h>
+#include <linux/device.h>
 #include <linux/semaphore.h>
 
 struct sxe2_cdev_info {

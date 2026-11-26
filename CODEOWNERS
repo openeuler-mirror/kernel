@@ -461,6 +461,7 @@
 /drivers/infiniband/ @yuehaibing_planb
 /drivers/infiniband/hw/hns/ @hellotcc
 /drivers/infiniband/hw/nebula-matrix/ @nebulamatrix_rdma @peterpangogogo @howard_lu
+/drivers/infiniband/hw/sxe2rdma/ @Ly526210000
 /drivers/iommu/ @chen-jun-hw
 /drivers/iommu/hisilicon/ @fangfeng123 @Tankll2021 @gongleihuawei
 /drivers/iommu/intel/ @zeng_zhaorong @juntianlinux
@@ -537,6 +538,7 @@
 /drivers/net/ethernet/motorcomm/ @Frank_Sae
 /drivers/net/ethernet/mucse/ @sinat_17738335 @qich @AlphaLan2025 @huzhitao @gcw_EzAoulpf @eaglew-forge
 /drivers/net/ethernet/wangxun/ @duanqiangwen @linyuexie1
+/drivers/net/ethernet/linkdata/ @Ly526210000
 /drivers/net/phy/motorcomm.c @Frank_Sae
 /drivers/net/phy/amd.c @kile2009 @sming56_admin
 /drivers/net/phy/intel-xway.c @zeng_zhaorong @juntianlinux
