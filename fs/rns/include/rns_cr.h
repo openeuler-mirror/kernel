@@ -184,6 +184,19 @@ int rns_path_identity_decode(struct vfsmount *mount,
 			     struct rns_file_identity *identity);
 
 /**
+ * rns_path_file_decode - resolve a non-directory in its validated native view
+ * @mount: held original native view selected by the saved mount route
+ * @saved: validated descriptor from storage
+ * @identity: required owned output, cleared on failure
+ * Context: Sleepable. A full filesystem mount can use a disconnected alias
+ * for the exact inode. A subtree mount still requires a contained alias.
+ * Return: Zero or errno; release successful output with rns_path_file_put.
+ */
+int rns_path_file_decode(struct vfsmount *mount,
+			 const struct rns_saved_identity *saved,
+			 struct rns_file_identity *identity);
+
+/**
  * rns_path_directory_decode_native - decode a filesystem-scoped private parent
  * @mount: held original mount already matched by the saved route
  * @saved: complete persisted native directory identity
@@ -423,17 +436,15 @@ const struct path *rns_trash_path(const struct rns_trash_ref *reference);
  * Errors retain the final reference for retry.
  */
 int rns_trash_release(struct rns_trash_ref *reference);
-struct rns_trash_ref *rns_trash_round_prepare(const struct path *victim, const char *name,
-					      bool *created);
 /**
- * rns_trash_round_lookup - borrow an exact existing round preservation link
+ * rns_trash_round_prepare - preserve an object version for a saved round
  * @victim: held native inode view
  * @name: deterministic round basename
- * Does not create a link or its directory. The caller must already know that
- * the persistent history owns the link; use rns_trash_forget() on the handle.
- * Return: Owned transient handle, ENOENT for a clean miss, or a validation error.
+ * @created: receives whether the link was newly created
+ * Return: Owned preservation reference or an error.
  */
-struct rns_trash_ref *rns_trash_round_lookup(const struct path *victim, const char *name);
+struct rns_trash_ref *rns_trash_round_prepare(const struct path *victim, const char *name,
+					      bool *created);
 void rns_trash_retire(struct rns_trash_ref *reference);
 int rns_trash_mount_sync(struct vfsmount *mount, const struct rns_saved_identity *parent);
 
