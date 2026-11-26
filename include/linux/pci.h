@@ -514,7 +514,12 @@ struct pci_dev {
 	u16		pasid_cap;	/* PASID Capability offset */
 	u16		pasid_features;
 #endif
-#ifdef CONFIG_PCI_P2PDMA
+/*
+ * The x86 kABI baseline was built without CONFIG_PCI_P2PDMA and keeps the
+ * pointer in a reserve slot instead. arm64 already has the option enabled
+ * with the field in the upstream position, so keep that position there.
+ */
+#if IS_ENABLED(CONFIG_PCI_P2PDMA) && !IS_ENABLED(CONFIG_X86)
 	struct pci_p2pdma __rcu *p2pdma;
 #endif
 #ifdef CONFIG_PCI_DOE
@@ -536,7 +541,11 @@ struct pci_dev {
 	unsigned long   slot_being_removed_rescanned;
 	struct pci_dev  *rpdev; /* root port pci_dev */
 
+#if IS_ENABLED(CONFIG_PCI_P2PDMA) && IS_ENABLED(CONFIG_X86)
+	KABI_USE(1, struct pci_p2pdma __rcu *p2pdma)
+#else
 	KABI_RESERVE(1)
+#endif
 	KABI_RESERVE(2)
 	KABI_RESERVE(3)
 	KABI_RESERVE(4)
