@@ -4,7 +4,7 @@
  *
  * @file: sxe2vf_netdev.c
  * @author: Linkdata
- * @date: 2025.02.16
+ * @date: 2026.11.02
  * @brief:
  * @note:
  */
@@ -704,6 +704,7 @@ STATIC const struct net_device_ops sxe2vf_netdev_ops = {
 		.ndo_open = sxe2vf_open,
 		.ndo_stop = sxe2vf_stop,
 		.ndo_start_xmit = sxe2vf_xmit,
+		.ndo_tx_timeout = sxe2vf_tx_timeout,
 		.ndo_set_mac_address = sxe2vf_set_mac_address,
 		.ndo_set_rx_mode = sxe2vf_set_rx_mode,
 		.ndo_validate_addr = eth_validate_addr,

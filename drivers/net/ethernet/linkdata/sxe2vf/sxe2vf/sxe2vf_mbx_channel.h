@@ -4,7 +4,7 @@
  *
  * @file: sxe2vf_mbx_channel.h
  * @author: Linkdata
- * @date: 2025.02.16
+ * @date: 2026.11.02
  * @brief:
  * @note:
  */
@@ -20,7 +20,8 @@ struct sxe2vf_adapter;
 
 #define SXE2VF_MSG_RETRY_INTERVAL 10
 #define SXE2VF_MSG_RETRY_COUNT 3
-#define SXE2VF_MSG_WB_WAIT_INTERVAL 10
+#define SXE2VF_MSG_POLLING_INTERVAL_MIN 10
+#define SXE2VF_MSG_POLLING_INTERVAL_MAX 20
 #define SXE2VF_MSG_RQ_WEIGHT 256
 
 #define SXE2VF_MBX_Q_DESC_CNT 32

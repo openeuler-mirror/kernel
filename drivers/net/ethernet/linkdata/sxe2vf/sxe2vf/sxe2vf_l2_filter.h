@@ -4,7 +4,7 @@
  *
  * @file: sxe2vf_l2_filter.h
  * @author: Linkdata
- * @date: 2025.02.16
+ * @date: 2026.11.02
  * @brief:
  * @note:
  */
@@ -127,6 +127,8 @@ int sxe2vf_mac_addr_del(struct sxe2vf_adapter *adapter, const u8 *addr,
 			enum sxe2vf_mac_owner owner);
 
 s32 sxe2vf_dev_mac_add(struct sxe2vf_adapter *adapter);
+
+s32 sxe2vf_rdma_multi_mac_addr_clean(struct sxe2vf_adapter *adapter);
 
 void sxe2vf_l2_filter_rules_restore(struct sxe2vf_adapter *adapter);
 
