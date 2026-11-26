@@ -1,0 +1,6 @@
+__pycache__/
+build/
+nds*.so
+libnds.so*
+.*.d
+/nds_example
