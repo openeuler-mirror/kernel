@@ -496,11 +496,9 @@ REQUEST explicitly continues an errored save; cancellation checks ownership,
 generation and state. Ordinary SDK descriptor close is neither EXIT nor DEL.
 
 During STOP, when both the workspace file and history storage are on ext4,
-RNS can batch ordinary overwrites in the same checkpoint that reuse an
-already confirmed preservation link. Each batch is limited to 32 records
-and 512 KiB of encoded data. First-time preservation and other operations
-remain on the single-record path. The disk format and meaning of SAVED
-are unchanged.
+RNS can batch ordinary overwrites in the same checkpoint. Each batch is
+limited to 32 records and 512 KiB of encoded data. Other operations remain
+on the single-record path.
 
 If a batch header may have been written when STOP fails, a repeat REQUEST
 confirms the same candidate. CANCEL and DEL also confirm it before thawing

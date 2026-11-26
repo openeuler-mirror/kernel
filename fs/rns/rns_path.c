@@ -854,10 +854,12 @@ int rns_path_identity_encode(const struct rns_file_identity *identity,
 /**
  * struct rns_identity_decode - exact object and mount-view decode requirements
  * @saved: caller-held immutable identity
- * @root: held original mount root
+ * @sb: filesystem selected by the validated mount route
+ * @root: required mount root, or NULL for a non-directory on a full view
  */
 struct rns_identity_decode {
 	const struct rns_saved_identity *saved;
+	struct super_block *sb;
 	struct dentry *root;
 };
 
@@ -865,22 +867,23 @@ struct rns_identity_decode {
  * rns_identity_acceptable - require an original object within the selected view
  * @opaque: decode requirements retained by the caller
  * @entry: filesystem-provided candidate
- * Return: One only for matching native identity and mount-root containment.
+ * Return: One only for matching native identity and any required containment.
  */
 static int rns_identity_acceptable(void *opaque, struct dentry *entry)
 {
 	const struct rns_identity_decode *decode = opaque;
 	struct inode *inode = d_inode(entry);
 
-	return inode && inode->i_ino == decode->saved->ino &&
+	return inode && inode->i_sb == decode->sb &&
+		inode->i_ino == decode->saved->ino &&
 		inode->i_generation == decode->saved->generation &&
 		(inode->i_mode & S_IFMT) == decode->saved->mode &&
-		is_subdir(entry, decode->root);
+		(!decode->root || is_subdir(entry, decode->root));
 }
 
 static int rns_identity_decode_at(struct vfsmount *mount,
 				  const struct rns_saved_identity *saved,
-				  struct rns_file_identity *identity, bool native)
+				  struct rns_file_identity *identity, struct dentry *root)
 {
 	struct rns_identity_decode decode;
 	u32 handle[RNS_IDENTITY_HANDLE_WORDS];
@@ -901,11 +904,12 @@ static int rns_identity_decode_at(struct vfsmount *mount,
 		return -ESTALE;
 	memcpy(handle, saved->handle, sizeof(handle));
 	decode = (struct rns_identity_decode) {
-		.saved = saved, .root = native ? mount->mnt_sb->s_root : mount->mnt_root,
+		.saved = saved, .sb = mount->mnt_sb, .root = root,
 	};
 	path.mnt = mount;
 	path.dentry = exportfs_decode_fh(mount, (struct fid *)handle, saved->handle_words,
-					 saved->handle_type, rns_identity_acceptable, &decode);
+					 saved->handle_type,
+					 root ? rns_identity_acceptable : NULL, &decode);
 	if (IS_ERR(path.dentry))
 		return PTR_ERR(path.dentry);
 	if (!path.dentry)
@@ -920,7 +924,24 @@ int rns_path_identity_decode(struct vfsmount *mount,
 			     const struct rns_saved_identity *saved,
 			     struct rns_file_identity *identity)
 {
-	return rns_identity_decode_at(mount, saved, identity, false);
+	return rns_identity_decode_at(mount, saved, identity,
+				      mount ? mount->mnt_root : NULL);
+}
+
+int rns_path_file_decode(struct vfsmount *mount,
+			 const struct rns_saved_identity *saved,
+			 struct rns_file_identity *identity)
+{
+	struct dentry *root;
+
+	if (!mount || !saved || saved->mode == S_IFDIR) {
+		if (identity)
+			*identity = (struct rns_file_identity) {};
+		return -EINVAL;
+	}
+	/* A cold file's dentry may have no parent even when the inode has a name. */
+	root = mount->mnt_root == mount->mnt_sb->s_root ? NULL : mount->mnt_root;
+	return rns_identity_decode_at(mount, saved, identity, root);
 }
 
 int rns_path_directory_decode_native(struct vfsmount *mount,
@@ -931,7 +952,8 @@ int rns_path_directory_decode_native(struct vfsmount *mount,
 		*identity = (struct rns_file_identity) {};
 	if (!saved || saved->mode != S_IFDIR)
 		return -EINVAL;
-	return rns_identity_decode_at(mount, saved, identity, true);
+	return rns_identity_decode_at(mount, saved, identity,
+				      mount ? mount->mnt_sb->s_root : NULL);
 }
 
 int rns_path_view_encode(struct vfsmount *mount, struct rns_saved_identity *saved)
