@@ -2458,6 +2458,12 @@ CONFIG_NVME_TARGET_TCP=m
 # end of NVME Support
 
 #
+# NDS Support
+#
+CONFIG_NDS=m
+# end of NDS Support
+
+#
 # Misc devices
 #
 CONFIG_SENSORS_LIS3LV02D=m
