@@ -11,6 +11,9 @@
 #include <linux/xarray.h>
 #include <linux/property.h>
 
+struct files_struct;
+struct file;
+
 #define UB_MAX_TID_BITS 20U
 #define UB_MAX_TID ((1 << UB_MAX_TID_BITS) - 1)
 
@@ -708,6 +711,28 @@ void ummu_core_tlb_inv_walk(struct iommu_domain *domain, unsigned long iova,
  */
 const struct tid_ops *ummu_core_get_tid_ops(enum default_tid_ops_types type);
 
+/**
+ * ummu_core_get_tid_file - Find the file of the UMMU tid misc device in a task's
+ *                          file descriptor table.
+ * @files: target task's files_struct(typically current->files)
+ *
+ * Scans @files for the open file whose f_op matches the UMMU tid misc
+ * device's file_operations (@misc_fops) and returns the corresponding file.
+ *
+ * The API is not thread-safe: the returned fd may be closed or reused by
+ * another thread after the call returns. The caller must guarantee the
+ * target task does not concurrently mutate its fd table (e.g. the task is
+ * not yet running or is frozen).
+ *
+ * Context: Process context; acquire files->file_lock internally.
+ *
+ * Constraints: The caller must ensure that the reference count of the
+ * tid file is normal. After the file get operation is performed,the
+ * corresponding put file operation must be performed.
+ *
+ * Return: file on success or null error
+ */
+struct file *ummu_core_get_tid_file(struct files_struct *files);
 #else
 static inline int ummu_sva_grant_range(struct iommu_sva *sva, void *va,
 				       size_t size, int perm, void *cookie)
@@ -854,6 +879,11 @@ static inline void ummu_core_tlb_inv_walk(struct iommu_domain *domain, unsigned 
 
 static inline
 const struct tid_ops *ummu_core_get_tid_ops(enum default_tid_ops_types type)
+{
+	return NULL;
+}
+
+static inline struct file *ummu_core_get_tid_file(struct files_struct *files)
 {
 	return NULL;
 }

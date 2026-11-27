@@ -16,6 +16,7 @@
 #include <linux/slab.h>
 #include <linux/fs.h>
 #include <linux/property.h>
+#include <linux/fdtable.h>
 
 #include "ummu_core_priv.h"
 
@@ -928,3 +929,27 @@ void tid_misc_exit(void)
 {
 	misc_deregister(&tid_misc_device);
 }
+
+struct file *ummu_core_get_tid_file(struct files_struct *files)
+{
+	struct file *file, *tid_file = NULL;
+	struct fdtable *fdt;
+	int fd;
+
+	if (!files)
+		return NULL;
+
+	spin_lock(&files->file_lock);
+	fdt = files_fdtable(files);
+	for (fd = 0; fd < fdt->max_fds; fd++) {
+		file = rcu_dereference_check_fdtable(files, fdt->fd[fd]);
+		if (file && file->f_op == &misc_fops) {
+			get_file(file);
+			tid_file = file;
+			break;
+		}
+	}
+	spin_unlock(&files->file_lock);
+	return tid_file;
+}
+EXPORT_SYMBOL_GPL(ummu_core_get_tid_file);
