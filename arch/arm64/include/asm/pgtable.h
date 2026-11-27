@@ -1328,6 +1328,22 @@ extern void contpte_clear_young_dirty_ptes(struct vm_area_struct *vma,
 				unsigned long addr, pte_t *ptep,
 				unsigned int nr, cydp_t flags);
 
+#define arch_remap_pte_range_map_size arch_remap_pte_range_map_size
+static inline unsigned long arch_remap_pte_range_map_size(unsigned long addr,
+					unsigned long end, unsigned long pfn)
+{
+	if (end - addr < CONT_PTE_SIZE)
+		return PAGE_SIZE;
+
+	if (!IS_ALIGNED(addr, CONT_PTE_SIZE))
+		return PAGE_SIZE;
+
+	if (!IS_ALIGNED(PFN_PHYS(pfn), CONT_PTE_SIZE))
+		return PAGE_SIZE;
+
+	return CONT_PTE_SIZE;
+}
+
 static __always_inline void contpte_try_fold(struct mm_struct *mm,
 				unsigned long addr, pte_t *ptep, pte_t pte)
 {
