@@ -40,8 +40,10 @@ extern void *__memcpy(void *, const void *, __kernel_size_t);
 extern int memcpy_mc(void *, const void *, __kernel_size_t);
 extern int __memcpy_mc(void *, const void *, __kernel_size_t);
 #else
-#define memcpy_mc(dst, src, len) __memcpy(dst, src, len)
-#define __memcpy_mc(dst, src, len) __memcpy(dst, src, len)
+#define memcpy_mc(dst, src, len) \
+	({ __memcpy(dst, src, len); 0; })
+#define __memcpy_mc(dst, src, len) \
+	({ __memcpy(dst, src, len); 0; })
 #endif
 
 #define __HAVE_ARCH_MEMMOVE
