@@ -2,8 +2,6 @@
 
 struct io_sq_data {
 	refcount_t		refs;
-	/* one for all the rings, one for the thread: the last put frees */
-	refcount_t		free_refs;
 	atomic_t		park_pending;
 	struct mutex		lock;
 
@@ -19,6 +17,12 @@ struct io_sq_data {
 	pid_t			task_tgid;
 
 	unsigned long		state;
+	/*
+	 * One reference for all the rings, one for the thread; the last put
+	 * frees the sqd. Keep the old completion's slot so offsets of the
+	 * following fields stay kABI-compatible.
+	 */
+	KABI_REPLACE(struct completion exited, refcount_t free_refs)
 	ktime_t			sq_thread_wakeup_period;
 	struct hrtimer		timer;
 };
