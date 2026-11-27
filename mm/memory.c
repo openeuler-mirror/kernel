@@ -2560,14 +2560,22 @@ static int remap_pte_range(struct mm_struct *mm, pmd_t *pmd,
 		return -ENOMEM;
 	arch_enter_lazy_mmu_mode();
 	do {
-		BUG_ON(!pte_none(ptep_get(pte)));
-		if (!pfn_modify_allowed(pfn, prot)) {
-			err = -EACCES;
-			break;
+		unsigned long size = arch_remap_pte_range_map_size(addr, end, pfn);
+		unsigned int nr = PFN_DOWN(size), i;
+
+		for (i = 0; i < nr; i++) {
+			BUG_ON(!pte_none(ptep_get(pte + i)));
+			if (!pfn_modify_allowed(pfn + i, prot)) {
+				err = -EACCES;
+				goto out;
+			}
 		}
-		set_pte_at(mm, addr, pte, pte_mkspecial(pfn_pte(pfn, prot)));
-		pfn++;
-	} while (pte++, addr += PAGE_SIZE, addr != end);
+		set_ptes(mm, addr, pte, pte_mkspecial(pfn_pte(pfn, prot)), nr);
+		pfn += nr;
+		pte += nr;
+		addr += size;
+	} while (addr != end);
+out:
 	arch_leave_lazy_mmu_mode();
 	pte_unmap_unlock(mapped_pte, ptl);
 	return err;
