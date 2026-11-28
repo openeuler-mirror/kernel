@@ -36,7 +36,7 @@ struct uburma_uobj *uobj_alloc_begin(const struct uobj_type *type,
 
 	/* Cleanup is running. Calling this should have been impossible */
 	if (!down_read_trylock(&ufile->cleanup_rwsem)) {
-		uburma_log_warn(
+		uburma_log_warn_rl(
 			"uobj: cleanup is running while allocating an uobject\n");
 		return ERR_PTR(-EIO);
 	}
@@ -66,7 +66,7 @@ void uobj_alloc_commit(struct uburma_uobj *uobj)
 
 void uobj_alloc_abort(struct uburma_uobj *uobj)
 {
-	uburma_log_debug("uobj allocation is aborted: %s.\n", __func__);
+	uburma_log_debug_rl("uobj allocation is aborted: %s.\n", __func__);
 	uobj->type->type_class->alloc_abort(uobj);
 	up_read(&uobj->ufile->cleanup_rwsem);
 }
@@ -285,7 +285,7 @@ static struct uburma_uobj *uobj_idr_alloc_begin(const struct uobj_type *type,
 
 	ret = uobj_cg_try_charge(uobj);
 	if (ret != 0) {
-		uburma_log_warn("cgroup charge failed");
+		uburma_log_warn_rl("cgroup charge failed");
 		goto remove;
 	}
 	return uobj;
@@ -520,25 +520,25 @@ void uburma_uobj_batch_del_enable(struct ubcore_ops *ops,
 				  bool *enable_batch_class, bool *is_batch)
 {
 	if (ops->destroy_jetty_batch) {
-		uburma_log_debug("destroy jetty batch exists\n");
+		uburma_log_debug_rl("destroy jetty batch exists\n");
 		enable_batch_class[BATCH_DELETE_JETTY] = true;
 		*is_batch = true;
 	}
 
 	if (ops->destroy_jfs_batch) {
-		uburma_log_debug("destroy jfs batch exists\n");
+		uburma_log_debug_rl("destroy jfs batch exists\n");
 		enable_batch_class[BATCH_DELETE_JFS] = true;
 		*is_batch = true;
 	}
 
 	if (ops->destroy_jfr_batch) {
-		uburma_log_debug("destroy jfr batch exists\n");
+		uburma_log_debug_rl("destroy jfr batch exists\n");
 		enable_batch_class[BATCH_DELETE_JFR] = true;
 		*is_batch = true;
 	}
 
 	if (ops->destroy_jfc_batch) {
-		uburma_log_debug("destroy jfc batch exists\n");
+		uburma_log_debug_rl("destroy jfc batch exists\n");
 		enable_batch_class[BATCH_DELETE_JFC] = true;
 		*is_batch = true;
 	}
@@ -609,7 +609,7 @@ int __must_check uobj_remove_commit(struct uburma_uobj *uobj)
 	ret = uobj_try_lock(uobj, true);
 	if (ret) {
 		up_read(&ufile->cleanup_rwsem);
-		uburma_log_warn("Failed to lock uobj\n");
+		uburma_log_warn_rl("Failed to lock uobj\n");
 		return ret;
 	}
 
@@ -627,13 +627,13 @@ int __must_check uobj_remove_commit_batch(struct uburma_uobj **uobj_arr,
 	int i;
 
 	if (!uobj_arr || arr_num <= 0 || !bad_index) {
-		uburma_log_err("Invalid parameter.\n");
+		uburma_log_err_rl("Invalid parameter.\n");
 		return -EINVAL;
 	}
 
 	for (i = 0; i < arr_num; ++i) {
 		if (IS_ERR_OR_NULL(uobj_arr[i])) {
-			uburma_log_err("Invalid uobj, index: %d.\n", i);
+			uburma_log_err_rl("Invalid uobj, index: %d.\n", i);
 			return -EINVAL;
 		}
 	}
@@ -649,7 +649,7 @@ int __must_check uobj_remove_commit_batch(struct uburma_uobj **uobj_arr,
 		ret = uobj_try_lock(uobj, true);
 		if (ret) {
 			up_read(&ufile->cleanup_rwsem);
-			uburma_log_warn("Failed to lock uobj\n");
+			uburma_log_warn_rl("Failed to lock uobj\n");
 			return ret;
 		}
 	}
@@ -896,7 +896,7 @@ static int uburma_free_jfc(struct uburma_uobj *uobj,
 	} else {
 		ret = ubcore_free_jfc(jfc, NULL);
 		if (ret) {
-			uburma_log_err("Failed to free jfc, id: %u, ret: %d, why: %d.\n",
+			uburma_log_err_rl("Failed to free jfc, id: %u, ret: %d, why: %d.\n",
 				jfc_id, ret, why);
 			if (why != UBURMA_REMOVE_DESTROY) {
 				rcu_assign_pointer(jfc->jfc_cfg.jfc_context, NULL);
@@ -945,7 +945,7 @@ static int uburma_free_jfc_batch(struct uburma_uobj **uobj_arr, int arr_num,
 		jfc_uobj_arr[i] =
 			container_of(uobj, struct uburma_jfc_uobj, uobj);
 		jfc_arr[i] = (struct ubcore_jfc *)uobj->object;
-		uburma_log_info("Delete jfc batch, jfc_id: %u, index: %u.\n", jfc_arr[i]->id, i);
+		uburma_log_info_rl("Delete jfc batch, jfc_id: %u, index: %u.\n", jfc_arr[i]->id, i);
 	}
 
 	ret = ubcore_delete_jfc_batch(jfc_arr, arr_num, bad_jfc_index);
@@ -961,7 +961,7 @@ static int uburma_free_jfc_batch(struct uburma_uobj **uobj_arr, int arr_num,
 		end_index = arr_num;
 	}
 
-	uburma_log_info("Delete jfc batch, ret: %d, bad_jfc_index: %d, why: %d.\n",
+	uburma_log_info_rl("Delete jfc batch, ret: %d, bad_jfc_index: %d, why: %d.\n",
 		ret, *bad_jfc_index, why);
 	if (ret != -EINVAL && ret != -EBUSY) {
 		for (i = 0; i < end_index; ++i) {
@@ -991,7 +991,7 @@ static int uburma_free_jfs(struct uburma_uobj *uobj,
 	if (jfs->jfs_opt.is_actived == true) {
 		ret = ubcore_delete_jfs((struct ubcore_jfs *)uobj->object);
 		if (ret) {
-			uburma_log_err("Failed to delete jfs, id: %u, ret: %d, why: %d.\n",
+			uburma_log_err_rl("Failed to delete jfs, id: %u, ret: %d, why: %d.\n",
 			jfs_id, ret, why);
 			if (why != UBURMA_REMOVE_DESTROY) {
 				rcu_assign_pointer(jfs->jfs_cfg.jfs_context, NULL);
@@ -1004,7 +1004,7 @@ static int uburma_free_jfs(struct uburma_uobj *uobj,
 	} else {
 		ret = ubcore_free_jfs(jfs, NULL);
 		if (ret) {
-			uburma_log_err("Failed to free jfs, id: %u, ret: %d, why: %d.\n",
+			uburma_log_err_rl("Failed to free jfs, id: %u, ret: %d, why: %d.\n",
 				jfs_id, ret, why);
 			if (why != UBURMA_REMOVE_DESTROY) {
 				rcu_assign_pointer(jfs->jfs_cfg.jfs_context, NULL);
@@ -1065,7 +1065,7 @@ static int uburma_free_jfs_batch(struct uburma_uobj **uobj_arr, int arr_num,
 		end_index = arr_num;
 	}
 
-	uburma_log_info(
+	uburma_log_info_rl(
 		"Delete jfs batch, ret: %d, bad_jfs_index: %d, why: %d.\n",
 		ret, *bad_jfs_index, why);
 
@@ -1095,7 +1095,7 @@ static int uburma_free_jfr(struct uburma_uobj *uobj,
 	if (jfr->jfr_opt.is_actived == true) {
 		ret = ubcore_delete_jfr((struct ubcore_jfr *)uobj->object);
 		if (ret) {
-			uburma_log_err("Failed to delete jfr, id: %u, ret: %d, why: %d.\n",
+			uburma_log_err_rl("Failed to delete jfr, id: %u, ret: %d, why: %d.\n",
 			jfr_id, ret, why);
 			if (why != UBURMA_REMOVE_DESTROY) {
 				rcu_assign_pointer(jfr->jfr_cfg.jfr_context, NULL);
@@ -1108,7 +1108,7 @@ static int uburma_free_jfr(struct uburma_uobj *uobj,
 	} else {
 		ret = ubcore_free_jfr((struct ubcore_jfr *)uobj->object, NULL);
 		if (ret) {
-			uburma_log_err("Failed to free jfr, id: %u, ret: %d, why: %d.\n",
+			uburma_log_err_rl("Failed to free jfr, id: %u, ret: %d, why: %d.\n",
 				jfr_id, ret, why);
 			if (why != UBURMA_REMOVE_DESTROY) {
 				rcu_assign_pointer(jfr->jfr_cfg.jfr_context, NULL);
@@ -1169,7 +1169,7 @@ static int uburma_free_jfr_batch(struct uburma_uobj **uobj_arr, int arr_num,
 		end_index = arr_num;
 	}
 
-	uburma_log_info(
+	uburma_log_info_rl(
 		"Delete jfr batch, ret: %d, bad_jfr_index: %d, why: %d.\n",
 		ret, *bad_jfr_index, why);
 
@@ -1200,7 +1200,7 @@ static int uburma_free_jetty(struct uburma_uobj *uobj,
 	if (jetty->jetty_opt.is_actived == true) {
 		ret = ubcore_delete_jetty(jetty);
 		if (ret) {
-			uburma_log_err("Failed to delete jetty, id: %u, ret: %d, why: %d.\n",
+			uburma_log_err_rl("Failed to delete jetty, id: %u, ret: %d, why: %d.\n",
 				jetty_id, ret, why);
 			if (why != UBURMA_REMOVE_DESTROY) {
 				rcu_assign_pointer(jetty->jetty_cfg.jetty_context, NULL);
@@ -1213,7 +1213,7 @@ static int uburma_free_jetty(struct uburma_uobj *uobj,
 	} else {
 		ret = ubcore_free_jetty(jetty, NULL);
 		if (ret) {
-			uburma_log_err("Failed to free jetty_id, id: %u, ret: %d, why: %d.\n",
+			uburma_log_err_rl("Failed to free jetty_id, id: %u, ret: %d, why: %d.\n",
 				jetty_id, ret, why);
 			if (why != UBURMA_REMOVE_DESTROY) {
 				rcu_assign_pointer(jetty->jetty_cfg.jetty_context, NULL);
@@ -1274,7 +1274,7 @@ static int uburma_free_jetty_batch(struct uburma_uobj **uobj_arr, int arr_num,
 		end_index = arr_num;
 	}
 
-	uburma_log_info(
+	uburma_log_info_rl(
 		"Delete jetty batch, ret: %d, bad_jetty_index: %d, why: %d.\n",
 		ret, *bad_jetty_index, why);
 

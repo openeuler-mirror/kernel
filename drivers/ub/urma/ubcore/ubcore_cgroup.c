@@ -24,7 +24,7 @@ void ubcore_cgroup_reg_dev(struct ubcore_device *dev)
 {
 	if (!dev || strnlen(dev->dev_name, UBCORE_MAX_DEV_NAME) >=
 				   UBCORE_MAX_DEV_NAME) {
-		ubcore_log_err("Invalid parameter");
+		ubcore_log_err_rl("Invalid parameter");
 		return;
 	}
 
@@ -55,7 +55,7 @@ ubcore_get_rdma_resource_type(enum ubcore_resource_type type)
 		return RDMACG_RESOURCE_HCA_OBJECT;
 	case UBCORE_RESOURCE_HCA_MAX:
 	default:
-		ubcore_log_err("not support cgroup resource type:%d",
+		ubcore_log_err_rl("not support cgroup resource type:%d",
 			       (int)type);
 	}
 

@@ -33,7 +33,7 @@ int ubcore_post_jetty_send_wr(struct ubcore_jetty *jetty,
 	    jetty->ub_dev->ops == NULL ||
 	    jetty->ub_dev->ops->post_jetty_send_wr == NULL || wr == NULL ||
 	    bad_wr == NULL) {
-		ubcore_log_err("Invalid parameter");
+		ubcore_log_err_rl("Invalid parameter");
 		return -EINVAL;
 	}
 
@@ -52,7 +52,7 @@ int ubcore_post_jetty_recv_wr(struct ubcore_jetty *jetty,
 	    jetty->ub_dev->ops == NULL ||
 	    jetty->ub_dev->ops->post_jetty_recv_wr == NULL || wr == NULL ||
 	    bad_wr == NULL) {
-		ubcore_log_err("Invalid parameter");
+		ubcore_log_err_rl("Invalid parameter");
 		return -EINVAL;
 	}
 
@@ -69,7 +69,7 @@ int ubcore_post_jfs_wr(struct ubcore_jfs *jfs, struct ubcore_jfs_wr *wr,
 	if (jfs == NULL || jfs->ub_dev == NULL || jfs->ub_dev->ops == NULL ||
 	    jfs->ub_dev->ops->post_jfs_wr == NULL || wr == NULL ||
 	    bad_wr == NULL) {
-		ubcore_log_err("Invalid parameter");
+		ubcore_log_err_rl("Invalid parameter");
 		return -EINVAL;
 	}
 
@@ -86,7 +86,7 @@ int ubcore_post_jfr_wr(struct ubcore_jfr *jfr, struct ubcore_jfr_wr *wr,
 	if (jfr == NULL || jfr->ub_dev == NULL || jfr->ub_dev->ops == NULL ||
 	    jfr->ub_dev->ops->post_jfr_wr == NULL || wr == NULL ||
 	    bad_wr == NULL) {
-		ubcore_log_err("Invalid parameter");
+		ubcore_log_err_rl("Invalid parameter");
 		return -EINVAL;
 	}
 
@@ -101,7 +101,7 @@ int ubcore_poll_jfc(struct ubcore_jfc *jfc, int cr_cnt, struct ubcore_cr *cr)
 
 	if (jfc == NULL || jfc->ub_dev == NULL || jfc->ub_dev->ops == NULL ||
 	    jfc->ub_dev->ops->poll_jfc == NULL || cr == NULL) {
-		ubcore_log_err("Invalid parameter");
+		ubcore_log_err_rl("Invalid parameter");
 		return -EINVAL;
 	}
 
@@ -116,7 +116,7 @@ int ubcore_rearm_jfc(struct ubcore_jfc *jfc, bool solicited_only)
 
 	if (jfc == NULL || jfc->ub_dev == NULL || jfc->ub_dev->ops == NULL ||
 	    jfc->ub_dev->ops->rearm_jfc == NULL) {
-		ubcore_log_err("Invalid parameter");
+		ubcore_log_err_rl("Invalid parameter");
 		return -EINVAL;
 	}
 

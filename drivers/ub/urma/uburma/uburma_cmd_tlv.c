@@ -2452,7 +2452,7 @@ uburma_create_tlv_attr(struct uburma_cmd_hdr *hdr,
 
 	if (hdr->args_len % sizeof(struct uburma_cmd_attr) != 0 ||
 	    hdr->args_len >= UBURMA_CMD_TLV_MAX_LEN) {
-		uburma_log_err("Invalid args_len: %u.\n",
+		uburma_log_err_rl("Invalid args_len: %u.\n",
 			       hdr->args_len);
 		return NULL;
 	}
@@ -2482,7 +2482,7 @@ static int uburma_cmd_tlv_parse_type(struct uburma_cmd_spec *spec,
 	/* as length of uvs ioctl attr should be strictly equal to length of uburma */
 	if (spec->field_size != attr->field_size ||
 	    spec->attr_data.bs.el_num != attr->attr_data.bs.el_num) {
-		uburma_log_err(
+		uburma_log_err_rl(
 			"Invalid attr, spec/attr, field_size: %u/%u, el_num: %u/%u, type: %u.\n",
 			spec->field_size, attr->field_size,
 			spec->attr_data.bs.el_num,
@@ -2531,7 +2531,7 @@ static int uburma_cmd_tlv_parse(struct uburma_cmd_spec *spec,
 		}
 		if (!match &&
 		    ((spec[spec_idx].flag.bs.mandatory) != 0)) {
-			uburma_log_err(
+			uburma_log_err_rl(
 				"Failed to match mandatory in type: %u.\n",
 				spec[spec_idx].type);
 			return -EINVAL;
@@ -2552,7 +2552,7 @@ static int uburma_cmd_tlv_append_type(struct uburma_cmd_spec *spec,
 	/* as length of uvs ioctl attr should be strictly equal to length of uburma */
 	if (spec->field_size != attr->field_size ||
 	    spec->attr_data.bs.el_num > attr->attr_data.bs.el_num) {
-		uburma_log_err(
+		uburma_log_err_rl(
 			"Invalid attr, spec/attr, field_size: %u/%u, array_size: %u/%u, type: %u.\n",
 			spec->field_size, attr->field_size,
 			spec->attr_data.bs.el_num,
@@ -2599,7 +2599,7 @@ static int uburma_cmd_tlv_append(struct uburma_cmd_spec *spec,
 			}
 		}
 		if (!match && spec[spec_idx].flag.bs.mandatory) {
-			uburma_log_err(
+			uburma_log_err_rl(
 				"Failed to match mandatory out type: %u.\n",
 				spec[spec_idx].type);
 			return -EINVAL;
@@ -2618,7 +2618,7 @@ int uburma_tlv_parse(struct uburma_cmd_hdr *hdr, void *arg)
 
 	/* Command of hdr is valid, no need to check it */
 	if (!g_tlv_handler[hdr->command].fill_spec_in) {
-		uburma_log_err("Invalid command: %u.\n",
+		uburma_log_err_rl("Invalid command: %u.\n",
 			       hdr->command);
 		return -EINVAL;
 	}
@@ -2654,7 +2654,7 @@ int uburma_tlv_append(struct uburma_cmd_hdr *hdr, void *arg)
 
 	/* Command of hdr is valid, no need to check it */
 	if (!g_tlv_handler[hdr->command].fill_spec_out) {
-		uburma_log_err("Invalid command: %u.\n",
+		uburma_log_err_rl("Invalid command: %u.\n",
 			       hdr->command);
 		return -EINVAL;
 	}
@@ -2762,7 +2762,7 @@ int uburma_event_tlv_parse(struct uburma_cmd_hdr *hdr, void *arg)
 
 	/* Command of hdr is valid, no need to check it */
 	if (!g_event_tlv_handler[hdr->command].fill_spec_in) {
-		uburma_log_err("Invalid command: %u.\n",
+		uburma_log_err_rl("Invalid command: %u.\n",
 			       hdr->command);
 		return -EINVAL;
 	}
@@ -2772,7 +2772,7 @@ int uburma_event_tlv_parse(struct uburma_cmd_hdr *hdr, void *arg)
 
 	if (hdr->args_len % sizeof(struct uburma_cmd_attr) != 0 ||
 		hdr->args_len >= UBURMA_CMD_EVENT_TLV_MAX_LEN) {
-		uburma_log_err("Invalid args_len: %u.\n", hdr->args_len);
+		uburma_log_err_rl("Invalid args_len: %u.\n", hdr->args_len);
 		return -EINVAL;
 	}
 
@@ -2794,7 +2794,7 @@ int uburma_event_tlv_append(struct uburma_cmd_hdr *hdr, void *arg)
 
 	/* Command of hdr is valid, no need to check it */
 	if (!g_event_tlv_handler[hdr->command].fill_spec_out) {
-		uburma_log_err("Invalid command: %u.\n",
+		uburma_log_err_rl("Invalid command: %u.\n",
 			       hdr->command);
 		return -EINVAL;
 	}
@@ -2804,7 +2804,7 @@ int uburma_event_tlv_append(struct uburma_cmd_hdr *hdr, void *arg)
 
 	if (hdr->args_len % sizeof(struct uburma_cmd_attr) != 0 ||
 		hdr->args_len >= UBURMA_CMD_EVENT_TLV_MAX_LEN) {
-		uburma_log_err("Invalid args_len: %u.\n", hdr->args_len);
+		uburma_log_err_rl("Invalid args_len: %u.\n", hdr->args_len);
 		return -EINVAL;
 	}
 	ret = uburma_copy_from_user(attr, (void __user *)(uintptr_t)hdr->args_addr,

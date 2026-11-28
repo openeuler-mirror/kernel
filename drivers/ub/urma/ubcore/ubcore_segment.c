@@ -26,7 +26,7 @@ struct ubcore_token_id *ubcore_alloc_token_id(struct ubcore_device *dev,
 	UBCORE_PERF_TRACE_BEGIN(PERF_CORE_ALLOC_TOKEN_ID);
 
 	if (flag.bs.pa == 1 && udata != NULL) {
-		ubcore_log_err("invalid parameter of pa.\n");
+		ubcore_log_err_rl("invalid parameter of pa.\n");
 		UBCORE_PERF_TRACE_END(PERF_CORE_ALLOC_TOKEN_ID);
 		return ERR_PTR(-EINVAL);
 	}
@@ -43,7 +43,7 @@ struct ubcore_token_id *ubcore_alloc_token_id(struct ubcore_device *dev,
 	UBCORE_PERF_TRACE_END(PERF_UB_ALLOC_TOKEN_ID);
 
 	if (IS_ERR_OR_NULL(token_id)) {
-		ubcore_log_err("[DRV]:failed to alloc token_id id,dev_name is %s.\n",
+		ubcore_log_err_rl("[DRV]:failed to alloc token_id id,dev_name is %s.\n",
 			dev->dev_name);
 		UBCORE_PERF_TRACE_END(PERF_CORE_ALLOC_TOKEN_ID);
 		return UBCORE_CHECK_RETURN_ERR_PTR(token_id, UBCORE_DRV_ERRNO);
@@ -52,7 +52,7 @@ struct ubcore_token_id *ubcore_alloc_token_id(struct ubcore_device *dev,
 	token_id->ub_dev = dev;
 	token_id->uctx = ubcore_get_uctx(udata);
 	atomic_set(&token_id->use_cnt, 0);
-	ubcore_log_info("[ALLOC_TOKEN_ID]:device_name is %s, token_id is %u",
+	ubcore_log_info_rl("[ALLOC_TOKEN_ID]:device_name is %s, token_id is %u",
 		dev->dev_name, token_id->token_id);
 	UBCORE_PERF_TRACE_END(PERF_CORE_ALLOC_TOKEN_ID);
 	return token_id;
@@ -70,7 +70,7 @@ int ubcore_free_token_id(struct ubcore_token_id *token_id)
 	if (token_id == NULL || token_id->ub_dev == NULL ||
 	    token_id->ub_dev->ops == NULL ||
 	    token_id->ub_dev->ops->free_token_id == NULL) {
-		ubcore_log_err("invalid parameter.\n");
+		ubcore_log_err_rl("invalid parameter.\n");
 		UBCORE_PERF_TRACE_END(PERF_CORE_FREE_TOKEN_ID);
 		return -EINVAL;
 	}
@@ -78,7 +78,7 @@ int ubcore_free_token_id(struct ubcore_token_id *token_id)
 
 	int use_cnt = atomic_read(&token_id->use_cnt);
 	if (atomic_read(&token_id->use_cnt)) {
-		ubcore_log_err("The token_id is still being used, use_cnt is %d",
+		ubcore_log_err_rl("The token_id is still being used, use_cnt is %d",
 			       use_cnt);
 		UBCORE_PERF_TRACE_END(PERF_CORE_FREE_TOKEN_ID);
 		return -EBUSY;
@@ -88,11 +88,11 @@ int ubcore_free_token_id(struct ubcore_token_id *token_id)
 	ret = dev->ops->free_token_id(token_id);
 	UBCORE_PERF_TRACE_END(PERF_UB_FREE_TOKEN_ID);
 	if (ret != 0) {
-		ubcore_log_err("[DRV]Failed to free_token_id, ret is %d", ret);
+		ubcore_log_err_rl("[DRV]Failed to free_token_id, ret is %d", ret);
 		UBCORE_PERF_TRACE_END(PERF_CORE_FREE_TOKEN_ID);
 		return ret;
 	}
-	ubcore_log_info("[FREE_TOKEN_ID] Free_token_id is %u.", id);
+	ubcore_log_info_rl("[FREE_TOKEN_ID] Free_token_id is %u.", id);
 	UBCORE_PERF_TRACE_END(PERF_CORE_FREE_TOKEN_ID);
 	return ret;
 }
@@ -104,20 +104,20 @@ static bool ubcore_check_register_seg_access(struct ubcore_seg_cfg *cfg)
 		(cfg->flag.bs.access & (UBCORE_ACCESS_READ |
 		UBCORE_ACCESS_WRITE |
 		UBCORE_ACCESS_ATOMIC))) {
-		ubcore_log_err(
+		ubcore_log_err_rl(
 			"Local only access is not allowed to config with other accesses.\n");
 		return false;
 	}
 	if ((cfg->flag.bs.access & UBCORE_ACCESS_WRITE) &&
 		!(cfg->flag.bs.access & UBCORE_ACCESS_READ)) {
-		ubcore_log_err(
+		ubcore_log_err_rl(
 			"Write access should be config with read access.\n");
 		return false;
 	}
 	if ((cfg->flag.bs.access & UBCORE_ACCESS_ATOMIC) &&
 		!((cfg->flag.bs.access & UBCORE_ACCESS_READ) &&
 		(cfg->flag.bs.access & UBCORE_ACCESS_WRITE))) {
-		ubcore_log_err(
+		ubcore_log_err_rl(
 			"Atomic access should be config with read and write access.\n");
 		return false;
 	}
@@ -132,7 +132,7 @@ static int ubcore_check_register_seg_para(struct ubcore_device *dev,
 	    dev->ops->register_seg == NULL ||
 	    dev->ops->unregister_seg == NULL ||
 	    IS_ERR_OR_NULL(dev->eid_table.eid_entries)) {
-		ubcore_log_err("invalid parameter.\n");
+		ubcore_log_err_rl("invalid parameter.\n");
 		return -1;
 	}
 
@@ -143,7 +143,7 @@ static int ubcore_check_register_seg_para(struct ubcore_device *dev,
 		return -EINVAL;
 
 	if (cfg->flag.bs.pa == 1 && udata != NULL) {
-		ubcore_log_err("invalid parameter of pa.\n");
+		ubcore_log_err_rl("invalid parameter of pa.\n");
 		return -1;
 	}
 
@@ -152,19 +152,19 @@ static int ubcore_check_register_seg_para(struct ubcore_device *dev,
 	      cfg->token_id == NULL) ||
 	     (cfg->flag.bs.token_id_valid == UBCORE_TOKEN_ID_INVALID &&
 	      cfg->token_id != NULL))) {
-		ubcore_log_err("invalid parameter of token_id.\n");
+		ubcore_log_err_rl("invalid parameter of token_id.\n");
 		return -1;
 	}
 
 	if (dev->transport_type == UBCORE_TRANSPORT_UB &&
 	    cfg->flag.bs.token_id_valid == UBCORE_TOKEN_ID_VALID &&
 	    cfg->token_id->flag.bs.pa != cfg->flag.bs.pa) {
-		ubcore_log_err("invalid parameter of token_id pa.\n");
+		ubcore_log_err_rl("invalid parameter of token_id pa.\n");
 		return -1;
 	}
 
 	if (cfg->eid_index >= dev->eid_table.eid_cnt) {
-		ubcore_log_warn("eid_index:%u >= eid_table cnt:%u.\n",
+		ubcore_log_warn_rl("eid_index:%u >= eid_table cnt:%u.\n",
 				cfg->eid_index, dev->eid_table.eid_cnt);
 		return -1;
 	}
@@ -219,7 +219,7 @@ struct ubcore_target_seg *ubcore_register_seg(struct ubcore_device *dev,
 	UBCORE_PERF_TRACE_END(perf_register_seg_type);
 
 	if (IS_ERR_OR_NULL(tseg)) {
-		ubcore_log_err("[DRV]failed to register segment,dev name is %s.\n",
+		ubcore_log_err_rl("[DRV]failed to register segment,dev name is %s.\n",
 			       dev->dev_name);
 		if (alloc_token_id == true)
 			(void)ubcore_free_token_id(tmp_cfg.token_id);
@@ -240,7 +240,7 @@ struct ubcore_target_seg *ubcore_register_seg(struct ubcore_device *dev,
 	atomic_set(&tseg->use_cnt, 0);
 	if (tseg->token_id != NULL)
 		atomic_inc(&tseg->token_id->use_cnt);
-	ubcore_log_info("[REGISTER SEG]Register seg,dev_name is %s.",
+	ubcore_log_info_rl("[REGISTER SEG]Register seg,dev_name is %s.",
 		dev->dev_name);
 
 	UBCORE_PERF_TRACE_END(PERF_CORE_REGISTER_SEG);
@@ -260,7 +260,7 @@ int ubcore_unregister_seg(struct ubcore_target_seg *tseg)
 
 	if (tseg == NULL || tseg->ub_dev == NULL || tseg->ub_dev->ops == NULL ||
 	    tseg->ub_dev->ops->unregister_seg == NULL) {
-		ubcore_log_err("invalid parameter.\n");
+		ubcore_log_err_rl("invalid parameter.\n");
 		UBCORE_PERF_TRACE_END(PERF_CORE_UNREGISTER_SEG);
 		return -EINVAL;
 	}
@@ -283,7 +283,7 @@ int ubcore_unregister_seg(struct ubcore_target_seg *tseg)
 	ret = dev->ops->unregister_seg(tseg);
 	UBCORE_PERF_TRACE_END(perf_unregister_seg_type);
 	if (ret != 0) {
-		ubcore_log_err("[DRV]failed to unregister segment,dev name is %s, ret is %d.\n",
+		ubcore_log_err_rl("[DRV]failed to unregister segment,dev name is %s, ret is %d.\n",
 			dev->dev_name, ret);
 		UBCORE_PERF_TRACE_END(PERF_CORE_UNREGISTER_SEG);
 		return ret;
@@ -295,7 +295,7 @@ int ubcore_unregister_seg(struct ubcore_target_seg *tseg)
 	if (free_token_id == true && token_id != NULL)
 		(void)ubcore_free_token_id(token_id);
 
-	ubcore_log_info("[REGISTER SEG]Register seg,dev_name is %s.",
+	ubcore_log_info_rl("[REGISTER SEG]Register seg,dev_name is %s.",
 		dev->dev_name);
 	UBCORE_PERF_TRACE_END(PERF_CORE_UNREGISTER_SEG);
 	return ret;
@@ -313,7 +313,7 @@ struct ubcore_target_seg *ubcore_import_seg(struct ubcore_device *dev,
 
 	if (dev == NULL || cfg == NULL || dev->ops == NULL ||
 	    dev->ops->import_seg == NULL || dev->ops->unimport_seg == NULL) {
-		ubcore_log_err("invalid parameter.\n");
+		ubcore_log_err_rl("invalid parameter.\n");
 		UBCORE_PERF_TRACE_END(PERF_CORE_IMPORT_SEG);
 		return ERR_PTR(-EINVAL);
 	}
@@ -328,7 +328,7 @@ struct ubcore_target_seg *ubcore_import_seg(struct ubcore_device *dev,
 	UBCORE_PERF_TRACE_END(perf_import_seg_type);
 
 	if (IS_ERR_OR_NULL(tseg)) {
-		ubcore_log_err("[DRV] failed to import segment with va\n");
+		ubcore_log_err_rl("[DRV] failed to import segment with va\n");
 		UBCORE_PERF_TRACE_END(PERF_CORE_IMPORT_SEG);
 		return UBCORE_CHECK_RETURN_ERR_PTR(tseg, UBCORE_DRV_ERRNO);
 	}
@@ -336,7 +336,7 @@ struct ubcore_target_seg *ubcore_import_seg(struct ubcore_device *dev,
 	tseg->uctx = ubcore_get_uctx(udata);
 	tseg->seg = cfg->seg;
 	atomic_set(&tseg->use_cnt, 0);
-	ubcore_log_info("[IMPORT SEG] Import seg, dev_name is %s", dev->dev_name);
+	ubcore_log_info_rl("[IMPORT SEG] Import seg, dev_name is %s", dev->dev_name);
 	UBCORE_PERF_TRACE_END(PERF_CORE_IMPORT_SEG);
 	return tseg;
 }
@@ -352,7 +352,7 @@ int ubcore_unimport_seg(struct ubcore_target_seg *tseg)
 
 	if (tseg == NULL || tseg->ub_dev == NULL || tseg->ub_dev->ops == NULL ||
 	    tseg->ub_dev->ops->unimport_seg == NULL) {
-		ubcore_log_err("invalid parameter.\n");
+		ubcore_log_err_rl("invalid parameter.\n");
 		UBCORE_PERF_TRACE_END(PERF_CORE_UNIMPORT_SEG);
 		return -EINVAL;
 	}
@@ -368,12 +368,12 @@ int ubcore_unimport_seg(struct ubcore_target_seg *tseg)
 	UBCORE_PERF_TRACE_END(perf_unimport_seg_type);
 
 	if (ret != 0) {
-		ubcore_log_err("[DRV] Failed to unimport seg, dev_name is %s, ret is %d.",
+		ubcore_log_err_rl("[DRV] Failed to unimport seg, dev_name is %s, ret is %d.",
 			       dev->dev_name, ret);
 		UBCORE_PERF_TRACE_END(PERF_CORE_UNIMPORT_SEG);
 		return ret;
 	}
-	ubcore_log_info("[UNIMPORT SEG] Unimport seg, dev_name is %s.",
+	ubcore_log_info_rl("[UNIMPORT SEG] Unimport seg, dev_name is %s.",
 			dev->dev_name);
 	UBCORE_PERF_TRACE_END(PERF_CORE_UNIMPORT_SEG);
 	return ret;

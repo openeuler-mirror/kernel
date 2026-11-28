@@ -36,7 +36,7 @@ void ubcore_flush_workqueue(int queue_type)
 {
 	if (!check_queue_type_valid(queue_type) ||
 	    g_ubcore_workqueues[queue_type] == NULL) {
-		ubcore_log_err(
+		ubcore_log_err_rl(
 			"queue_type %d out of range or workqueue is NULL\n",
 			queue_type);
 		return;
@@ -49,7 +49,7 @@ void ubcore_drain_workqueue(int queue_type)
 {
 	if (!check_queue_type_valid(queue_type) ||
 	    g_ubcore_workqueues[queue_type] == NULL) {
-		ubcore_log_err(
+		ubcore_log_err_rl(
 			"queue_type %d out of range or workqueue is NULL\n",
 			queue_type);
 		return;
@@ -62,7 +62,7 @@ int ubcore_queue_work(int queue_type, struct work_struct *work)
 {
 	if (!check_queue_type_valid(queue_type) ||
 	    g_ubcore_workqueues[queue_type] == NULL) {
-		ubcore_log_err(
+		ubcore_log_err_rl(
 			"queue_type %d out of range or workqueue is NULL\n",
 			queue_type);
 		return -EINVAL;
@@ -75,7 +75,7 @@ int ubcore_queue_delayed_work(int queue_type, struct delayed_work *work,
 {
 	if (!check_queue_type_valid(queue_type) ||
 	    g_ubcore_workqueues[queue_type] == NULL) {
-		ubcore_log_err(
+		ubcore_log_err_rl(
 			"queue_type %d out of range or workqueue is NULL\n",
 			queue_type);
 		return -EINVAL;
@@ -91,7 +91,7 @@ bool ubcore_modify_delay_work(int queue_type, struct delayed_work *work,
 {
 	if (!check_queue_type_valid(queue_type) ||
 	    g_ubcore_workqueues[queue_type] == NULL) {
-		ubcore_log_err(
+		ubcore_log_err_rl(
 			"queue_type %d out of range or workqueue is NULL\n",
 			queue_type);
 		return -EINVAL;
@@ -114,7 +114,7 @@ int ubcore_create_workqueues(void)
 				0, UBCORE_QUEUE_NAMES[i]);
 
 		if (!g_ubcore_workqueues[i]) {
-			ubcore_log_err(
+			ubcore_log_err_rl(
 				"Fail to alloc workqueue, queue type %u.\n", i);
 			break;
 		}

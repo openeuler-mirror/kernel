@@ -163,7 +163,7 @@ static int uburma_static_devnum_init(void)
 	if (ret == 0)
 		return 0;
 
-	uburma_log_warn("static major %u unavailable, allocating a dynamic major.\n",
+	uburma_log_warn_rl("static major %u unavailable, allocating a dynamic major.\n",
 			UBURMA_STATIC_MAJOR);
 	return alloc_chrdev_region(&g_uburma_dev, 0, UBURMA_STATIC_DEVICE_NUM,
 				   UBURMA_MODULE_NAME);
@@ -179,7 +179,7 @@ int uburma_devnum_init(void)
 	ret = alloc_chrdev_region(&g_uburma_dev, 0, UBURMA_DYNAMIC_DEVICE_NUM,
 				  UBURMA_MODULE_NAME);
 	if (ret != 0)
-		uburma_log_err("couldn't register dynamic device number.\n");
+		uburma_log_err_rl("couldn't register dynamic device number.\n");
 
 	return ret;
 }
@@ -211,7 +211,7 @@ static int uburma_static_devnum_alloc(const struct ubcore_device *ubc_dev,
 
 	ret = uburma_parse_static_minor(ubc_dev, &minor);
 	if (ret != 0) {
-		uburma_log_warn("static minor unavailable for %s, ret:%d; using default segment.\n",
+		uburma_log_warn_rl("static minor unavailable for %s, ret:%d; using default segment.\n",
 				ubc_dev->dev_name, ret);
 		ret = uburma_dynamic_minor_alloc(&minor);
 		if (ret != 0)
@@ -222,7 +222,7 @@ static int uburma_static_devnum_alloc(const struct ubcore_device *ubc_dev,
 	}
 
 	if (minor >= UBURMA_STATIC_DEVICE_NUM) {
-		uburma_log_err(
+		uburma_log_err_rl(
 			"static minor %u for device:%s is out of range.\n",
 			minor, ubc_dev->dev_name);
 		return -ERANGE;

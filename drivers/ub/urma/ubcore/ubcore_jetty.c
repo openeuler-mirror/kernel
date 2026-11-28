@@ -317,7 +317,7 @@ void ubcore_jetty_get(void *obj)
 struct ubcore_jfc *ubcore_find_jfc(struct ubcore_device *dev, uint32_t jfc_id)
 {
 	if (!dev) {
-		ubcore_log_err("dev is NULL\n");
+		ubcore_log_err_rl("dev is NULL\n");
 		return NULL;
 	}
 	return ubcore_hash_table_lookup(&dev->ht[UBCORE_HT_JFC], jfc_id,
@@ -328,7 +328,7 @@ EXPORT_SYMBOL(ubcore_find_jfc);
 struct ubcore_jfs *ubcore_find_jfs(struct ubcore_device *dev, uint32_t jfs_id)
 {
 	if (!dev) {
-		ubcore_log_err("dev is NULL\n");
+		ubcore_log_err_rl("dev is NULL\n");
 		return NULL;
 	}
 	return ubcore_hash_table_lookup(&dev->ht[UBCORE_HT_JFS], jfs_id,
@@ -339,7 +339,7 @@ EXPORT_SYMBOL(ubcore_find_jfs);
 struct ubcore_jfr *ubcore_find_jfr(struct ubcore_device *dev, uint32_t jfr_id)
 {
 	if (!dev) {
-		ubcore_log_err("dev is NULL\n");
+		ubcore_log_err_rl("dev is NULL\n");
 		return NULL;
 	}
 	return ubcore_hash_table_lookup(&dev->ht[UBCORE_HT_JFR], jfr_id,
@@ -367,7 +367,7 @@ int ubcore_check_opt_valid(void *opt_mask_addr, const struct ubcore_opt_map *tab
 	for (i = 0; i < table_cnt; i++) {
 		if (table[i].opt == opt) {
 			if (table[i].size != len) {
-				ubcore_log_err("invalid opt len, opt is %llu", opt);
+				ubcore_log_err_rl("invalid opt len, opt is %llu", opt);
 				return -EINVAL;
 			}
 			if (table[i].tgt == TARGET_OPT && opt_mask_addr != NULL) {
@@ -433,14 +433,14 @@ struct ubcore_jfc *ubcore_create_jfc(struct ubcore_device *dev,
 	UBCORE_PERF_TRACE_END(perf_create_jfc_type);
 
 	if (IS_ERR_OR_NULL(jfc)) {
-		ubcore_log_err("failed to create jfc, dev_name: %s.\n", dev->dev_name);
+		ubcore_log_err_rl("failed to create jfc, dev_name: %s.\n", dev->dev_name);
 		UBCORE_PERF_TRACE_END(PERF_CORE_CREATE_JFC);
 		return UBCORE_CHECK_RETURN_ERR_PTR(jfc, UBCORE_DRV_ERRNO);
 	}
 
 	if (check_and_fill_jfc_attr(&jfc->jfc_cfg, cfg) != 0) {
 		(void)dev->ops->destroy_jfc(jfc);
-		ubcore_log_err("jfc cfg is not qualified.\n");
+		ubcore_log_err_rl("jfc cfg is not qualified.\n");
 		UBCORE_PERF_TRACE_END(PERF_CORE_CREATE_JFC);
 		return ERR_PTR(-EINVAL);
 	}
@@ -460,7 +460,7 @@ struct ubcore_jfc *ubcore_create_jfc(struct ubcore_device *dev,
 		return ERR_PTR(ret);
 	}
 	jfc->jfc_opt.is_actived = true;
-	ubcore_log_info("[JFC CREATE] Created JFC: id: %u, dev_name: %s.",
+	ubcore_log_info_rl("[JFC CREATE] Created JFC: id: %u, dev_name: %s.",
 		jfc->id, dev->dev_name);
 	UBCORE_PERF_TRACE_END(PERF_CORE_CREATE_JFC);
 	return jfc;
@@ -508,7 +508,7 @@ int ubcore_delete_jfc(struct ubcore_jfc *jfc)
 	}
 
 	if (jfc->jfc_opt.is_actived == false) {
-		ubcore_log_err("Failed to delete jfc, because status is still activated.\n");
+		ubcore_log_err_rl("Failed to delete jfc, because status is still activated.\n");
 		UBCORE_PERF_TRACE_END(PERF_CORE_DELETE_JFC);
 		return -EINVAL;
 	}
@@ -536,14 +536,14 @@ int ubcore_delete_jfc(struct ubcore_jfc *jfc)
 	ret = dev->ops->destroy_jfc(jfc);
 	UBCORE_PERF_TRACE_END(perf_delete_jfc_type);
 	if (ret != 0) {
-		ubcore_log_err(
+		ubcore_log_err_rl(
 			"[DRV] failed to destroy jfc, dev_name: %s, jfc_id: %u, ret: %d\n",
 			dev->dev_name, jfc_id, ret);
 		kref_init(&jfc->ref_cnt);
 		UBCORE_PERF_TRACE_END(PERF_CORE_DELETE_JFC);
 		return ret;
 	}
-	ubcore_log_info("[JFC DELETE] Deleted JFC: id: %u, dev_name: %s.",
+	ubcore_log_info_rl("[JFC DELETE] Deleted JFC: id: %u, dev_name: %s.",
 			jfc_id, dev->dev_name);
 	UBCORE_PERF_TRACE_END(PERF_CORE_DELETE_JFC);
 	return ret;
@@ -560,7 +560,7 @@ int ubcore_delete_jfc_batch(struct ubcore_jfc **jfc_arr, int jfc_num,
 	int ret;
 
 	if (!jfc_arr || jfc_num <= 0 || !bad_jfc_index) {
-		ubcore_log_err("Invalid parameter.");
+		ubcore_log_err_rl("Invalid parameter.");
 		return -EINVAL;
 	}
 
@@ -570,15 +570,13 @@ int ubcore_delete_jfc_batch(struct ubcore_jfc **jfc_arr, int jfc_num,
 		    !jfc->ub_dev->ops ||
 		    !jfc->ub_dev->ops->destroy_jfc_batch) {
 			*bad_jfc_index = 0;
-			ubcore_log_err("Invalid parameter, index is %d", i);
+			ubcore_log_err_rl("Invalid parameter, index is %d", i);
 			return -EINVAL;
 		}
 
 		if (atomic_read(&jfc->use_cnt)) {
-			ubcore_log_err(
-				"The jfc is still being used, index is %u", i);
-			ubcore_log_debug("jfc->use_cnt is %d",
-					 atomic_read(&jfc->use_cnt));
+			ubcore_log_err_rl("The jfc is still being used, index is %u, use_cnt is %d\n",
+				i, atomic_read(&jfc->use_cnt));
 			*bad_jfc_index = 0;
 			return -EBUSY;
 		}
@@ -593,7 +591,7 @@ int ubcore_delete_jfc_batch(struct ubcore_jfc **jfc_arr, int jfc_num,
 
 	ret = dev->ops->destroy_jfc_batch(jfc_arr, jfc_num, bad_jfc_index);
 	if (ret != 0) {
-		ubcore_log_err(
+		ubcore_log_err_rl(
 			"driver failed to destroy jfc batch, index: %d, ret: %d.\n",
 			*bad_jfc_index, ret);
 		return ret;
@@ -616,13 +614,13 @@ int ubcore_alloc_jfc(struct ubcore_device *dev, struct ubcore_jfc_cfg *cfg,
 
 	ret = dev->ops->alloc_jfc(dev, cfg, jfc, udata);
 	if (ret != 0) {
-		ubcore_log_err("failed to alloc jfc, ret is %d.\n", ret);
+		ubcore_log_err_rl("failed to alloc jfc, ret is %d.\n", ret);
 		return ret;
 	}
 
 	if (check_and_fill_jfc_attr(&(*jfc)->jfc_cfg, cfg) != 0) {
 		free_ret = dev->ops->free_jfc(*jfc, udata);
-		ubcore_log_err("jfc cfg is not qualified,ret is %d.\n", free_ret);
+		ubcore_log_err_rl("jfc cfg is not qualified,ret is %d.\n", free_ret);
 		return -EINVAL;
 	}
 	(*jfc)->jfce_handler = jfce_handler;
@@ -650,12 +648,12 @@ int ubcore_free_jfc(struct ubcore_jfc *jfc, struct ubcore_udata *udata)
 		return -EINVAL;
 
 	if (jfc->jfc_opt.is_actived == true) {
-		ubcore_log_err("The jfc is still activated, please deactivate first.");
+		ubcore_log_err_rl("The jfc is still activated, please deactivate first.");
 		return -EINVAL;
 	}
 
 	if (atomic_read(&jfc->use_cnt)) {
-		ubcore_log_err("The jfc is still being used, use_cnt is %d",
+		ubcore_log_err_rl("The jfc is still being used, use_cnt is %d",
 			atomic_read(&jfc->use_cnt));
 		return -EBUSY;
 	}
@@ -664,7 +662,7 @@ int ubcore_free_jfc(struct ubcore_jfc *jfc, struct ubcore_udata *udata)
 	dev = jfc->ub_dev;
 	ret = dev->ops->free_jfc(jfc, udata);
 	if (ret != 0) {
-		ubcore_log_err("failed to free jfc, ret: %d, jfc_id:%u.\n",
+		ubcore_log_err_rl("failed to free jfc, ret: %d, jfc_id:%u.\n",
 		    ret, jfc_id);
 		return ret;
 	}
@@ -684,7 +682,7 @@ int ubcore_set_jfc_opt(struct ubcore_jfc *jfc, uint64_t opt, void *buf, uint32_t
 		jfc->ub_dev->ops->set_jfc_opt == NULL || buf == NULL)
 		return -EINVAL;
 	if (jfc->jfc_opt.is_actived == true) {
-		ubcore_log_err("jfc is already activated, jfc_id:%u, set opt is not allowed when jfc is active, please deactivate first.\n",
+		ubcore_log_err_rl("jfc is already activated, jfc_id:%u, set opt is not allowed when jfc is active, please deactivate first.\n",
 			jfc->id);
 		return -EPERM;
 	}
@@ -693,12 +691,12 @@ int ubcore_set_jfc_opt(struct ubcore_jfc *jfc, uint64_t opt, void *buf, uint32_t
 	ret = ubcore_check_opt_valid(&jfc->jfc_opt.jfc_opt_mask.value, g_ubcore_jfc_opt_table,
 		g_ubcore_jfc_opt_map_count, opt, len);
 	if (ret != 0) {
-		ubcore_log_err("invalid opt.\n");
+		ubcore_log_err_rl("invalid opt.\n");
 		return ret;
 	}
 	ret = dev->ops->set_jfc_opt(jfc, opt, buf, len, udata); /*no need copy_from_user */
 	if (ret != 0) {
-		ubcore_log_err("[DRV_ERROR]Failed to set_jfc_opt, jfc_id:%u, ret %d.\n",
+		ubcore_log_err_rl("[DRV_ERROR]Failed to set_jfc_opt, jfc_id:%u, ret %d.\n",
 			jfc_id, ret);
 		return ret;
 	}
@@ -707,7 +705,7 @@ int ubcore_set_jfc_opt(struct ubcore_jfc *jfc, uint64_t opt, void *buf, uint32_t
 		g_ubcore_jfc_opt_map_count, opt, buf, len,
 		&jfc->jfc_cfg, &jfc->jfc_opt);
 	if (ret != 0)
-		ubcore_log_err("failed to set opt, jfc_id:%u, ret is %d.\n", jfc_id, ret);
+		ubcore_log_err_rl("failed to set opt, jfc_id:%u, ret is %d.\n", jfc_id, ret);
 	return ret;
 }
 EXPORT_SYMBOL(ubcore_set_jfc_opt);
@@ -727,7 +725,7 @@ int ubcore_get_jfc_opt(struct ubcore_jfc *jfc, uint64_t opt, void *buf, uint32_t
 	dev = jfc->ub_dev;
 	ret = dev->ops->get_jfc_opt(jfc, opt, buf, len, udata);
 	if (ret != 0) {
-		ubcore_log_err("[DRV_ERROR]Failed to get_jfc_opt, jfc_id:%u, ret: %d.\n",
+		ubcore_log_err_rl("[DRV_ERROR]Failed to get_jfc_opt, jfc_id:%u, ret: %d.\n",
 			jfc_id, ret);
 		return ret;
 	}
@@ -744,12 +742,12 @@ int ubcore_get_jfc_opt_by_id(struct ubcore_device *dev, uint32_t jfc_id, uint64_
 
 	jfc = ubcore_find_get_jfc(dev, jfc_id);
 	if (IS_ERR_OR_NULL(jfc)) {
-		ubcore_log_err("failed to find resource by id = %u.\n", jfc_id);
+		ubcore_log_err_rl("failed to find resource by id = %u.\n", jfc_id);
 		return -EINVAL;
 	}
 	ret = ubcore_get_jfc_opt(jfc, opt, buf, len, NULL);
 	if (ret != 0)
-		ubcore_log_err("failed to query jfc ctx, jfc_id:%u.\n", jfc_id);
+		ubcore_log_err_rl("failed to query jfc ctx, jfc_id:%u.\n", jfc_id);
 
 	ubcore_put_jfc(jfc);
 	return ret;
@@ -767,7 +765,7 @@ int ubcore_active_jfc(struct ubcore_jfc *jfc, struct ubcore_udata *udata)
 		return -EINVAL;
 
 	if (jfc->jfc_opt.is_actived) {
-		ubcore_log_err("jfc has activated.\n");
+		ubcore_log_err_rl("jfc has activated.\n");
 		return -EINVAL;
 	}
 
@@ -776,14 +774,14 @@ int ubcore_active_jfc(struct ubcore_jfc *jfc, struct ubcore_udata *udata)
 
 	ret = dev->ops->active_jfc(jfc, udata);
 	if (ret != 0) {
-		ubcore_log_err("[DRV_ERROR]Failed to active jfc, jfc_id:%u, ret: %d.\n",
+		ubcore_log_err_rl("[DRV_ERROR]Failed to active jfc, jfc_id:%u, ret: %d.\n",
 			jfc_id, ret);
 		return ret;
 	}
 	ret = ubcore_hash_table_find_add(&dev->ht[UBCORE_HT_JFC], &jfc->hnode, jfc->id);
 	if (ret != 0) {
 		(void)dev->ops->deactive_jfc(jfc, udata);
-		ubcore_log_err("Failed to add jfc to hash_table, ret is %d.\n", ret);
+		ubcore_log_err_rl("Failed to add jfc to hash_table, ret is %d.\n", ret);
 		return ret;
 	}
 	jfc->jfc_opt.is_actived = true;
@@ -802,12 +800,12 @@ int ubcore_deactive_jfc(struct ubcore_jfc *jfc, struct ubcore_udata *udata)
 		return -EINVAL;
 
 	if (!jfc->jfc_opt.is_actived) {
-		ubcore_log_err("jfc has deactived.\n");
+		ubcore_log_err_rl("jfc has deactived.\n");
 		return -EINVAL;
 	}
 
 	if (atomic_read(&jfc->use_cnt)) {
-		ubcore_log_err("The jfc is still being used, use_cnt is %d",
+		ubcore_log_err_rl("The jfc is still being used, use_cnt is %d",
 			atomic_read(&jfc->use_cnt));
 		return -EBUSY;
 	}
@@ -817,7 +815,7 @@ int ubcore_deactive_jfc(struct ubcore_jfc *jfc, struct ubcore_udata *udata)
 	ubcore_hash_table_remove(&dev->ht[UBCORE_HT_JFC], &jfc->hnode);
 	ret = dev->ops->deactive_jfc(jfc, udata);
 	if (ret != 0) {
-		ubcore_log_err("[DRV_ERROR]Failed to deactivate jfc, jfc_id:%u, ret: %d.\n",
+		ubcore_log_err_rl("[DRV_ERROR]Failed to deactivate jfc, jfc_id:%u, ret: %d.\n",
 			jfc_id, ret);
 		return ret;
 	}
@@ -842,7 +840,7 @@ static int ubcore_convert_order_type(enum ubcore_transport_mode trans_mode,
 			*order_type = UBCORE_NO;
 			break;
 		default:
-			ubcore_log_err("Invalid trans_mode: %d for order_type conversion\n",
+			ubcore_log_err_rl("Invalid trans_mode: %d for order_type conversion\n",
 				       trans_mode);
 			return -EINVAL;
 		}
@@ -851,7 +849,7 @@ static int ubcore_convert_order_type(enum ubcore_transport_mode trans_mode,
 
 	/* Validate non-default order_type */
 	if (*order_type < UBCORE_DEF_ORDER || *order_type > UBCORE_NO) {
-		ubcore_log_err("Invalid order_type: %u\n", *order_type);
+		ubcore_log_err_rl("Invalid order_type: %u\n", *order_type);
 		return -EINVAL;
 	}
 
@@ -863,31 +861,31 @@ static int check_jfs_cfg(struct ubcore_device *dev, struct ubcore_jfs_cfg *cfg)
 	uint8_t order_type;
 
 	if (ubcore_check_trans_mode_valid(cfg->trans_mode) != true) {
-		ubcore_log_err("Invalid parameter, trans_mode: %d.\n",
+		ubcore_log_err_rl("Invalid parameter, trans_mode: %d.\n",
 			       (int)cfg->trans_mode);
 		return -EINVAL;
 	}
 
 	if (cfg->depth == 0 || cfg->depth > dev->attr.dev_cap.max_jfs_depth) {
-		ubcore_log_err("Invalid parameter, depth:%u, max_depth:%u.\n",
+		ubcore_log_err_rl("Invalid parameter, depth:%u, max_depth:%u.\n",
 			       cfg->depth, dev->attr.dev_cap.max_jfs_depth);
 		return -EINVAL;
 	}
 	if (cfg->max_inline_data != 0 &&
 	    cfg->max_inline_data > dev->attr.dev_cap.max_jfs_inline_size) {
-		ubcore_log_err(
+		ubcore_log_err_rl(
 			"Invalid parameter, inline_data:%u, max_inline_len:%u.\n",
 			cfg->max_inline_data,
 			dev->attr.dev_cap.max_jfs_inline_size);
 		return -EINVAL;
 	}
 	if (cfg->max_sge > dev->attr.dev_cap.max_jfs_sge) {
-		ubcore_log_err("Invalid parameter, sge:%u, max_sge:%u.\n",
+		ubcore_log_err_rl("Invalid parameter, sge:%u, max_sge:%u.\n",
 			       cfg->max_sge, dev->attr.dev_cap.max_jfs_sge);
 		return -EINVAL;
 	}
 	if (cfg->max_rsge > dev->attr.dev_cap.max_jfs_rsge) {
-		ubcore_log_err("Invalid parameter, rsge:%u, max_rsge:%u.\n",
+		ubcore_log_err_rl("Invalid parameter, rsge:%u, max_rsge:%u.\n",
 			       cfg->max_rsge, dev->attr.dev_cap.max_jfs_rsge);
 		return -EINVAL;
 	}
@@ -900,10 +898,8 @@ static int check_jfs_cfg(struct ubcore_device *dev, struct ubcore_jfs_cfg *cfg)
 
 	if (cfg->priority > UBCORE_MAX_PRIORITY || cfg->rnr_retry > UBCORE_MAX_RNR_RETRY ||
 		cfg->err_timeout > UBCORE_MAX_TIMEOUT_COUNT) {
-		ubcore_log_err("jfs cfg is out of range, and depth = %d, priority = %d.\n",
-			cfg->depth, cfg->priority);
-		ubcore_log_err("jfs cfg is out of range, rnr_retry = %d, err_timeout = %d.\n",
-			cfg->rnr_retry, cfg->err_timeout);
+		ubcore_log_err_rl("jfs cfg is out of range, depth = %d, priority = %d, rnr_retry = %d, err_timeout = %d.\n",
+			cfg->depth, cfg->priority, cfg->rnr_retry, cfg->err_timeout);
 		return -EINVAL;
 	}
 	return 0;
@@ -975,7 +971,7 @@ struct ubcore_jfs *ubcore_create_jfs(struct ubcore_device *dev,
 	UBCORE_PERF_TRACE_END(perf_create_jfs_type);
 
 	if (IS_ERR_OR_NULL(jfs)) {
-		ubcore_log_err("[Drv]failed to create jfs, device: %s.\n", dev->dev_name);
+		ubcore_log_err_rl("[Drv]failed to create jfs, device: %s.\n", dev->dev_name);
 		UBCORE_PERF_TRACE_END(PERF_CORE_CREATE_JFS);
 		return UBCORE_CHECK_RETURN_ERR_PTR(jfs, UBCORE_DRV_ERRNO);
 	}
@@ -983,7 +979,7 @@ struct ubcore_jfs *ubcore_create_jfs(struct ubcore_device *dev,
 	/* Prevent ubcore private data from being modified */
 	if (check_and_fill_jfs_attr(&jfs->jfs_cfg, cfg) != 0) {
 		(void)dev->ops->destroy_jfs(jfs);
-		ubcore_log_err("jfs cfg is not qualified.\n");
+		ubcore_log_err_rl("jfs cfg is not qualified.\n");
 		UBCORE_PERF_TRACE_END(PERF_CORE_CREATE_JFS);
 		return ERR_PTR(-EINVAL);
 	}
@@ -1003,7 +999,7 @@ struct ubcore_jfs *ubcore_create_jfs(struct ubcore_device *dev,
 		UBCORE_PERF_TRACE_END(PERF_CORE_CREATE_JFS);
 		return ERR_PTR(ret);
 	}
-	ubcore_log_info("[JFS CREATE] Created JFS: id: %u, dev_name: %s, eid_idx: %u.\n",
+	ubcore_log_info_rl("[JFS CREATE] Created JFS: id: %u, dev_name: %s, eid_idx: %u.\n",
 		jfs->jfs_id.id, dev->dev_name, jfs->jfs_cfg.eid_index);
 	jfs->jfs_opt.is_actived = true;
 	atomic_inc(&cfg->jfc->use_cnt);
@@ -1051,7 +1047,7 @@ int ubcore_query_jfs(struct ubcore_jfs *jfs, struct ubcore_jfs_cfg *cfg,
 	dev = jfs->ub_dev;
 	ret = dev->ops->query_jfs(jfs, cfg, attr);
 	if (ret != 0) {
-		ubcore_log_err("[DRV_ERROR]Failed to query jfs, jfs_id:%u, ret: %d.\n",
+		ubcore_log_err_rl("[DRV_ERROR]Failed to query jfs, jfs_id:%u, ret: %d.\n",
 				   jfs_id, ret);
 		return ret;
 	}
@@ -1078,7 +1074,7 @@ int ubcore_delete_jfs(struct ubcore_jfs *jfs)
 	}
 
 	if (jfs->jfs_opt.is_actived == false) {
-		ubcore_log_err("Failed to delete jfs, because status is still activated");
+		ubcore_log_err_rl("Failed to delete jfs, because status is still activated");
 		UBCORE_PERF_TRACE_END(PERF_CORE_DELETE_JFS);
 		return -EINVAL;
 	}
@@ -1104,13 +1100,13 @@ int ubcore_delete_jfs(struct ubcore_jfs *jfs)
 	ret = dev->ops->destroy_jfs(jfs);
 	UBCORE_PERF_TRACE_END(perf_delete_jfs_type);
 	if (ret != 0) {
-		ubcore_log_err("[DRV] Failed to destroy jfs, dev_name: %s, eid_idx: %u, jfs_id: %u.\n",
+		ubcore_log_err_rl("[DRV] Failed to destroy jfs, dev_name: %s, eid_idx: %u, jfs_id: %u.\n",
 			dev->dev_name, eid_index, jfs_id);
 		kref_init(&jfs->ref_cnt);
 		UBCORE_PERF_TRACE_END(PERF_CORE_DELETE_JFS);
 		return ret;
 	}
-	ubcore_log_info("[JFS DELETE] Delete jfs: dev_name: %s, eid_idx: %u, jfs_id: %u.\n",
+	ubcore_log_info_rl("[JFS DELETE] Delete jfs: dev_name: %s, eid_idx: %u, jfs_id: %u.\n",
 		dev->dev_name, eid_index, jfs_id);
 	atomic_dec(&jfc->use_cnt);
 	UBCORE_PERF_TRACE_END(PERF_CORE_DELETE_JFS);
@@ -1130,7 +1126,7 @@ int ubcore_delete_jfs_batch(struct ubcore_jfs **jfs_arr, int jfs_num,
 	int ret;
 
 	if (!jfs_arr || jfs_num <= 0 || !bad_jfs_index) {
-		ubcore_log_err("Invalid parameter.");
+		ubcore_log_err_rl("Invalid parameter.");
 		return -EINVAL;
 	}
 
@@ -1140,7 +1136,7 @@ int ubcore_delete_jfs_batch(struct ubcore_jfs **jfs_arr, int jfs_num,
 			!jfs->ub_dev->ops ||
 			!jfs->ub_dev->ops->destroy_jfs_batch) {
 			*bad_jfs_index = 0;
-			ubcore_log_err("Invalid parameter, index is %d", i);
+			ubcore_log_err_rl("Invalid parameter, index is %d", i);
 			return -EINVAL;
 		}
 	}
@@ -1167,7 +1163,7 @@ int ubcore_delete_jfs_batch(struct ubcore_jfs **jfs_arr, int jfs_num,
 	ret = dev->ops->destroy_jfs_batch(jfs_arr, jfs_num, bad_jfs_index);
 	bad_index = jfs_num;
 	if (ret != 0) {
-		ubcore_log_err(
+		ubcore_log_err_rl(
 			"driver failed to destroy jfs batch, index: %d.\n",
 			*bad_jfs_index);
 		if (ret == -EINVAL)
@@ -1175,7 +1171,7 @@ int ubcore_delete_jfs_batch(struct ubcore_jfs **jfs_arr, int jfs_num,
 		else
 			bad_index = *bad_jfs_index;
 		if (bad_index >= jfs_num) {
-			ubcore_log_err(
+			ubcore_log_err_rl(
 				"driver return bad_jfs_index %d out of range, jfs_num is %d.\n",
 				*bad_jfs_index, jfs_num);
 			*bad_jfs_index = 0;
@@ -1188,7 +1184,7 @@ int ubcore_delete_jfs_batch(struct ubcore_jfs **jfs_arr, int jfs_num,
 
 	for (i = 0; i < bad_index; ++i) {
 		atomic_dec(&jfc[i]->use_cnt);
-		ubcore_log_info("jfc->use_cnt is: %d.\n",
+		ubcore_log_info_rl("jfc->use_cnt is: %d.\n",
 				atomic_read(&jfc[i]->use_cnt));
 	}
 
@@ -1203,7 +1199,7 @@ int ubcore_flush_jfs(struct ubcore_jfs *jfs, int cr_cnt, struct ubcore_cr *cr)
 
 	if (!jfs || !jfs->ub_dev || !jfs->ub_dev->ops ||
 	    !jfs->ub_dev->ops->flush_jfs || !cr) {
-		ubcore_log_err("Invalid parameter");
+		ubcore_log_err_rl("Invalid parameter");
 		return -EINVAL;
 	}
 
@@ -1253,13 +1249,13 @@ int ubcore_alloc_jfs(struct ubcore_device *dev, struct ubcore_jfs_cfg *cfg,
 
 	ret = dev->ops->alloc_jfs(dev, cfg, jfs, udata);
 	if (ret != 0) {
-		ubcore_log_err("[DRV_ERROR]failed to alloc jfs, ret is %d.\n", ret);
+		ubcore_log_err_rl("[DRV_ERROR]failed to alloc jfs, ret is %d.\n", ret);
 		return ret;
 	}
 
 	if (check_and_fill_jfs_attr(&(*jfs)->jfs_cfg, cfg) != 0) {
 		free_ret = dev->ops->free_jfs(*jfs, udata);
-		ubcore_log_err("jfs cfg is not qualified, ret is %d.\n", free_ret);
+		ubcore_log_err_rl("jfs cfg is not qualified, ret is %d.\n", free_ret);
 		*jfs = NULL;
 		return -EINVAL;
 	}
@@ -1290,11 +1286,11 @@ int ubcore_free_jfs(struct ubcore_jfs *jfs, struct ubcore_udata *udata)
 		return -EINVAL;
 
 	if (jfs->jfs_opt.is_actived == true) {
-		ubcore_log_err("The jfs is still activated , please deactivate first.");
+		ubcore_log_err_rl("The jfs is still activated , please deactivate first.");
 		return -EINVAL;
 	}
 	if (atomic_read(&jfs->use_cnt)) {
-		ubcore_log_err("The jfs is still being used, use_cnt is %d",
+		ubcore_log_err_rl("The jfs is still being used, use_cnt is %d",
 			atomic_read(&jfs->use_cnt));
 		return -EBUSY;
 	}
@@ -1304,7 +1300,7 @@ int ubcore_free_jfs(struct ubcore_jfs *jfs, struct ubcore_udata *udata)
 	jfc = jfs->jfs_cfg.jfc;
 	ret = dev->ops->free_jfs(jfs, udata);
 	if (ret != 0) {
-		ubcore_log_err("[DRV_ERROR]Failed to free jfs, ret: %d, jfs_id: %u.\n",
+		ubcore_log_err_rl("[DRV_ERROR]Failed to free jfs, ret: %d, jfs_id: %u.\n",
 			ret, jfs_id);
 		return ret;
 	}
@@ -1326,7 +1322,7 @@ int ubcore_set_jfs_opt(struct ubcore_jfs *jfs, uint64_t opt, void *buf, uint32_t
 		jfs->ub_dev->ops->set_jfs_opt == NULL || buf == NULL)
 		return -EINVAL;
 	if (jfs->jfs_opt.is_actived == true) {
-		ubcore_log_err("jfs is already activated, jfs_id:%u, set opt is not allowed when jfs is active, please deactivate first.\n",
+		ubcore_log_err_rl("jfs is already activated, jfs_id:%u, set opt is not allowed when jfs is active, please deactivate first.\n",
 			jfs->jfs_opt.urma_jfs_id);
 		return -EPERM;
 	}
@@ -1334,14 +1330,14 @@ int ubcore_set_jfs_opt(struct ubcore_jfs *jfs, uint64_t opt, void *buf, uint32_t
 	ret = ubcore_check_opt_valid(&jfs->jfs_opt.jfs_opt_mask.value, g_ubcore_jfs_opt_table,
 		g_ubcore_jfs_opt_map_count, opt, len);
 	if (ret != 0) {
-		ubcore_log_err("invalid opt.\n");
+		ubcore_log_err_rl("invalid opt.\n");
 		return ret;
 	}
 
 	dev = jfs->ub_dev;
 	ret = dev->ops->set_jfs_opt(jfs, opt, buf, len, udata); /* need copy_from_user */
 	if (ret != 0) {
-		ubcore_log_err("[DRV_ERROR]Failed to set_jfs_opt, jfs_id:%u, ret %d.\n",
+		ubcore_log_err_rl("[DRV_ERROR]Failed to set_jfs_opt, jfs_id:%u, ret %d.\n",
 			jfs->jfs_opt.urma_jfs_id, ret);
 		return ret;
 	}
@@ -1357,7 +1353,7 @@ int ubcore_set_jfs_opt(struct ubcore_jfs *jfs, uint64_t opt, void *buf, uint32_t
 		if (opt == UBCORE_JFS_BIND_JFC && old_jfc)
 			atomic_inc(&old_jfc->use_cnt);
 
-		ubcore_log_err("failed to set opt of ubcore_jfs, jfs_id:%u, ret is %d.\n",
+		ubcore_log_err_rl("failed to set opt of ubcore_jfs, jfs_id:%u, ret is %d.\n",
 			jfs->jfs_opt.urma_jfs_id, ret);
 		return ret;
 	}
@@ -1385,7 +1381,7 @@ int ubcore_get_jfs_opt(struct ubcore_jfs *jfs, uint64_t opt, void *buf, uint32_t
 	dev = jfs->ub_dev;
 	ret = dev->ops->get_jfs_opt(jfs, opt, buf, len, udata);
 	if (ret != 0) {
-		ubcore_log_err("[DRV_ERROR]Failed to get_jfs_opt, jfs_id:%u, ret: %d.\n",
+		ubcore_log_err_rl("[DRV_ERROR]Failed to get_jfs_opt, jfs_id:%u, ret: %d.\n",
 			jfs->jfs_opt.urma_jfs_id, ret);
 		return ret;
 	}
@@ -1402,12 +1398,12 @@ int ubcore_get_jfs_opt_by_id(struct ubcore_device *dev, uint32_t jfs_id, uint64_
 
 	jfs = ubcore_find_get_jfs(dev, jfs_id);
 	if (IS_ERR_OR_NULL(jfs)) {
-		ubcore_log_err("failed to find resource by id = %u.\n", jfs_id);
+		ubcore_log_err_rl("failed to find resource by id = %u.\n", jfs_id);
 		return -EINVAL;
 	}
 	ret = ubcore_get_jfs_opt(jfs, opt, buf, len, NULL);
 	if (ret != 0)
-		ubcore_log_err("failed to query jfs ctx, jfs_id:%u.\n", jfs_id);
+		ubcore_log_err_rl("failed to query jfs ctx, jfs_id:%u.\n", jfs_id);
 
 	ubcore_put_jfs(jfs);
 	return ret;
@@ -1425,7 +1421,7 @@ int ubcore_active_jfs(struct ubcore_jfs *jfs, struct ubcore_udata *udata)
 
 	dev = jfs->ub_dev;
 	if (((uint16_t)jfs->jfs_cfg.trans_mode & dev->attr.dev_cap.trans_mode) == 0) {
-		ubcore_log_err("jfs cfg is not supported.\n");
+		ubcore_log_err_rl("jfs cfg is not supported.\n");
 		return -EINVAL;
 	}
 
@@ -1433,25 +1429,25 @@ int ubcore_active_jfs(struct ubcore_jfs *jfs, struct ubcore_udata *udata)
 		return -EINVAL;
 
 	if (jfs->jfs_opt.is_actived) {
-		ubcore_log_err("jfs has activated.\n");
+		ubcore_log_err_rl("jfs has activated.\n");
 		return -EINVAL;
 	}
 
 	if (jfs->jfs_cfg.jfc->jfc_opt.is_actived == false) {
-		ubcore_log_err("jfc in jfs has not activated.\n");
+		ubcore_log_err_rl("jfc in jfs has not activated.\n");
 		return -EINVAL;
 	}
 
 	ret = dev->ops->active_jfs(jfs, udata);
 	if (ret != 0) {
-		ubcore_log_err("[DRV_ERROR]Failed to active jfs, ret: %d, jfs_id: %u.\n",
+		ubcore_log_err_rl("[DRV_ERROR]Failed to active jfs, ret: %d, jfs_id: %u.\n",
 			ret, jfs->jfs_opt.urma_jfs_id);
 		return ret;
 	}
 	ret = ubcore_hash_table_find_add(&dev->ht[UBCORE_HT_JFS], &jfs->hnode, jfs->jfs_id.id);
 	if (ret != 0) {
 		(void)dev->ops->deactive_jfs(jfs, udata);
-		ubcore_log_err("Failed to add jfs, ret: %d.\n", ret);
+		ubcore_log_err_rl("Failed to add jfs, ret: %d.\n", ret);
 		return ret;
 	}
 	jfs->jfs_opt.is_actived = true;
@@ -1470,7 +1466,7 @@ int ubcore_deactive_jfs(struct ubcore_jfs *jfs, struct ubcore_udata *udata)
 		return -EINVAL;
 
 	if (!jfs->jfs_opt.is_actived) {
-		ubcore_log_err("jfs has deactived.\n");
+		ubcore_log_err_rl("jfs has deactived.\n");
 		return -EINVAL;
 	}
 
@@ -1478,7 +1474,7 @@ int ubcore_deactive_jfs(struct ubcore_jfs *jfs, struct ubcore_udata *udata)
 	ubcore_hash_table_remove(&dev->ht[UBCORE_HT_JFS], &jfs->hnode);
 	ret = dev->ops->deactive_jfs(jfs, udata);
 	if (ret != 0) {
-		ubcore_log_err("[DRV_ERROR]Failed to deactivate jfs, jfs_id:%u, ret: %d.\n",
+		ubcore_log_err_rl("[DRV_ERROR]Failed to deactivate jfs, jfs_id:%u, ret: %d.\n",
 			jfs->jfs_opt.urma_jfs_id, ret);
 		return ret;
 	}
@@ -1492,7 +1488,7 @@ static int ubcore_check_jfr_cfg(struct ubcore_jfr_cfg *cfg)
 	uint8_t order_type;
 
 	if (ubcore_check_trans_mode_valid(cfg->trans_mode) != true) {
-		ubcore_log_err("Invalid parameter, trans_mode: %d.\n",
+		ubcore_log_err_rl("Invalid parameter, trans_mode: %d.\n",
 					   (int)cfg->trans_mode);
 		return -EINVAL;
 	}
@@ -1505,7 +1501,7 @@ static int ubcore_check_jfr_cfg(struct ubcore_jfr_cfg *cfg)
 
 	if (cfg->min_rnr_timer > UBCORE_MAX_TIMEOUT_COUNT ||
 		cfg->flag.bs.token_policy > UBCORE_TOKEN_RESERVED) {
-		ubcore_log_err("Invalid min_rnr_timer: %d or token_policy: %d.",
+		ubcore_log_err_rl("Invalid min_rnr_timer: %d or token_policy: %d.",
 			cfg->min_rnr_timer, cfg->flag.bs.token_policy);
 		return -EINVAL;
 	}
@@ -1551,13 +1547,13 @@ struct ubcore_jfr *ubcore_create_jfr(struct ubcore_device *dev,
 	UBCORE_PERF_TRACE_END(perf_create_jfr_type);
 
 	if (IS_ERR_OR_NULL(jfr)) {
-		ubcore_log_err("[DRV]failed to create jfr,device: %s.\n", dev->dev_name);
+		ubcore_log_err_rl("[DRV]failed to create jfr,device: %s.\n", dev->dev_name);
 		UBCORE_PERF_TRACE_END(PERF_CORE_CREATE_JFR);
 		return UBCORE_CHECK_RETURN_ERR_PTR(jfr, UBCORE_DRV_ERRNO);
 	}
 
 	if (check_and_fill_jfr_attr(&jfr->jfr_cfg, cfg) != 0) {
-		ubcore_log_err("jfr cfg is not qualified.\n");
+		ubcore_log_err_rl("jfr cfg is not qualified.\n");
 		(void)dev->ops->destroy_jfr(jfr);
 		UBCORE_PERF_TRACE_END(PERF_CORE_CREATE_JFR);
 		return ERR_PTR(-EINVAL);
@@ -1580,7 +1576,7 @@ struct ubcore_jfr *ubcore_create_jfr(struct ubcore_device *dev,
 		UBCORE_PERF_TRACE_END(PERF_CORE_CREATE_JFR);
 		return ERR_PTR(ret);
 	}
-	ubcore_log_info("[JFR CREATE] Created JFR: id: %u,device: %s,eid_idx: %u.\n",
+	ubcore_log_info_rl("[JFR CREATE] Created JFR: id: %u,device: %s,eid_idx: %u.\n",
 		jfr->jfr_id.id, dev->dev_name, jfr->jfr_cfg.eid_index);
 	jfr->jfr_opt.is_actived = true;
 	atomic_inc(&cfg->jfc->use_cnt);
@@ -1628,7 +1624,7 @@ int ubcore_query_jfr(struct ubcore_jfr *jfr, struct ubcore_jfr_cfg *cfg,
 	dev = jfr->ub_dev;
 	ret = dev->ops->query_jfr(jfr, cfg, attr);
 	if (ret != 0) {
-		ubcore_log_err("[DRV_ERROR]Failed to query jfr, jfr_id: %u, ret: %d.\n",
+		ubcore_log_err_rl("[DRV_ERROR]Failed to query jfr, jfr_id: %u, ret: %d.\n",
 			       jfr_id, ret);
 		return ret;
 	}
@@ -1654,13 +1650,13 @@ int ubcore_delete_jfr(struct ubcore_jfr *jfr)
 	}
 
 	if (jfr->jfr_opt.is_actived == false) {
-		ubcore_log_err("Failed to delete jfr, because status is still activated");
+		ubcore_log_err_rl("Failed to delete jfr, because status is still activated");
 		UBCORE_PERF_TRACE_END(PERF_CORE_DELETE_JFR);
 		return -EINVAL;
 	}
 
 	if (atomic_read(&jfr->use_cnt)) {
-		ubcore_log_err("The jfr is still being used");
+		ubcore_log_err_rl("The jfr is still being used");
 		UBCORE_PERF_TRACE_END(PERF_CORE_DELETE_JFR);
 		return -EBUSY;
 	}
@@ -1685,7 +1681,7 @@ int ubcore_delete_jfr(struct ubcore_jfr *jfr)
 	ret = dev->ops->destroy_jfr(jfr);
 	UBCORE_PERF_TRACE_END(perf_delete_jfr_type);
 	if (ret != 0) {
-		ubcore_log_err(
+		ubcore_log_err_rl(
 			"[DRV] failed to destroy jfr, dev_name: %s, eid_idx: %u, jfr_id: %u, ret:%u\n",
 			dev->dev_name, jfr->jfr_cfg.eid_index, jfr_id, ret);
 		kref_init(&jfr->ref_cnt);
@@ -1711,7 +1707,7 @@ int ubcore_delete_jfr_batch(struct ubcore_jfr **jfr_arr, int jfr_num,
 	int ret;
 
 	if (!jfr_arr || jfr_num <= 0 || !bad_jfr_index) {
-		ubcore_log_err("Invalid parameter.");
+		ubcore_log_err_rl("Invalid parameter.");
 		return -EINVAL;
 	}
 
@@ -1727,15 +1723,13 @@ int ubcore_delete_jfr_batch(struct ubcore_jfr **jfr_arr, int jfr_num,
 			!jfr->ub_dev->ops ||
 			!jfr->ub_dev->ops->destroy_jfr_batch) {
 			*bad_jfr_index = 0;
-			ubcore_log_err("Invalid parameter, index is %d", i);
+			ubcore_log_err_rl("Invalid parameter, index is %d", i);
 			return -EINVAL;
 		}
 
 		if (atomic_read(&jfr->use_cnt)) {
-			ubcore_log_err(
-				"The jfr is still being used, index is %u", i);
-			ubcore_log_debug("jfr->use_cnt is %d",
-					 atomic_read(&jfr->use_cnt));
+			ubcore_log_err_rl("The jfr is still being used, index is %u, use_cnt is %d\n",
+				i, atomic_read(&jfr->use_cnt));
 			*bad_jfr_index = 0;
 			return -EBUSY;
 		}
@@ -1758,7 +1752,7 @@ int ubcore_delete_jfr_batch(struct ubcore_jfr **jfr_arr, int jfr_num,
 	ret = dev->ops->destroy_jfr_batch(jfr_arr, jfr_num, bad_jfr_index);
 	bad_index = jfr_num;
 	if (ret != 0) {
-		ubcore_log_err(
+		ubcore_log_err_rl(
 			"driver failed to destroy jfr batch, index: %d.\n",
 			*bad_jfr_index);
 		if (ret == -EINVAL)
@@ -1766,7 +1760,7 @@ int ubcore_delete_jfr_batch(struct ubcore_jfr **jfr_arr, int jfr_num,
 		else
 			bad_index = *bad_jfr_index;
 		if (bad_index >= jfr_num) {
-			ubcore_log_err(
+			ubcore_log_err_rl(
 				"driver return bad_jfr_index %d out of range, jfr_num is %d.\n",
 				*bad_jfr_index, jfr_num);
 			*bad_jfr_index = 0;
@@ -1778,7 +1772,7 @@ int ubcore_delete_jfr_batch(struct ubcore_jfr **jfr_arr, int jfr_num,
 
 	for (i = 0; i < bad_index; ++i) {
 		atomic_dec(&jfc[i]->use_cnt);
-		ubcore_log_info("jfc->use_cnt is: %d.\n",
+		ubcore_log_info_rl("jfc->use_cnt is: %d.\n",
 				atomic_read(&jfc[i]->use_cnt));
 	}
 
@@ -1797,7 +1791,7 @@ static bool ubcore_validate_order_type_for_um_ctp(
 		/* order_type can only be 0(DEF) or 3(OL) or 4(NO) */
 		if (order_type != UBCORE_DEF_ORDER && order_type != UBCORE_OL &&
 			order_type != UBCORE_NO) {
-			ubcore_log_err("Invalid order_type %u for UM+CTP, only 0(DEF)/3(OL)/4(NO) allowed.\n",
+			ubcore_log_err_rl("Invalid order_type %u for UM+CTP, only 0(DEF)/3(OL)/4(NO) allowed.\n",
 				       order_type);
 			return false;
 		}
@@ -1927,7 +1921,7 @@ struct ubcore_tjetty *ubcore_import_jfr(struct ubcore_device *dev,
 			ubcore_log_err_rl("Failed to import jfr, dev_name is %s,jfr_id:%u.\n",
 				dev->dev_name, cfg->id.id);
 		else
-			ubcore_log_err("[DRV]Failed to import jfr, dev_name is %s,jfr_id:%u.\n",
+			ubcore_log_err_rl("[DRV]Failed to import jfr, dev_name is %s,jfr_id:%u.\n",
 				dev->dev_name, cfg->id.id);
 		UBCORE_PERF_TRACE_END(PERF_CORE_IMPORT_JFR);
 		return UBCORE_CHECK_RETURN_ERR_PTR(tjfr, UBCORE_DRV_ERRNO);
@@ -1955,7 +1949,7 @@ struct ubcore_tjetty *ubcore_import_jfr(struct ubcore_device *dev,
 			mutex_unlock(&tjfr->lock);
 			mutex_destroy(&tjfr->lock);
 			(void)dev->ops->unimport_jfr(tjfr);
-			ubcore_log_err("Failed to setup tp connection.\n");
+			ubcore_log_err_rl("Failed to setup tp connection.\n");
 			if (!vtpn) {
 				UBCORE_PERF_TRACE_END(PERF_CORE_IMPORT_JFR);
 				return ERR_PTR(-ECONNREFUSED);
@@ -1969,7 +1963,7 @@ struct ubcore_tjetty *ubcore_import_jfr(struct ubcore_device *dev,
 		tjfr->vtpn = NULL;
 	}
 	tjfr->tp = NULL;
-	ubcore_log_info("[JFR IMPORT] Import TJFR: id: %u,device: %s,eid_idx: %u.\n",
+	ubcore_log_info_rl("[JFR IMPORT] Import TJFR: id: %u,device: %s,eid_idx: %u.\n",
 		cfg->id.id, dev->dev_name, tjfr->cfg.eid_index);
 	UBCORE_PERF_TRACE_END(PERF_CORE_IMPORT_JFR);
 	return tjfr;
@@ -2016,7 +2010,7 @@ ubcore_import_jfr_ex_old(struct ubcore_device *dev, struct ubcore_tjetty_cfg *cf
 	UBCORE_PERF_TRACE_END(perf_import_jfr_type);
 
 	if (IS_ERR_OR_NULL(tjfr)) {
-		ubcore_log_err("[DRV] failed to import jfr ex, dev_name: %s, jfr_id:%u.\n",
+		ubcore_log_err_rl("[DRV] failed to import jfr ex, dev_name: %s, jfr_id:%u.\n",
 			dev->dev_name, cfg->id.id);
 		UBCORE_PERF_TRACE_END(PERF_CORE_IMPORT_JFR);
 		ubcore_rollback_vtpn_active_fail(dev, cfg->trans_mode, cfg->flag,
@@ -2045,7 +2039,7 @@ ubcore_import_jfr_ex_old(struct ubcore_device *dev, struct ubcore_tjetty_cfg *cf
 			mutex_unlock(&tjfr->lock);
 			mutex_destroy(&tjfr->lock);
 			(void)dev->ops->unimport_jfr(tjfr);
-			ubcore_log_err("Failed to setup tp connection.\n");
+			ubcore_log_err_rl("Failed to setup tp connection.\n");
 			if (vtpn != ERR_PTR(-EAGAIN))
 				ubcore_rollback_vtpn_active_fail(dev, cfg->trans_mode, cfg->flag,
 							active_tp_cfg, false);
@@ -2062,7 +2056,7 @@ ubcore_import_jfr_ex_old(struct ubcore_device *dev, struct ubcore_tjetty_cfg *cf
 		tjfr->vtpn = NULL;
 	}
 	tjfr->tp = NULL;
-	ubcore_log_info("[JFR IMPORT EX] Import TJFR EX: id: %u,device: %s,eid_idx: %u.\n",
+	ubcore_log_info_rl("[JFR IMPORT EX] Import TJFR EX: id: %u,device: %s,eid_idx: %u.\n",
 		cfg->id.id, dev->dev_name, tjfr->cfg.eid_index);
 	UBCORE_PERF_TRACE_END(PERF_CORE_IMPORT_JFR);
 	return tjfr;
@@ -2083,7 +2077,7 @@ ubcore_get_tjfr(struct ubcore_device *dev, struct ubcore_tjetty_cfg *cfg,
 
 	tjfr = dev->ops->import_jfr_ex(dev, cfg, active_tp_cfg, udata);
 	if (IS_ERR_OR_NULL(tjfr)) {
-		ubcore_log_err("[DRV] failed to import jfr, dev_name: %s, eid_idx: %u, jetty_id:%u.\n",
+		ubcore_log_err_rl("[DRV] failed to import jfr, dev_name: %s, eid_idx: %u, jetty_id:%u.\n",
 			dev->dev_name, cfg->eid_index, cfg->id.id);
 		return UBCORE_CHECK_RETURN_ERR_PTR(tjfr, UBCORE_DRV_ERRNO);
 	}
@@ -2145,7 +2139,7 @@ ubcore_import_jfr_ex(struct ubcore_device *dev, struct ubcore_tjetty_cfg *cfg,
 			ubcore_log_info_rl("tpid %u active.\n",
 					modify_tpid_cfg.active_cfg->tp_handle.bs.tpid);
 			if (ret != 0) {
-				ubcore_log_err("Failed to modify tpid:%u to RTS, ret:%d.\n",
+				ubcore_log_err_rl("Failed to modify tpid:%u to RTS, ret:%d.\n",
 						(uint32_t)active_tp_cfg->tp_handle.bs.tpid, ret);
 				mutex_unlock(&tpid_reuse->lock);
 				return ERR_PTR(ret);
@@ -2156,7 +2150,7 @@ ubcore_import_jfr_ex(struct ubcore_device *dev, struct ubcore_tjetty_cfg *cfg,
 		tjfr = ubcore_get_tjfr(dev, cfg, active_tp_cfg, udata);
 		if (IS_ERR_OR_NULL(tjfr)) {
 			(void)ubcore_modify_tpid(dev, UBCORE_TPID_STATE_ERR, &modify_tpid_cfg);
-			ubcore_log_err("Failed to get tjfr after modifying tpid:%u.\n",
+			ubcore_log_err_rl("Failed to get tjfr after modifying tpid:%u.\n",
 						(uint32_t)active_tp_cfg->tp_handle.bs.tpid);
 			return UBCORE_CHECK_RETURN_ERR_PTR(tjfr, UBCORE_DRV_ERRNO);
 		}
@@ -2174,7 +2168,7 @@ ubcore_import_jfr_ex(struct ubcore_device *dev, struct ubcore_tjetty_cfg *cfg,
 			mutex_destroy(&tjfr->lock);
 			(void)dev->ops->unimport_jfr(tjfr);
 			(void)ubcore_modify_tpid(dev, UBCORE_TPID_STATE_ERR, &modify_tpid_cfg);
-			ubcore_log_err("Failed to get vtpn for tjfr.\n");
+			ubcore_log_err_rl("Failed to get vtpn for tjfr.\n");
 			return vtpn ? (void *)vtpn : ERR_PTR(-ECONNREFUSED);
 		}
 		tjfr->vtpn = vtpn;
@@ -2189,7 +2183,7 @@ EXPORT_SYMBOL(ubcore_import_jfr_ex);
 static int ubcore_free_vtpn_after_tpid_reuse(struct ubcore_vtpn *vtpn)
 {
 	if (atomic_read(&vtpn->use_cnt) > 0) {
-		ubcore_log_info("vtpn in use, vtpn id = %u, vtpn use_cnt = %d",
+		ubcore_log_info_rl("vtpn in use, vtpn id = %u, vtpn use_cnt = %d",
 				vtpn->vtpn, atomic_read(&vtpn->use_cnt));
 		return 0;
 	}
@@ -2233,7 +2227,7 @@ int ubcore_unimport_jfr(struct ubcore_tjetty *tjfr)
 			ret = ubcore_disconnect_vtp(tjfr->vtpn);
 		}
 		if (ret != 0 && (ret != -ENOENT || is_tp_aware == false)) {
-			ubcore_log_err("Failed to disconnect vtp.\n");
+			ubcore_log_err_rl("Failed to disconnect vtp.\n");
 			mutex_unlock(&tjfr->lock);
 			UBCORE_PERF_TRACE_END(PERF_CORE_UNIMPORT_JFR);
 			return ret;
@@ -2251,12 +2245,12 @@ int ubcore_unimport_jfr(struct ubcore_tjetty *tjfr)
 	UBCORE_PERF_TRACE_END(PERF_UB_UNIMPORT_JFR);
 	if (ret != 0) {
 		mutex_init(&tjfr->lock);
-		ubcore_log_err("[DRV] Failed to unimport jfr, dev_name: %s, eid_idx: %u, tjfr_id: %u.\n",
+		ubcore_log_err_rl("[DRV] Failed to unimport jfr, dev_name: %s, eid_idx: %u, tjfr_id: %u.\n",
 			dev->dev_name, eid_index, tjfr_id);
 		UBCORE_PERF_TRACE_END(PERF_CORE_UNIMPORT_JFR);
 		return ret;
 	}
-	ubcore_log_info("[JFR UNIMPORT] Unimport TJFR EX: id: %u, dev_name: %s, eid_idx: %u.\n",
+	ubcore_log_info_rl("[JFR UNIMPORT] Unimport TJFR EX: id: %u, dev_name: %s, eid_idx: %u.\n",
 		tjfr_id, dev->dev_name, eid_index);
 	UBCORE_PERF_TRACE_END(PERF_CORE_UNIMPORT_JFR);
 	return ret;
@@ -2270,12 +2264,12 @@ static int check_and_fill_jetty_attr(struct ubcore_jetty_cfg *cfg,
 	    cfg->max_send_sge < user->max_send_sge ||
 	    cfg->max_send_rsge < user->max_send_rsge ||
 	    cfg->max_inline_data < user->max_inline_data) {
-		ubcore_log_err("send attributes are not qualified.\n");
+		ubcore_log_err_rl("send attributes are not qualified.\n");
 		return -EINVAL;
 	}
 	if (cfg->jfr_depth < user->jfr_depth ||
 	    cfg->max_recv_sge < user->max_recv_sge) {
-		ubcore_log_err("recv attributes are not qualified.\n");
+		ubcore_log_err_rl("recv attributes are not qualified.\n");
 		return -EINVAL;
 	}
 	/* store the immutable and skip the driver updated send and recv attributes */
@@ -2301,13 +2295,13 @@ static int check_jetty_cfg(struct ubcore_device *dev,
 	uint8_t order_type;
 
 	if (ubcore_check_trans_mode_valid(cfg->trans_mode) != true) {
-		ubcore_log_err("Invalid parameter, trans_mode: %d.\n",
+		ubcore_log_err_rl("Invalid parameter, trans_mode: %d.\n",
 			       (int)cfg->trans_mode);
 		return -EINVAL;
 	}
 
 	if (!cfg->send_jfc || !cfg->recv_jfc) {
-		ubcore_log_err("jfc is null.\n");
+		ubcore_log_err_rl("jfc is null.\n");
 		return -EINVAL;
 	}
 
@@ -2319,14 +2313,14 @@ static int check_jetty_cfg(struct ubcore_device *dev,
 
 	if (cfg->flag.bs.share_jfr == 0 &&
 	    dev->transport_type == UBCORE_TRANSPORT_UB) {
-		ubcore_log_err("UB dev should use share jfr");
+		ubcore_log_err_rl("UB dev should use share jfr");
 		return -EINVAL;
 	}
 	if (cfg->flag.bs.share_jfr != 0 &&
 	    (cfg->jfr == NULL ||
 	     cfg->jfr->jfr_cfg.trans_mode != cfg->trans_mode ||
 	     cfg->jfr->jfr_cfg.flag.bs.order_type != cfg->flag.bs.order_type)) {
-		ubcore_log_err(
+		ubcore_log_err_rl(
 			"jfr is null or trans_mode invalid with shared jfr flag.\n");
 		return -EINVAL;
 	}
@@ -2336,13 +2330,13 @@ static int check_jetty_cfg(struct ubcore_device *dev,
 static int ubcore_jetty_check_status(struct ubcore_jetty *jetty)
 {
 	if (jetty->jetty_opt.is_actived) {
-		ubcore_log_err("jetty has activated.\n");
+		ubcore_log_err_rl("jetty has activated.\n");
 		return -EINVAL;
 	}
 
 	if (jetty->jetty_cfg.jfr->jfr_opt.is_actived == false ||
 		jetty->jetty_cfg.recv_jfc->jfc_opt.is_actived == false) {
-		ubcore_log_err("jetty's jfr or jfc is not activated.\n");
+		ubcore_log_err_rl("jetty's jfr or jfc is not activated.\n");
 		return -EINVAL;
 	}
 
@@ -2372,13 +2366,13 @@ int ubcore_alloc_jfr(struct ubcore_device *dev, struct ubcore_jfr_cfg *cfg,
 
 	ret = dev->ops->alloc_jfr(dev, cfg, jfr, udata);
 	if (ret != 0) {
-		ubcore_log_err("[DRV_ERROR]Failed to alloc jfr, ret is %d.\n", ret);
+		ubcore_log_err_rl("[DRV_ERROR]Failed to alloc jfr, ret is %d.\n", ret);
 		return ret;
 	}
 
 	if (check_and_fill_jfr_attr(&(*jfr)->jfr_cfg, cfg) != 0) {
 		free_ret = dev->ops->free_jfr(*jfr, udata);
-		ubcore_log_err("jfr cfg is not qualified,ret is %d.\n", free_ret);
+		ubcore_log_err_rl("jfr cfg is not qualified,ret is %d.\n", free_ret);
 		*jfr = NULL;
 		return -EINVAL;
 	}
@@ -2409,12 +2403,12 @@ int ubcore_free_jfr(struct ubcore_jfr *jfr, struct ubcore_udata *udata)
 		return -EINVAL;
 
 	if (jfr->jfr_opt.is_actived == true) {
-		ubcore_log_err("The jfc is still activated.");
+		ubcore_log_err_rl("The jfc is still activated.");
 		return -EINVAL;
 	}
 
 	if (atomic_read(&jfr->use_cnt)) {
-		ubcore_log_err("The jfr is still being used, use_cnt is %d",
+		ubcore_log_err_rl("The jfr is still being used, use_cnt is %d",
 			atomic_read(&jfr->use_cnt));
 		return -EBUSY;
 	}
@@ -2424,7 +2418,7 @@ int ubcore_free_jfr(struct ubcore_jfr *jfr, struct ubcore_udata *udata)
 	jfc = jfr->jfr_cfg.jfc;
 	ret = dev->ops->free_jfr(jfr, udata);
 	if (ret != 0) {
-		ubcore_log_err("[DRV_ERROR]Failed to free jfr, ret: %d.\n", ret);
+		ubcore_log_err_rl("[DRV_ERROR]Failed to free jfr, ret: %d.\n", ret);
 		return ret;
 	}
 
@@ -2445,7 +2439,7 @@ int ubcore_set_jfr_opt(struct ubcore_jfr *jfr, uint64_t opt, void *buf, uint32_t
 		jfr->ub_dev->ops->set_jfr_opt == NULL || buf == NULL)
 		return -EINVAL;
 	if (jfr->jfr_opt.is_actived == true) {
-		ubcore_log_err("jfr is already activated, jfr_id:%u, set opt is not allowed when jfr is active, please deactivate first.\n",
+		ubcore_log_err_rl("jfr is already activated, jfr_id:%u, set opt is not allowed when jfr is active, please deactivate first.\n",
 			jfr->jfr_opt.urma_jfr_id);
 		return -EPERM;
 	}
@@ -2453,13 +2447,13 @@ int ubcore_set_jfr_opt(struct ubcore_jfr *jfr, uint64_t opt, void *buf, uint32_t
 		g_ubcore_jfr_opt_table,
 		g_ubcore_jfr_opt_map_count, opt, len);
 	if (ret != 0) {
-		ubcore_log_err("invalid opt.\n");
+		ubcore_log_err_rl("invalid opt.\n");
 		return ret;
 	}
 	dev = jfr->ub_dev;
 	ret = dev->ops->set_jfr_opt(jfr, opt, buf, len, udata); /*no need copy_from_user */
 	if (ret != 0) {
-		ubcore_log_err("[DRV_ERROR]Failed to set_jfr_opt, jfr_id:%u, ret %d.\n",
+		ubcore_log_err_rl("[DRV_ERROR]Failed to set_jfr_opt, jfr_id:%u, ret %d.\n",
 			jfr->jfr_opt.urma_jfr_id, ret);
 		return ret;
 	}
@@ -2476,7 +2470,7 @@ int ubcore_set_jfr_opt(struct ubcore_jfr *jfr, uint64_t opt, void *buf, uint32_t
 		if (opt == UBCORE_JFR_BIND_JFC && old_jfc)
 			atomic_inc(&old_jfc->use_cnt);
 
-		ubcore_log_err("failed to set opt of ubcore_jfr, jfr_id:%u, ret is %d.\n",
+		ubcore_log_err_rl("failed to set opt of ubcore_jfr, jfr_id:%u, ret is %d.\n",
 			jfr->jfr_opt.urma_jfr_id, ret);
 		return ret;
 	}
@@ -2503,7 +2497,7 @@ int ubcore_get_jfr_opt(struct ubcore_jfr *jfr, uint64_t opt, void *buf, uint32_t
 	dev = jfr->ub_dev;
 	ret = dev->ops->get_jfr_opt(jfr, opt, buf, len, udata);
 	if (ret != 0) {
-		ubcore_log_err("[DRV_ERROR]Failed to get_jfr_opt, jfr_id:%u, ret %d.\n",
+		ubcore_log_err_rl("[DRV_ERROR]Failed to get_jfr_opt, jfr_id:%u, ret %d.\n",
 			jfr->jfr_opt.urma_jfr_id, ret);
 		return ret;
 	}
@@ -2520,12 +2514,12 @@ int ubcore_get_jfr_opt_by_id(struct ubcore_device *dev, uint32_t jfr_id, uint64_
 
 	jfr = ubcore_find_get_jfr(dev, jfr_id);
 	if (IS_ERR_OR_NULL(jfr)) {
-		ubcore_log_err("failed to find resource by id = %u.\n", jfr_id);
+		ubcore_log_err_rl("failed to find resource by id = %u.\n", jfr_id);
 		return -EINVAL;
 	}
 	ret = ubcore_get_jfr_opt(jfr, opt, buf, len, NULL);
 	if (ret != 0)
-		ubcore_log_err("failed to query jfr ctx, jfr_id:%u.\n", jfr_id);
+		ubcore_log_err_rl("failed to query jfr ctx, jfr_id:%u.\n", jfr_id);
 
 	ubcore_put_jfr(jfr);
 	return ret;
@@ -2546,25 +2540,25 @@ int ubcore_active_jfr(struct ubcore_jfr *jfr, struct ubcore_udata *udata)
 		return -EINVAL;
 
 	if (jfr->jfr_opt.is_actived) {
-		ubcore_log_err("jfr has activated.\n");
+		ubcore_log_err_rl("jfr has activated.\n");
 		return -EINVAL;
 	}
 
 	if (jfr->jfr_cfg.jfc->jfc_opt.is_actived == false) {
-		ubcore_log_err("jfc in jfr has not activated.\n");
+		ubcore_log_err_rl("jfc in jfr has not activated.\n");
 		return -EINVAL;
 	}
 
 	ret = dev->ops->active_jfr(jfr, udata);
 	if (ret != 0) {
-		ubcore_log_err("[DRV_ERROR]Failed to active jfr, jfr_id:%u, ret: %d.\n",
+		ubcore_log_err_rl("[DRV_ERROR]Failed to active jfr, jfr_id:%u, ret: %d.\n",
 			jfr->jfr_opt.urma_jfr_id, ret);
 		return ret;
 	}
 	ret = ubcore_hash_table_find_add(&dev->ht[UBCORE_HT_JFR], &jfr->hnode, jfr->jfr_id.id);
 	if (ret != 0) {
 		(void)dev->ops->deactive_jfr(jfr, udata);
-		ubcore_log_err("Failed to add jfr, ret: %d.\n", ret);
+		ubcore_log_err_rl("Failed to add jfr, ret: %d.\n", ret);
 		return ret;
 	}
 	jfr->jfr_opt.is_actived = true;
@@ -2582,7 +2576,7 @@ int ubcore_deactive_jfr(struct ubcore_jfr *jfr, struct ubcore_udata *udata)
 		return -EINVAL;
 
 	if (!jfr->jfr_opt.is_actived) {
-		ubcore_log_err("jfr has deactivated.\n");
+		ubcore_log_err_rl("jfr has deactivated.\n");
 		return -EINVAL;
 	}
 
@@ -2590,7 +2584,7 @@ int ubcore_deactive_jfr(struct ubcore_jfr *jfr, struct ubcore_udata *udata)
 	ubcore_hash_table_remove(&dev->ht[UBCORE_HT_JFR], &jfr->hnode);
 	ret = dev->ops->deactive_jfr(jfr, udata);
 	if (ret != 0) {
-		ubcore_log_err("[DRV_ERROR]Failed to deactivate jfr, jfr_id:%u, ret: %d.\n",
+		ubcore_log_err_rl("[DRV_ERROR]Failed to deactivate jfr, jfr_id:%u, ret: %d.\n",
 			jfr->jfr_opt.urma_jfr_id, ret);
 		return ret;
 	}
@@ -2630,7 +2624,7 @@ static int check_jetty_check_dev_cap(struct ubcore_device *dev,
 		mutex_lock(&cfg->jetty_grp->lock);
 		if (cfg->jetty_grp->jetty_cnt > cap->max_jetty_in_jetty_grp) {
 			mutex_unlock(&cfg->jetty_grp->lock);
-			ubcore_log_err(
+			ubcore_log_err_rl(
 				"jetty_grp jetty cnt:%u, max_jetty in grp:%u.\n",
 				cfg->jetty_grp->jetty_cnt,
 				cap->max_jetty_in_jetty_grp);
@@ -2640,26 +2634,26 @@ static int check_jetty_check_dev_cap(struct ubcore_device *dev,
 	}
 
 	if (cfg->jfs_depth == 0 || cfg->jfs_depth > cap->max_jfs_depth) {
-		ubcore_log_err(
+		ubcore_log_err_rl(
 			"Invalid parameter, jfs_depth:%u, max_jfs_depth: %u.\n",
 			cfg->jfs_depth, cap->max_jfs_depth);
 		return -EINVAL;
 	}
 	if (cfg->max_inline_data != 0 &&
 	    cfg->max_inline_data > cap->max_jfs_inline_size) {
-		ubcore_log_err(
+		ubcore_log_err_rl(
 			"Invalid parameter, inline_data:%u, max_jfs_inline_len: %u.\n",
 			cfg->max_inline_data, cap->max_jfs_inline_size);
 		return -EINVAL;
 	}
 	if (cfg->max_send_sge > cap->max_jfs_sge) {
-		ubcore_log_err(
+		ubcore_log_err_rl(
 			"Invalid parameter, jfs_sge:%u, max_jfs_sge:%u.\n",
 			cfg->max_send_sge, cap->max_jfs_sge);
 		return -EINVAL;
 	}
 	if (cfg->max_send_rsge > cap->max_jfs_rsge) {
-		ubcore_log_err(
+		ubcore_log_err_rl(
 			"Invalid parameter, jfs_rsge:%u, max_jfs_rsge:%u.\n",
 			cfg->max_send_rsge, cap->max_jfs_rsge);
 		return -EINVAL;
@@ -2668,13 +2662,13 @@ static int check_jetty_check_dev_cap(struct ubcore_device *dev,
 	if (cfg->flag.bs.share_jfr == 0) {
 		if (cfg->jfr_depth == 0 ||
 		    cfg->jfr_depth > cap->max_jfr_depth) {
-			ubcore_log_err(
+			ubcore_log_err_rl(
 				"Invalid parameter, jfr_depth:%u, max_jfr_depth: %u.\n",
 				cfg->jfr_depth, cap->max_jfr_depth);
 			return -EINVAL;
 		}
 		if (cfg->max_recv_sge > cap->max_jfr_sge) {
-			ubcore_log_err(
+			ubcore_log_err_rl(
 				"Invalid parameter, jfr_sge:%u, max_jfr_sge:%u.\n",
 				cfg->max_recv_sge, cap->max_jfr_sge);
 			return -EINVAL;
@@ -2683,16 +2677,14 @@ static int check_jetty_check_dev_cap(struct ubcore_device *dev,
 
 	if (cfg->priority > UBCORE_MAX_PRIORITY || cfg->rnr_retry > UBCORE_MAX_RNR_RETRY ||
 		cfg->err_timeout > UBCORE_MAX_TIMEOUT_COUNT) {
-		ubcore_log_err("jetty cfg is out of range, priority = %d, rnr_retry = %d.\n",
-			cfg->priority, cfg->rnr_retry);
-		ubcore_log_err("jetty cfg is out of range, err_timeout = %d.\n",
-			cfg->err_timeout);
+		ubcore_log_err_rl("jetty cfg is out of range, priority = %d, rnr_retry = %d, err_timeout = %d.\n",
+			cfg->priority, cfg->rnr_retry, cfg->err_timeout);
 		return -EINVAL;
 	}
 
 	if (cfg->jfr->jfr_cfg.min_rnr_timer > UBCORE_MAX_TIMEOUT_COUNT ||
 		cfg->jfr->jfr_cfg.flag.bs.token_policy > UBCORE_TOKEN_RESERVED) {
-		ubcore_log_err("Invalid min_rnr_timer: %d or token_policy: %d.",
+		ubcore_log_err_rl("Invalid min_rnr_timer: %d or token_policy: %d.",
 			cfg->jfr->jfr_cfg.min_rnr_timer, cfg->jfr->jfr_cfg.flag.bs.token_policy);
 		return -EINVAL;
 	}
@@ -2717,7 +2709,7 @@ static int ubcore_add_jetty_to_jetty_grp(struct ubcore_jetty *jetty,
 		}
 	}
 	mutex_unlock(&jetty_grp->lock);
-	ubcore_log_err("failed to add jetty to jetty_grp.\n");
+	ubcore_log_err_rl("failed to add jetty to jetty_grp.\n");
 	return -EINVAL;
 }
 
@@ -2734,7 +2726,7 @@ ubcore_remove_jetty_from_jetty_grp(struct ubcore_jetty *jetty,
 	max_jetty_in_grp = jetty->ub_dev->attr.dev_cap.max_jetty_in_jetty_grp;
 	mutex_lock(&jetty_grp->lock);
 	if (jetty_grp->jetty == NULL) {
-		ubcore_log_err("jetty_grp->jetty is NULL.\n");
+		ubcore_log_err_rl("jetty_grp->jetty is NULL.\n");
 		mutex_unlock(&jetty_grp->lock);
 		return -EINVAL;
 	}
@@ -2747,7 +2739,7 @@ ubcore_remove_jetty_from_jetty_grp(struct ubcore_jetty *jetty,
 		}
 	}
 	mutex_unlock(&jetty_grp->lock);
-	ubcore_log_err("failed to delete jetty to jetty_grp.\n");
+	ubcore_log_err_rl("failed to delete jetty to jetty_grp.\n");
 	return -EINVAL;
 }
 
@@ -2756,17 +2748,17 @@ static int ubcore_jetty_pre_check(struct ubcore_device *dev,
 {
 	do {
 		if (check_jetty_cfg(dev, cfg) != 0) {
-			ubcore_log_err("failed to check jetty cfg.\n");
+			ubcore_log_err_rl("failed to check jetty cfg.\n");
 			break;
 		}
 
 		if (check_jetty_cfg_with_jetty_grp(cfg) != 0) {
-			ubcore_log_err("failed to check jetty cfg.\n");
+			ubcore_log_err_rl("failed to check jetty cfg.\n");
 			break;
 		}
 
 		if (check_jetty_check_dev_cap(dev, cfg) != 0) {
-			ubcore_log_err("failed to check jetty cfg.\n");
+			ubcore_log_err_rl("failed to check jetty cfg.\n");
 			break;
 		}
 		return 0;
@@ -2812,7 +2804,7 @@ struct ubcore_jetty *ubcore_create_jetty(struct ubcore_device *dev,
 	UBCORE_PERF_TRACE_END(perf_create_jetty_record_type);
 	if (IS_ERR_OR_NULL(jetty)) {
 		UBCORE_PERF_TRACE_END(PERF_CORE_CREATE_JETTY);
-		ubcore_log_err("[DRV]failed to create jetty.\n");
+		ubcore_log_err_rl("[DRV]failed to create jetty.\n");
 		return UBCORE_CHECK_RETURN_ERR_PTR(jetty, UBCORE_DRV_ERRNO);
 	}
 
@@ -2837,7 +2829,7 @@ struct ubcore_jetty *ubcore_create_jetty(struct ubcore_device *dev,
 	if (jetty->jetty_cfg.trans_mode == UBCORE_TP_RC) {
 		jetty->tptable = ubcore_create_tptable();
 		if (!jetty->tptable) {
-			ubcore_log_err(
+			ubcore_log_err_rl(
 				"Failed to create tp table in the jetty.\n");
 			ret = -ENOMEM;
 			goto delete_jetty_to_grp;
@@ -2853,7 +2845,7 @@ struct ubcore_jetty *ubcore_create_jetty(struct ubcore_device *dev,
 	ret = ubcore_hash_table_find_add(&dev->ht[UBCORE_HT_JETTY],
 		&jetty->hnode, jetty->jetty_id.id);
 	if (ret != 0) {
-		ubcore_log_err("Failed to add jetty.\n");
+		ubcore_log_err_rl("Failed to add jetty.\n");
 		goto destroy_tptable;
 	}
 
@@ -2863,7 +2855,7 @@ struct ubcore_jetty *ubcore_create_jetty(struct ubcore_device *dev,
 	if (cfg->jfr)
 		atomic_inc(&cfg->jfr->use_cnt);
 
-	ubcore_log_info("[JETTY CREATE] Created JETTY: id: %u, dev_name: %s, eid_idx: %u.\n",
+	ubcore_log_info_rl("[JETTY CREATE] Created JETTY: id: %u, dev_name: %s, eid_idx: %u.\n",
 		jetty->jetty_cfg.id, dev->dev_name, jetty->jetty_cfg.eid_index);
 	jetty->jetty_opt.is_actived = true;
 	UBCORE_PERF_TRACE_END(PERF_CORE_CREATE_JETTY);
@@ -2921,7 +2913,7 @@ int ubcore_query_jetty(struct ubcore_jetty *jetty, struct ubcore_jetty_cfg *cfg,
 	dev = jetty->ub_dev;
 	ret = dev->ops->query_jetty(jetty, cfg, attr);
 	if (ret != 0) {
-		ubcore_log_err("[DRV_ERROR]Failed to query jetty, id:%u, ret: %d.\n",
+		ubcore_log_err_rl("[DRV_ERROR]Failed to query jetty, id:%u, ret: %d.\n",
 			       jetty_id, ret);
 		return ret;
 	}
@@ -2941,7 +2933,7 @@ static int ubcore_check_jetty_attr(struct ubcore_jetty *jetty)
 	     jetty->jetty_cfg.trans_mode == UBCORE_TP_RC &&
 	     jetty->remote_jetty != NULL) ||
 	    atomic_read(&jetty->use_cnt) > 0) {
-		ubcore_log_err(
+		ubcore_log_err_rl(
 			"Failed to delete jetty in RC mode because it has remote jetty");
 		return -EINVAL;
 	}
@@ -2969,7 +2961,7 @@ int ubcore_delete_jetty(struct ubcore_jetty *jetty)
 	}
 
 	if (jetty->jetty_opt.is_actived == false) {
-		ubcore_log_err("Failed to delete deactivated jetty.");
+		ubcore_log_err_rl("Failed to delete deactivated jetty.");
 		UBCORE_PERF_TRACE_END(PERF_CORE_DELETE_JETTY);
 		return -EINVAL;
 	}
@@ -3000,7 +2992,7 @@ int ubcore_delete_jetty(struct ubcore_jetty *jetty)
 		atomic_dec(&jetty->remote_jetty->use_cnt);
 		/* The tjetty object will release remote jetty resources */
 		jetty->remote_jetty = NULL;
-		ubcore_log_warn(
+		ubcore_log_warn_rl(
 			"jetty->remote_jetty != NULL and it has been handled");
 	}
 
@@ -3015,7 +3007,7 @@ int ubcore_delete_jetty(struct ubcore_jetty *jetty)
 	ret = dev->ops->destroy_jetty(jetty);
 	UBCORE_PERF_TRACE_END(perf_delete_jetty_record_type);
 	if (ret != 0) {
-		ubcore_log_err("[DRV]failed to destroy jetty, id: %u, dev_name: %s, eid_idx: %u, ret: %d.\n",
+		ubcore_log_err_rl("[DRV]failed to destroy jetty, id: %u, dev_name: %s, eid_idx: %u, ret: %d.\n",
 			jetty_id, dev->dev_name, eid_index, ret);
 		kref_init(&jetty->ref_cnt);
 		UBCORE_PERF_TRACE_END(PERF_CORE_DELETE_JETTY);
@@ -3029,7 +3021,7 @@ int ubcore_delete_jetty(struct ubcore_jetty *jetty)
 	if (jfr)
 		atomic_dec(&jfr->use_cnt);
 
-	ubcore_log_info("[JETTY DELETE] Delete JETTY: id: %u, dev_name: %s, eid_idx: %u.\n",
+	ubcore_log_info_rl("[JETTY DELETE] Delete JETTY: id: %u, dev_name: %s, eid_idx: %u.\n",
 		jetty_id, dev->dev_name, eid_index);
 
 	UBCORE_PERF_TRACE_END(PERF_CORE_DELETE_JETTY);
@@ -3052,7 +3044,7 @@ int ubcore_delete_jetty_batch(struct ubcore_jetty **jetty_arr, int jetty_num,
 	int i;
 
 	if (!jetty_arr || jetty_num <= 0 || !bad_jetty_index) {
-		ubcore_log_err("Invalid parameter.");
+		ubcore_log_err_rl("Invalid parameter.");
 		return -EINVAL;
 	}
 
@@ -3104,7 +3096,7 @@ int ubcore_delete_jetty_batch(struct ubcore_jetty **jetty_arr, int jetty_num,
 			atomic_dec(&jetty->remote_jetty->use_cnt);
 			/* The tjetty object will release remote jetty resources */
 			jetty->remote_jetty = NULL;
-			ubcore_log_warn(
+			ubcore_log_warn_rl(
 				"jetty->remote_jetty != NULL and it has been handled");
 		}
 
@@ -3122,7 +3114,7 @@ int ubcore_delete_jetty_batch(struct ubcore_jetty **jetty_arr, int jetty_num,
 					    bad_jetty_index);
 	bad_index = jetty_num;
 	if (ret != 0) {
-		ubcore_log_err(
+		ubcore_log_err_rl(
 			"driver failed to destroy jetty batch, index: %d.\n",
 			*bad_jetty_index);
 		if (ret == -EINVAL)
@@ -3130,7 +3122,7 @@ int ubcore_delete_jetty_batch(struct ubcore_jetty **jetty_arr, int jetty_num,
 		else
 			bad_index = *bad_jetty_index;
 		if (bad_index >= jetty_num) {
-			ubcore_log_err(
+			ubcore_log_err_rl(
 				"driver return bad_jetty_index %d out of range, jetty_num is %d.\n",
 				*bad_jetty_index, jetty_num);
 			*bad_jetty_index = 0;
@@ -3165,7 +3157,7 @@ int ubcore_flush_jetty(struct ubcore_jetty *jetty, int cr_cnt,
 	if (!jetty || !jetty->ub_dev ||
 	    !jetty->ub_dev->ops ||
 	    !jetty->ub_dev->ops->flush_jetty || !cr) {
-		ubcore_log_err("Invalid parameter");
+		ubcore_log_err_rl("Invalid parameter");
 		return -EINVAL;
 	}
 
@@ -3242,7 +3234,7 @@ struct ubcore_tjetty *ubcore_import_jetty(struct ubcore_device *dev,
 			ubcore_log_err_rl("Failed to import jetty, dev: %s, eid_idx: %u, id: %u.\n",
 				dev->dev_name, cfg->eid_index, cfg->id.id);
 		else
-			ubcore_log_err("[DRV]Failed to import jetty, dev: %s, eid_idx: %u, id: %u.\n",
+			ubcore_log_err_rl("[DRV]Failed to import jetty, dev: %s, eid_idx: %u, id: %u.\n",
 				dev->dev_name, cfg->eid_index, cfg->id.id);
 		UBCORE_PERF_TRACE_END(PERF_CORE_IMPORT_JETTY);
 		return UBCORE_CHECK_RETURN_ERR_PTR(tjetty, UBCORE_DRV_ERRNO);
@@ -3273,7 +3265,7 @@ struct ubcore_tjetty *ubcore_import_jetty(struct ubcore_device *dev,
 			mutex_unlock(&tjetty->lock);
 			mutex_destroy(&tjetty->lock);
 			(void)dev->ops->unimport_jetty(tjetty);
-			ubcore_log_err("Failed to setup tp connection.\n");
+			ubcore_log_err_rl("Failed to setup tp connection.\n");
 			if (!vtpn) {
 				UBCORE_PERF_TRACE_END(PERF_CORE_IMPORT_JETTY);
 				return ERR_PTR(-ECONNREFUSED);
@@ -3286,7 +3278,7 @@ struct ubcore_tjetty *ubcore_import_jetty(struct ubcore_device *dev,
 	} else {
 		tjetty->tp = NULL;
 	}
-	ubcore_log_info("[JETTY IMPORT] Import JETTY: id: %u, dev_name: %s, eid_idx: %u.\n",
+	ubcore_log_info_rl("[JETTY IMPORT] Import JETTY: id: %u, dev_name: %s, eid_idx: %u.\n",
 			cfg->id.id, dev->dev_name, cfg->eid_index);
 	UBCORE_PERF_TRACE_END(PERF_CORE_IMPORT_JETTY);
 	return tjetty;
@@ -3333,7 +3325,7 @@ ubcore_import_jetty_ex_old(struct ubcore_device *dev, struct ubcore_tjetty_cfg *
 	UBCORE_PERF_TRACE_END(perf_import_jetty_type);
 
 	if (IS_ERR_OR_NULL(tjetty)) {
-		ubcore_log_err("[DRV] failed to import jetty, dev_name: %s, eid_idx: %u, jetty_id:%u.\n",
+		ubcore_log_err_rl("[DRV] failed to import jetty, dev_name: %s, eid_idx: %u, jetty_id:%u.\n",
 			dev->dev_name, cfg->eid_index, cfg->id.id);
 		UBCORE_PERF_TRACE_END(PERF_CORE_IMPORT_JETTY);
 		ubcore_rollback_vtpn_active_fail(dev, cfg->trans_mode, cfg->flag,
@@ -3365,7 +3357,7 @@ ubcore_import_jetty_ex_old(struct ubcore_device *dev, struct ubcore_tjetty_cfg *
 			mutex_unlock(&tjetty->lock);
 			mutex_destroy(&tjetty->lock);
 			(void)dev->ops->unimport_jetty(tjetty);
-			ubcore_log_err("Failed to setup tp connection.\n");
+			ubcore_log_err_rl("Failed to setup tp connection.\n");
 			if (vtpn != ERR_PTR(-EAGAIN))
 				ubcore_rollback_vtpn_active_fail(dev, cfg->trans_mode, cfg->flag,
 							active_tp_cfg, false);
@@ -3381,7 +3373,7 @@ ubcore_import_jetty_ex_old(struct ubcore_device *dev, struct ubcore_tjetty_cfg *
 	} else {
 		tjetty->tp = NULL;
 	}
-	ubcore_log_info("[JETTY IMPORT EX] Import JETTY Ex: id: %u, dev_name: %s, eid_idx: %u.\n",
+	ubcore_log_info_rl("[JETTY IMPORT EX] Import JETTY Ex: id: %u, dev_name: %s, eid_idx: %u.\n",
 				cfg->id.id, dev->dev_name, cfg->eid_index);
 	UBCORE_PERF_TRACE_END(PERF_CORE_IMPORT_JETTY);
 	return tjetty;
@@ -3409,7 +3401,7 @@ struct ubcore_tjetty *ubcore_get_tjetty(struct ubcore_device *dev, struct ubcore
 	tjetty = dev->ops->import_jetty_ex(dev, cfg, active_tp_cfg, udata);
 	UBCORE_PERF_TRACE_END(perf_import_jetty_type);
 	if (IS_ERR_OR_NULL(tjetty)) {
-		ubcore_log_err("[DRV] failed to import jetty, dev_name: %s, eid_idx: %u, jetty_id:%u.\n",
+		ubcore_log_err_rl("[DRV] failed to import jetty, dev_name: %s, eid_idx: %u, jetty_id:%u.\n",
 			dev->dev_name, cfg->eid_index, cfg->id.id);
 		return UBCORE_CHECK_RETURN_ERR_PTR(tjetty, UBCORE_DRV_ERRNO);
 	}
@@ -3465,7 +3457,7 @@ ubcore_import_jetty_ex(struct ubcore_device *dev, struct ubcore_tjetty_cfg *cfg,
 		ubcore_log_info_rl("tpid %u active.\n",
 				modify_tpid_cfg.active_cfg->tp_handle.bs.tpid);
 		if (ret != 0) {
-			ubcore_log_err("Failed to modify tpid:%u to RTS, ret:%d.\n",
+			ubcore_log_err_rl("Failed to modify tpid:%u to RTS, ret:%d.\n",
 					(uint32_t)active_tp_cfg->tp_handle.bs.tpid, ret);
 			mutex_unlock(&tpid_reuse->lock);
 			return ERR_PTR(ret);
@@ -3476,7 +3468,7 @@ ubcore_import_jetty_ex(struct ubcore_device *dev, struct ubcore_tjetty_cfg *cfg,
 	tjetty = ubcore_get_tjetty(dev, cfg, active_tp_cfg, udata);
 	if (IS_ERR_OR_NULL(tjetty)) {
 		(void)ubcore_modify_tpid(dev, UBCORE_TPID_STATE_ERR, &modify_tpid_cfg);
-		ubcore_log_err("Failed to get tjetty after modifying tpid:%u.\n",
+		ubcore_log_err_rl("Failed to get tjetty after modifying tpid:%u.\n",
 			       (uint32_t)active_tp_cfg->tp_handle.bs.tpid);
 		return UBCORE_CHECK_RETURN_ERR_PTR(tjetty, UBCORE_DRV_ERRNO);
 	}
@@ -3494,7 +3486,7 @@ ubcore_import_jetty_ex(struct ubcore_device *dev, struct ubcore_tjetty_cfg *cfg,
 		mutex_destroy(&tjetty->lock);
 		(void)dev->ops->unimport_jetty(tjetty);
 		(void)ubcore_modify_tpid(dev, UBCORE_TPID_STATE_ERR, &modify_tpid_cfg);
-		ubcore_log_err("Failed to get vtpn for tjetty.\n");
+		ubcore_log_err_rl("Failed to get vtpn for tjetty.\n");
 		return vtpn ? (void *)vtpn : ERR_PTR(-ECONNREFUSED);
 	}
 	tjetty->vtpn = vtpn;
@@ -3545,7 +3537,7 @@ int ubcore_unimport_jetty(struct ubcore_tjetty *tjetty)
 		}
 		if (ret != 0 && (ret != -ENOENT || is_tp_aware == false)) {
 			mutex_unlock(&tjetty->lock);
-			ubcore_log_err("Failed to disconnect vtp.\n");
+			ubcore_log_err_rl("Failed to disconnect vtp.\n");
 			UBCORE_PERF_TRACE_END(PERF_CORE_UNIMPORT_JETTY);
 			return ret;
 		}
@@ -3569,13 +3561,13 @@ int ubcore_unimport_jetty(struct ubcore_tjetty *tjetty)
 	ret = dev->ops->unimport_jetty(tjetty);
 	UBCORE_PERF_TRACE_END(PERF_UB_UNIMPORT_JETTY);
 	if (ret != 0) {
-		ubcore_log_err("[DRV] Failed to unimport_jetty, dev_name:%s, eid_idx:%u, id:%u, ret: %d.",
+		ubcore_log_err_rl("[DRV] Failed to unimport_jetty, dev_name:%s, eid_idx:%u, id:%u, ret: %d.",
 			dev->dev_name, eid_idx, jetty_id, ret);
 		mutex_init(&tjetty->lock);
 		UBCORE_PERF_TRACE_END(PERF_CORE_UNIMPORT_JETTY);
 		return ret;
 	}
-	ubcore_log_info("[JETTY UNIMPORT] Unimport JETTY Ex: id: %u, dev_name: %s, eid_idx: %u.\n",
+	ubcore_log_info_rl("[JETTY UNIMPORT] Unimport JETTY Ex: id: %u, dev_name: %s, eid_idx: %u.\n",
 			jetty_id, dev->dev_name, eid_idx);
 	UBCORE_PERF_TRACE_END(PERF_CORE_UNIMPORT_JETTY);
 	return ret;
@@ -3614,7 +3606,7 @@ static int ubcore_inner_bind_ub_jetty(struct ubcore_jetty *jetty,
 	dev = jetty->ub_dev;
 
 	if (!dev->ops || !dev->ops->unbind_jetty) {
-		ubcore_log_err("Failed to bind jetty, no ops->bind_jetty\n");
+		ubcore_log_err_rl("Failed to bind jetty, no ops->bind_jetty\n");
 		return -EINVAL;
 	}
 
@@ -3623,7 +3615,7 @@ static int ubcore_inner_bind_ub_jetty(struct ubcore_jetty *jetty,
 
 	ret = dev->ops->bind_jetty(jetty, tjetty, udata);
 	if (ret != 0) {
-		ubcore_log_err("Failed to bind jetty");
+		ubcore_log_err_rl("Failed to bind jetty");
 		return ret;
 	}
 	atomic_inc(&jetty->use_cnt);
@@ -3633,7 +3625,7 @@ static int ubcore_inner_bind_ub_jetty(struct ubcore_jetty *jetty,
 				    tjetty->cfg.flag.bs.share_tp)) {
 		memcpy(&cfg, &tjetty->cfg, sizeof(tjetty->cfg));
 		if (ubcore_set_vtp_param(dev, jetty, &cfg, &vtp_param) != 0) {
-			ubcore_log_err("Failed to set vtp param.\n");
+			ubcore_log_err_rl("Failed to set vtp param.\n");
 			ret = -EINVAL;
 			goto unbind;
 		}
@@ -3641,14 +3633,14 @@ static int ubcore_inner_bind_ub_jetty(struct ubcore_jetty *jetty,
 
 		if (tjetty->vtpn) {
 			mutex_unlock(&tjetty->lock);
-			ubcore_log_err("Duplicate bind\n");
+			ubcore_log_err_rl("Duplicate bind\n");
 			ret = -EEXIST;
 			goto unbind;
 		}
 		vtpn = ubcore_connect_vtp(dev, &vtp_param);
 		if (IS_ERR_OR_NULL(vtpn)) {
 			mutex_unlock(&tjetty->lock);
-			ubcore_log_err("Failed to setup vtp connection.\n");
+			ubcore_log_err_rl("Failed to setup vtp connection.\n");
 			ret = -1;
 			if (vtpn)
 				ret = PTR_ERR(vtpn);
@@ -3676,12 +3668,12 @@ static int ubcore_inner_bind_jetty(struct ubcore_jetty *jetty,
 
 	dev = jetty->ub_dev;
 	if (!dev) {
-		ubcore_log_err("Invalid parameter with dev null_ptr.\n");
+		ubcore_log_err_rl("Invalid parameter with dev null_ptr.\n");
 		return -EINVAL;
 	}
 
 	if (dev->attr.dev_cap.max_eid_cnt <= tjetty->cfg.eid_index) {
-		ubcore_log_err("eid_index:%u is beyond the max_eid_cnt:%u.\n",
+		ubcore_log_err_rl("eid_index:%u is beyond the max_eid_cnt:%u.\n",
 			       tjetty->cfg.eid_index,
 			       dev->attr.dev_cap.max_eid_cnt);
 		return -EINVAL;
@@ -3710,24 +3702,24 @@ int ubcore_bind_jetty(struct ubcore_jetty *jetty, struct ubcore_tjetty *tjetty,
 
 	if (!jetty || !tjetty ||
 	    !ubcore_have_ops(jetty->ub_dev)) {
-		ubcore_log_err("invalid parameter.\n");
+		ubcore_log_err_rl("invalid parameter.\n");
 		UBCORE_PERF_TRACE_END(PERF_CORE_BIND_JETTY);
 		return -EINVAL;
 	}
 	if ((jetty->jetty_cfg.trans_mode != UBCORE_TP_RC) ||
 	    (tjetty->cfg.trans_mode != UBCORE_TP_RC)) {
-		ubcore_log_err("trans mode is not rc type.\n");
+		ubcore_log_err_rl("trans mode is not rc type.\n");
 		UBCORE_PERF_TRACE_END(PERF_CORE_BIND_JETTY);
 		return -EINVAL;
 	}
 	if (jetty->remote_jetty == tjetty) {
-		ubcore_log_info("bind reentry, jetty: %u bind tjetty: %u\n",
+		ubcore_log_info_rl("bind reentry, jetty: %u bind tjetty: %u\n",
 				jetty->jetty_id.id, tjetty->cfg.id.id);
 		UBCORE_PERF_TRACE_END(PERF_CORE_BIND_JETTY);
 		return 0;
 	}
 	if (jetty->remote_jetty) {
-		ubcore_log_err(
+		ubcore_log_err_rl(
 			"The same jetty, different tjetty, prevent duplicate bind.\n");
 		UBCORE_PERF_TRACE_END(PERF_CORE_BIND_JETTY);
 		return -EINVAL;
@@ -3737,7 +3729,7 @@ int ubcore_bind_jetty(struct ubcore_jetty *jetty, struct ubcore_tjetty *tjetty,
 	    (!is_create_rc_shared_tp(tjetty->cfg.trans_mode,
 				     tjetty->cfg.flag.bs.order_type,
 				     tjetty->cfg.flag.bs.share_tp))) {
-		ubcore_log_err(
+		ubcore_log_err_rl(
 			"The tjetty, has already connect vtpn, prevent duplicate bind.\n");
 		UBCORE_PERF_TRACE_END(PERF_CORE_BIND_JETTY);
 		return -EINVAL;
@@ -3763,7 +3755,7 @@ static int ubcore_inner_bind_ub_jetty_ctrlplane(
 	dev = jetty->ub_dev;
 	if (!dev->ops || !dev->ops->bind_jetty_ex ||
 	    !dev->ops->unbind_jetty) {
-		ubcore_log_err(
+		ubcore_log_err_rl(
 			"Failed to bind jetty, no ops->bind_jetty_ex.\n");
 		return -EINVAL;
 	}
@@ -3773,7 +3765,7 @@ static int ubcore_inner_bind_ub_jetty_ctrlplane(
 	UBCORE_PERF_TRACE_END(PERF_UB_BIND_JETTY);
 
 	if (ret != 0) {
-		ubcore_log_err("[DRV_ERROR]Failed to bind jetty, ret: %d.\n", ret);
+		ubcore_log_err_rl("[DRV_ERROR]Failed to bind jetty, ret: %d.\n", ret);
 		return ret;
 	}
 	atomic_inc(&jetty->use_cnt);
@@ -3783,7 +3775,7 @@ static int ubcore_inner_bind_ub_jetty_ctrlplane(
 				    tjetty->cfg.flag.bs.share_tp)) {
 		memcpy(&cfg, &tjetty->cfg, sizeof(tjetty->cfg));
 		if (ubcore_set_vtp_param(dev, jetty, &cfg, &vtp_param) != 0) {
-			ubcore_log_err("Failed to set vtp param.\n");
+			ubcore_log_err_rl("Failed to set vtp param.\n");
 			ret = -EINVAL;
 			goto unbind;
 		}
@@ -3791,7 +3783,7 @@ static int ubcore_inner_bind_ub_jetty_ctrlplane(
 
 		if (tjetty->vtpn) {
 			mutex_unlock(&tjetty->lock);
-			ubcore_log_err("Duplicate bind\n");
+			ubcore_log_err_rl("Duplicate bind\n");
 			ret = -EEXIST;
 			goto unbind;
 		}
@@ -3799,7 +3791,7 @@ static int ubcore_inner_bind_ub_jetty_ctrlplane(
 							active_tp_cfg, udata);
 		if (IS_ERR_OR_NULL(vtpn)) {
 			mutex_unlock(&tjetty->lock);
-			ubcore_log_err("Failed to setup vtp connection.\n");
+			ubcore_log_err_rl("Failed to setup vtp connection.\n");
 			ret = vtpn == NULL ?
 				-UBCORE_DRV_ERRNO : PTR_ERR(vtpn);
 			goto unbind;
@@ -3826,14 +3818,14 @@ static int ubcore_inner_bind_jetty_ctrlplane(
 
 	dev = jetty->ub_dev;
 	if (dev->attr.dev_cap.max_eid_cnt <= tjetty->cfg.eid_index) {
-		ubcore_log_err("eid_index:%u is beyond the max_eid_cnt:%u.\n",
+		ubcore_log_err_rl("eid_index:%u is beyond the max_eid_cnt:%u.\n",
 			       tjetty->cfg.eid_index,
 			       dev->attr.dev_cap.max_eid_cnt);
 		return -EINVAL;
 	}
 
 	if (dev->transport_type != UBCORE_TRANSPORT_UB) {
-		ubcore_log_err("Invalid transport_type: %d.\n",
+		ubcore_log_err_rl("Invalid transport_type: %d.\n",
 			       dev->transport_type);
 		return -EINVAL;
 	}
@@ -3862,7 +3854,7 @@ int ubcore_bind_jetty_ex(struct ubcore_jetty *jetty,
 
 	if (!jetty || !tjetty || !jetty->ub_dev ||
 	    !jetty->ub_dev->ops || !active_tp_cfg) {
-		ubcore_log_err("Invalid parameter.\n");
+		ubcore_log_err_rl("Invalid parameter.\n");
 		UBCORE_PERF_TRACE_END(PERF_CORE_BIND_JETTY);
 		return -EINVAL;
 	}
@@ -3888,13 +3880,13 @@ int ubcore_bind_jetty_ex(struct ubcore_jetty *jetty,
 		goto err_rollback;
 	}
 	if (jetty->remote_jetty == tjetty) {
-		ubcore_log_info("bind reentry, jetty: %u bind tjetty: %u.\n",
+		ubcore_log_info_rl("bind reentry, jetty: %u bind tjetty: %u.\n",
 				jetty->jetty_id.id, tjetty->cfg.id.id);
 		UBCORE_PERF_TRACE_END(PERF_CORE_BIND_JETTY);
 		return 0;
 	}
 	if (jetty->remote_jetty) {
-		ubcore_log_err(
+		ubcore_log_err_rl(
 			"The same jetty, different tjetty, prevent duplicate bind.\n");
 		goto err_rollback;
 	}
@@ -3903,7 +3895,7 @@ int ubcore_bind_jetty_ex(struct ubcore_jetty *jetty,
 	    (!is_create_rc_shared_tp(tjetty->cfg.trans_mode,
 				     tjetty->cfg.flag.bs.order_type,
 				     tjetty->cfg.flag.bs.share_tp))) {
-		ubcore_log_err(
+		ubcore_log_err_rl(
 			"The tjetty, has already connect vtpn, prevent duplicate bind.\n");
 		goto err_rollback;
 	}
@@ -3946,7 +3938,7 @@ static int ubcore_inner_unbind_ub_jetty(struct ubcore_jetty *jetty,
 			}
 			if (ret != 0 && (ret != -ENOENT || is_tp_aware == false)) {
 				mutex_unlock(&tjetty->lock);
-				ubcore_log_err("Failed to disconnect vtp.\n");
+				ubcore_log_err_rl("Failed to disconnect vtp.\n");
 				return ret;
 			}
 			if (is_tp_aware == false)
@@ -3967,14 +3959,14 @@ int ubcore_unbind_jetty(struct ubcore_jetty *jetty)
 	UBCORE_PERF_TRACE_BEGIN(PERF_CORE_UNBIND_JETTY);
 
 	if (!jetty || !jetty->ub_dev) {
-		ubcore_log_err("invalid parameter.\n");
+		ubcore_log_err_rl("invalid parameter.\n");
 		UBCORE_PERF_TRACE_END(PERF_CORE_UNBIND_JETTY);
 		return -EINVAL;
 	}
 	tjetty = jetty->remote_jetty;
 	if ((jetty->jetty_cfg.trans_mode != UBCORE_TP_RC) || !tjetty ||
 	    (tjetty->cfg.trans_mode != UBCORE_TP_RC)) {
-		ubcore_log_err("trans mode is not rc type.\n");
+		ubcore_log_err_rl("trans mode is not rc type.\n");
 		UBCORE_PERF_TRACE_END(PERF_CORE_UNBIND_JETTY);
 		return -EINVAL;
 	}
@@ -3994,7 +3986,7 @@ int ubcore_unbind_jetty(struct ubcore_jetty *jetty)
 
 	if (dev->transport_type == UBCORE_TRANSPORT_UB) {
 		if (!dev->ops || !dev->ops->unbind_jetty) {
-			ubcore_log_err(
+			ubcore_log_err_rl(
 				"Failed to unbind jetty, no ops->unbind_jetty\n");
 			UBCORE_PERF_TRACE_END(PERF_CORE_UNBIND_JETTY);
 			return -EINVAL;
@@ -4003,7 +3995,7 @@ int ubcore_unbind_jetty(struct ubcore_jetty *jetty)
 		ret = dev->ops->unbind_jetty(jetty);
 		UBCORE_PERF_TRACE_END(PERF_UB_UNBIND_JETTY);
 		if (ret != 0) {
-			ubcore_log_err("[DRV_ERROR]Failed to unbind jetty, ret: %d.\n", ret);
+			ubcore_log_err_rl("[DRV_ERROR]Failed to unbind jetty, ret: %d.\n", ret);
 			UBCORE_PERF_TRACE_END(PERF_CORE_UNBIND_JETTY);
 			return ret;
 		}
@@ -4021,7 +4013,7 @@ struct ubcore_jetty *ubcore_find_jetty(struct ubcore_device *dev,
 				       uint32_t jetty_id)
 {
 	if (!dev) {
-		ubcore_log_err("invalid parameter.\n");
+		ubcore_log_err_rl("invalid parameter.\n");
 		return NULL;
 	}
 
@@ -4050,7 +4042,7 @@ struct ubcore_jetty_group *ubcore_create_jetty_grp(
 	max_jetty_in_jetty_grp = dev->attr.dev_cap.max_jetty_in_jetty_grp;
 	if (max_jetty_in_jetty_grp == 0 ||
 	    max_jetty_in_jetty_grp > UBCORE_MAX_JETTY_IN_JETTY_GRP) {
-		ubcore_log_err(
+		ubcore_log_err_rl(
 			"max_jetty_in_jetty_grp %u is err, range is 1 to %u.\n",
 			max_jetty_in_jetty_grp, UBCORE_MAX_JETTY_IN_JETTY_GRP);
 		return ERR_PTR(-EINVAL);
@@ -4059,7 +4051,7 @@ struct ubcore_jetty_group *ubcore_create_jetty_grp(
 	jetty_grp = dev->ops->create_jetty_grp(
 		dev, (struct ubcore_jetty_grp_cfg *)cfg, udata);
 	if (IS_ERR_OR_NULL(jetty_grp)) {
-		ubcore_log_err("failed to create jetty_grp.\n");
+		ubcore_log_err_rl("failed to create jetty_grp.\n");
 		return UBCORE_CHECK_RETURN_ERR_PTR(jetty_grp, UBCORE_DRV_ERRNO);
 	}
 
@@ -4068,7 +4060,7 @@ struct ubcore_jetty_group *ubcore_create_jetty_grp(
 			GFP_KERNEL);
 	if (!jetty_grp->jetty) {
 		(void)dev->ops->delete_jetty_grp(jetty_grp);
-		ubcore_log_err("Failed to alloc jetty array.\n");
+		ubcore_log_err_rl("Failed to alloc jetty array.\n");
 		return ERR_PTR(-ENOMEM);
 	}
 
@@ -4103,7 +4095,7 @@ int ubcore_delete_jetty_grp(struct ubcore_jetty_group *jetty_grp)
 	mutex_lock(&jetty_grp->lock);
 	if (jetty_grp->jetty_cnt > 0) {
 		mutex_unlock(&jetty_grp->lock);
-		ubcore_log_err("jetty_grp->jetty_cnt: %u.\n",
+		ubcore_log_err_rl("jetty_grp->jetty_cnt: %u.\n",
 			       jetty_grp->jetty_cnt);
 		return -EBUSY;
 	}
@@ -4114,7 +4106,7 @@ int ubcore_delete_jetty_grp(struct ubcore_jetty_group *jetty_grp)
 
 	ret = dev->ops->delete_jetty_grp(jetty_grp);
 	if (ret != 0) {
-		ubcore_log_err(
+		ubcore_log_err_rl(
 			"[DRV_ERROR]Failed to destroy jetty_grp, id:%ul, ret: %d.\n",
 			jetty_grp_id, ret);
 		return ret;
@@ -4142,7 +4134,7 @@ struct ubcore_tjetty *ubcore_import_jetty_async(struct ubcore_device *dev,
 
 	tjetty = dev->ops->import_jetty(dev, cfg, udata);
 	if (IS_ERR_OR_NULL(tjetty)) {
-		ubcore_log_err(
+		ubcore_log_err_rl(
 			"UBEP failed to import jetty async, jetty_id:%u.\n",
 			cfg->id.id);
 		return UBCORE_CHECK_RETURN_ERR_PTR(tjetty, UBCORE_DRV_ERRNO);
@@ -4176,7 +4168,7 @@ struct ubcore_tjetty *ubcore_import_jetty_async(struct ubcore_device *dev,
 			mutex_unlock(&tjetty->lock);
 			mutex_destroy(&tjetty->lock);
 			(void)dev->ops->unimport_jetty(tjetty);
-			ubcore_log_err(
+			ubcore_log_err_rl(
 				"Failed to setup asynchronous tp connection.\n");
 			if (!vtpn)
 				return ERR_PTR(-ECONNREFUSED);
@@ -4222,7 +4214,7 @@ int ubcore_unimport_jetty_async(struct ubcore_tjetty *tjetty, int timeout,
 		ret = ubcore_disconnect_vtp_async(tjetty->vtpn, timeout, &para);
 		if (ret != 0) {
 			mutex_unlock(&tjetty->lock);
-			ubcore_log_err("Failed to disconnect vtp.\n");
+			ubcore_log_err_rl("Failed to disconnect vtp.\n");
 			return ret;
 		}
 
@@ -4239,7 +4231,7 @@ int ubcore_unimport_jetty_async(struct ubcore_tjetty *tjetty, int timeout,
 	ret = dev->ops->unimport_jetty(tjetty);
 	if (ret != 0) {
 		mutex_init(&tjetty->lock);
-		ubcore_log_err("[DRV] Failed to unimport_jetty, dev_name:%s, ret: %d.",
+		ubcore_log_err_rl("[DRV] Failed to unimport_jetty, dev_name:%s, ret: %d.",
 			dev->dev_name, ret);
 	}
 
@@ -4264,14 +4256,14 @@ static int ubcore_inner_bind_ub_jetty_async(struct ubcore_jetty *jetty,
 
 	if (!dev->ops || !dev->ops->bind_jetty ||
 	    !dev->ops->unbind_jetty) {
-		ubcore_log_err(
+		ubcore_log_err_rl(
 			"Failed to bind jetty async, no bind/unbind ops\n");
 		return -EINVAL;
 	}
 
 	ret = dev->ops->bind_jetty(jetty, tjetty, udata);
 	if (ret != 0) {
-		ubcore_log_err("[DRV_ERROR]Failed to bind jetty async, ret: %d.\n",
+		ubcore_log_err_rl("[DRV_ERROR]Failed to bind jetty async, ret: %d.\n",
 			ret);
 		return ret;
 	}
@@ -4287,7 +4279,7 @@ static int ubcore_inner_bind_ub_jetty_async(struct ubcore_jetty *jetty,
 				    tjetty->cfg.flag.bs.share_tp)) {
 		memcpy(&cfg, &tjetty->cfg, sizeof(tjetty->cfg));
 		if (ubcore_set_vtp_param(dev, jetty, &cfg, &vtp_param) != 0) {
-			ubcore_log_err("Failed to set vtp param.\n");
+			ubcore_log_err_rl("Failed to set vtp param.\n");
 			ret = -EINVAL;
 			goto unbind;
 		}
@@ -4295,7 +4287,7 @@ static int ubcore_inner_bind_ub_jetty_async(struct ubcore_jetty *jetty,
 
 		if (tjetty->vtpn) {
 			mutex_unlock(&tjetty->lock);
-			ubcore_log_err("Duplicate bind\n");
+			ubcore_log_err_rl("Duplicate bind\n");
 			ret = -EEXIST;
 			goto unbind;
 		}
@@ -4303,7 +4295,7 @@ static int ubcore_inner_bind_ub_jetty_async(struct ubcore_jetty *jetty,
 						&para);
 		if (IS_ERR_OR_NULL(vtpn)) {
 			mutex_unlock(&tjetty->lock);
-			ubcore_log_err("Failed to setup vtp connection.\n");
+			ubcore_log_err_rl("Failed to setup vtp connection.\n");
 			ret = -1;
 			if (vtpn)
 				ret = PTR_ERR(vtpn);
@@ -4337,12 +4329,12 @@ static int ubcore_inner_bind_jetty_async(struct ubcore_jetty *jetty,
 
 	dev = jetty->ub_dev;
 	if (!dev) {
-		ubcore_log_err("Invalid parameter with dev null_ptr.\n");
+		ubcore_log_err_rl("Invalid parameter with dev null_ptr.\n");
 		return -EINVAL;
 	}
 
 	if (dev->attr.dev_cap.max_eid_cnt <= tjetty->cfg.eid_index) {
-		ubcore_log_err("eid_index:%u is beyond the max_eid_cnt:%u.\n",
+		ubcore_log_err_rl("eid_index:%u is beyond the max_eid_cnt:%u.\n",
 			       tjetty->cfg.eid_index,
 			       dev->attr.dev_cap.max_eid_cnt);
 		return -EINVAL;
@@ -4368,16 +4360,16 @@ int ubcore_bind_jetty_async(struct ubcore_jetty *jetty,
 {
 	if (!jetty || !tjetty || !cb ||
 	    !ubcore_have_ops(jetty->ub_dev)) {
-		ubcore_log_err("invalid parameter.\n");
+		ubcore_log_err_rl("invalid parameter.\n");
 		return -EINVAL;
 	}
 	if ((jetty->jetty_cfg.trans_mode != UBCORE_TP_RC) ||
 	    (tjetty->cfg.trans_mode != UBCORE_TP_RC)) {
-		ubcore_log_err("trans mode is not rc type.\n");
+		ubcore_log_err_rl("trans mode is not rc type.\n");
 		return -EINVAL;
 	}
 	if (jetty->remote_jetty == tjetty) {
-		ubcore_log_info("bind reentry, jetty: %u bind tjetty: %u\n",
+		ubcore_log_info_rl("bind reentry, jetty: %u bind tjetty: %u\n",
 				jetty->jetty_id.id, tjetty->cfg.id.id);
 		if (cb) {
 			cb->callback(jetty, tjetty, 0, cb->user_arg);
@@ -4386,7 +4378,7 @@ int ubcore_bind_jetty_async(struct ubcore_jetty *jetty,
 		return 0;
 	}
 	if (jetty->remote_jetty) {
-		ubcore_log_err(
+		ubcore_log_err_rl(
 			"The same jetty, different tjetty, prevent duplicate bind.\n");
 		return -EINVAL;
 	}
@@ -4394,7 +4386,7 @@ int ubcore_bind_jetty_async(struct ubcore_jetty *jetty,
 	    (!is_create_rc_shared_tp(tjetty->cfg.trans_mode,
 				     tjetty->cfg.flag.bs.order_type,
 				     tjetty->cfg.flag.bs.share_tp))) {
-		ubcore_log_err(
+		ubcore_log_err_rl(
 			"The tjetty, has already connect vtpn, prevent duplicate bind.\n");
 		return -EINVAL;
 	}
@@ -4422,7 +4414,7 @@ static int ubcore_inner_unbind_ub_jetty_async(struct ubcore_jetty *jetty,
 							  &para);
 			if (ret != 0) {
 				mutex_unlock(&tjetty->lock);
-				ubcore_log_err("Failed to disconnect vtp.\n");
+				ubcore_log_err_rl("Failed to disconnect vtp.\n");
 				return ret;
 			}
 			tjetty->vtpn = NULL;
@@ -4440,13 +4432,13 @@ int ubcore_unbind_jetty_async(struct ubcore_jetty *jetty, int timeout,
 	int ret;
 
 	if (!jetty || !jetty->ub_dev) {
-		ubcore_log_err("invalid parameter.\n");
+		ubcore_log_err_rl("invalid parameter.\n");
 		return -EINVAL;
 	}
 	tjetty = jetty->remote_jetty;
 	if ((jetty->jetty_cfg.trans_mode != UBCORE_TP_RC) || !tjetty ||
 	    (tjetty->cfg.trans_mode != UBCORE_TP_RC)) {
-		ubcore_log_err("trans mode is not rc type.\n");
+		ubcore_log_err_rl("trans mode is not rc type.\n");
 		return -EINVAL;
 	}
 
@@ -4465,13 +4457,13 @@ int ubcore_unbind_jetty_async(struct ubcore_jetty *jetty, int timeout,
 	if (dev->transport_type == UBCORE_TRANSPORT_UB) {
 		if (!dev->ops || !dev->ops->bind_jetty ||
 		    !dev->ops->unbind_jetty) {
-			ubcore_log_err(
+			ubcore_log_err_rl(
 				"Failed to unbind jetty, no ops->unbind_jetty\n");
 			return -EINVAL;
 		}
 		ret = dev->ops->unbind_jetty(jetty);
 		if (ret != 0) {
-			ubcore_log_err("[DRV_ERROR]Failed to unbind jetty, ret: %d.\n",
+			ubcore_log_err_rl("[DRV_ERROR]Failed to unbind jetty, ret: %d.\n",
 				ret);
 			return ret;
 		}
@@ -4507,19 +4499,19 @@ int ubcore_alloc_jetty(struct ubcore_device *dev, struct ubcore_jetty_cfg *cfg,
 
 	ret = dev->ops->alloc_jetty(dev, cfg, jetty, udata);
 	if (ret != 0) {
-		ubcore_log_err("[DRV_ERROR]Failed to alloc jetty, ret %d.\n", ret);
+		ubcore_log_err_rl("[DRV_ERROR]Failed to alloc jetty, ret %d.\n", ret);
 		return ret;
 	}
 
 	if (jetty == NULL || *jetty == NULL) {
-		ubcore_log_err("alloc_jetty returns success but jetty is NULL.\n");
+		ubcore_log_err_rl("alloc_jetty returns success but jetty is NULL.\n");
 		return -EFAULT;
 	}
 
 	(*jetty)->ub_dev = dev;
 
 	if (check_and_fill_jetty_attr(&(*jetty)->jetty_cfg, cfg) != 0) {
-		ubcore_log_err("jetty cfg is not qualified.\n");
+		ubcore_log_err_rl("jetty cfg is not qualified.\n");
 		ret = -EINVAL;
 		goto destroy_jetty;
 	}
@@ -4530,7 +4522,7 @@ int ubcore_alloc_jetty(struct ubcore_device *dev, struct ubcore_jetty_cfg *cfg,
 	if ((*jetty)->jetty_cfg.trans_mode == UBCORE_TP_RC) {
 		(*jetty)->tptable = ubcore_create_tptable();
 		if ((*jetty)->tptable == NULL) {
-			ubcore_log_err("Failed to create tp table in the jetty.\n");
+			ubcore_log_err_rl("Failed to create tp table in the jetty.\n");
 			ret = -ENOMEM;
 			goto destroy_jetty;
 		}
@@ -4570,7 +4562,7 @@ int ubcore_free_jetty(struct ubcore_jetty *jetty, struct ubcore_udata *udata)
 		return -EINVAL;
 
 	if (jetty->jetty_opt.is_actived == true) {
-		ubcore_log_err("The jetty is still activated, please deactivate first.");
+		ubcore_log_err_rl("The jetty is still activated, please deactivate first.");
 		return -EINVAL;
 	}
 
@@ -4591,7 +4583,7 @@ int ubcore_free_jetty(struct ubcore_jetty *jetty, struct ubcore_udata *udata)
 		atomic_dec(&jetty->remote_jetty->use_cnt);
 		/* The tjetty object will release remote jetty resources */
 		jetty->remote_jetty = NULL;
-		ubcore_log_warn("jetty->remote_jetty != NULL and it has been handled");
+		ubcore_log_warn_rl("jetty->remote_jetty != NULL and it has been handled");
 	}
 
 	ubcore_put_jetty(jetty);
@@ -4603,7 +4595,7 @@ int ubcore_free_jetty(struct ubcore_jetty *jetty, struct ubcore_udata *udata)
 	}
 	ret = dev->ops->free_jetty(jetty, udata);
 	if (ret != 0) {
-		ubcore_log_err("[DRV_ERROR]Failed to destroy jetty, ret: %d, jetty_id:%u.\n",
+		ubcore_log_err_rl("[DRV_ERROR]Failed to destroy jetty, ret: %d, jetty_id:%u.\n",
 			ret, jetty_id);
 		kref_init(&jetty->ref_cnt);
 		return ret;
@@ -4738,7 +4730,7 @@ int ubcore_set_jetty_opt(struct ubcore_jetty *jetty, uint64_t opt, void *buf, ui
 		jetty->ub_dev->ops->set_jetty_opt == NULL || buf == NULL)
 		return -EINVAL;
 	if (jetty->jetty_opt.is_actived == true) {
-		ubcore_log_err("jetty is already activated, jetty_id:%u, set opt is not allowed when jetty is active, please deactivate first.\n",
+		ubcore_log_err_rl("jetty is already activated, jetty_id:%u, set opt is not allowed when jetty is active, please deactivate first.\n",
 			jetty->jetty_id.id);
 		return -EPERM;
 	}
@@ -4746,7 +4738,7 @@ int ubcore_set_jetty_opt(struct ubcore_jetty *jetty, uint64_t opt, void *buf, ui
 	ret = ubcore_check_opt_valid(&jetty->jetty_opt.jfs_opt.jfs_opt_mask.value,
 		g_ubcore_jetty_opt_table, g_ubcore_jetty_opt_map_count, opt, len);
 	if (ret != 0) {
-		ubcore_log_err("invalid opt.\n");
+		ubcore_log_err_rl("invalid opt.\n");
 		return ret;
 	}
 
@@ -4754,7 +4746,7 @@ int ubcore_set_jetty_opt(struct ubcore_jetty *jetty, uint64_t opt, void *buf, ui
 	dev = jetty->ub_dev;
 	ret = dev->ops->set_jetty_opt(jetty, opt, buf, len, udata);
 	if (ret != 0) {
-		ubcore_log_err("[DRV_ERROR]Failed to set_jetty_opt, id:%u, ret %d, opt %llu.\n",
+		ubcore_log_err_rl("[DRV_ERROR]Failed to set_jetty_opt, id:%u, ret %d, opt %llu.\n",
 			jetty->jetty_id.id, ret, opt);
 		ubcore_jetty_opt_rollback_old(jetty, opt);
 		return ret;
@@ -4763,7 +4755,7 @@ int ubcore_set_jetty_opt(struct ubcore_jetty *jetty, uint64_t opt, void *buf, ui
 		g_ubcore_jetty_opt_map_count, opt, buf, len,
 		&jetty->jetty_cfg, &jetty->jetty_opt.jfs_opt);
 	if (ret != 0) {
-		ubcore_log_err("ubcore_set_options_common failed, jetty_id:%u, ret %d, opt %llu.\n",
+		ubcore_log_err_rl("ubcore_set_options_common failed, jetty_id:%u, ret %d, opt %llu.\n",
 			jetty->jetty_id.id, ret, opt);
 		ubcore_jetty_opt_rollback_old(jetty, opt);
 		return ret;
@@ -4786,7 +4778,7 @@ int ubcore_get_jetty_opt(struct ubcore_jetty *jetty, uint64_t opt, void *buf, ui
 	dev = jetty->ub_dev;
 	ret = dev->ops->get_jetty_opt(jetty, opt, buf, len, udata);
 	if (ret != 0) {
-		ubcore_log_err("[DRV_ERROR]Failed to get_jetty_opt, id:%u, ret is %d.\n",
+		ubcore_log_err_rl("[DRV_ERROR]Failed to get_jetty_opt, id:%u, ret is %d.\n",
 			jetty->jetty_id.id, ret);
 		return ret;
 	}
@@ -4803,12 +4795,12 @@ int ubcore_get_jetty_opt_by_id(struct ubcore_device *dev, uint32_t jetty_id, uin
 
 	jetty = ubcore_find_get_jetty(dev, jetty_id);
 	if (IS_ERR_OR_NULL(jetty)) {
-		ubcore_log_err("failed to find resource by id = %u.\n", jetty_id);
+		ubcore_log_err_rl("failed to find resource by id = %u.\n", jetty_id);
 		return -EINVAL;
 	}
 	ret = ubcore_get_jetty_opt(jetty, opt, buf, len, NULL);
 	if (ret != 0)
-		ubcore_log_err("failed to query jetty ctx, jetty_id:%u.\n", jetty_id);
+		ubcore_log_err_rl("failed to query jetty ctx, jetty_id:%u.\n", jetty_id);
 
 	ubcore_put_jetty(jetty);
 	return ret;
@@ -4835,13 +4827,13 @@ int ubcore_active_jetty(struct ubcore_jetty *jetty, struct ubcore_udata *udata)
 
 	ret = dev->ops->active_jetty(jetty, udata);
 	if (ret != 0) {
-		ubcore_log_err("[DRV_ERROR]Failed to activate jetty, id:%u, ret: %d.\n",
+		ubcore_log_err_rl("[DRV_ERROR]Failed to activate jetty, id:%u, ret: %d.\n",
 			jetty->jetty_id.id, ret);
 		return ret;
 	}
 	if (cfg->jetty_grp != NULL && ubcore_add_jetty_to_jetty_grp(jetty,
 			(struct ubcore_jetty_group *)cfg->jetty_grp) != 0) {
-		ubcore_log_err("jetty cfg is not qualified.\n");
+		ubcore_log_err_rl("jetty cfg is not qualified.\n");
 		ret = -EPERM;
 		goto destroy_jetty;
 	}
@@ -4849,7 +4841,7 @@ int ubcore_active_jetty(struct ubcore_jetty *jetty, struct ubcore_udata *udata)
 	ret = ubcore_hash_table_find_add(&dev->ht[UBCORE_HT_JETTY],
 		&jetty->hnode, jetty->jetty_id.id);
 	if (ret != 0) {
-		ubcore_log_err("Failed to add jetty, ret: %d.\n", ret);
+		ubcore_log_err_rl("Failed to add jetty, ret: %d.\n", ret);
 		goto delete_jetty_to_grp;
 	}
 	jetty->jetty_opt.is_actived = true;
@@ -4875,16 +4867,16 @@ int ubcore_deactive_jetty(struct ubcore_jetty *jetty, struct ubcore_udata *udata
 		return -EINVAL;
 
 	if (!jetty->jetty_opt.is_actived) {
-		ubcore_log_err("jetty has deactived.\n");
+		ubcore_log_err_rl("jetty has deactived.\n");
 		return -EINVAL;
 	}
 
 	dev = jetty->ub_dev;
 	ret = ubcore_hash_table_check_remove(&dev->ht[UBCORE_HT_JETTY], &jetty->hnode);
-	ubcore_log_info("remove jetty from hashtable, ret: %d.", ret);
+	ubcore_log_info_rl("remove jetty from hashtable, ret: %d.", ret);
 	ret = dev->ops->deactive_jetty(jetty, udata);
 	if (ret != 0) {
-		ubcore_log_err("[DRV_ERROR]Failed to deactivate jetty, id:%u, ret: %d.\n",
+		ubcore_log_err_rl("[DRV_ERROR]Failed to deactivate jetty, id:%u, ret: %d.\n",
 			jetty->jetty_id.id, ret);
 		return ret;
 	}
@@ -4896,7 +4888,7 @@ EXPORT_SYMBOL(ubcore_deactive_jetty);
 struct ubcore_jfc *ubcore_find_get_jfc(struct ubcore_device *dev, uint32_t jfc_id)
 {
 	if (dev == NULL) {
-		ubcore_log_err("dev is NULL\n");
+		ubcore_log_err_rl("dev is NULL\n");
 		return NULL;
 	}
 	return ubcore_hash_table_lookup_get(&dev->ht[UBCORE_HT_JFC], jfc_id, &jfc_id);
@@ -4905,7 +4897,7 @@ struct ubcore_jfc *ubcore_find_get_jfc(struct ubcore_device *dev, uint32_t jfc_i
 struct ubcore_jfs *ubcore_find_get_jfs(struct ubcore_device *dev, uint32_t jfs_id)
 {
 	if (dev == NULL) {
-		ubcore_log_err("dev is NULL\n");
+		ubcore_log_err_rl("dev is NULL\n");
 		return NULL;
 	}
 	return ubcore_hash_table_lookup_get(&dev->ht[UBCORE_HT_JFS], jfs_id, &jfs_id);
@@ -4915,7 +4907,7 @@ EXPORT_SYMBOL(ubcore_find_get_jfs);
 struct ubcore_jfr *ubcore_find_get_jfr(struct ubcore_device *dev, uint32_t jfr_id)
 {
 	if (dev == NULL) {
-		ubcore_log_err("dev is NULL\n");
+		ubcore_log_err_rl("dev is NULL\n");
 		return NULL;
 	}
 	return ubcore_hash_table_lookup_get(&dev->ht[UBCORE_HT_JFR], jfr_id, &jfr_id);
@@ -4924,7 +4916,7 @@ struct ubcore_jfr *ubcore_find_get_jfr(struct ubcore_device *dev, uint32_t jfr_i
 struct ubcore_jetty *ubcore_find_get_jetty(struct ubcore_device *dev, uint32_t jetty_id)
 {
 	if (dev == NULL) {
-		ubcore_log_err("dev is NULL\n");
+		ubcore_log_err_rl("dev is NULL\n");
 		return NULL;
 	}
 	return ubcore_hash_table_lookup_get(&dev->ht[UBCORE_HT_JETTY], jetty_id, &jetty_id);

@@ -131,7 +131,7 @@ static bool ubmad_check_recv_msn_duplicate(struct ubmad_msn_mgr *msn_mgr,
 	/* Pre-allocate node outside the spinlock to allow GFP_KERNEL. */
 	new_node = kzalloc(sizeof(struct ubmad_msn_node), GFP_KERNEL);
 	if (IS_ERR_OR_NULL(new_node)) {
-		ubcore_log_err("Failed to alloc recv msn_node, msg_type %u msn %llu.\n",
+		ubcore_log_err_rl("Failed to alloc recv msn_node, msg_type %u msn %llu.\n",
 			     msg_type, msn);
 		return false;
 	}
@@ -376,7 +376,7 @@ static int ubmad_repost_send_conn_data(struct ubmad_rt_work *rt_work)
 	/* make segment */
 	sge_idx = ubmad_bitmap_get_id(rsrc->send_seg_bitmap);
 	if (sge_idx >= rsrc->send_seg_bitmap->size) {
-		ubcore_log_err("get sge_idx failed\n");
+		ubcore_log_err_rl("get sge_idx failed\n");
 		ubmad_put_tjetty(tjetty);
 		return -1;
 	}
@@ -408,14 +408,14 @@ static int ubmad_repost_send_conn_data(struct ubmad_rt_work *rt_work)
 	if (atomic_fetch_add(1, &rsrc->tx_in_queue) >=
 		UBMAD_TX_THREDSHOLD(rsrc->cfg.send_sge_num)) {
 		atomic_fetch_sub(1, &rsrc->tx_in_queue);
-		ubcore_log_err("Invalid threshold, tx_in_queue: %u.\n",
+		ubcore_log_err_rl("Invalid threshold, tx_in_queue: %u.\n",
 			     (uint32_t)atomic_read(&rsrc->tx_in_queue));
 		ret = -1;
 		goto repost_put_id;
 	}
 	ret = ubcore_post_jetty_send_wr(jetty, &jfs_wr, &jfs_bad_wr);
 	if (ret != 0) {
-		ubcore_log_err("ubcore post send failed. msn %llu eid " EID_FMT
+		ubcore_log_err_rl("ubcore post send failed. msn %llu eid " EID_FMT
 			     "\n", msn, EID_ARGS(dst));
 		atomic_fetch_sub(1, &rsrc->tx_in_queue);
 		goto repost_put_id;
@@ -475,7 +475,7 @@ static int ubmad_try_repost_all_response(
 	/* make segment */
 	sge_idx = ubmad_bitmap_get_id(rsrc->send_seg_bitmap);
 	if (sge_idx >= rsrc->send_seg_bitmap->size) {
-		ubcore_log_err("get sge_idx failed\n");
+		ubcore_log_err_rl("get sge_idx failed\n");
 		ubmad_put_tjetty(tjetty);
 		return -1;
 	}
@@ -500,14 +500,14 @@ static int ubmad_try_repost_all_response(
 	if (atomic_fetch_add(1, &rsrc->tx_in_queue) >=
 		UBMAD_TX_THREDSHOLD(rsrc->cfg.send_sge_num)) {
 		atomic_fetch_sub(1, &rsrc->tx_in_queue);
-		ubcore_log_err("Invalid threshold, tx_in_queue: %u.\n",
+		ubcore_log_err_rl("Invalid threshold, tx_in_queue: %u.\n",
 			     (uint32_t)atomic_read(&rsrc->tx_in_queue));
 		ret = -1;
 		goto repost_resp_put_id;
 	}
 	ret = ubcore_post_jetty_send_wr(jetty, &jfs_wr, &jfs_bad_wr);
 	if (ret != 0) {
-		ubcore_log_err("ubcore post send failed. msn %llu eid " EID_FMT
+		ubcore_log_err_rl("ubcore post send failed. msn %llu eid " EID_FMT
 			     "\n", msn, EID_ARGS(*dst));
 		atomic_fetch_sub(1, &rsrc->tx_in_queue);
 		goto repost_resp_put_id;
@@ -567,7 +567,7 @@ static void ubmad_rt_work_handler(struct work_struct *work)
 			rt_work->msn, rt_work->rt_cnt, ubmad_retry_interval_ms);
 		if (queue_delayed_work(rt_work->rt_wq, &rt_work->delay_work,
 					msecs_to_jiffies(1 << rt_work->rt_cnt)) != true) {
-			ubcore_log_err("queue rt work failed\n");
+			ubcore_log_err_rl("queue rt work failed\n");
 			goto clear_rt_work;
 		}
 		return;
@@ -632,7 +632,7 @@ struct ubmad_rt_work *ubmad_create_rt_work(struct workqueue_struct *rt_wq,
 	INIT_DELAYED_WORK(&rt_work->delay_work, ubmad_rt_work_handler);
 	if (queue_delayed_work(rt_wq, &rt_work->delay_work,
 			       msecs_to_jiffies(ubmad_retry_interval_ms)) != true) {
-		ubcore_log_err("queue rt work failed\n");
+		ubcore_log_err_rl("queue rt work failed\n");
 		kfree(rt_work);
 		return NULL;
 	}
@@ -650,7 +650,7 @@ static int ubmad_prepare_msg(uint64_t sge_addr, struct ubmad_send_buf *send_buf,
 	struct ubmad_msg *msg = (struct ubmad_msg *)sge_addr;
 
 	if (sizeof(struct ubmad_msg) + send_buf->payload_len > sge_size) {
-		ubcore_log_err(
+		ubcore_log_err_rl(
 			"msg header %lu + payload_len %u exceeds sge max length %u\n",
 			sizeof(struct ubmad_msg), send_buf->payload_len,
 			sge_size);
@@ -700,7 +700,7 @@ static int ubmad_do_post_send_reliable_data(struct ubcore_jetty *jetty,
 	int ret;
 
 	if (pld_len > UBMAD_RTBUFFER_PKTSIZE) {
-		ubcore_log_err("Failed to create rtbuffer, msg_type %u packet size too large.\n",
+		ubcore_log_err_rl("Failed to create rtbuffer, msg_type %u packet size too large.\n",
 			       msg_type);
 		return -EINVAL;
 	}
@@ -709,14 +709,14 @@ static int ubmad_do_post_send_reliable_data(struct ubcore_jetty *jetty,
 	rtbuffer = ubmad_create_ini_rtbuffer(tjetty, msn, msg_type,
 					       (void *)sge_addr, pld_len);
 	if (IS_ERR_OR_NULL(rtbuffer)) {
-		ubcore_log_err("Failed to create rtbuffer, msg_type %u msn %llu.\n",
+		ubcore_log_err_rl("Failed to create rtbuffer, msg_type %u msn %llu.\n",
 			       msg_type, msn);
 		return -1;
 	}
 
 	msn_node = ubmad_create_msn_node(msn, msg_type, &tjetty->msn_mgr);
 	if (IS_ERR_OR_NULL(msn_node)) {
-		ubcore_log_err("create msn_node failed. msg_type %u msn %llu eid " EID_FMT
+		ubcore_log_err_rl("create msn_node failed. msg_type %u msn %llu eid " EID_FMT
 			     "\n", msg_type, msn, EID_ARGS(*dst_eid));
 		ret = -1;
 		goto release_rtbuffer;
@@ -724,7 +724,7 @@ static int ubmad_do_post_send_reliable_data(struct ubcore_jetty *jetty,
 
 	rt_work = kzalloc(sizeof(*rt_work), GFP_KERNEL);
 	if (IS_ERR_OR_NULL(rt_work)) {
-		ubcore_log_err("Failed to alloc rt_work. msg_type %u msn %llu.\n",
+		ubcore_log_err_rl("Failed to alloc rt_work. msg_type %u msn %llu.\n",
 			       msg_type, msn);
 		ret = -ENOMEM;
 		goto destroy_msn_node;
@@ -755,7 +755,7 @@ static int ubmad_do_post_send_reliable_data(struct ubcore_jetty *jetty,
 	/* After a successful post, ack may free msn_node/rt_work at any time. */
 	ret = ubcore_post_jetty_send_wr(jetty, jfs_wr, &jfs_bad_wr);
 	if (ret != 0) {
-		ubcore_log_err("ubcore post send failed. msg_type %u msn %llu eid " EID_FMT
+		ubcore_log_err_rl("ubcore post send failed. msg_type %u msn %llu eid " EID_FMT
 			     "\n", msg_type, msn, EID_ARGS(*dst_eid));
 		atomic_fetch_sub(1, &rsrc->tx_in_queue);
 		goto destroy_rt_work;
@@ -785,7 +785,7 @@ static int ubmad_do_post_send_reliable_data(struct ubcore_jetty *jetty,
 	spin_unlock_irqrestore(&tjetty->msn_mgr.msn_hlist_lock, flag);
 
 	if (rt_work_found && !rt_work_queued) {
-		ubcore_log_err("queue rt work failed\n");
+		ubcore_log_err_rl("queue rt work failed\n");
 		ubmad_release_ini_rtbuffer(tjetty, msn, msg_type);
 		kfree(rt_work);
 		kfree(free_msn_node);
@@ -825,13 +825,13 @@ static int ubmad_do_post_send_wk0_resp_data(struct ubcore_jetty *jetty,
 	if (atomic_fetch_add(1, &rsrc->tx_in_queue) >=
 		UBMAD_TX_THREDSHOLD(rsrc->cfg.send_sge_num)) {
 		atomic_fetch_sub(1, &rsrc->tx_in_queue);
-		ubcore_log_err("Invalid threshold, tx_in_queue: %u.\n",
+		ubcore_log_err_rl("Invalid threshold, tx_in_queue: %u.\n",
 			     (uint32_t)atomic_read(&rsrc->tx_in_queue));
 		return -1;
 	}
 	ret = ubcore_post_jetty_send_wr(jetty, jfs_wr, &jfs_bad_wr);
 	if (ret != 0) {
-		ubcore_log_err("ubcore post send failed. msn %llu eid " EID_FMT
+		ubcore_log_err_rl("ubcore post send failed. msn %llu eid " EID_FMT
 			     "\n",
 			     msn, EID_ARGS(*dst_eid));
 		atomic_fetch_sub(1, &rsrc->tx_in_queue);
@@ -842,7 +842,7 @@ static int ubmad_do_post_send_wk0_resp_data(struct ubcore_jetty *jetty,
 									     msg->msg_type);
 
 	if (IS_ERR_OR_NULL(tgt_hash_node)) {
-		ubcore_log_err("get resp target hash node failed, msn %llu.\n", msn);
+		ubcore_log_err_rl("get resp target hash node failed, msn %llu.\n", msn);
 		return -1;
 	}
 
@@ -880,13 +880,13 @@ static int ubmad_do_post_send_unreliable_data(struct ubcore_jetty *jetty,
 	if (atomic_fetch_add(1, &rsrc->tx_in_queue) >=
 		UBMAD_TX_THREDSHOLD(rsrc->cfg.send_sge_num)) {
 		atomic_fetch_sub(1, &rsrc->tx_in_queue);
-		ubcore_log_err("Invalid threshold, tx_in_queue: %u.\n",
+		ubcore_log_err_rl("Invalid threshold, tx_in_queue: %u.\n",
 			     (uint32_t)atomic_read(&rsrc->tx_in_queue));
 		return -1;
 	}
 	ret = ubcore_post_jetty_send_wr(jetty, jfs_wr, &jfs_bad_wr);
 	if (ret != 0) {
-		ubcore_log_err("ubcore post send failed. msn %llu eid " EID_FMT
+		ubcore_log_err_rl("ubcore post send failed. msn %llu eid " EID_FMT
 			     "\n",
 			     msn, EID_ARGS(*dst_eid));
 		atomic_fetch_sub(1, &rsrc->tx_in_queue);
@@ -920,7 +920,7 @@ static int ubmad_do_post_send(struct ubmad_jetty_resource *rsrc,
 	 */
 	sge_idx = ubmad_bitmap_get_id(rsrc->send_seg_bitmap);
 	if (sge_idx >= rsrc->send_seg_bitmap->size) {
-		ubcore_log_err("get sge_idx failed\n");
+		ubcore_log_err_rl("get sge_idx failed\n");
 		return -1;
 	}
 	sge_addr = rsrc->send_seg->seg.ubva.va +
@@ -929,7 +929,7 @@ static int ubmad_do_post_send(struct ubmad_jetty_resource *rsrc,
 	// prepare msg, msg stored in sge
 	ret = ubmad_prepare_msg(sge_addr, send_buf, msn, rsrc->cfg.sge_size);
 	if (ret != 0) {
-		ubcore_log_err("prepare msg failed. ret %d payload_len %u\n", ret,
+		ubcore_log_err_rl("prepare msg failed. ret %d payload_len %u\n", ret,
 			     send_buf->payload_len);
 		goto put_id;
 	}
@@ -973,7 +973,7 @@ static int ubmad_do_post_send(struct ubmad_jetty_resource *rsrc,
 		break;
 
 	default:
-		ubcore_log_err("invalid msg_type %d\n", msg->msg_type);
+		ubcore_log_err_rl("invalid msg_type %d\n", msg->msg_type);
 		ret = -EINVAL;
 	}
 	if (ret != 0) {
@@ -1004,7 +1004,7 @@ static void ubmad_jetty_work_handler(struct work_struct *work)
 
 	/* rsrc may be destroyed after queue, check again */
 	if (!agent_priv->valid || IS_ERR_OR_NULL(jetty_work->rsrc->jetty)) {
-		ubcore_log_err("agent rsrc not inited. jetty_id: %u.\n",
+		ubcore_log_err_rl("agent rsrc not inited. jetty_id: %u.\n",
 			     jetty_work->rsrc->cfg.jetty_id);
 		goto put_agent_priv;
 	}
@@ -1012,7 +1012,7 @@ static void ubmad_jetty_work_handler(struct work_struct *work)
 	wk_tjetty = ubmad_import_jetty(agent_priv->agent.device, jetty_work->rsrc,
 								&jetty_work->dst_primary_eid);
 	if (IS_ERR_OR_NULL(wk_tjetty)) {
-		ubcore_log_err("import jetty failed. eid " EID_FMT "\n",
+		ubcore_log_err_rl("import jetty failed. eid " EID_FMT "\n",
 			     EID_ARGS(jetty_work->dst_primary_eid));
 		goto put_agent_priv;
 	}
@@ -1022,7 +1022,7 @@ static void ubmad_jetty_work_handler(struct work_struct *work)
 		jetty_work->send_buf->session_id,
 		agent_priv->rt_wq);
 	if (ret != 0)
-		ubcore_log_err("do post send failed, ret: %d\n", ret);
+		ubcore_log_err_rl("do post send failed, ret: %d\n", ret);
 
 	ubmad_put_tjetty(wk_tjetty);
 
@@ -1119,7 +1119,7 @@ int ubmad_post_send(struct ubmad_agent *agent,
 	int ret;
 
 	if (IS_ERR_OR_NULL(agent) || IS_ERR_OR_NULL(send_buf)) {
-		ubcore_log_err("Invalid parameter, agent or send buf is null.\n");
+		ubcore_log_err_rl("Invalid parameter, agent or send buf is null.\n");
 		return -EINVAL;
 	}
 
@@ -1203,7 +1203,7 @@ int ubmad_post_send(struct ubmad_agent *agent,
 	INIT_WORK(&jetty_work->work, ubmad_jetty_work_handler);
 	ret = queue_work(agent_priv->conn_wq, &jetty_work->work);
 	if (!ret) {
-		ubcore_log_err("queue work failed. ret %d\n", ret);
+		ubcore_log_err_rl("queue work failed. ret %d\n", ret);
 		kfree(jetty_send_buf);
 		kfree(jetty_work);
 		ret = -1;
@@ -1244,7 +1244,7 @@ static int ubmad_post_send_gen_ack(struct ubmad_jetty_resource *rsrc,
 	sge_idx = ubmad_bitmap_get_id(rsrc->send_seg_bitmap);
 	if (sge_idx >= rsrc->send_seg_bitmap->size) {
 		atomic_fetch_sub(1, &rsrc->tx_in_queue);
-		ubcore_log_err("Failed to get sge_idx for gen ack: %u.\n", sge_idx);
+		ubcore_log_err_rl("Failed to get sge_idx for gen ack: %u.\n", sge_idx);
 		return -1;
 	}
 
@@ -1270,7 +1270,7 @@ static int ubmad_post_send_gen_ack(struct ubmad_jetty_resource *rsrc,
 	ret = ubcore_post_jetty_send_wr(rsrc->jetty, &jfs_wr, &jfs_bad_wr);
 	if (ret != 0) {
 		atomic_fetch_sub(1, &rsrc->tx_in_queue);
-		ubcore_log_err("Failed to send gen ack, ret: %d, msn: %llu.\n", ret, msn);
+		ubcore_log_err_rl("Failed to send gen ack, ret: %d, msn: %llu.\n", ret, msn);
 		ubmad_bitmap_put_id(rsrc->send_seg_bitmap, sge_idx);
 		return ret;
 	}
@@ -1294,7 +1294,7 @@ void ubmad_post_send_close_req(struct ubmad_jetty_resource *rsrc,
 	if (atomic_fetch_add(1, &rsrc->tx_in_queue) >=
 		UBMAD_TX_THREDSHOLD(rsrc->cfg.send_sge_num)) {
 		atomic_fetch_sub(1, &rsrc->tx_in_queue);
-		ubcore_log_err("Invalid threshold, tx_in_queue: %u.\n",
+		ubcore_log_err_rl("Invalid threshold, tx_in_queue: %u.\n",
 			     (uint32_t)atomic_read(&rsrc->tx_in_queue));
 		return;
 	}
@@ -1302,7 +1302,7 @@ void ubmad_post_send_close_req(struct ubmad_jetty_resource *rsrc,
 	sge_idx = ubmad_bitmap_get_id(rsrc->send_seg_bitmap);
 	if (sge_idx >= rsrc->send_seg_bitmap->size) {
 		atomic_fetch_sub(1, &rsrc->tx_in_queue);
-		ubcore_log_err("Failed to get sge_idx: %u.\n", sge_idx);
+		ubcore_log_err_rl("Failed to get sge_idx: %u.\n", sge_idx);
 		return;
 	}
 
@@ -1327,7 +1327,7 @@ void ubmad_post_send_close_req(struct ubmad_jetty_resource *rsrc,
 	ret = ubcore_post_jetty_send_wr(rsrc->jetty, &jfs_wr, &jfs_bad_wr);
 	if (ret != 0) {
 		atomic_fetch_sub(1, &rsrc->tx_in_queue);
-		ubcore_log_warn(
+		ubcore_log_warn_rl(
 			"Failed to send close request, ret: %d, jetty_id: %u.\n",
 			ret, rsrc->jetty->jetty_id.id);
 		ubmad_bitmap_put_id(rsrc->send_seg_bitmap, sge_idx);
@@ -1351,7 +1351,7 @@ int ubmad_post_recv(struct ubmad_jetty_resource *rsrc)
 	sge_idx = ubmad_bitmap_get_id(
 		rsrc->recv_seg_bitmap); // put in ubmad_recv_work_handler()
 	if (sge_idx >= rsrc->recv_seg_bitmap->size) {
-		ubcore_log_err("get sge_idx failed\n");
+		ubcore_log_err_rl("get sge_idx failed\n");
 		return -1;
 	}
 	sge_addr = rsrc->recv_seg->seg.ubva.va +
@@ -1365,7 +1365,7 @@ int ubmad_post_recv(struct ubmad_jetty_resource *rsrc)
 	jfr_wr.user_ctx = sge_addr;
 	ret = ubcore_post_jetty_recv_wr(rsrc->jetty, &jfr_wr, &jfr_bad_wr);
 	if (ret != 0) {
-		ubcore_log_err("ubcore post recv failed. ret %d\n", ret);
+		ubcore_log_err_rl("ubcore post recv failed. ret %d\n", ret);
 		ubmad_bitmap_put_id(rsrc->recv_seg_bitmap, sge_idx);
 		return ret;
 	}
@@ -1390,7 +1390,7 @@ static int ubmad_cm_process_msg(struct ubcore_cr *cr,
 
 	if (agent_priv->agent.recv_handler != NULL &&
 	    agent_priv->agent.recv_handler(&agent_priv->agent, &recv_cr) != 0) {
-		ubcore_log_err("recv_handler exec failed\n");
+		ubcore_log_err_rl("recv_handler exec failed\n");
 		return -1;
 	}
 
@@ -1420,7 +1420,7 @@ static int ubmad_process_gen_data(struct ubcore_cr *cr,
 	if (IS_ERR_OR_NULL(tjetty)) {
 		tjetty = ubmad_import_jetty(dev_priv->device, rsrc, seid);
 		if (IS_ERR_OR_NULL(tjetty)) {
-			ubcore_log_err(
+			ubcore_log_err_rl(
 				"get tjetty failed for gen data. msn %llu seid " EID_FMT "\n",
 				msg->msn, EID_ARGS(*seid));
 			return -1;
@@ -1430,7 +1430,7 @@ static int ubmad_process_gen_data(struct ubcore_cr *cr,
 	ret = ubmad_post_send_gen_ack(rsrc, tjetty->tjetty, msg->msn,
 					   msg->msg_type);
 	if (ret != 0)
-		ubcore_log_err("Failed to send gen ack. msn %llu seid " EID_FMT "\n",
+		ubcore_log_err_rl("Failed to send gen ack. msn %llu seid " EID_FMT "\n",
 			     msg->msn, EID_ARGS(*seid));
 
 	if (ubmad_check_recv_msn_duplicate(&tjetty->recv_msn_mgr, msg->msn,
@@ -1444,7 +1444,7 @@ static int ubmad_process_gen_data(struct ubcore_cr *cr,
 	ret = ubmad_cm_process_msg(cr, &rsrc->jetty->jetty_id.eid, msg,
 				   agent_priv);
 	if (ret != 0)
-		ubcore_log_err("cm process gen data msg failed. msn %llu, seid " EID_FMT
+		ubcore_log_err_rl("cm process gen data msg failed. msn %llu, seid " EID_FMT
 			     "\n", msg->msn, EID_ARGS(*seid));
 	return ret;
 }
@@ -1466,7 +1466,7 @@ static int ubmad_process_conn_data(struct ubcore_cr *cr,
 						UBMAD_UBC_CONN_RESP);
 
 	if (ret == -1) {
-		ubcore_log_err("try to repost response failed, msn = %llu, seid"
+		ubcore_log_err_rl("try to repost response failed, msn = %llu, seid"
 						EID_FMT "\n", msg->msn, EID_ARGS(*seid));
 		return ret;
 	}
@@ -1477,7 +1477,7 @@ static int ubmad_process_conn_data(struct ubcore_cr *cr,
 	ret = ubmad_cm_process_msg(cr, &rsrc->jetty->jetty_id.eid, msg,
 				   agent_priv);
 	if (ret != 0)
-		ubcore_log_err("cm process msg failed. msn %llu, seid " EID_FMT
+		ubcore_log_err_rl("cm process msg failed. msn %llu, seid " EID_FMT
 			     "\n", msg->msn, EID_ARGS(*seid));
 	return ret;
 }
@@ -1504,7 +1504,7 @@ static int ubmad_process_conn_ack(struct ubcore_cr *cr,
 
 	tjetty = ubmad_get_tjetty(seid, rsrc);
 	if (IS_ERR_OR_NULL(tjetty)) {
-		ubcore_log_err("get tjetty failed for ack. msn %llu seid " EID_FMT "\n",
+		ubcore_log_err_rl("get tjetty failed for ack. msn %llu seid " EID_FMT "\n",
 			     msg->msn, EID_ARGS(*seid));
 		return -EINVAL;
 	}
@@ -1563,7 +1563,7 @@ static int ubmad_process_conn_resp(struct ubcore_cr *cr,
 
 	tjetty = ubmad_get_tjetty(seid, rsrc); // put below
 	if (IS_ERR_OR_NULL(tjetty)) {
-		ubcore_log_err("get tjetty failed. eid " EID_FMT "\n",
+		ubcore_log_err_rl("get tjetty failed. eid " EID_FMT "\n",
 			     EID_ARGS(*seid));
 		return -EINVAL;
 	}
@@ -1617,7 +1617,7 @@ static int ubmad_process_conn_single(struct ubcore_cr *cr,
 
 	tjetty = ubmad_get_tjetty(seid, rsrc); // put below
 	if (IS_ERR_OR_NULL(tjetty)) {
-		ubcore_log_err("get tjetty failed. eid " EID_FMT "\n",
+		ubcore_log_err_rl("get tjetty failed. eid " EID_FMT "\n",
 			     EID_ARGS(*seid));
 		return -EINVAL;
 	}
@@ -1650,7 +1650,7 @@ static int ubmad_process_msg(struct ubcore_cr *cr,
 	int ret = 0;
 
 	if (cr->completion_len < sizeof(struct ubmad_msg)) {
-		ubcore_log_err(
+		ubcore_log_err_rl(
 			"even header is incomplete. completion_len %u < header size %lu\n",
 			cr->completion_len, sizeof(struct ubmad_msg));
 		return -EINVAL;
@@ -1662,7 +1662,7 @@ static int ubmad_process_msg(struct ubcore_cr *cr,
 		return -EINVAL;
 	}
 	if (cr->completion_len != sizeof(struct ubmad_msg) + msg->payload_len) {
-		ubcore_log_err(
+		ubcore_log_err_rl(
 			"completion_len not right. completion_len %u != header %lu + payload len %u\n",
 			cr->completion_len, sizeof(struct ubmad_msg),
 			msg->payload_len);
@@ -1693,7 +1693,7 @@ static int ubmad_process_msg(struct ubcore_cr *cr,
 		ubmad_process_close_req(cr, rsrc);
 		break;
 	default:
-		ubcore_log_err("Invalid msg_type: %u.\n", msg->msg_type);
+		ubcore_log_err_rl("Invalid msg_type: %u.\n", msg->msg_type);
 		ret = -EINVAL;
 	}
 
@@ -1728,7 +1728,7 @@ int ubmad_ubc_send(struct ubcore_device *device,
 	int ret;
 
 	if (device == NULL || send_buf == NULL) {
-		ubcore_log_err("Invalid parameter.\n");
+		ubcore_log_err_rl("Invalid parameter.\n");
 		return -EINVAL;
 	}
 	if (send_buf->msg_type != UBMAD_UBC_CONN_REQ &&
@@ -1737,20 +1737,20 @@ int ubmad_ubc_send(struct ubcore_device *device,
 		send_buf->msg_type != UBMAD_GEN_DATA &&
 		send_buf->msg_type != UBMAD_GEN_ACK &&
 		send_buf->msg_type != UBMAD_GEN_RESP) {
-		ubcore_log_err("Invalid message type: %u.\n", send_buf->msg_type);
+		ubcore_log_err_rl("Invalid message type: %u.\n", send_buf->msg_type);
 		return -EINVAL;
 	}
 
 	dev_priv = ubmad_get_device_priv(device);
 	if (IS_ERR_OR_NULL(dev_priv)) {
-		ubcore_log_err("Failed to get dev_priv, dev_name: %s\n",
+		ubcore_log_err_rl("Failed to get dev_priv, dev_name: %s\n",
 			     device->dev_name);
 		return -1;
 	}
 
 	jetty_id = ubmad_get_jetty_id_by_msg_type(send_buf->msg_type);
 	if (jetty_id == 0U) {
-		ubcore_log_err("Invalid jetty_id %u by send buf msg type: %u.\n",
+		ubcore_log_err_rl("Invalid jetty_id %u by send buf msg type: %u.\n",
 						jetty_id, send_buf->msg_type);
 		ubmad_put_device_priv(dev_priv);
 		return -EINVAL;
@@ -1759,7 +1759,7 @@ int ubmad_ubc_send(struct ubcore_device *device,
 	agent_priv = ubmad_get_agent_by_jetty_id(dev_priv, jetty_id);
 	ubmad_put_device_priv(dev_priv);
 	if (IS_ERR_OR_NULL(agent_priv)) {
-		ubcore_log_err("Failed to get agent, dev_name: %s\n",
+		ubcore_log_err_rl("Failed to get agent, dev_name: %s\n",
 					     device->dev_name);
 		return -1;
 	}
@@ -1798,14 +1798,14 @@ static void ubmad_send_work_handler(struct ubmad_agent_priv *agent_priv,
 
 	rsrc = ubmad_agent_get_rsrc_by_jfc(agent_priv, jfc, UBMAD_SEND_WORK);
 	if (IS_ERR_OR_NULL(rsrc)) {
-		ubcore_log_err("Failed to match jfc for send.\n");
+		ubcore_log_err_rl("Failed to match jfc for send.\n");
 		return;
 	}
 
 	do {
 		cr_cnt = ubcore_poll_jfc(jfc, 1, &cr);
 		if (cr_cnt < 0) {
-			ubcore_log_err("cr_cnt %d < 0\n", cr_cnt);
+			ubcore_log_err_rl("cr_cnt %d < 0\n", cr_cnt);
 			break;
 		}
 		if (cr_cnt == 0)
@@ -1818,13 +1818,13 @@ static void ubmad_send_work_handler(struct ubmad_agent_priv *agent_priv,
 			if (agent_priv->agent.send_handler != NULL &&
 			    agent_priv->agent.send_handler(&agent_priv->agent,
 							   &send_cr) != 0)
-				ubcore_log_err("send handler failed. cr_cnt %d\n",
+				ubcore_log_err_rl("send handler failed. cr_cnt %d\n",
 					     cr_cnt);
 		}
 
 		// put ack msg sge id
 		if (cr.user_ctx < rsrc->send_seg->seg.ubva.va) {
-			ubcore_log_err(
+			ubcore_log_err_rl(
 				"invalid cr.user_ctx. sge addr should not < seg addr\n");
 		} else {
 			msg = (struct ubmad_msg *)cr.user_ctx;
@@ -1861,14 +1861,14 @@ static void ubmad_recv_work_handler(struct ubmad_agent_priv *agent_priv,
 
 	rsrc = ubmad_agent_get_rsrc_by_jfc(agent_priv, jfc, UBMAD_RECV_WORK);
 	if (IS_ERR_OR_NULL(rsrc)) {
-		ubcore_log_err("Failed to match jfc for recv.\n");
+		ubcore_log_err_rl("Failed to match jfc for recv.\n");
 		return;
 	}
 
 	do {
 		cr_cnt = ubcore_poll_jfc(jfc, 1, &cr);
 		if (cr_cnt < 0) {
-			ubcore_log_err("cr_cnt %d < 0\n", cr_cnt);
+			ubcore_log_err_rl("cr_cnt %d < 0\n", cr_cnt);
 			break;
 		}
 		if (cr_cnt == 0)
@@ -1882,7 +1882,7 @@ static void ubmad_recv_work_handler(struct ubmad_agent_priv *agent_priv,
 
 		// put sge id
 		if (cr.user_ctx < rsrc->recv_seg->seg.ubva.va) {
-			ubcore_log_err(
+			ubcore_log_err_rl(
 				"invalid cr.user_ctx. sge addr should not < seg addr\n");
 		} else {
 			sge_idx = (cr.user_ctx - rsrc->recv_seg->seg.ubva.va) /
@@ -1893,10 +1893,10 @@ static void ubmad_recv_work_handler(struct ubmad_agent_priv *agent_priv,
 
 		// supplement one consumed wqe
 		if (ubmad_post_recv(rsrc) != 0)
-			ubcore_log_err("post recv in jfce handler failed.\n");
+			ubcore_log_err_rl("post recv in jfce handler failed.\n");
 
 		if (cr.status != UBCORE_CR_SUCCESS) {
-			ubcore_log_err(
+			ubcore_log_err_rl(
 				"Rx status error. cr_cnt %d, status %d, comp_len %u, user_ctx: 0x%llx.\n",
 				cr_cnt, cr.status, cr.completion_len,
 				cr.user_ctx);
@@ -1926,7 +1926,7 @@ static void ubmad_jfce_work_handler(struct work_struct *work)
 		ubmad_recv_work_handler(jfce_work->agent_priv, jfce_work);
 		break;
 	default:
-		ubcore_log_err("unknown work type %d\n", jfce_work->type);
+		ubcore_log_err_rl("unknown work type %d\n", jfce_work->type);
 	}
 
 	ubmad_put_agent_priv(jfce_work->agent_priv); // get in ubmad_jfce_handler()
@@ -1945,7 +1945,7 @@ static void ubmad_jfce_handler(struct ubcore_jfc *jfc,
 
 	dev_priv = ubmad_get_device_priv(jfc->ub_dev);
 	if (IS_ERR_OR_NULL(dev_priv)) {
-		ubcore_log_err("fail to get dev_priv, dev_name: %s.\n",
+		ubcore_log_err_rl("fail to get dev_priv, dev_name: %s.\n",
 				     jfc->ub_dev->dev_name);
 		return;
 	}
@@ -1956,7 +1956,7 @@ static void ubmad_jfce_handler(struct ubcore_jfc *jfc,
 	ubmad_put_device_priv(dev_priv);
 
 	if (IS_ERR_OR_NULL(agent_priv)) {
-		ubcore_log_err("Failed to get agent_priv, dev_name: %s.\n",
+		ubcore_log_err_rl("Failed to get agent_priv, dev_name: %s.\n",
 			     jfc->ub_dev->dev_name);
 		return;
 	}
@@ -1981,10 +1981,10 @@ static void ubmad_jfce_handler(struct ubcore_jfc *jfc,
 		break;
 	default:
 		ret = 0;
-		ubcore_log_err("wrong jfce_wrok->type:%d\n", jfce_work->type);
+		ubcore_log_err_rl("wrong jfce_wrok->type:%d\n", jfce_work->type);
 	}
 	if (!ret) {
-		ubcore_log_err("queue work failed. ret %d\n", ret);
+		ubcore_log_err_rl("queue work failed. ret %d\n", ret);
 		goto free_work;
 	}
 	return;
