@@ -59,16 +59,6 @@ config HISI_VIRTCCA_HOST
 
 	  If unsure, say N.
 
-config HISI_CCA
-	bool "Enable hisi cca page mapping for Realm VMs"
-	depends on KVM
-	help
-	  Say Y here to enable hisi cca (level-1 or level-2) page mapping
-	  support for Realm VMs. It allows the use of mapping hugepages
-	  to accelerate Realm VM startup.
-
-	  If unsure, say N.
-
 config HISI_CCADA_HOST
 	bool "Enable hisilicon CCA device assignment host feature"
 	depends on KVM && ARM_SMMU_V3 && HISI_CCA
