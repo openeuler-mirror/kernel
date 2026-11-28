@@ -18,6 +18,8 @@ struct ima_rot {
 	const char *name;
 	int nr_allocated_banks;
 	struct tpm_bank_info *allocated_banks;
+	/* Backend-specific default PCR. */
+	int default_pcr;
 
 	int (*init)(struct ima_rot *rot);
 	int (*extend)(struct tpm_digest *digests_arg, const void *args);
@@ -25,4 +27,5 @@ struct ima_rot {
 };
 
 struct ima_rot *ima_rot_init(void);
+int ima_rot_get_default_pcr(void);
 #endif /* __LINUX_IMA_ROT_H */
