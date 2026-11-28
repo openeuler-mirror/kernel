@@ -36,6 +36,7 @@ static int ummu_get_pgtable_cfg(struct ummu_domain *u_domain,
 		cfg->pgtbl_cfg.ias = (ummu->cap.features & UMMU_FEAT_VAX) ? 52 : 48;
 		cfg->pgtbl_cfg.ias = min(cfg->pgtbl_cfg.ias, VA_BITS);
 		cfg->pgtbl_cfg.oas = ummu->cap.ias;
+		cfg->pgtbl_cfg.quirks |= IO_PGTABLE_QUIRK_ARM_CONT_HINT;
 
 		if (ummu->cap.features & UMMU_FEAT_HD)
 			cfg->pgtbl_cfg.quirks |= IO_PGTABLE_QUIRK_ARM_HD;
