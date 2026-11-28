@@ -53,7 +53,7 @@ struct uburma_jfce_uobj *uburma_get_jfce_uobj(int fd, struct uburma_file *ufile)
 
 	uobj = uobj_get_read(UOBJ_CLASS_JFCE, fd, ufile);
 	if (IS_ERR_OR_NULL(uobj)) {
-		uburma_log_err("get jfce uobj fail with fd %d\n", fd);
+		uburma_log_err_rl("get jfce uobj fail with fd %d\n", fd);
 		return (void *)uobj;
 	}
 
@@ -149,7 +149,7 @@ static void uburma_jfce_tasklet(unsigned long data)
 	    duration_ns > uburma_irq_handle_threshold)
 		ubu_dev->irq_thresh_count_table[jfc_uobj->jfc_id]++;
 
-	uburma_log_info("Finish to write jfc event, jfc_id: %u.\n",
+	uburma_log_info_rl("Finish to write jfc event, jfc_id: %u.\n",
 			jfc_uobj->jfc_id);
 }
 
@@ -426,7 +426,7 @@ static int uburma_jfce_wait(struct uburma_jfce_uobj *jfce, struct file *filp,
 	if (ret < 0) {
 		/* Do not write a log when wait_event returns -EAGAIN */
 		if (ret != -EAGAIN)
-			uburma_log_err("Failed to wait jfce event, ret: %d.\n", ret);
+			uburma_log_err_rl("Failed to wait jfce event, ret: %d.\n", ret);
 		return ret;
 	}
 
@@ -503,7 +503,7 @@ static int uburma_delete_jfae(struct inode *inode, struct file *filp)
 	struct uburma_file *ufile;
 
 	if (!uobj || !jfae) {
-		uburma_log_err("jfae has been released.\n");
+		uburma_log_err_rl("jfae has been released.\n");
 		return 0;
 	}
 
@@ -755,13 +755,13 @@ int uburma_get_jfae(struct uburma_file *ufile)
 	struct uburma_jfae_uobj *jfae;
 
 	if (!ufile->ucontext) {
-		uburma_log_err("ucontext is NULL");
+		uburma_log_err_rl("ucontext is NULL");
 		return -ENODEV;
 	}
 
 	jfae = ufile->ucontext->jfae;
 	if (IS_ERR_OR_NULL(jfae)) {
-		uburma_log_err("Failed to get jfae");
+		uburma_log_err_rl("Failed to get jfae");
 		return -EINVAL;
 	}
 
@@ -918,7 +918,7 @@ static int uburma_wait_notify(struct uburma_notifier_uobj *notifier,
 	}
 
 	if (ret < 0 && ret != -EAGAIN) {
-		uburma_log_err("Failed to wait notify event");
+		uburma_log_err_rl("Failed to wait notify event");
 		return ret;
 	}
 
@@ -997,7 +997,7 @@ struct uburma_notifier_uobj *uburma_get_notifier_uobj(int fd,
 
 	uobj = uobj_get_read(UOBJ_CLASS_NOTIFIER, fd, ufile);
 	if (IS_ERR_OR_NULL(uobj)) {
-		uburma_log_err("get notifier uobj fail with fd %d\n", fd);
+		uburma_log_err_rl("get notifier uobj fail with fd %d\n", fd);
 		return (void *)uobj;
 	}
 

@@ -177,7 +177,7 @@ static struct ubcore_nlmsg *ubcore_get_genlmsg_data(struct genl_info *info)
 
 	payload_len = (uint32_t)nla_len(info->attrs[UBCORE_PAYLOAD_DATA]);
 	if (payload_len > UBCORE_MAX_NL_MSG_BUF_LEN) {
-		ubcore_log_err("Invalid payload len: %d", payload_len);
+		ubcore_log_err_rl("Invalid payload len: %d", payload_len);
 		return NULL;
 	}
 
@@ -219,12 +219,12 @@ int ubcore_tp_resp_ops(struct sk_buff *skb, struct genl_info *info)
 
 	resp = ubcore_get_genlmsg_data(info);
 	if (resp == NULL) {
-		ubcore_log_err("Failed to calloc and copy response");
+		ubcore_log_err_rl("Failed to calloc and copy response");
 		return 0;
 	}
 	s = ubcore_find_get_nl_session(resp->nlmsg_seq);
 	if (s == NULL) {
-		ubcore_log_err("Failed to find nl session with seq %u",
+		ubcore_log_err_rl("Failed to find nl session with seq %u",
 			       resp->nlmsg_seq);
 		kfree(resp);
 		return 0;
@@ -246,14 +246,14 @@ static int ubcore_genl_unicast(struct ubcore_nlmsg *req, uint32_t len,
 
 	if (req == NULL || uvs->genl_sock == NULL ||
 	    uvs->genl_port == UBCORE_NL_INVALID_PORT) {
-		ubcore_log_err("There are illegal parameters.\n");
+		ubcore_log_err_rl("There are illegal parameters.\n");
 		return -1;
 	}
 
 	/* create sk_buff */
 	nl_skb = genlmsg_new(NLMSG_DEFAULT_SIZE, GFP_KERNEL);
 	if (nl_skb == NULL) {
-		ubcore_log_err("failed to alloc.\n");
+		ubcore_log_err_rl("failed to alloc.\n");
 		return -1;
 	}
 	/* set genl head */
@@ -261,7 +261,7 @@ static int ubcore_genl_unicast(struct ubcore_nlmsg *req, uint32_t len,
 			  &ubcore_genl_family, NLM_F_ACK,
 			  (uint8_t)req->msg_type);
 	if (nlh == NULL) {
-		ubcore_log_err("Failed to nlmsg put.\n");
+		ubcore_log_err_rl("Failed to nlmsg put.\n");
 		nlmsg_free(nl_skb);
 		return -1;
 	}
@@ -276,7 +276,7 @@ static int ubcore_genl_unicast(struct ubcore_nlmsg *req, uint32_t len,
 	}
 
 	genlmsg_end(nl_skb, nlh);
-	ubcore_log_debug("send genl msg type %d seq:%u payload_len %u",
+	ubcore_log_debug_rl("send genl msg type %d seq:%u payload_len %u",
 			 (int)req->msg_type, req->nlmsg_seq, req->payload_len);
 
 	nl_messages = kzalloc(sizeof(struct ubcore_nl_message), GFP_ATOMIC);
@@ -290,7 +290,7 @@ static int ubcore_genl_unicast(struct ubcore_nlmsg *req, uint32_t len,
 	spin_unlock_irqrestore(&g_nl_msg_lock, flags);
 	ret = ubcore_insert_nl_msg_queue_pop_task(0);
 	if (ret != 0) {
-		ubcore_log_err("Failed to insert_nl_msg_queue_pop_task\n");
+		ubcore_log_err_rl("Failed to insert_nl_msg_queue_pop_task\n");
 		return -1;
 	}
 
@@ -304,7 +304,7 @@ int ubcore_nl_msg_ack_ops(struct sk_buff *skb, struct genl_info *info)
 	ack_size = NLMSG_DEFAULT_SIZE;
 	atomic_add(ack_size, &g_nl_buffer_size);
 	if (ubcore_insert_nl_msg_queue_pop_task(0) != 0)
-		ubcore_log_err("Failed to insert_nl_msg_queue_pop_task\n");
+		ubcore_log_err_rl("Failed to insert_nl_msg_queue_pop_task\n");
 
 	return 0;
 }
@@ -317,12 +317,12 @@ int ubcore_mue2ue_resp_ops(struct sk_buff *skb, struct genl_info *info)
 
 	resp = ubcore_get_genlmsg_data(info);
 	if (resp == NULL) {
-		ubcore_log_err("Failed to calloc and copy response");
+		ubcore_log_err_rl("Failed to calloc and copy response");
 		return 0;
 	}
 	s = ubcore_find_get_nl_session(resp->nlmsg_seq);
 	if (s == NULL) {
-		ubcore_log_err("Failed to find nl session with seq %u",
+		ubcore_log_err_rl("Failed to find nl session with seq %u",
 			       resp->nlmsg_seq);
 		kfree(resp);
 		return 0;
@@ -334,7 +334,7 @@ int ubcore_mue2ue_resp_ops(struct sk_buff *skb, struct genl_info *info)
 		s->cb.user_arg = (void *)dev;
 		s->cb.callback(resp, s->cb.user_arg);
 	} else {
-		ubcore_log_err("Invalid param");
+		ubcore_log_err_rl("Invalid param");
 	}
 
 	ubcore_rmv_nl_session(s);
@@ -352,20 +352,20 @@ int ubcore_tp2ue_vtp_status_notify_ops(struct sk_buff *skb,
 
 	nlmsg = ubcore_get_genlmsg_data(info);
 	if (nlmsg == NULL) {
-		ubcore_log_err("Failed to calloc and copy response");
+		ubcore_log_err_rl("Failed to calloc and copy response");
 		return 0;
 	}
 	if (nlmsg->payload_len <
 	    sizeof(struct ubcore_resp_host) +
 		    sizeof(struct ubcore_vtp_status_notify)) {
-		ubcore_log_err("Netlink msg payload length not match, len:%u",
+		ubcore_log_err_rl("Netlink msg payload length not match, len:%u",
 			       nlmsg->payload_len);
 		goto free_msg;
 	}
 
 	resp_host = (struct ubcore_resp_host *)nlmsg->payload;
 	if (resp_host->resp.len < sizeof(struct ubcore_vtp_status_notify)) {
-		ubcore_log_err("wrong msg size:%u", resp_host->resp.len);
+		ubcore_log_err_rl("wrong msg size:%u", resp_host->resp.len);
 		goto free_msg;
 	}
 
@@ -376,7 +376,7 @@ int ubcore_tp2ue_vtp_status_notify_ops(struct sk_buff *skb,
 
 	dev = ubcore_find_mue_device_by_name(notify->mue_name);
 	if (!dev) {
-		ubcore_log_err("Failed to find dev %s", notify->mue_name);
+		ubcore_log_err_rl("Failed to find dev %s", notify->mue_name);
 		goto free_msg;
 	}
 
@@ -396,19 +396,19 @@ int ubcore_update_mue_dev_info_resp_ops(struct sk_buff *skb,
 
 	nlmsg = ubcore_get_genlmsg_data(info);
 	if (nlmsg == NULL) {
-		ubcore_log_err("Failed to calloc and copy response");
+		ubcore_log_err_rl("Failed to calloc and copy response");
 		return 0;
 	}
 	if (nlmsg->payload_len <
 	    sizeof(struct ubcore_update_mue_dev_info_resp)) {
-		ubcore_log_err("Netlink msg payload length not match, len:%u",
+		ubcore_log_err_rl("Netlink msg payload length not match, len:%u",
 			       nlmsg->payload_len);
 		goto free_msg;
 	}
 
 	resp = (struct ubcore_update_mue_dev_info_resp *)(void *)nlmsg->payload;
 	if (resp->ret != UBCORE_NL_RESP_SUCCESS)
-		ubcore_log_err("Failed to get mue dev info resp");
+		ubcore_log_err_rl("Failed to get mue dev info resp");
 
 free_msg:
 	kfree(nlmsg);
@@ -427,7 +427,7 @@ struct ubcore_nlmsg *ubcore_nl_send_wait(struct ubcore_device *dev,
 
 	if (uvs->genl_sock == NULL ||
 	    uvs->genl_port == UBCORE_NL_INVALID_PORT) {
-		ubcore_log_err("genl_port or genl_sock is invalid for uvs %s",
+		ubcore_log_err_rl("genl_port or genl_sock is invalid for uvs %s",
 			       uvs->name);
 		return NULL;
 	}
@@ -435,20 +435,20 @@ struct ubcore_nlmsg *ubcore_nl_send_wait(struct ubcore_device *dev,
 	req->nlmsg_seq = ubcore_get_nlmsg_seq();
 	s = ubcore_create_get_nl_session(dev, req, &cb);
 	if (s == NULL) {
-		ubcore_log_err("Failed to create nl session");
+		ubcore_log_err_rl("Failed to create nl session");
 		return NULL;
 	}
 
 	ret = ubcore_genl_unicast(req, ubcore_nlmsg_len(req), uvs);
 	if (ret != 0) {
-		ubcore_log_err("Failed to send nl msg %d", ret);
+		ubcore_log_err_rl("Failed to send nl msg %d", ret);
 		goto exit;
 	}
 
 	leavetime = wait_for_completion_timeout(
 		&s->comp, msecs_to_jiffies(UBCORE_TYPICAL_TIMEOUT));
 	if (leavetime == 0) {
-		ubcore_log_err(
+		ubcore_log_err_rl(
 			"Failed to wait reply, ret: %d, leavetime: %lu\n", ret,
 			leavetime);
 		goto exit;
@@ -473,13 +473,13 @@ int ubcore_nl_send_nowait(struct ubcore_device *dev, struct ubcore_nlmsg *req,
 	req->nlmsg_seq = ubcore_get_nlmsg_seq();
 	s = ubcore_create_get_nl_session(dev, req, cb);
 	if (s == NULL) {
-		ubcore_log_err("Failed to create nl session");
+		ubcore_log_err_rl("Failed to create nl session");
 		return -ENOMEM;
 	}
 
 	ret = ubcore_genl_unicast(req, ubcore_nlmsg_len(req), uvs);
 	if (ret != 0) {
-		ubcore_log_err("Failed to send nl msg %d", ret);
+		ubcore_log_err_rl("Failed to send nl msg %d", ret);
 		ubcore_rmv_nl_session(s);
 		ubcore_put_nl_session(s);
 		return -EIO;
@@ -498,14 +498,14 @@ int ubcore_nl_send_nowait_without_cb(struct ubcore_nlmsg *req,
 
 	if (uvs->genl_sock == NULL ||
 	    uvs->genl_port == UBCORE_NL_INVALID_PORT) {
-		ubcore_log_err("genl_port or genl_sock is invalid for uvs %s",
+		ubcore_log_err_rl("genl_port or genl_sock is invalid for uvs %s",
 			       uvs->name);
 		return -EINVAL;
 	}
 
 	ret = ubcore_genl_unicast(req, ubcore_nlmsg_len(req), uvs);
 	if (ret != 0) {
-		ubcore_log_err("Failed to send nl msg to uvs %s, return %d",
+		ubcore_log_err_rl("Failed to send nl msg to uvs %s, return %d",
 			       uvs->name, ret);
 		return -EIO;
 	}
@@ -560,7 +560,7 @@ static int ubcore_get_mue_dev_dump(struct sk_buff *skb,
 	for (; i < dev_cnt; ++i) {
 		req_msg = ubcore_new_mue_dev_msg(dev_list[i]);
 		if (req_msg == NULL) {
-			ubcore_log_warn("failed to get mue dev info %s",
+			ubcore_log_warn_rl("failed to get mue dev info %s",
 					dev_list[i]->dev_name);
 			continue;
 		}
@@ -568,7 +568,7 @@ static int ubcore_get_mue_dev_dump(struct sk_buff *skb,
 		kfree(req_msg);
 		if (ret != 0)
 			break;
-		ubcore_log_info("dump dev :%s success.\n",
+		ubcore_log_info_rl("dump dev :%s success.\n",
 				dev_list[i]->dev_name);
 	}
 	if (i == dev_cnt) {
@@ -586,7 +586,7 @@ int ubcore_get_uvs_init_res_start(struct netlink_callback *cb)
 	uint32_t dev_cnt;
 
 	dev_list = ubcore_get_all_mue_device(UBCORE_TRANSPORT_UB, &dev_cnt);
-	ubcore_log_info("init_res :%u start.\n", dev_cnt);
+	ubcore_log_info_rl("init_res :%u start.\n", dev_cnt);
 
 	cb->args[CB_ARGS_DEV_LIST] = (long)dev_list;
 	cb->args[CB_ARGS_DEV_CNT] = dev_cnt;
@@ -609,7 +609,7 @@ int ubcore_get_uvs_init_res_dump(struct sk_buff *skb,
 	if (info_type == 0)
 		ret = ubcore_get_mue_dev_dump(skb, cb);
 
-	ubcore_log_info("init_res ret:%d.\n", ret);
+	ubcore_log_info_rl("init_res ret:%d.\n", ret);
 	return ret;
 }
 
@@ -625,7 +625,7 @@ int ubcore_get_uvs_init_res_done(struct netlink_callback *cb)
 			ubcore_put_device(dev_list[i]);
 
 	kfree(dev_list);
-	ubcore_log_info("init_res done.\n");
+	ubcore_log_info_rl("init_res done.\n");
 	return 0;
 }
 
@@ -648,7 +648,7 @@ static int ubcore_insert_nl_msg_queue_pop_task(uint32_t wait_time)
 	INIT_DELAYED_WORK(delay_work, ubcore_nl_msg_queue_pop_task);
 	if (ubcore_queue_delayed_work((int)UBCORE_NLMSG_WQ, delay_work,
 				      wait_time) != 0) {
-		ubcore_log_err("Fail to insert nl msg queue pop task.\n");
+		ubcore_log_err_rl("Fail to insert nl msg queue pop task.\n");
 		kfree(delay_work);
 		return -1;
 	}

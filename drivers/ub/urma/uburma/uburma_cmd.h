@@ -1447,7 +1447,7 @@ static inline int uburma_copy_from_user(void *args, const void *args_addr,
 
 	ret = (int)copy_from_user(args, args_addr, args_size);
 	if (ret != 0) {
-		uburma_log_err("copy from user failed, ret:%d.\n", ret);
+		uburma_log_err_rl("copy from user failed, ret:%d.\n", ret);
 		return -EFAULT;
 	}
 	return 0;
@@ -1461,7 +1461,7 @@ static inline int uburma_copy_to_user(void *args_addr, const void *args,
 
 	ret = (int)copy_to_user(args_addr, args, args_size);
 	if (ret != 0) {
-		uburma_log_err("copy to user failed ret:%d.\n", ret);
+		uburma_log_err_rl("copy to user failed ret:%d.\n", ret);
 		return -EFAULT;
 	}
 	return 0;
