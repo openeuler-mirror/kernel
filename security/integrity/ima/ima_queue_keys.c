@@ -163,7 +163,7 @@ void ima_process_queued_keys(void)
 						   entry->payload,
 						   entry->payload_len,
 						   entry->keyring_name,
-						   KEY_CHECK, 0,
+						   KEY_CHECK, IMA_PCR_UNSET,
 						   entry->keyring_name,
 						   false, NULL, 0);
 		list_del(&entry->list);

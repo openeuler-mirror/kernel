@@ -1082,7 +1082,7 @@ int ima_post_load_data(char *buf, loff_t size,
  * @size: size of buffer(in bytes).
  * @eventname: event name to be used for the buffer entry.
  * @func: IMA hook
- * @pcr: pcr to extend the measurement
+ * @pcr: pcr to extend the measurement, or IMA_PCR_UNSET for the default
  * @func_data: func specific data, may be NULL
  * @buf_hash: measure buffer data hash
  * @digest: buffer digest will be written to
@@ -1145,7 +1145,7 @@ int process_buffer_measurement(struct mnt_idmap *idmap,
 			return -ENOENT;
 	}
 
-	if (!pcr)
+	if (pcr == IMA_PCR_UNSET)
 		pcr = ima_rot_get_default_pcr();
 
 	iint.ima_hash = &hash.hdr;
@@ -1223,7 +1223,8 @@ void ima_kexec_cmdline(int kernel_fd, const void *buf, int size)
 		return;
 
 	process_buffer_measurement(file_mnt_idmap(f.file), file_inode(f.file),
-				   buf, size, "kexec-cmdline", KEXEC_CMDLINE, 0,
+				   buf, size, "kexec-cmdline", KEXEC_CMDLINE,
+				   IMA_PCR_UNSET,
 				   NULL, false, NULL, 0);
 	fdput(f);
 }
@@ -1256,7 +1257,8 @@ int ima_measure_critical_data(const char *event_label,
 		return -ENOPARAM;
 
 	return process_buffer_measurement(&nop_mnt_idmap, NULL, buf, buf_len,
-					  event_name, CRITICAL_DATA, 0,
+					  event_name, CRITICAL_DATA,
+					  IMA_PCR_UNSET,
 					  event_label, hash, digest,
 					  digest_len);
 }
