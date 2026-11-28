@@ -77,7 +77,7 @@ static int uburma_cmd_create_ctx(struct ubcore_device *ubc_dev,
 
 	if (file->ucontext) {
 		up_write(&file->ucontext_rwsem);
-		uburma_log_err(
+		uburma_log_err_rl(
 			"ucontext eixt, should not create ctx in same fd.\n");
 		UBCORE_PERF_TRACE_END(PERF_URMA_CMD_CREATE_CTX);
 		return -EEXIST;
@@ -111,7 +111,7 @@ static int uburma_cmd_create_ctx(struct ubcore_device *ubc_dev,
 
 	uobj_alloc_commit(uobj);
 	up_write(&file->ucontext_rwsem);
-	uburma_log_debug("uburma create context success.\n");
+	uburma_log_debug_rl("uburma create context success.\n");
 	UBCORE_PERF_TRACE_END(PERF_URMA_CMD_CREATE_CTX);
 	return ret;
 
@@ -159,7 +159,7 @@ static int uburma_cmd_alloc_token_id(struct ubcore_device *ubc_dev,
 	fill_udata(&udata, file->ucontext, &arg.udata);
 	uobj = uobj_alloc(UOBJ_CLASS_TOKEN, file);
 	if (IS_ERR_OR_NULL(uobj)) {
-		uburma_log_err("UOBJ_CLASS_TOKEN alloc fail!\n");
+		uburma_log_err_rl("UOBJ_CLASS_TOKEN alloc fail!\n");
 		UBCORE_PERF_TRACE_END(PERF_URMA_CMD_ALLOC_TOKEN_ID);
 		return -ENOMEM;
 	}
@@ -207,14 +207,14 @@ static int uburma_cmd_free_token_id(struct ubcore_device *ubc_dev,
 
 	uobj = uobj_get_del(UOBJ_CLASS_TOKEN, (int)arg.in.handle, file);
 	if (IS_ERR_OR_NULL(uobj)) {
-		uburma_log_err("failed to find token id.\n");
+		uburma_log_err_rl("failed to find token id.\n");
 		UBCORE_PERF_TRACE_END(PERF_URMA_CMD_FREE_TOKEN_ID);
 		return -EINVAL;
 	}
 
 	ret = uobj_remove_commit(uobj);
 	if (ret != 0)
-		uburma_log_err("ubcore remove commit token_id failed.\n");
+		uburma_log_err_rl("ubcore remove commit token_id failed.\n");
 
 	uobj_put_del(uobj);
 	UBCORE_PERF_TRACE_END(PERF_URMA_CMD_FREE_TOKEN_ID);
@@ -252,7 +252,7 @@ static int uburma_cmd_register_seg(struct ubcore_device *ubc_dev,
 
 	uobj = uobj_alloc(UOBJ_CLASS_SEG, file);
 	if (IS_ERR_OR_NULL(uobj)) {
-		uburma_log_err("UOBJ_CLASS_SEG alloc fail!\n");
+		uburma_log_err_rl("UOBJ_CLASS_SEG alloc fail!\n");
 		ret = -ENOMEM;
 		goto err_put_token_id;
 	}
@@ -305,13 +305,13 @@ static int uburma_cmd_unregister_seg(struct ubcore_device *ubc_dev,
 
 	uobj = uobj_get_del(UOBJ_CLASS_SEG, arg.in.handle, file);
 	if (IS_ERR_OR_NULL(uobj)) {
-		uburma_log_err("failed to find registered seg.\n");
+		uburma_log_err_rl("failed to find registered seg.\n");
 		UBCORE_PERF_TRACE_END(PERF_URMA_CMD_UNREGISTER_SEG);
 		return -EINVAL;
 	}
 	ret = uobj_remove_commit(uobj);
 	if (ret != 0)
-		uburma_log_err("ubcore_unregister_seg failed.\n");
+		uburma_log_err_rl("ubcore_unregister_seg failed.\n");
 
 	uobj_put_del(uobj);
 	UBCORE_PERF_TRACE_END(PERF_URMA_CMD_UNREGISTER_SEG);
@@ -457,7 +457,7 @@ static int uburma_cmd_create_jfs(struct ubcore_device *ubc_dev,
 
 	jfs_uobj = (struct uburma_jfs_uobj *)uobj_alloc(UOBJ_CLASS_JFS, file);
 	if (IS_ERR_OR_NULL(jfs_uobj)) {
-		uburma_log_err("UOBJ_CLASS_JFS alloc fail!\n");
+		uburma_log_err_rl("UOBJ_CLASS_JFS alloc fail!\n");
 		UBCORE_PERF_TRACE_END(PERF_URMA_CMD_CREATE_JFS);
 		return -ENOMEM;
 	}
@@ -467,7 +467,7 @@ static int uburma_cmd_create_jfs(struct ubcore_device *ubc_dev,
 
 	jfc_uobj = uobj_get_read(UOBJ_CLASS_JFC, arg.in.jfc_handle, file);
 	if (IS_ERR_OR_NULL(jfc_uobj)) {
-		uburma_log_err("failed to find jfc, jfc_handle:%llu.\n",
+		uburma_log_err_rl("failed to find jfc, jfc_handle:%llu.\n",
 			       arg.in.jfc_handle);
 		ret = -EINVAL;
 		goto err_alloc_abort;
@@ -574,7 +574,7 @@ static int uburma_cmd_query_jfs(struct ubcore_device *ubc_dev,
 
 	uobj = uobj_get_read(UOBJ_CLASS_JFS, arg.in.handle, file);
 	if (IS_ERR_OR_NULL(uobj)) {
-		uburma_log_err("failed to find jfs.\n");
+		uburma_log_err_rl("failed to find jfs.\n");
 		return -EINVAL;
 	}
 
@@ -582,7 +582,7 @@ static int uburma_cmd_query_jfs(struct ubcore_device *ubc_dev,
 	ret = ubcore_query_jfs(jfs, &cfg, &attr);
 	if (ret != 0) {
 		uobj_put_read(uobj);
-		uburma_log_err("query jfs failed, ret:%d.\n", ret);
+		uburma_log_err_rl("query jfs failed, ret:%d.\n", ret);
 		return ret;
 	}
 
@@ -621,7 +621,7 @@ static int uburma_cmd_delete_jfs(struct ubcore_device *ubc_dev,
 
 	uobj = uobj_get_del(UOBJ_CLASS_JFS, arg.in.handle, file);
 	if (IS_ERR_OR_NULL(uobj)) {
-		uburma_log_err("failed to find jfs");
+		uburma_log_err_rl("failed to find jfs");
 		UBCORE_PERF_TRACE_END(PERF_URMA_CMD_DELETE_JFS);
 		return -EINVAL;
 	}
@@ -632,7 +632,7 @@ static int uburma_cmd_delete_jfs(struct ubcore_device *ubc_dev,
 
 	ret = uobj_remove_commit(uobj);
 	if (ret != 0) {
-		uburma_log_err("delete jfs failed, ret:%d.\n", ret);
+		uburma_log_err_rl("delete jfs failed, ret:%d.\n", ret);
 		uobj_put(uobj);
 		uobj_put_del(uobj);
 		UBCORE_PERF_TRACE_END(PERF_URMA_CMD_DELETE_JFS);
@@ -669,7 +669,7 @@ static int uburma_cmd_delete_jfs_batch(struct ubcore_device *ubc_dev,
 
 	arr_num = arg.in.jfs_num;
 	if (arr_num == 0) {
-		uburma_log_err("invalid jfs number: 0.\n");
+		uburma_log_err_rl("invalid jfs number: 0.\n");
 		return -EINVAL;
 	}
 
@@ -692,7 +692,7 @@ static int uburma_cmd_delete_jfs_batch(struct ubcore_device *ubc_dev,
 	for (i = 0; i < arr_num; ++i) {
 		uobj = uobj_get_del(UOBJ_CLASS_JFS, jfs_arr[i], file);
 		if (IS_ERR(uobj)) {
-			uburma_log_err("failed to find jfs, index is %d.\n", i);
+			uburma_log_err_rl("failed to find jfs, index is %d.\n", i);
 			ret = -EINVAL;
 			uobj_put_batch(uobj_arr, i);
 			uobj_put_del_batch(uobj_arr, i);
@@ -707,7 +707,7 @@ static int uburma_cmd_delete_jfs_batch(struct ubcore_device *ubc_dev,
 
 	ret = uobj_remove_commit_batch(uobj_arr, arr_num, &bad_jfs_index);
 	if (ret != 0)
-		uburma_log_err("delete jfs failed, ret:%d.\n", ret);
+		uburma_log_err_rl("delete jfs failed, ret:%d.\n", ret);
 
 	arg.out.async_events_reported = async_events_reported;
 	arg.out.bad_jfs_index = bad_jfs_index;
@@ -717,7 +717,7 @@ static int uburma_cmd_delete_jfs_batch(struct ubcore_device *ubc_dev,
 
 	ret_bad = uburma_tlv_append(hdr, (void *)&arg);
 	if (ret_bad != 0) {
-		uburma_log_err("uburma tlv append error, ret:%d.\n", ret_bad);
+		uburma_log_err_rl("uburma tlv append error, ret:%d.\n", ret_bad);
 		ret = ret_bad;
 	}
 
@@ -758,7 +758,7 @@ static int uburma_cmd_alloc_jfs(struct ubcore_device *ubc_dev,
 
 	jfs_uobj = (struct uburma_jfs_uobj *)uobj_alloc(UOBJ_CLASS_JFS, file);
 	if (IS_ERR_OR_NULL(jfs_uobj)) {
-		uburma_log_err("UOBJ_CLASS_JFS alloc fail!\n");
+		uburma_log_err_rl("UOBJ_CLASS_JFS alloc fail!\n");
 		return -ENOMEM;
 	}
 	jfs_uobj->async_events_reported = 0;
@@ -767,18 +767,18 @@ static int uburma_cmd_alloc_jfs(struct ubcore_device *ubc_dev,
 
 	jfc_uobj = uobj_get_read(UOBJ_CLASS_JFC, arg.in.jfc_handle, file);
 	if (IS_ERR_OR_NULL(jfc_uobj)) {
-		uburma_log_err("failed to find jfc, jfc_handle:%llu.\n", arg.in.jfc_handle);
+		uburma_log_err_rl("failed to find jfc, jfc_handle:%llu.\n", arg.in.jfc_handle);
 		ret = -EINVAL;
 		goto err_alloc_abort;
 	}
 	cfg.jfc = jfc_uobj->object;
 	ret = ubcore_alloc_jfs(ubc_dev, &cfg, uburma_jfs_event_cb, &jfs, &udata);
 	if (ret != 0) {
-		uburma_log_err("create jfs failed, ret: %d.\n", ret);
+		uburma_log_err_rl("create jfs failed, ret: %d.\n", ret);
 		goto err_put_jfc;
 	}
 	if (IS_ERR_OR_NULL(jfs)) {
-		uburma_log_err("create jfs or get jfs_id failed.\n");
+		uburma_log_err_rl("create jfs or get jfs_id failed.\n");
 		ret = IS_ERR(jfs) ? PTR_ERR(jfs) : -EINVAL;
 		goto err_put_jfc;
 	}
@@ -830,7 +830,7 @@ static int uburma_cmd_free_jfs(struct ubcore_device *ubc_dev,
 
 	uobj = uobj_get_del(UOBJ_CLASS_JFS, arg.in.handle, file);
 	if (IS_ERR_OR_NULL(uobj)) {
-		uburma_log_err("failed to find jfs.\n");
+		uburma_log_err_rl("failed to find jfs.\n");
 		return -EINVAL;
 	}
 
@@ -840,7 +840,7 @@ static int uburma_cmd_free_jfs(struct ubcore_device *ubc_dev,
 
 	ret = uobj_remove_commit(uobj);
 	if (ret != 0) {
-		uburma_log_err("delete jfs failed, ret:%d.\n", ret);
+		uburma_log_err_rl("delete jfs failed, ret:%d.\n", ret);
 		uobj_put(uobj);
 		uobj_put_del(uobj);
 		return ret;
@@ -922,7 +922,7 @@ static int uburma_cmd_set_jfs_opt(struct ubcore_device *ubc_dev,
 
 	ret = ubcore_set_jfs_opt(jfs, opt, opt_kbuf, len, &udata);
 	if (ret) {
-		uburma_log_err("ubcore_set_jfs_opt failed, ret:%d.\n", ret);
+		uburma_log_err_rl("ubcore_set_jfs_opt failed, ret:%d.\n", ret);
 		goto err_put_jfc;
 	}
 
@@ -965,7 +965,7 @@ static int uburma_cmd_get_jfs_opt(struct ubcore_device *ubc_dev,
 	fill_udata(&udata, file->ucontext, &arg.udata);
 	uobj = uobj_get_write(UOBJ_CLASS_JFS, arg.in.handle, file);
 	if (IS_ERR_OR_NULL(uobj)) {
-		uburma_log_err("failed to find jfs.\n");
+		uburma_log_err_rl("failed to find jfs.\n");
 		return -EINVAL;
 	}
 	jfs = (struct ubcore_jfs *)uobj->object;
@@ -979,14 +979,14 @@ static int uburma_cmd_get_jfs_opt(struct ubcore_device *ubc_dev,
 	if (ret != 0) {
 		kfree(kbuf);
 		uobj_put_write(uobj);
-		uburma_log_err("get_jfs_opt failed, ret:%d.\n", ret);
+		uburma_log_err_rl("get_jfs_opt failed, ret:%d.\n", ret);
 		return ret;
 	}
 	ret = uburma_copy_to_user(ubuf, kbuf, len);
 	if (ret != 0) {
 		kfree(kbuf);
 		uobj_put_write(uobj);
-		uburma_log_err("copy_to_user failed.\n");
+		uburma_log_err_rl("copy_to_user failed.\n");
 		return ret;
 	}
 	kfree(kbuf);
@@ -1020,19 +1020,19 @@ static int uburma_cmd_active_jfs(struct ubcore_device *ubc_dev,
 	ret = uburma_copy_from_user(&jfs_opt, (void __user *)(uintptr_t)arg.in.jfs_opt,
 		sizeof(jfs_opt));
 	if (ret != 0) {
-		uburma_log_err("Failed to copy jfs_opt,ret %d.\n", ret);
+		uburma_log_err_rl("Failed to copy jfs_opt,ret %d.\n", ret);
 		return ret;
 	}
 
 	uobj = uobj_get_write(UOBJ_CLASS_JFS, arg.in.handle, file);
 	if (IS_ERR_OR_NULL(uobj)) {
-		uburma_log_err("failed to find jfs.\n");
+		uburma_log_err_rl("failed to find jfs.\n");
 		return -EINVAL;
 	}
 	jfs = (struct ubcore_jfs *)uobj->object;
 	if (jfs->jfs_opt.is_actived) {
 		uobj_put_write(uobj);
-		uburma_log_err("jfs has activated.\n");
+		uburma_log_err_rl("jfs has activated.\n");
 		return -EINVAL;
 	}
 
@@ -1052,7 +1052,7 @@ static int uburma_cmd_active_jfs(struct ubcore_device *ubc_dev,
 
 	jfc_uobj = uobj_get_read(UOBJ_CLASS_JFC, arg.in.jfc_handle, file);
 	if (IS_ERR_OR_NULL(jfc_uobj)) {
-		uburma_log_err("failed to find jfc, jfc_handle:%llu.\n", arg.in.jfc_handle);
+		uburma_log_err_rl("failed to find jfc, jfc_handle:%llu.\n", arg.in.jfc_handle);
 		uobj_put_write(uobj);
 		ret = -EINVAL;
 		return ret;
@@ -1070,7 +1070,7 @@ static int uburma_cmd_active_jfs(struct ubcore_device *ubc_dev,
 	if (ret != 0) {
 		uobj_put_write(uobj);
 		uobj_put_read(jfc_uobj);
-		uburma_log_err("active jfs failed, ret:%d.\n", ret);
+		uburma_log_err_rl("active jfs failed, ret:%d.\n", ret);
 		return ret;
 	}
 
@@ -1102,7 +1102,7 @@ static int uburma_cmd_deactive_jfs(struct ubcore_device *ubc_dev,
 
 	uobj = uobj_get_write(UOBJ_CLASS_JFS, arg.in.handle, file);
 	if (IS_ERR_OR_NULL(uobj)) {
-		uburma_log_err("failed to find jfr.\n");
+		uburma_log_err_rl("failed to find jfr.\n");
 		return -EINVAL;
 	}
 
@@ -1113,7 +1113,7 @@ static int uburma_cmd_deactive_jfs(struct ubcore_device *ubc_dev,
 	ret = ubcore_deactive_jfs(jfs, &udata);
 	if (ret != 0) {
 		uobj_put_write(uobj);
-		uburma_log_err("active jfs failed, ret:%d.\n", ret);
+		uburma_log_err_rl("active jfs failed, ret:%d.\n", ret);
 		return ret;
 	}
 
@@ -1143,7 +1143,7 @@ static int uburma_cmd_import_seg(struct ubcore_device *ubc_dev,
 
 	uobj = uobj_alloc(UOBJ_CLASS_TARGET_SEG, file);
 	if (IS_ERR_OR_NULL(uobj)) {
-		uburma_log_err("UOBJ_CLASS_TARGET_SEG alloc fail!\n");
+		uburma_log_err_rl("UOBJ_CLASS_TARGET_SEG alloc fail!\n");
 		UBCORE_PERF_TRACE_END(PERF_URMA_CMD_IMPORT_SEG);
 		return -ENOMEM;
 	}
@@ -1196,13 +1196,13 @@ static int uburma_cmd_unimport_seg(struct ubcore_device *ubc_dev,
 
 	uobj = uobj_get_del(UOBJ_CLASS_TARGET_SEG, arg.in.handle, file);
 	if (IS_ERR_OR_NULL(uobj)) {
-		uburma_log_err("failed to find imported target seg.\n");
+		uburma_log_err_rl("failed to find imported target seg.\n");
 		UBCORE_PERF_TRACE_END(PERF_URMA_CMD_UNIMPORT_SEG);
 		return -EINVAL;
 	}
 	ret = uobj_remove_commit(uobj);
 	if (ret != 0)
-		uburma_log_err("unimport seg failed.\n");
+		uburma_log_err_rl("unimport seg failed.\n");
 
 	uobj_put_del(uobj);
 	UBCORE_PERF_TRACE_END(PERF_URMA_CMD_UNIMPORT_SEG);
@@ -1241,7 +1241,7 @@ static int uburma_cmd_create_jfr(struct ubcore_device *ubc_dev,
 
 	jfr_uobj = (struct uburma_jfr_uobj *)uobj_alloc(UOBJ_CLASS_JFR, file);
 	if (IS_ERR_OR_NULL(jfr_uobj)) {
-		uburma_log_err("UOBJ_CLASS_JFR alloc fail!\n");
+		uburma_log_err_rl("UOBJ_CLASS_JFR alloc fail!\n");
 		UBCORE_PERF_TRACE_END(PERF_URMA_CMD_CREATE_JFR);
 		return -ENOMEM;
 	}
@@ -1251,7 +1251,7 @@ static int uburma_cmd_create_jfr(struct ubcore_device *ubc_dev,
 
 	jfc_uobj = uobj_get_read(UOBJ_CLASS_JFC, arg.in.jfc_handle, file);
 	if (IS_ERR_OR_NULL(jfc_uobj)) {
-		uburma_log_err("failed to find jfc, jfc_handle:%llu.\n",
+		uburma_log_err_rl("failed to find jfc, jfc_handle:%llu.\n",
 			       arg.in.jfc_handle);
 		ret = -EINVAL;
 		goto err_alloc_abort;
@@ -1356,7 +1356,7 @@ static int uburma_cmd_query_jfr(struct ubcore_device *ubc_dev,
 
 	uobj = uobj_get_read(UOBJ_CLASS_JFR, arg.in.handle, file);
 	if (IS_ERR_OR_NULL(uobj)) {
-		uburma_log_err("failed to find jfr.\n");
+		uburma_log_err_rl("failed to find jfr.\n");
 		return -EINVAL;
 	}
 
@@ -1364,7 +1364,7 @@ static int uburma_cmd_query_jfr(struct ubcore_device *ubc_dev,
 	ret = ubcore_query_jfr(jfr, &cfg, &attr);
 	if (ret != 0) {
 		uobj_put_read(uobj);
-		uburma_log_err("query jfr failed, ret:%d.\n", ret);
+		uburma_log_err_rl("query jfr failed, ret:%d.\n", ret);
 		return ret;
 	}
 
@@ -1403,7 +1403,7 @@ static int uburma_cmd_delete_jfr(struct ubcore_device *ubc_dev,
 
 	uobj = uobj_get_del(UOBJ_CLASS_JFR, arg.in.handle, file);
 	if (IS_ERR_OR_NULL(uobj)) {
-		uburma_log_err("failed to find jfr");
+		uburma_log_err_rl("failed to find jfr");
 		UBCORE_PERF_TRACE_END(PERF_URMA_CMD_DELETE_JFR);
 		return -EINVAL;
 	}
@@ -1414,7 +1414,7 @@ static int uburma_cmd_delete_jfr(struct ubcore_device *ubc_dev,
 
 	ret = uobj_remove_commit(uobj);
 	if (ret != 0) {
-		uburma_log_err("delete jfr failed, ret:%d.\n", ret);
+		uburma_log_err_rl("delete jfr failed, ret:%d.\n", ret);
 		uobj_put(uobj);
 		uobj_put_del(uobj);
 		UBCORE_PERF_TRACE_END(PERF_URMA_CMD_DELETE_JFR);
@@ -1451,7 +1451,7 @@ static int uburma_cmd_delete_jfr_batch(struct ubcore_device *ubc_dev,
 
 	arr_num = arg.in.jfr_num;
 	if (arr_num == 0) {
-		uburma_log_err("invalid jfr number: 0.\n");
+		uburma_log_err_rl("invalid jfr number: 0.\n");
 		return -EINVAL;
 	}
 
@@ -1474,7 +1474,7 @@ static int uburma_cmd_delete_jfr_batch(struct ubcore_device *ubc_dev,
 	for (i = 0; i < arr_num; ++i) {
 		uobj = uobj_get_del(UOBJ_CLASS_JFR, jfr_arr[i], file);
 		if (IS_ERR(uobj)) {
-			uburma_log_err("failed to find jfr, index is %d.\n", i);
+			uburma_log_err_rl("failed to find jfr, index is %d.\n", i);
 			ret = -EINVAL;
 			uobj_put_batch(uobj_arr, i);
 			uobj_put_del_batch(uobj_arr, i);
@@ -1489,7 +1489,7 @@ static int uburma_cmd_delete_jfr_batch(struct ubcore_device *ubc_dev,
 
 	ret = uobj_remove_commit_batch(uobj_arr, arr_num, &bad_jfr_index);
 	if (ret != 0)
-		uburma_log_err("delete jfr failed, ret:%d.\n", ret);
+		uburma_log_err_rl("delete jfr failed, ret:%d.\n", ret);
 
 	arg.out.async_events_reported = async_events_reported;
 	arg.out.bad_jfr_index = bad_jfr_index;
@@ -1499,7 +1499,7 @@ static int uburma_cmd_delete_jfr_batch(struct ubcore_device *ubc_dev,
 
 	ret_bad = uburma_tlv_append(hdr, (void *)&arg);
 	if (ret_bad != 0) {
-		uburma_log_err("uburma tlv append error, ret:%d.\n", ret_bad);
+		uburma_log_err_rl("uburma tlv append error, ret:%d.\n", ret_bad);
 		ret = ret_bad;
 	}
 
@@ -1537,7 +1537,7 @@ static int uburma_cmd_alloc_jfr(struct ubcore_device *ubc_dev,
 
 	jfr_uobj = (struct uburma_jfr_uobj *)uobj_alloc(UOBJ_CLASS_JFR, file);
 	if (IS_ERR_OR_NULL(jfr_uobj)) {
-		uburma_log_err("UOBJ_CLASS_JFR alloc fail!\n");
+		uburma_log_err_rl("UOBJ_CLASS_JFR alloc fail!\n");
 		return -ENOMEM;
 	}
 	jfr_uobj->async_events_reported = 0;
@@ -1546,18 +1546,18 @@ static int uburma_cmd_alloc_jfr(struct ubcore_device *ubc_dev,
 
 	jfc_uobj = uobj_get_read(UOBJ_CLASS_JFC, arg.in.jfc_handle, file);
 	if (IS_ERR_OR_NULL(jfc_uobj)) {
-		uburma_log_err("failed to find jfc, jfc_handle:%llu.\n", arg.in.jfc_handle);
+		uburma_log_err_rl("failed to find jfc, jfc_handle:%llu.\n", arg.in.jfc_handle);
 		ret = -EINVAL;
 		goto err_alloc_abort;
 	}
 	cfg.jfc = jfc_uobj->object;
 	ret = ubcore_alloc_jfr(ubc_dev, &cfg, uburma_jfr_event_cb, &jfr, &udata);
 	if (ret != 0) {
-		uburma_log_err("create jfr failed, ret: %d.\n", ret);
+		uburma_log_err_rl("create jfr failed, ret: %d.\n", ret);
 		goto err_put_jfc;
 	}
 	if (IS_ERR_OR_NULL(jfr)) {
-		uburma_log_err("create jfr or get jfr_id failed.\n");
+		uburma_log_err_rl("create jfr or get jfr_id failed.\n");
 		ret = IS_ERR(jfr) ? PTR_ERR(jfr) : -EINVAL;
 		goto err_put_jfc;
 	}
@@ -1609,7 +1609,7 @@ static int uburma_cmd_free_jfr(struct ubcore_device *ubc_dev,
 
 	uobj = uobj_get_del(UOBJ_CLASS_JFR, arg.in.handle, file);
 	if (IS_ERR_OR_NULL(uobj)) {
-		uburma_log_err("failed to find jfr.\n");
+		uburma_log_err_rl("failed to find jfr.\n");
 		return -EINVAL;
 	}
 
@@ -1619,7 +1619,7 @@ static int uburma_cmd_free_jfr(struct ubcore_device *ubc_dev,
 
 	ret = uobj_remove_commit(uobj);
 	if (ret != 0) {
-		uburma_log_err("delete jfr failed, ret:%d.\n", ret);
+		uburma_log_err_rl("delete jfr failed, ret:%d.\n", ret);
 		uobj_put(uobj);
 		uobj_put_del(uobj);
 		return ret;
@@ -1701,7 +1701,7 @@ static int uburma_cmd_set_jfr_opt(struct ubcore_device *ubc_dev,
 
 	ret = ubcore_set_jfr_opt(jfr, opt, opt_kbuf, len, &udata);
 	if (ret) {
-		uburma_log_err("ubcore_set_jfr_opt failed, ret:%d.\n", ret);
+		uburma_log_err_rl("ubcore_set_jfr_opt failed, ret:%d.\n", ret);
 		goto err_put_jfc;
 	}
 
@@ -1744,7 +1744,7 @@ static int uburma_cmd_get_jfr_opt(struct ubcore_device *ubc_dev,
 	fill_udata(&udata, file->ucontext, &arg.udata);
 	uobj = uobj_get_write(UOBJ_CLASS_JFR, arg.in.handle, file);
 	if (IS_ERR_OR_NULL(uobj)) {
-		uburma_log_err("failed to find jfr.\n");
+		uburma_log_err_rl("failed to find jfr.\n");
 		return -EINVAL;
 	}
 	jfr = (struct ubcore_jfr *)uobj->object;
@@ -1758,14 +1758,14 @@ static int uburma_cmd_get_jfr_opt(struct ubcore_device *ubc_dev,
 	if (ret != 0) {
 		kfree(kbuf);
 		uobj_put_write(uobj);
-		uburma_log_err("get_jfr_opt failed, ret:%d.\n", ret);
+		uburma_log_err_rl("get_jfr_opt failed, ret:%d.\n", ret);
 		return ret;
 	}
 	ret = uburma_copy_to_user(ubuf, kbuf, len);
 	if (ret != 0) {
 		kfree(kbuf);
 		uobj_put_write(uobj);
-		uburma_log_err("copy_to_user failed.\n");
+		uburma_log_err_rl("copy_to_user failed.\n");
 		return ret;
 	}
 	kfree(kbuf);
@@ -1799,20 +1799,20 @@ static int uburma_cmd_active_jfr(struct ubcore_device *ubc_dev,
 	ret = uburma_copy_from_user(&jfr_opt, (void __user *)(uintptr_t)arg.in.urma_jfr_opt,
 		sizeof(jfr_opt));
 	if (ret != 0) {
-		uburma_log_err("Failed to copy jfr_opt,ret %d.\n", ret);
+		uburma_log_err_rl("Failed to copy jfr_opt,ret %d.\n", ret);
 		return ret;
 	}
 
 	uobj = uobj_get_write(UOBJ_CLASS_JFR, arg.in.handle, file);
 	if (IS_ERR_OR_NULL(uobj)) {
-		uburma_log_err("failed to find jfr.\n");
+		uburma_log_err_rl("failed to find jfr.\n");
 		return -EINVAL;
 	}
 
 	jfr = (struct ubcore_jfr *)uobj->object;
 	if (jfr->jfr_opt.is_actived) {
 		uobj_put_write(uobj);
-		uburma_log_err("jfr has activated.\n");
+		uburma_log_err_rl("jfr has activated.\n");
 		return -EINVAL;
 	}
 	fill_udata(&udata, file->ucontext, &arg.udata);
@@ -1829,7 +1829,7 @@ static int uburma_cmd_active_jfr(struct ubcore_device *ubc_dev,
 
 	jfc_uobj = uobj_get_read(UOBJ_CLASS_JFC, arg.in.jfc_handle, file);
 	if (IS_ERR_OR_NULL(jfc_uobj)) {
-		uburma_log_err("failed to find jfc, jfc_handle:%llu.\n", arg.in.jfc_handle);
+		uburma_log_err_rl("failed to find jfc, jfc_handle:%llu.\n", arg.in.jfc_handle);
 		uobj_put_write(uobj);
 		ret = -EINVAL;
 		return ret;
@@ -1847,7 +1847,7 @@ static int uburma_cmd_active_jfr(struct ubcore_device *ubc_dev,
 	if (ret != 0) {
 		uobj_put_write(uobj);
 		uobj_put_read(jfc_uobj);
-		uburma_log_err("active jfr failed, ret:%d.\n", ret);
+		uburma_log_err_rl("active jfr failed, ret:%d.\n", ret);
 		return ret;
 	}
 
@@ -1877,7 +1877,7 @@ static int uburma_cmd_deactive_jfr(struct ubcore_device *ubc_dev,
 
 	uobj = uobj_get_write(UOBJ_CLASS_JFR, arg.in.handle, file);
 	if (IS_ERR_OR_NULL(uobj)) {
-		uburma_log_err("failed to find jfr.\n");
+		uburma_log_err_rl("failed to find jfr.\n");
 		return -EINVAL;
 	}
 
@@ -1888,7 +1888,7 @@ static int uburma_cmd_deactive_jfr(struct ubcore_device *ubc_dev,
 	ret = ubcore_deactive_jfr(jfr, &udata);
 	if (ret != 0) {
 		uobj_put_write(uobj);
-		uburma_log_err("deactivate jfr failed, ret:%d.\n", ret);
+		uburma_log_err_rl("deactivate jfr failed, ret:%d.\n", ret);
 		return ret;
 	}
 
@@ -1924,7 +1924,7 @@ static int uburma_cmd_create_jfc(struct ubcore_device *ubc_dev,
 	/* jfce may be ERR_PTR */
 	jfce = uburma_get_jfce_uobj(arg.in.jfce_fd, file);
 	if (arg.in.jfce_fd >= 0 && IS_ERR_OR_NULL(jfce)) {
-		uburma_log_err("Failed to get jfce.\n");
+		uburma_log_err_rl("Failed to get jfce.\n");
 		UBCORE_PERF_TRACE_END(PERF_URMA_CMD_CREATE_JFC);
 		return -EINVAL;
 	}
@@ -1933,7 +1933,7 @@ static int uburma_cmd_create_jfc(struct ubcore_device *ubc_dev,
 
 	jfc_uobj = (struct uburma_jfc_uobj *)uobj_alloc(UOBJ_CLASS_JFC, file);
 	if (IS_ERR_OR_NULL(jfc_uobj)) {
-		uburma_log_err("UOBJ_CLASS_JFC alloc fail!\n");
+		uburma_log_err_rl("UOBJ_CLASS_JFC alloc fail!\n");
 		ret = -1;
 		goto err_put_jfce;
 	}
@@ -2061,7 +2061,7 @@ static int uburma_cmd_delete_jfc(struct ubcore_device *ubc_dev,
 
 	uobj = uobj_get_del(UOBJ_CLASS_JFC, arg.in.handle, file);
 	if (IS_ERR_OR_NULL(uobj)) {
-		uburma_log_err("failed to find jfc.\n");
+		uburma_log_err_rl("failed to find jfc.\n");
 		UBCORE_PERF_TRACE_END(PERF_URMA_CMD_DELETE_JFC);
 		return -EINVAL;
 	}
@@ -2072,7 +2072,7 @@ static int uburma_cmd_delete_jfc(struct ubcore_device *ubc_dev,
 
 	ret = uobj_remove_commit(uobj);
 	if (ret != 0) {
-		uburma_log_err("delete jfc failed, ret:%d.\n", ret);
+		uburma_log_err_rl("delete jfc failed, ret:%d.\n", ret);
 		uburma_cleanup_jfce_references(jfc_uobj);
 		uobj_put(uobj);
 		uobj_put_del(uobj);
@@ -2110,20 +2110,20 @@ static int uburma_cmd_active_jfc(struct ubcore_device *ubc_dev,
 	ret = uburma_copy_from_user(&jfc_opt, (void __user *)(uintptr_t)arg.in.urma_jfc_opt,
 		sizeof(jfc_opt));
 	if (ret != 0) {
-		uburma_log_err("Failed to copy jfc_opt,ret is %d.\n", ret);
+		uburma_log_err_rl("Failed to copy jfc_opt,ret is %d.\n", ret);
 		return ret;
 	}
 
 	uobj = uobj_get_write(UOBJ_CLASS_JFC, arg.in.handle, file);
 	if (IS_ERR_OR_NULL(uobj)) {
-		uburma_log_err("failed to find jfc.\n");
+		uburma_log_err_rl("failed to find jfc.\n");
 		return -EINVAL;
 	}
 
 	jfc = (struct ubcore_jfc *)uobj->object;
 	if (jfc->jfc_opt.is_actived) {
 		uobj_put_write(uobj);
-		uburma_log_err("jfc has activated.\n");
+		uburma_log_err_rl("jfc has activated.\n");
 		return -EINVAL;
 	}
 
@@ -2137,7 +2137,7 @@ static int uburma_cmd_active_jfc(struct ubcore_device *ubc_dev,
 	ret = ubcore_active_jfc(jfc, &udata);
 	if (ret != 0) {
 		uobj_put_write(uobj);
-		uburma_log_err("active jfc failed, ret:%d.\n", ret);
+		uburma_log_err_rl("active jfc failed, ret:%d.\n", ret);
 		return ret;
 	}
 
@@ -2165,7 +2165,7 @@ static int uburma_cmd_deactive_jfc(struct ubcore_device *ubc_dev,
 
 	uobj = uobj_get_write(UOBJ_CLASS_JFC, arg.in.handle, file);
 	if (IS_ERR_OR_NULL(uobj)) {
-		uburma_log_err("failed to find jfc.\n");
+		uburma_log_err_rl("failed to find jfc.\n");
 		return -EINVAL;
 	}
 
@@ -2176,7 +2176,7 @@ static int uburma_cmd_deactive_jfc(struct ubcore_device *ubc_dev,
 	ret = ubcore_deactive_jfc(jfc, &udata);
 	if (ret != 0) {
 		uobj_put_write(uobj);
-		uburma_log_err("active jfc failed, ret:%d.\n", ret);
+		uburma_log_err_rl("active jfc failed, ret:%d.\n", ret);
 		return ret;
 	}
 
@@ -2209,7 +2209,7 @@ static int uburma_cmd_delete_jfc_batch(struct ubcore_device *ubc_dev,
 
 	arr_num = arg.in.jfc_num;
 	if (arr_num == 0) {
-		uburma_log_err("invalid jfc number: 0.\n");
+		uburma_log_err_rl("invalid jfc number: 0.\n");
 		return -EINVAL;
 	}
 
@@ -2232,7 +2232,7 @@ static int uburma_cmd_delete_jfc_batch(struct ubcore_device *ubc_dev,
 	for (i = 0; i < arr_num; ++i) {
 		uobj = uobj_get_del(UOBJ_CLASS_JFC, jfc_arr[i], file);
 		if (IS_ERR(uobj)) {
-			uburma_log_err("failed to find jfc, index is %d.\n", i);
+			uburma_log_err_rl("failed to find jfc, index is %d.\n", i);
 			ret = -EINVAL;
 			uobj_put_batch(uobj_arr, i);
 			uobj_put_del_batch(uobj_arr, i);
@@ -2248,7 +2248,7 @@ static int uburma_cmd_delete_jfc_batch(struct ubcore_device *ubc_dev,
 
 	ret = uobj_remove_commit_batch(uobj_arr, arr_num, &bad_jfc_index);
 	if (ret != 0)
-		uburma_log_err("delete jfc failed, ret:%d.\n", ret);
+		uburma_log_err_rl("delete jfc failed, ret:%d.\n", ret);
 
 	uobj_put_batch(uobj_arr, arr_num);
 	uobj_put_del_batch(uobj_arr, arr_num);
@@ -2259,7 +2259,7 @@ static int uburma_cmd_delete_jfc_batch(struct ubcore_device *ubc_dev,
 
 	ret_bad = uburma_tlv_append(hdr, (void *)&arg);
 	if (ret_bad != 0) {
-		uburma_log_err("uburma tlv append error, ret:%d.\n", ret_bad);
+		uburma_log_err_rl("uburma tlv append error, ret:%d.\n", ret_bad);
 		ret = ret_bad;
 	}
 
@@ -2292,7 +2292,7 @@ static int uburma_cmd_alloc_jfc(struct ubcore_device *ubc_dev,
 	/* jfce may be ERR_PTR */
 	jfce = uburma_get_jfce_uobj(arg.in.jfce_fd, file);
 	if (arg.in.jfce_fd >= 0 && IS_ERR_OR_NULL(jfce)) {
-		uburma_log_err("Failed to get jfce.\n");
+		uburma_log_err_rl("Failed to get jfce.\n");
 		return -EINVAL;
 	}
 
@@ -2300,7 +2300,7 @@ static int uburma_cmd_alloc_jfc(struct ubcore_device *ubc_dev,
 
 	jfc_uobj = (struct uburma_jfc_uobj *)uobj_alloc(UOBJ_CLASS_JFC, file);
 	if (IS_ERR_OR_NULL(jfc_uobj)) {
-		uburma_log_err("UOBJ_CLASS_JFC alloc fail!\n");
+		uburma_log_err_rl("UOBJ_CLASS_JFC alloc fail!\n");
 		ret = -1;
 		goto err_put_jfce;
 	}
@@ -2314,7 +2314,7 @@ static int uburma_cmd_alloc_jfc(struct ubcore_device *ubc_dev,
 	ret = ubcore_alloc_jfc(ubc_dev, &cfg, uburma_jfce_handler,
 		uburma_jfc_event_cb, &jfc, &udata);
 	if (ret != 0) {
-		uburma_log_err("alloc jfc or get jfc_id failed.\n");
+		uburma_log_err_rl("alloc jfc or get jfc_id failed.\n");
 		goto err_alloc_abort;
 	}
 
@@ -2339,7 +2339,7 @@ static int uburma_cmd_alloc_jfc(struct ubcore_device *ubc_dev,
 
 	uobj_alloc_commit(&jfc_uobj->uobj);
 
-	uburma_log_info("Finish to alloc jfc, jfc_id: %u.\n", jfc->id);
+	uburma_log_info_rl("Finish to alloc jfc, jfc_id: %u.\n", jfc->id);
 	return 0;
 
 err_put_jfae:
@@ -2372,7 +2372,7 @@ static int uburma_cmd_free_jfc(struct ubcore_device *ubc_dev,
 
 	uobj = uobj_get_del(UOBJ_CLASS_JFC, arg.in.handle, file);
 	if (IS_ERR_OR_NULL(uobj)) {
-		uburma_log_err("failed to find jfc.\n");
+		uburma_log_err_rl("failed to find jfc.\n");
 		return -EINVAL;
 	}
 
@@ -2382,7 +2382,7 @@ static int uburma_cmd_free_jfc(struct ubcore_device *ubc_dev,
 
 	ret = uobj_remove_commit(uobj);
 	if (ret != 0) {
-		uburma_log_err("delete jfc failed, ret:%d.\n", ret);
+		uburma_log_err_rl("delete jfc failed, ret:%d.\n", ret);
 		uobj_put(uobj);
 		uobj_put_del(uobj);
 		return ret;
@@ -2423,14 +2423,14 @@ static int uburma_cmd_set_jfc_opt(struct ubcore_device *ubc_dev,
 
 	ret = uburma_copy_from_user(kbuf, ubuf, len);
 	if (ret != 0) {
-		uburma_log_err("copy_from_user failed,len is %u.\n", len);
+		uburma_log_err_rl("copy_from_user failed,len is %u.\n", len);
 		kfree(kbuf);
 		return ret;
 	}
 	fill_udata(&udata, file->ucontext, &arg.udata);
 	uobj = uobj_get_write(UOBJ_CLASS_JFC, arg.in.handle, file);
 	if (IS_ERR_OR_NULL(uobj)) {
-		uburma_log_err("failed to find jfc.\n");
+		uburma_log_err_rl("failed to find jfc.\n");
 		kfree(kbuf);
 		return -EINVAL;
 	}
@@ -2440,7 +2440,7 @@ static int uburma_cmd_set_jfc_opt(struct ubcore_device *ubc_dev,
 	if (ret != 0) {
 		uobj_put_write(uobj);
 		kfree(kbuf);
-		uburma_log_err("set_jfc_opt failed, ret:%d.\n", ret);
+		uburma_log_err_rl("set_jfc_opt failed, ret:%d.\n", ret);
 		return ret;
 	}
 
@@ -2476,7 +2476,7 @@ static int uburma_cmd_get_jfc_opt(struct ubcore_device *ubc_dev,
 	fill_udata(&udata, file->ucontext, &arg.udata);
 	uobj = uobj_get_write(UOBJ_CLASS_JFC, arg.in.handle, file);
 	if (IS_ERR_OR_NULL(uobj)) {
-		uburma_log_err("failed to find jfc.\n");
+		uburma_log_err_rl("failed to find jfc.\n");
 		return -EINVAL;
 	}
 	jfc = (struct ubcore_jfc *)uobj->object;
@@ -2490,14 +2490,14 @@ static int uburma_cmd_get_jfc_opt(struct ubcore_device *ubc_dev,
 	if (ret != 0) {
 		kfree(kbuf);
 		uobj_put_write(uobj);
-		uburma_log_err("get_jfc_opt failed, ret:%d.\n", ret);
+		uburma_log_err_rl("get_jfc_opt failed, ret:%d.\n", ret);
 		return ret;
 	}
 	ret = uburma_copy_to_user(ubuf, kbuf, len);
 	if (ret != 0) {
 		kfree(kbuf);
 		uobj_put_write(uobj);
-		uburma_log_err("copy_to_user failed.\n");
+		uburma_log_err_rl("copy_to_user failed.\n");
 		return ret;
 	}
 	kfree(kbuf);
@@ -2574,7 +2574,7 @@ static int uburma_cmd_create_jetty(struct ubcore_device *ubc_dev,
 	jetty_uobj =
 		(struct uburma_jetty_uobj *)uobj_alloc(UOBJ_CLASS_JETTY, file);
 	if (IS_ERR_OR_NULL(jetty_uobj)) {
-		uburma_log_err("UOBJ_CLASS_JETTY alloc fail!\n");
+		uburma_log_err_rl("UOBJ_CLASS_JETTY alloc fail!\n");
 		UBCORE_PERF_TRACE_END(PERF_URMA_CMD_CREATE_JETTY);
 		return -ENOMEM;
 	}
@@ -2589,7 +2589,7 @@ static int uburma_cmd_create_jetty(struct ubcore_device *ubc_dev,
 	recv_jfc_uobj =
 		uobj_get_read(UOBJ_CLASS_JFC, arg.in.recv_jfc_handle, file);
 	if (IS_ERR_OR_NULL(send_jfc_uobj) || IS_ERR_OR_NULL(recv_jfc_uobj)) {
-		uburma_log_err("failed to find send %llu or recv jfc %llu.\n",
+		uburma_log_err_rl("failed to find send %llu or recv jfc %llu.\n",
 			       arg.in.send_jfc_handle, arg.in.recv_jfc_handle);
 		ret = -EINVAL;
 		goto err_put;
@@ -2600,7 +2600,7 @@ static int uburma_cmd_create_jetty(struct ubcore_device *ubc_dev,
 		jfr_uobj =
 			uobj_get_read(UOBJ_CLASS_JFR, arg.in.jfr_handle, file);
 		if (IS_ERR_OR_NULL(jfr_uobj)) {
-			uburma_log_err("failed to find jfr, jfr_handle:%llu.\n",
+			uburma_log_err_rl("failed to find jfr, jfr_handle:%llu.\n",
 				       arg.in.jfr_handle);
 			ret = -EINVAL;
 			goto err_put;
@@ -2612,7 +2612,7 @@ static int uburma_cmd_create_jetty(struct ubcore_device *ubc_dev,
 		jetty_grp_uobj = uobj_get_read(UOBJ_CLASS_JETTY_GRP,
 					       arg.in.jetty_grp_handle, file);
 		if (IS_ERR_OR_NULL(jetty_grp_uobj)) {
-			uburma_log_err(
+			uburma_log_err_rl(
 				"failed to find jetty_grp, jetty_grp_handle:%llu.\n",
 				arg.in.jetty_grp_handle);
 			ret = -EINVAL;
@@ -2732,7 +2732,7 @@ static int uburma_cmd_query_jetty(struct ubcore_device *ubc_dev,
 
 	uobj = uobj_get_read(UOBJ_CLASS_JETTY, arg.in.handle, file);
 	if (IS_ERR_OR_NULL(uobj)) {
-		uburma_log_err("failed to find jetty.\n");
+		uburma_log_err_rl("failed to find jetty.\n");
 		return -EINVAL;
 	}
 
@@ -2740,7 +2740,7 @@ static int uburma_cmd_query_jetty(struct ubcore_device *ubc_dev,
 	ret = ubcore_query_jetty(jetty, &cfg, &attr);
 	if (ret != 0) {
 		uobj_put_read(uobj);
-		uburma_log_err("query jetty failed, ret:%d.\n", ret);
+		uburma_log_err_rl("query jetty failed, ret:%d.\n", ret);
 		return ret;
 	}
 
@@ -2792,7 +2792,7 @@ static int uburma_cmd_delete_jetty(struct ubcore_device *ubc_dev,
 
 	uobj = uobj_get_del(UOBJ_CLASS_JETTY, arg.in.handle, file);
 	if (IS_ERR_OR_NULL(uobj)) {
-		uburma_log_err("failed to find jetty");
+		uburma_log_err_rl("failed to find jetty");
 		UBCORE_PERF_TRACE_END(PERF_URMA_CMD_DELETE_JETTY);
 		return -EINVAL;
 	}
@@ -2803,7 +2803,7 @@ static int uburma_cmd_delete_jetty(struct ubcore_device *ubc_dev,
 
 	ret = uobj_remove_commit(uobj);
 	if (ret != 0) {
-		uburma_log_err("delete jetty failed, ret:%d.\n", ret);
+		uburma_log_err_rl("delete jetty failed, ret:%d.\n", ret);
 		uobj_put(uobj);
 		uobj_put_del(uobj);
 		UBCORE_PERF_TRACE_END(PERF_URMA_CMD_DELETE_JETTY);
@@ -2840,7 +2840,7 @@ static int uburma_cmd_delete_jetty_batch(struct ubcore_device *ubc_dev,
 
 	arr_num = arg.in.jetty_num;
 	if (arr_num == 0) {
-		uburma_log_err("invalid jetty number: 0.\n");
+		uburma_log_err_rl("invalid jetty number: 0.\n");
 		return -EINVAL;
 	}
 
@@ -2863,7 +2863,7 @@ static int uburma_cmd_delete_jetty_batch(struct ubcore_device *ubc_dev,
 	for (i = 0; i < arr_num; ++i) {
 		uobj = uobj_get_del(UOBJ_CLASS_JETTY, jetty_arr[i], file);
 		if (IS_ERR(uobj)) {
-			uburma_log_err("failed to find jetty, index is %d.\n",
+			uburma_log_err_rl("failed to find jetty, index is %d.\n",
 				       i);
 			ret = -EINVAL;
 			uobj_put_batch(uobj_arr, i);
@@ -2879,7 +2879,7 @@ static int uburma_cmd_delete_jetty_batch(struct ubcore_device *ubc_dev,
 
 	ret = uobj_remove_commit_batch(uobj_arr, arr_num, &bad_jetty_index);
 	if (ret != 0)
-		uburma_log_err("delete jetty failed, ret:%d.\n", ret);
+		uburma_log_err_rl("delete jetty failed, ret:%d.\n", ret);
 
 	arg.out.async_events_reported = async_events_reported;
 	arg.out.bad_jetty_index = bad_jetty_index;
@@ -2889,7 +2889,7 @@ static int uburma_cmd_delete_jetty_batch(struct ubcore_device *ubc_dev,
 
 	ret_bad = uburma_tlv_append(hdr, (void *)&arg);
 	if (ret_bad != 0) {
-		uburma_log_err("uburma tlv append error, ret:%d.\n", ret_bad);
+		uburma_log_err_rl("uburma tlv append error, ret:%d.\n", ret_bad);
 		ret = ret_bad;
 	}
 
@@ -2922,7 +2922,7 @@ static int uburma_cmd_alloc_jetty(struct ubcore_device *ubc_dev,
 
 	jetty_uobj = (struct uburma_jetty_uobj *)uobj_alloc(UOBJ_CLASS_JETTY, file);
 	if (IS_ERR_OR_NULL(jetty_uobj)) {
-		uburma_log_err("UOBJ_CLASS_JETTY alloc fail!\n");
+		uburma_log_err_rl("UOBJ_CLASS_JETTY alloc fail!\n");
 		return -ENOMEM;
 	}
 	jetty_uobj->async_events_reported = 0;
@@ -2934,7 +2934,7 @@ static int uburma_cmd_alloc_jetty(struct ubcore_device *ubc_dev,
 	send_jfc_uobj = uobj_get_read(UOBJ_CLASS_JFC, arg->in.send_jfc_handle, file);
 	recv_jfc_uobj = uobj_get_read(UOBJ_CLASS_JFC, arg->in.recv_jfc_handle, file);
 	if (IS_ERR_OR_NULL(send_jfc_uobj) || IS_ERR_OR_NULL(recv_jfc_uobj)) {
-		uburma_log_err("failed to find send %llu or recv jfc %llu.\n",
+		uburma_log_err_rl("failed to find send %llu or recv jfc %llu.\n",
 			       arg->in.send_jfc_handle, arg->in.recv_jfc_handle);
 		ret = -EINVAL;
 		goto err_put;
@@ -2944,7 +2944,7 @@ static int uburma_cmd_alloc_jetty(struct ubcore_device *ubc_dev,
 	if (arg->in.jfr_handle != 0) {
 		jfr_uobj = uobj_get_read(UOBJ_CLASS_JFR, arg->in.jfr_handle, file);
 		if (IS_ERR_OR_NULL(jfr_uobj)) {
-			uburma_log_err("failed to find jfr, jfr_handle:%llu.\n",
+			uburma_log_err_rl("failed to find jfr, jfr_handle:%llu.\n",
 				arg->in.jfr_handle);
 			ret = -EINVAL;
 			goto err_put;
@@ -2956,7 +2956,7 @@ static int uburma_cmd_alloc_jetty(struct ubcore_device *ubc_dev,
 		jetty_grp_uobj = uobj_get_read(UOBJ_CLASS_JETTY_GRP,
 			arg->in.jetty_grp_handle, file);
 		if (IS_ERR_OR_NULL(jetty_grp_uobj)) {
-			uburma_log_err("failed to find jetty_grp, jetty_grp_handle:%llu.\n",
+			uburma_log_err_rl("failed to find jetty_grp, jetty_grp_handle:%llu.\n",
 				arg->in.jetty_grp_handle);
 			ret = -EINVAL;
 			goto err_put;
@@ -2967,7 +2967,7 @@ static int uburma_cmd_alloc_jetty(struct ubcore_device *ubc_dev,
 
 	ret = ubcore_alloc_jetty(ubc_dev, &cfg, uburma_jetty_event_cb, &jetty, &udata);
 	if (ret != 0) {
-		uburma_log_err("alloc jetty or get jetty_id failed.\n");
+		uburma_log_err_rl("alloc jetty or get jetty_id failed.\n");
 		goto err_put;
 	}
 
@@ -2992,7 +2992,7 @@ static int uburma_cmd_alloc_jetty(struct ubcore_device *ubc_dev,
 	uobj_put_read(send_jfc_uobj);
 	uobj_put_read(recv_jfc_uobj);
 	uobj_alloc_commit(&jetty_uobj->uobj);
-	uburma_log_info("Finish to alloc jetty, jetty_id: %u.\n", jetty->jetty_id.id);
+	uburma_log_info_rl("Finish to alloc jetty, jetty_id: %u.\n", jetty->jetty_id.id);
 	return 0;
 
 err_put_jfae:
@@ -3026,7 +3026,7 @@ static int uburma_cmd_free_jetty(struct ubcore_device *ubc_dev,
 
 	uobj = uobj_get_del(UOBJ_CLASS_JETTY, arg.in.handle, file);
 	if (IS_ERR_OR_NULL(uobj)) {
-		uburma_log_err("failed to find jetty");
+		uburma_log_err_rl("failed to find jetty");
 		return -EINVAL;
 	}
 
@@ -3036,7 +3036,7 @@ static int uburma_cmd_free_jetty(struct ubcore_device *ubc_dev,
 
 	ret = uobj_remove_commit(uobj);
 	if (ret != 0) {
-		uburma_log_err("free jetty failed, ret:%d.\n", ret);
+		uburma_log_err_rl("free jetty failed, ret:%d.\n", ret);
 		uobj_put(uobj);
 		uobj_put_del(uobj);
 		return ret;
@@ -3172,7 +3172,7 @@ static int uburma_cmd_set_jetty_opt(struct ubcore_device *ubc_dev,
 
 	ret = ubcore_set_jetty_opt(jetty, opt, opt_kbuf, len, &udata);
 	if (ret) {
-		uburma_log_err("set_jetty_opt failed,ret:%d\n", ret);
+		uburma_log_err_rl("set_jetty_opt failed,ret:%d\n", ret);
 		goto err_put_all;
 	}
 	ret = uburma_tlv_append(hdr, (void *)&arg);
@@ -3221,7 +3221,7 @@ static int uburma_cmd_get_jetty_opt(struct ubcore_device *ubc_dev,
 	fill_udata(&udata, file->ucontext, &arg.udata);
 	uobj = uobj_get_write(UOBJ_CLASS_JETTY, arg.in.handle, file);
 	if (IS_ERR_OR_NULL(uobj)) {
-		uburma_log_err("failed to find jetty.\n");
+		uburma_log_err_rl("failed to find jetty.\n");
 		return -EINVAL;
 	}
 	jetty = (struct ubcore_jetty *)uobj->object;
@@ -3235,14 +3235,14 @@ static int uburma_cmd_get_jetty_opt(struct ubcore_device *ubc_dev,
 	if (ret != 0) {
 		kfree(kbuf);
 		uobj_put_write(uobj);
-		uburma_log_err("get_jetty_opt failed, ret:%d.\n", ret);
+		uburma_log_err_rl("get_jetty_opt failed, ret:%d.\n", ret);
 		return ret;
 	}
 	ret = uburma_copy_to_user(ubuf, kbuf, len);
 	if (ret != 0) {
 		kfree(kbuf);
 		uobj_put_write(uobj);
-		uburma_log_err("copy_to_user failed.\n");
+		uburma_log_err_rl("copy_to_user failed.\n");
 		return -EFAULT;
 	}
 	kfree(kbuf);
@@ -3278,32 +3278,32 @@ static int uburma_cmd_active_jetty(struct ubcore_device *ubc_dev,
 	ret = uburma_copy_from_user(&jetty_opt, (void __user *)(uintptr_t)arg.in.jetty_opt,
 		sizeof(jetty_opt));
 	if (ret != 0) {
-		uburma_log_err("Failed to copy jetty_opt,ret is %d.\n", ret);
+		uburma_log_err_rl("Failed to copy jetty_opt,ret is %d.\n", ret);
 		return ret;
 	}
 
 	uobj = uobj_get_write(UOBJ_CLASS_JETTY, arg.in.handle, file);
 	if (IS_ERR_OR_NULL(uobj)) {
-		uburma_log_err("failed to find jetty.\n");
+		uburma_log_err_rl("failed to find jetty.\n");
 		return -EINVAL;
 	}
 	jetty = (struct ubcore_jetty *)uobj->object;
 	if (jetty->jetty_opt.is_actived) {
 		uobj_put_write(uobj);
-		uburma_log_err("jetty has activated.\n");
+		uburma_log_err_rl("jetty has activated.\n");
 		return -EINVAL;
 	}
 
 	recv_jfc_uobj = uobj_get_read(UOBJ_CLASS_JFC, arg.in.recv_jfc_handle, file);
 	if (IS_ERR_OR_NULL(recv_jfc_uobj)) {
-		uburma_log_err("failed to find recv jfc %llu.\n", arg.in.recv_jfc_handle);
+		uburma_log_err_rl("failed to find recv jfc %llu.\n", arg.in.recv_jfc_handle);
 		ret = -EINVAL;
 		goto err_put_jetty;
 	}
 
 	send_jfc_uobj = uobj_get_read(UOBJ_CLASS_JFC, arg.in.send_jfc_handle, file);
 	if (IS_ERR_OR_NULL(send_jfc_uobj)) {
-		uburma_log_err("failed to find send jfc %llu.\n", arg.in.send_jfc_handle);
+		uburma_log_err_rl("failed to find send jfc %llu.\n", arg.in.send_jfc_handle);
 		ret = -EINVAL;
 		goto err_put_recv;
 	}
@@ -3332,7 +3332,7 @@ static int uburma_cmd_active_jetty(struct ubcore_device *ubc_dev,
 	if (old_send_jfc)
 		atomic_dec(&old_send_jfc->use_cnt);
 	if (ret != 0) {
-		uburma_log_err("Active jetty failed, ret:%d.\n", ret);
+		uburma_log_err_rl("Active jetty failed, ret:%d.\n", ret);
 		goto err_put_send;
 	}
 
@@ -3368,7 +3368,7 @@ static int uburma_cmd_deactive_jetty(struct ubcore_device *ubc_dev,
 
 	uobj = uobj_get_write(UOBJ_CLASS_JETTY, arg.in.handle, file);
 	if (IS_ERR_OR_NULL(uobj)) {
-		uburma_log_err("failed to find jetty.\n");
+		uburma_log_err_rl("failed to find jetty.\n");
 		return -EINVAL;
 	}
 
@@ -3379,7 +3379,7 @@ static int uburma_cmd_deactive_jetty(struct ubcore_device *ubc_dev,
 	ret = ubcore_deactive_jetty(jetty, &udata);
 	if (ret != 0) {
 		uobj_put_write(uobj);
-		uburma_log_err("active jetty failed, ret:%d.\n", ret);
+		uburma_log_err_rl("active jetty failed, ret:%d.\n", ret);
 		return ret;
 	}
 
@@ -3431,7 +3431,7 @@ static int uburma_cmd_import_jfr(struct ubcore_device *ubc_dev,
 
 	uobj = uobj_alloc(UOBJ_CLASS_TARGET_JFR, file);
 	if (IS_ERR_OR_NULL(uobj)) {
-		uburma_log_err("UOBJ_CLASS_TARGET_JFR alloc fail!\n");
+		uburma_log_err_rl("UOBJ_CLASS_TARGET_JFR alloc fail!\n");
 		return -ENOMEM;
 	}
 
@@ -3527,7 +3527,7 @@ static int uburma_tpid_uobj_transfer(struct ubcore_device *ubc_dev,
 
 	if (tpid_uobj_id == 0) {
 		/* reuse: no tpid_uobj to transfer */
-		uburma_log_info("reuse tpid, do not transfer it, tphdl:%llu.\n",
+		uburma_log_info_rl("reuse tpid, do not transfer it, tphdl:%llu.\n",
 				tp_handle);
 		return 0;
 	}
@@ -3545,7 +3545,7 @@ static int uburma_tpid_uobj_transfer(struct ubcore_device *ubc_dev,
 		uburma_log_err_rl("Remove tpid uobj failed.\n");
 	uobj_put_del(tpid_uobj);
 
-	uburma_log_info("transfer tpid_uobj, tphdl:%llu.\n", tp_handle);
+	uburma_log_info_rl("transfer tpid_uobj, tphdl:%llu.\n", tp_handle);
 	return 0;
 }
 
@@ -3571,7 +3571,7 @@ static int uburma_cmd_import_jfr_ex(struct ubcore_device *ubc_dev,
 
 	uobj = uobj_alloc(UOBJ_CLASS_TARGET_JFR, file);
 	if (IS_ERR_OR_NULL(uobj)) {
-		uburma_log_err("UOBJ_CLASS_TARGET_JFR alloc fail!\n");
+		uburma_log_err_rl("UOBJ_CLASS_TARGET_JFR alloc fail!\n");
 		UBCORE_PERF_TRACE_END(PERF_URMA_CMD_IMPORT_JFR_EX);
 		return -ENOMEM;
 	}
@@ -3614,7 +3614,7 @@ static int uburma_cmd_import_jfr_ex(struct ubcore_device *ubc_dev,
 	}
 
 	if (IS_ERR_OR_NULL(tjfr)) {
-		uburma_log_err("Failed to import jfr in ex.\n");
+		uburma_log_err_rl("Failed to import jfr in ex.\n");
 		uobj_alloc_abort(uobj);
 		UBCORE_PERF_TRACE_END(PERF_URMA_CMD_IMPORT_JFR_EX);
 		return IS_ERR(tjfr) ? PTR_ERR(tjfr) : -1;
@@ -3660,13 +3660,13 @@ static int uburma_cmd_unimport_jfr(struct ubcore_device *ubc_dev,
 
 	uobj = uobj_get_del(UOBJ_CLASS_TARGET_JFR, arg.in.handle, file);
 	if (IS_ERR_OR_NULL(uobj)) {
-		uburma_log_err("failed to find tjfr");
+		uburma_log_err_rl("failed to find tjfr");
 		UBCORE_PERF_TRACE_END(PERF_URMA_CMD_UNIMPORT_JFR);
 		return -EINVAL;
 	}
 	ret = uobj_remove_commit(uobj);
 	if (ret != 0)
-		uburma_log_err("Remove tjfr uobj failed.\n");
+		uburma_log_err_rl("Remove tjfr uobj failed.\n");
 
 	uobj_put_del(uobj);
 	UBCORE_PERF_TRACE_END(PERF_URMA_CMD_UNIMPORT_JFR);
@@ -3690,7 +3690,7 @@ static int uburma_cmd_import_jetty(struct ubcore_device *ubc_dev,
 
 	uobj = uobj_alloc(UOBJ_CLASS_TARGET_JETTY, file);
 	if (IS_ERR_OR_NULL(uobj)) {
-		uburma_log_err("UOBJ_CLASS_TARGET_JETTY alloc fail!\n");
+		uburma_log_err_rl("UOBJ_CLASS_TARGET_JETTY alloc fail!\n");
 		return -ENOMEM;
 	}
 
@@ -3740,7 +3740,7 @@ int uburma_unimport_jetty(struct uburma_file *file, bool async,
 
 	uobj = uobj_get_del(UOBJ_CLASS_TARGET_JETTY, tjetty_handle, file);
 	if (IS_ERR_OR_NULL(uobj)) {
-		uburma_log_err("failed to find tjetty");
+		uburma_log_err_rl("failed to find tjetty");
 		return -EINVAL;
 	}
 
@@ -3749,7 +3749,7 @@ int uburma_unimport_jetty(struct uburma_file *file, bool async,
 	tjetty_uobj->should_unimport_async = async;
 	ret = uobj_remove_commit(uobj);
 	if (ret != 0)
-		uburma_log_err("ubcore_unimport_jetty_async failed.\n");
+		uburma_log_err_rl("ubcore_unimport_jetty_async failed.\n");
 
 	uobj_put(uobj);
 	uobj_put_del(uobj);
@@ -3784,7 +3784,7 @@ static int uburma_get_jetty_tjetty_objs(struct uburma_file *file,
 {
 	*jetty_uobj = uobj_get_read(UOBJ_CLASS_JETTY, jetty_handle, file);
 	if (IS_ERR_OR_NULL(*jetty_uobj)) {
-		uburma_log_err("failed to find jetty with handle %llu",
+		uburma_log_err_rl("failed to find jetty with handle %llu",
 			       jetty_handle);
 		return -EINVAL;
 	}
@@ -3793,7 +3793,7 @@ static int uburma_get_jetty_tjetty_objs(struct uburma_file *file,
 		uobj_get_read(UOBJ_CLASS_TARGET_JETTY, tjetty_handle, file);
 	if (IS_ERR_OR_NULL(*tjetty_uobj)) {
 		uobj_put_read(*jetty_uobj);
-		uburma_log_err("failed to find target jetty with handle %llu",
+		uburma_log_err_rl("failed to find target jetty with handle %llu",
 			       tjetty_handle);
 		return -EINVAL;
 	}
@@ -3839,7 +3839,7 @@ static int uburma_cmd_bind_jetty(struct ubcore_device *ubc_dev,
 	tjetty = (struct ubcore_tjetty *)tjetty_uobj->object;
 	ret = ubcore_bind_jetty(jetty_uobj->object, tjetty, &udata);
 	if (ret != 0) {
-		uburma_log_err("bind jetty failed.\n");
+		uburma_log_err_rl("bind jetty failed.\n");
 		uburma_put_jetty_tjetty_objs(jetty_uobj, tjetty_uobj);
 		return ret;
 	}
@@ -3901,10 +3901,10 @@ static int uburma_cmd_bind_jetty_ex(struct ubcore_device *ubc_dev,
 
 	tjetty = (struct ubcore_tjetty *)tjetty_uobj->object;
 	if (memcmp(&active_tp_cfg, &empty_cfg, sizeof(active_tp_cfg)) == 0) {
-		uburma_log_info("tp_handle is null, exec ubcore_bind_jetty");
+		uburma_log_info_rl("tp_handle is null, exec ubcore_bind_jetty");
 		ret = ubcore_bind_jetty(jetty_uobj->object, tjetty, &udata);
 	} else {
-		uburma_log_info("tp_handle is null, exec ubcore_bind_jetty_ex");
+		uburma_log_info_rl("tp_handle is null, exec ubcore_bind_jetty_ex");
 		/* Similar to uburma_jetty_ex, but bind only for RC and share_tp is 0.
 		   From here the vtpn is owned by tjetty on success, or freed by
 		   ubcore's failure rollback. */
@@ -3968,7 +3968,7 @@ int uburma_unbind_jetty(struct uburma_file *file, bool async, int jetty_handle,
 	else
 		ret = ubcore_unbind_jetty(jetty_uobj->object);
 	if (ret != 0)
-		uburma_log_err("failed to unbind jetty, ret: %d.\n", ret);
+		uburma_log_err_rl("failed to unbind jetty, ret: %d.\n", ret);
 
 	uburma_tjetty = (struct uburma_tjetty_uobj *)(tjetty_uobj);
 	uburma_tjetty->jetty_uobj = NULL;
@@ -4027,7 +4027,7 @@ static int uburma_cmd_create_jetty_grp(struct ubcore_device *ubc_dev,
 	jetty_grp_uobj = (struct uburma_jetty_grp_uobj *)uobj_alloc(
 		UOBJ_CLASS_JETTY_GRP, file);
 	if (IS_ERR_OR_NULL(jetty_grp_uobj)) {
-		uburma_log_err("UOBJ_CLASS_JETTY_GRP alloc fail!\n");
+		uburma_log_err_rl("UOBJ_CLASS_JETTY_GRP alloc fail!\n");
 		return -ENOMEM;
 	}
 	jetty_grp_uobj->async_events_reported = 0;
@@ -4037,7 +4037,7 @@ static int uburma_cmd_create_jetty_grp(struct ubcore_device *ubc_dev,
 	jetty_grp = ubcore_create_jetty_grp(ubc_dev, &cfg,
 					    uburma_jetty_grp_event_cb, &udata);
 	if (IS_ERR_OR_NULL(jetty_grp)) {
-		uburma_log_err("create jetty_grp failed.\n");
+		uburma_log_err_rl("create jetty_grp failed.\n");
 		ret = PTR_ERR(jetty_grp);
 		goto err_alloc_abort;
 	}
@@ -4083,7 +4083,7 @@ static int uburma_cmd_delete_jetty_grp(struct ubcore_device *ubc_dev,
 
 	uobj = uobj_get_del(UOBJ_CLASS_JETTY_GRP, (int)arg.in.handle, file);
 	if (IS_ERR_OR_NULL(uobj)) {
-		uburma_log_err("failed to find jetty group");
+		uburma_log_err_rl("failed to find jetty group");
 		return -EINVAL;
 	}
 
@@ -4093,7 +4093,7 @@ static int uburma_cmd_delete_jetty_grp(struct ubcore_device *ubc_dev,
 
 	ret = uobj_remove_commit(uobj);
 	if (ret != 0) {
-		uburma_log_err("delete jfr failed, ret:%d.\n", ret);
+		uburma_log_err_rl("delete jfr failed, ret:%d.\n", ret);
 		uobj_put(uobj);
 		uobj_put_del(uobj);
 		return ret;
@@ -4110,7 +4110,7 @@ static int uburma_fill_user_ctl_info(struct ubcore_ucontext *ctx,
 				     struct ubcore_user_ctl *k_user_ctl)
 {
 	if (!ctx) {
-		uburma_log_err("parameter invalid with ctx nullptr.\n");
+		uburma_log_err_rl("parameter invalid with ctx nullptr.\n");
 		return -EINVAL;
 	}
 
@@ -4251,7 +4251,7 @@ static int uburma_cmd_get_net_addr_list(struct ubcore_device *ubc_dev,
 	mutex_unlock(&ubc_dev->sip_table.lock);
 
 	if (arg.out.addr != 0 && arg.out.len < netaddr_size) {
-		uburma_log_err("Invalid parameter.\n");
+		uburma_log_err_rl("Invalid parameter.\n");
 		ret = -EINVAL;
 		goto free_list;
 	}
@@ -4260,7 +4260,7 @@ static int uburma_cmd_get_net_addr_list(struct ubcore_device *ubc_dev,
 	ret = copy_to_user((void __user *)(uintptr_t)arg.out.addr, netaddr_info,
 			   netaddr_size);
 	if (ret != 0) {
-		uburma_log_err("Failed to copy data to user space, ret:%d.\n", ret);
+		uburma_log_err_rl("Failed to copy data to user space, ret:%d.\n", ret);
 		goto free_list;
 	}
 
@@ -4365,7 +4365,7 @@ static int uburma_modify_user_tp(struct ubcore_device *ubc_dev,
 
 	if (!ubc_dev || !ubc_dev->ops ||
 	    !ubc_dev->ops->modify_user_tp) {
-		uburma_log_err("Invalid parameter.\n");
+		uburma_log_err_rl("Invalid parameter.\n");
 		return -EINVAL;
 	}
 
@@ -4376,7 +4376,7 @@ static int uburma_modify_user_tp(struct ubcore_device *ubc_dev,
 	ret = ubc_dev->ops->modify_user_tp(ubc_dev, arg->in.tpn, &tp_cfg, &attr,
 					   mask);
 	if (ret != 0)
-		uburma_log_err("Failed to modify user tp, ret: %d.\n", ret);
+		uburma_log_err_rl("Failed to modify user tp, ret: %d.\n", ret);
 
 	return ret;
 }
@@ -4398,7 +4398,7 @@ static int uburma_cmd_modify_tp(struct ubcore_device *ubc_dev,
 
 	ret = uburma_modify_user_tp(ubc_dev, arg);
 	if (ret != 0)
-		uburma_log_err("Failed to modify user tp, tpn: %u.\n",
+		uburma_log_err_rl("Failed to modify user tp, tpn: %u.\n",
 			       arg->in.tpn);
 out:
 	kfree(arg);
@@ -4484,7 +4484,7 @@ static int uburma_fill_device_status(struct ubcore_device *ubc_dev,
 
 	ret = ubcore_query_device_status(ubc_dev, &status);
 	if (ret != 0) {
-		uburma_log_err("Failed to query device status.\n");
+		uburma_log_err_rl("Failed to query device status.\n");
 		return ret;
 	}
 
@@ -4520,20 +4520,20 @@ static int uburma_cmd_query_device_attr(struct ubcore_device *ubc_dev,
 		goto free_arg;
 
 	if (strnlen(arg->in.dev_name, UBCORE_MAX_DEV_NAME) >= UBCORE_MAX_DEV_NAME) {
-		uburma_log_err("Invalid dev_name length.\n");
+		uburma_log_err_rl("Invalid dev_name length.\n");
 		ret = -EINVAL;
 		goto free_arg;
 	}
 
 	if (strcmp(arg->in.dev_name, ubc_dev->dev_name) != 0) {
-		uburma_log_err("Invalid parameter with error dev_name.\n");
+		uburma_log_err_rl("Invalid parameter with error dev_name.\n");
 		ret = -EINVAL;
 		goto free_arg;
 	}
 
 	ret = ubcore_query_device_attr(ubc_dev, &ubc_dev->attr);
 	if (ret != 0) {
-		uburma_log_err("Failed to query device attr, dev_name: %s.\n",
+		uburma_log_err_rl("Failed to query device attr, dev_name: %s.\n",
 			ubc_dev->dev_name);
 		goto free_arg;
 	}
@@ -4545,7 +4545,7 @@ static int uburma_cmd_query_device_attr(struct ubcore_device *ubc_dev,
 
 	ret = uburma_tlv_append(hdr, arg);
 	if (ret != 0)
-		uburma_log_err("Failed to append, ret: %d.\n", ret);
+		uburma_log_err_rl("Failed to append, ret: %d.\n", ret);
 free_arg:
 	kfree(arg);
 	return ret;
@@ -4602,13 +4602,13 @@ uburma_create_import_callback(struct uburma_cmd_import_jetty_async *arg,
 
 	notifier = uburma_get_notifier_uobj(arg->in.fd, file);
 	if (IS_ERR_OR_NULL(notifier)) {
-		uburma_log_err("failed to find notifier.\n");
+		uburma_log_err_rl("failed to find notifier.\n");
 		return NULL;
 	}
 
 	notify = kzalloc(sizeof(struct uburma_notify_event), GFP_KERNEL);
 	if (IS_ERR_OR_NULL(notify)) {
-		uburma_log_err("failed to alloc notify.\n");
+		uburma_log_err_rl("failed to alloc notify.\n");
 		goto put_notifier;
 	}
 	notify->notify.type = UBURMA_IMPORT_JETTY_NOTIFY;
@@ -4619,7 +4619,7 @@ uburma_create_import_callback(struct uburma_cmd_import_jetty_async *arg,
 	user_arg = kzalloc(sizeof(struct uburma_import_jetty_async_user_arg),
 			   GFP_KERNEL);
 	if (IS_ERR_OR_NULL(user_arg)) {
-		uburma_log_err("failed to alloc user arg.\n");
+		uburma_log_err_rl("failed to alloc user arg.\n");
 		goto free_notify;
 	}
 	user_arg->notifier = notifier;
@@ -4628,7 +4628,7 @@ uburma_create_import_callback(struct uburma_cmd_import_jetty_async *arg,
 
 	cb = kzalloc(sizeof(struct ubcore_import_cb), GFP_KERNEL);
 	if (IS_ERR_OR_NULL(cb)) {
-		uburma_log_err("failed to alloc import callback.\n");
+		uburma_log_err_rl("failed to alloc import callback.\n");
 		goto free_user_arg;
 	}
 	atomic_inc(&user_arg->notifier->incomplete_cnt);
@@ -4677,7 +4677,7 @@ static int uburma_cmd_import_jetty_async(struct ubcore_device *ubc_dev,
 
 	uobj = uobj_alloc(UOBJ_CLASS_TARGET_JETTY, file);
 	if (IS_ERR_OR_NULL(uobj)) {
-		uburma_log_err("UOBJ_CLASS_TARGET_JETTY alloc fail!\n");
+		uburma_log_err_rl("UOBJ_CLASS_TARGET_JETTY alloc fail!\n");
 		return -ENOMEM;
 	}
 
@@ -4693,7 +4693,7 @@ static int uburma_cmd_import_jetty_async(struct ubcore_device *ubc_dev,
 
 	cb = uburma_create_import_callback(&arg, file, uobj);
 	if (IS_ERR_OR_NULL(cb)) {
-		uburma_log_err("failed to find notifier.\n");
+		uburma_log_err_rl("failed to find notifier.\n");
 		uobj_alloc_abort(uobj);
 		return -ENOMEM;
 	}
@@ -4701,7 +4701,7 @@ static int uburma_cmd_import_jetty_async(struct ubcore_device *ubc_dev,
 	tjetty = ubcore_import_jetty_async(ubc_dev, &cfg, arg.in.timeout, cb,
 					   &udata);
 	if (IS_ERR_OR_NULL(tjetty)) {
-		uburma_log_err("ubcore_import_jetty_async failed.\n");
+		uburma_log_err_rl("ubcore_import_jetty_async failed.\n");
 		uburma_delete_import_callback(cb);
 		uobj_alloc_abort(uobj);
 		return PTR_ERR(tjetty);
@@ -4765,13 +4765,13 @@ static struct ubcore_bind_cb *uburma_create_bind_callback(
 
 	notifier = uburma_get_notifier_uobj(arg->in.fd, file);
 	if (IS_ERR_OR_NULL(notifier)) {
-		uburma_log_err("failed to find notifier.\n");
+		uburma_log_err_rl("failed to find notifier.\n");
 		return NULL;
 	}
 
 	notify = kzalloc(sizeof(struct uburma_notify_event), GFP_KERNEL);
 	if (IS_ERR_OR_NULL(notify)) {
-		uburma_log_err("failed to alloc notify.\n");
+		uburma_log_err_rl("failed to alloc notify.\n");
 		goto put_notifier;
 	}
 	notify->notify.type = UBURMA_BIND_JETTY_NOTIFY;
@@ -4783,7 +4783,7 @@ static struct ubcore_bind_cb *uburma_create_bind_callback(
 	user_arg = kzalloc(sizeof(struct uburma_bind_jetty_async_user_arg),
 			   GFP_KERNEL);
 	if (IS_ERR_OR_NULL(user_arg)) {
-		uburma_log_err("failed to alloc user arg.\n");
+		uburma_log_err_rl("failed to alloc user arg.\n");
 		goto free_notify;
 	}
 	user_arg->notifier = notifier;
@@ -4791,7 +4791,7 @@ static struct ubcore_bind_cb *uburma_create_bind_callback(
 
 	cb = kzalloc(sizeof(struct ubcore_bind_cb), GFP_KERNEL);
 	if (IS_ERR_OR_NULL(cb)) {
-		uburma_log_err("failed to alloc bind callback.\n");
+		uburma_log_err_rl("failed to alloc bind callback.\n");
 		goto free_user_arg;
 	}
 	atomic_inc(&user_arg->notifier->incomplete_cnt);
@@ -4847,7 +4847,7 @@ static int uburma_cmd_bind_jetty_async(struct ubcore_device *ubc_dev,
 
 	cb = uburma_create_bind_callback(&arg, file, jetty_uobj, tjetty_uobj);
 	if (IS_ERR_OR_NULL(cb)) {
-		uburma_log_err("failed to find notifier.\n");
+		uburma_log_err_rl("failed to find notifier.\n");
 		uburma_put_jetty_tjetty_objs(jetty_uobj, tjetty_uobj);
 		return -ENOMEM;
 	}
@@ -4856,7 +4856,7 @@ static int uburma_cmd_bind_jetty_async(struct ubcore_device *ubc_dev,
 	ret = ubcore_bind_jetty_async(jetty_uobj->object, tjetty,
 				      arg.in.timeout, cb, &udata);
 	if (ret != 0) {
-		uburma_log_err("bind jetty async failed.\n");
+		uburma_log_err_rl("bind jetty async failed.\n");
 		uburma_delete_bind_callback(cb);
 		uburma_put_jetty_tjetty_objs(jetty_uobj, tjetty_uobj);
 		return ret;
@@ -4935,7 +4935,7 @@ static int uburma_cmd_get_tp_list(struct ubcore_device *ubc_dev,
 		goto free_arg;
 
 	if (arg->in.tp_cnt > UBURMA_CMD_MAX_TP_NUM || arg->in.tp_cnt == 0) {
-		uburma_log_err("Invalid tp_cnt: %u.\n", arg->in.tp_cnt);
+		uburma_log_err_rl("Invalid tp_cnt: %u.\n", arg->in.tp_cnt);
 		ret = -EINVAL;
 		goto free_arg;
 	}
@@ -4967,7 +4967,7 @@ static int uburma_cmd_get_tp_list(struct ubcore_device *ubc_dev,
 	for (i = 0; i < tp_cnt; i++) {
 		uobj = uobj_alloc(UOBJ_CLASS_TPID, file);
 		if (IS_ERR(uobj)) {
-			uburma_log_err("Failed to alloc tpid uobj.\n");
+			uburma_log_err_rl("Failed to alloc tpid uobj.\n");
 			ret = PTR_ERR(uobj);
 			goto rollback_tp_uobjs;
 		}
@@ -4975,7 +4975,7 @@ static int uburma_cmd_get_tp_list(struct ubcore_device *ubc_dev,
 		vtpn = ubcore_find_get_vtpn_by_tp_handle(ubc_dev,
 							   tp_list[i].tp_handle.value);
 		if (vtpn == NULL) {
-			uburma_log_err("Failed to find vtpn for tp_handle, tphdl:%llu.\n",
+			uburma_log_err_rl("Failed to find vtpn for tp_handle, tphdl:%llu.\n",
 						tp_list[i].tp_handle.value);
 			uobj_alloc_abort(uobj);
 			ret = -ENOENT;
@@ -5049,7 +5049,7 @@ static int uburma_cmd_set_tp_attr(struct ubcore_device *ubc_dev,
 		return ret;
 
 	if (sizeof(arg.in.tp_attr) != sizeof(struct ubcore_tp_attr_value)) {
-		uburma_log_err("Invalid parameter.\n");
+		uburma_log_err_rl("Invalid parameter.\n");
 		return -EINVAL;
 	}
 	fill_udata(&udata, file->ucontext, &arg.udata);
@@ -5058,7 +5058,7 @@ static int uburma_cmd_set_tp_attr(struct ubcore_device *ubc_dev,
 	ret = ubcore_set_tp_attr(ubc_dev, arg.in.tp_handle, arg.in.tp_attr_cnt,
 				 arg.in.tp_attr_bitmap, &tp_attr, &udata);
 	if (ret != 0)
-		uburma_log_err(
+		uburma_log_err_rl(
 			"Failed to set tp attribution values, ret: %d.\n", ret);
 
 	return ret;
@@ -5078,7 +5078,7 @@ static int uburma_cmd_get_tp_attr(struct ubcore_device *ubc_dev,
 		return ret;
 
 	if (sizeof(arg.out.tp_attr) != sizeof(struct ubcore_tp_attr_value)) {
-		uburma_log_err("Invalid parameter.\n");
+		uburma_log_err_rl("Invalid parameter.\n");
 		return -EINVAL;
 	}
 	fill_udata(&udata, file->ucontext, &arg.udata);
@@ -5087,7 +5087,7 @@ static int uburma_cmd_get_tp_attr(struct ubcore_device *ubc_dev,
 				 &arg.out.tp_attr_cnt, &arg.out.tp_attr_bitmap,
 				 &tp_attr, &udata);
 	if (ret != 0) {
-		uburma_log_err(
+		uburma_log_err_rl(
 			"Failed to get tp attribution values, ret: %d.\n", ret);
 		return ret;
 	}
@@ -5117,7 +5117,7 @@ static int uburma_cmd_exchange_tp_info(struct ubcore_device *ubc_dev,
 	ret = ubcore_exchange_tp_info(ubc_dev, &get_tcp_cfg,
 			&active_tp_cfg, &tjetty_cfg, &udata);
 	if (ret != 0) {
-		uburma_log_err("Failed to exchange tp info, ret: %d.\n", ret);
+		uburma_log_err_rl("Failed to exchange tp info, ret: %d.\n", ret);
 		return ret;
 	}
 	arg.out.peer_tp_handle = active_tp_cfg.peer_tp_handle.value;
@@ -5149,7 +5149,7 @@ static int uburma_cmd_get_eid_by_ip(struct ubcore_device *ubc_dev,
 
 	ret = ubcore_get_eid_by_ip(ubc_dev, &net_addr, &eid);
 	if (ret != 0) {
-		uburma_log_err("Failed to get eid by ip, ret: %d.\n", ret);
+		uburma_log_err_rl("Failed to get eid by ip, ret: %d.\n", ret);
 		return ret;
 	}
 	arg.out.eid = eid;
@@ -5172,7 +5172,7 @@ static int uburma_cmd_get_ip_by_eid(struct ubcore_device *ubc_dev,
 	eid = arg.in.eid;
 	ret = ubcore_get_ip_by_eid(ubc_dev, &eid, &net_addr);
 	if (ret != 0) {
-		uburma_log_err("Failed to get eid by ip, ret: %d.\n", ret);
+		uburma_log_err_rl("Failed to get eid by ip, ret: %d.\n", ret);
 		return ret;
 	}
 	if (net_addr.type == UBCORE_NET_ADDR_TYPE_IPV6) {
@@ -5197,7 +5197,7 @@ static int uburma_cmd_get_smac(struct ubcore_device *ubc_dev,
 
 	ret = ubcore_get_smac(ubc_dev, mac);
 	if (ret != 0) {
-		uburma_log_err("Failed to get smac, ret: %d.\n", ret);
+		uburma_log_err_rl("Failed to get smac, ret: %d.\n", ret);
 		return ret;
 	}
 	(void)memcpy(arg.out.mac, mac, UBCORE_MAC_BYTES);
@@ -5225,14 +5225,14 @@ static int uburma_cmd_get_dmac(struct ubcore_device *ubc_dev,
 		net_addr.type = UBCORE_NET_ADDR_TYPE_IPV4;
 		net_addr.net_addr.in4.addr = arg.in.net_addr.in4.s_addr;
 	} else {
-		uburma_log_err
+		uburma_log_err_rl
 			("ip_type is invalid, sin_family : %d.\n", arg.in.net_addr.sin_family);
 		return -EINVAL;
 	}
 
 	ret = ubcore_get_dmac(ubc_dev, &net_addr, mac);
 	if (ret != 0) {
-		uburma_log_err("Failed to get dmac, ret: %d.\n", ret);
+		uburma_log_err_rl("Failed to get dmac, ret: %d.\n", ret);
 		return ret;
 	}
 	(void)memcpy(arg.out.mac, mac, UBCORE_MAC_BYTES);
@@ -5263,7 +5263,7 @@ static int uburma_cmd_import_jetty_ex(struct ubcore_device *ubc_dev,
 
 	uobj = uobj_alloc(UOBJ_CLASS_TARGET_JETTY, file);
 	if (IS_ERR(uobj)) {
-		uburma_log_err("Failed to alloc uobj, class_id: %d.\n",
+		uburma_log_err_rl("Failed to alloc uobj, class_id: %d.\n",
 			       UOBJ_CLASS_TARGET_JETTY);
 		UBCORE_PERF_TRACE_END(PERF_URMA_CMD_IMPORT_JETTY_EX);
 		return -ENOMEM;
@@ -5314,7 +5314,7 @@ static int uburma_cmd_import_jetty_ex(struct ubcore_device *ubc_dev,
 	}
 
 	if (IS_ERR_OR_NULL(tjetty)) {
-		uburma_log_err("ubcore_import_jetty failed.\n");
+		uburma_log_err_rl("ubcore_import_jetty failed.\n");
 		uobj_alloc_abort(uobj);
 		UBCORE_PERF_TRACE_END(PERF_URMA_CMD_IMPORT_JETTY_EX);
 		return IS_ERR(tjetty) ? PTR_ERR(tjetty) : -1;
@@ -5374,7 +5374,7 @@ static int uburma_cmd_get_jfce_cnt(struct ubcore_device *ubc_dev,
 
 	ubu_dev = file->ubu_dev;
 	if (ubu_dev == NULL) {
-		uburma_log_err("Failed to find uburma_device.\n");
+		uburma_log_err_rl("Failed to find uburma_device.\n");
 		return -ENODEV;
 	}
 	fill_jfce_cnt(ubu_dev, &arg);
@@ -5479,7 +5479,7 @@ static int uburma_cmd_parse(struct ubcore_device *ubc_dev,
 	if (hdr->command < UBURMA_CMD_CREATE_CTX ||
 	    hdr->command >= UBURMA_CMD_MAX ||
 	    g_uburma_cmd_handlers[hdr->command] == NULL) {
-		uburma_log_err("bad uburma command: %d.\n", (int)hdr->command);
+		uburma_log_err_rl("bad uburma command: %d.\n", (int)hdr->command);
 		return -EINVAL;
 	}
 	return g_uburma_cmd_handlers[hdr->command](ubc_dev, file, hdr);
@@ -5504,20 +5504,20 @@ long uburma_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 	long ret;
 
 	if (!filp || !filp->private_data) {
-		uburma_log_err("invalid param");
+		uburma_log_err_rl("invalid param");
 		return -EINVAL;
 	}
 	file = filp->private_data;
 	ubu_dev = file->ubu_dev;
 	if (!ubu_dev) {
-		uburma_log_err("invalid param");
+		uburma_log_err_rl("invalid param");
 		return -EINVAL;
 	}
 	uburma_cmd_inc(ubu_dev);
 	srcu_idx = srcu_read_lock(&ubu_dev->ubc_dev_srcu);
 	ubc_dev = srcu_dereference(ubu_dev->ubc_dev, &ubu_dev->ubc_dev_srcu);
 	if (!ubc_dev) {
-		uburma_log_debug("can not find ubcore device.\n");
+		uburma_log_debug_rl("can not find ubcore device.\n");
 		ret = -EIO;
 		goto srcu_unlock;
 	}
@@ -5527,7 +5527,7 @@ long uburma_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 					   sizeof(struct uburma_cmd_hdr));
 		if ((ret != 0) || (hdr.args_len > UBURMA_CMD_MAX_ARGS_SIZE) ||
 		    (hdr.args_len == 0 || hdr.args_addr == 0)) {
-			uburma_log_err(
+			uburma_log_err_rl(
 				"invalid input, hdr.command: %d, ret:%ld, hdr.args_len: %d\n",
 				hdr.command, ret, hdr.args_len);
 			ret = -EINVAL;
@@ -5547,7 +5547,7 @@ long uburma_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 			}
 		}
 	} else {
-		uburma_log_err("bad ioctl command.\n");
+		uburma_log_err_rl("bad ioctl command.\n");
 		ret = -ENOIOCTLCMD;
 	}
 

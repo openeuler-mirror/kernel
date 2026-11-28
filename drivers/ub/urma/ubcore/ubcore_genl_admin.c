@@ -103,7 +103,7 @@ static int ubcore_admin_get_eid_attr(struct genl_info *info, int attr,
 		return -EINVAL;
 
 	if (nla_len(info->attrs[attr]) != sizeof(**eid)) {
-		ubcore_log_err("invalid eid attr len: %u/%zu.\n",
+		ubcore_log_err_rl("invalid eid attr len: %u/%zu.\n",
 			       (uint32_t)nla_len(info->attrs[attr]),
 			       sizeof(**eid));
 		return -EINVAL;
@@ -191,7 +191,7 @@ static int ubcore_admin_get_eid_batch_attrs(struct genl_info *info,
 	*eid_num = nla_get_u32(info->attrs[UBCORE_ATTR_EID_NUM]);
 	if (*eid_num == 0 ||
 	    *eid_num > UBCORE_MAIN_UE_EID_BATCH_EID_MAX) {
-		ubcore_log_err("invalid main ue eid batch num: %u.\n",
+		ubcore_log_err_rl("invalid main ue eid batch num: %u.\n",
 			       *eid_num);
 		return -EINVAL;
 	}
@@ -199,7 +199,7 @@ static int ubcore_admin_get_eid_batch_attrs(struct genl_info *info,
 	eid_list_len = (size_t)(*eid_num) * sizeof(**eids);
 	if ((size_t)nla_len(info->attrs[UBCORE_ATTR_EID_LIST]) !=
 	    eid_list_len) {
-		ubcore_log_err("invalid eid list len: %u/%zu.\n",
+		ubcore_log_err_rl("invalid eid list len: %u/%zu.\n",
 			       (uint32_t)nla_len(info->attrs[UBCORE_ATTR_EID_LIST]),
 			       eid_list_len);
 		return -EINVAL;
@@ -230,7 +230,7 @@ int ubcore_query_stats_ops(struct sk_buff *skb, struct genl_info *info)
 	arg.in.type = nla_get_u32(info->attrs[UBCORE_ATTR_TOOL_QUERY_KEY_TYPE]);
 	dev = ubcore_find_device_with_name(arg.in.dev_name);
 	if (dev == NULL) {
-		ubcore_log_err("find dev failed, dev:%s, arg_in: %s.\n",
+		ubcore_log_err_rl("find dev failed, dev:%s, arg_in: %s.\n",
 			       dev == NULL ? "NULL" : dev->dev_name,
 			       arg.in.dev_name);
 		return -EINVAL;
@@ -286,12 +286,12 @@ static int ubcore_update_ueid(struct netlink_callback *cb,
 	arg.in.dev_name[UBCORE_MAX_DEV_NAME - 1] = '\0';
 	dev = ubcore_find_device_with_name(arg.in.dev_name);
 	if (dev == NULL) {
-		ubcore_log_err("find dev_name: %s failed.\n", arg.in.dev_name);
+		ubcore_log_err_rl("find dev_name: %s failed.\n", arg.in.dev_name);
 		return -EPERM;
 	}
 
 	if (dev->dynamic_eid) {
-		ubcore_log_err(
+		ubcore_log_err_rl(
 			"The dynamic mode of mue does not support eid change\n");
 		ubcore_put_device(dev);
 		return -EPERM;
@@ -305,7 +305,7 @@ static int ubcore_update_ueid(struct netlink_callback *cb,
 		net = get_net_ns_by_fd(arg.in.ns_fd);
 		if (IS_ERR(net) || !ubcore_dev_accessible(dev, net)) {
 			ubcore_put_device(dev);
-			ubcore_log_err("invalid net ns.\n");
+			ubcore_log_err_rl("invalid net ns.\n");
 			return (int)PTR_ERR(net);
 		}
 	} else if (op == UBCORE_MSG_ALLOC_EID) {
@@ -359,7 +359,7 @@ int ubcore_set_eid_mode_ops(struct sk_buff *skb, struct genl_info *info)
 	arg.in.dev_name[UBCORE_MAX_DEV_NAME - 1] = '\0';
 	dev = ubcore_find_device_with_name(arg.in.dev_name);
 	if (dev == NULL) {
-		ubcore_log_err("find dev_name: %s failed.\n", arg.in.dev_name);
+		ubcore_log_err_rl("find dev_name: %s failed.\n", arg.in.dev_name);
 		return -EPERM;
 	}
 
@@ -505,7 +505,7 @@ int ubcore_set_sl(struct sk_buff *skb, struct genl_info *info)
 	if (!info->attrs[UBCORE_ATTR_DEV_NAME] ||
 		!info->attrs[UBCORE_ATTR_PRIORITY] ||
 		!info->attrs[UBCORE_ATTR_SL]) {
-		ubcore_log_err("info attr invalid!\n");
+		ubcore_log_err_rl("info attr invalid!\n");
 		return ret;
 	}
 
@@ -516,23 +516,23 @@ int ubcore_set_sl(struct sk_buff *skb, struct genl_info *info)
 
 	dev = ubcore_find_device_with_name(arg.in.dev_name);
 	if (dev == NULL) {
-		ubcore_log_err("find dev_name: %s failed.\n", arg.in.dev_name);
+		ubcore_log_err_rl("find dev_name: %s failed.\n", arg.in.dev_name);
 		return -ENODEV;
 	}
 	if (dev->ops == NULL || dev->ops->set_sl == NULL) {
-		ubcore_log_err("Invalid parameter.\n");
+		ubcore_log_err_rl("Invalid parameter.\n");
 		ubcore_put_device(dev);
 		return -EINVAL;
 	}
 	if (arg.in.priority >= UBCORE_MAX_PRIORITY_CNT) {
-		ubcore_log_err("Invalid parameter.\n");
+		ubcore_log_err_rl("Invalid parameter.\n");
 		ubcore_put_device(dev);
 		return -EINVAL;
 	}
 	ret = dev->ops->set_sl(dev, arg.in.priority, arg.in.SL);
 	ubcore_put_device(dev);
 	if (ret != 0)
-		ubcore_log_err("ops ubcore->set_sl failed!\n");
+		ubcore_log_err_rl("ops ubcore->set_sl failed!\n");
 	return ret;
 }
 
@@ -845,7 +845,7 @@ static int ubcore_fill_res(uint32_t type, void *res_buf, struct sk_buff *skb,
 		ubcore_fill_res_binary(res_buf, skb, cb, UBCORE_RES_RC_VAL);
 		break;
 	default:
-		ubcore_log_err("key type :%u no support.\n", type);
+		ubcore_log_err_rl("key type :%u no support.\n", type);
 		return -1;
 	}
 	return 0;
@@ -927,7 +927,7 @@ static int ubcore_fill_list_res(uint32_t type, void *res_buf,
 		ubcore_fill_res_dev_tp_cnt(res_buf, skb, cb);
 		break;
 	default:
-		ubcore_log_err("key type :%u no support.\n", type);
+		ubcore_log_err_rl("key type :%u no support.\n", type);
 		return -1;
 	}
 	return 0;
@@ -1454,14 +1454,14 @@ int ubcore_show_tpid_list_start(struct netlink_callback *cb)
 	struct ubcore_device *dev;
 
 	if (!attrs[UBCORE_ATTR_DEV_NAME]) {
-		ubcore_log_err("dev name attr is missing.\n");
+		ubcore_log_err_rl("dev name attr is missing.\n");
 		return -EINVAL;
 	}
 
 	dev = ubcore_find_device_with_name(
 		(const char *)nla_data(attrs[UBCORE_ATTR_DEV_NAME]));
 	if (dev == NULL) {
-		ubcore_log_err("find dev failed, dev_name: %s.\n",
+		ubcore_log_err_rl("find dev failed, dev_name: %s.\n",
 			       (const char *)nla_data(attrs[UBCORE_ATTR_DEV_NAME]));
 		return -EINVAL;
 	}
@@ -1476,7 +1476,7 @@ int ubcore_show_tpid_list_start(struct netlink_callback *cb)
 	ctx->query_tpid = attrs[UBCORE_ATTR_TPID_QUERY_FLAG] &&
 			  nla_get_u8(attrs[UBCORE_ATTR_TPID_QUERY_FLAG]) != 0;
 	if (ctx->query_tpid && !attrs[UBCORE_ATTR_TPID]) {
-		ubcore_log_err("tpid attr is missing.\n");
+		ubcore_log_err_rl("tpid attr is missing.\n");
 		ubcore_put_device(dev);
 		kfree(ctx);
 		return -EINVAL;
@@ -1504,14 +1504,14 @@ int ubcore_show_tpid_reuse_start(struct netlink_callback *cb)
 	struct ubcore_device *dev;
 
 	if (!attrs[UBCORE_ATTR_DEV_NAME]) {
-		ubcore_log_err("dev name attr is missing.\n");
+		ubcore_log_err_rl("dev name attr is missing.\n");
 		return -EINVAL;
 	}
 
 	dev = ubcore_find_device_with_name(
 		(const char *)nla_data(attrs[UBCORE_ATTR_DEV_NAME]));
 	if (dev == NULL) {
-		ubcore_log_err("find dev failed, dev_name: %s.\n",
+		ubcore_log_err_rl("find dev failed, dev_name: %s.\n",
 			       (const char *)nla_data(attrs[UBCORE_ATTR_DEV_NAME]));
 		return -EINVAL;
 	}
@@ -1567,21 +1567,21 @@ int ubcore_query_res_start(struct netlink_callback *cb)
 	else
 		res_len = ubcore_get_query_res_len((uint32_t)arg.in.type, cb);
 	if (res_len == 0) {
-		ubcore_log_err(
+		ubcore_log_err_rl(
 			"Failed to check res len, type: %u, res_len: %u.\n",
 			(uint32_t)arg.in.type, res_len);
 		return -EINVAL;
 	}
 	dev = ubcore_find_device_with_name(arg.in.dev_name);
 	if (dev == NULL) {
-		ubcore_log_err("find dev failed, arg_in: %s.\n",
+		ubcore_log_err_rl("find dev failed, arg_in: %s.\n",
 			       arg.in.dev_name);
 		return -EINVAL;
 	}
 
 	if (arg.in.type == (uint32_t)UBCORE_RES_KEY_VTP &&
 	    dev->attr.virtualization == true) {
-		ubcore_log_warn(
+		ubcore_log_warn_rl(
 			"UE device do not support query VTP, dev: %s, type: %u.\n",
 			dev->dev_name, arg.in.type);
 		ubcore_put_device(dev);
@@ -1591,7 +1591,7 @@ int ubcore_query_res_start(struct netlink_callback *cb)
 	res_buf = ubcore_query_dev_info(dev, &arg, res_len);
 	if (!res_buf) {
 		ubcore_put_device(dev);
-		ubcore_log_err("Failed to query res by arg\n");
+		ubcore_log_err_rl("Failed to query res by arg\n");
 		return -1;
 	}
 	ubcore_put_device(dev);
@@ -1708,7 +1708,7 @@ static void ubcore_free_eid_ctx(struct ubcore_update_eid_ctx *ctx)
 		ubcore_destroy_msg_session(ctx->s);
 	}
 	kfree(ctx);
-	ubcore_log_info("updata eid done");
+	ubcore_log_info_rl("updata eid done");
 }
 
 static int ubcore_dump_eid_ret(struct sk_buff *skb, struct netlink_callback *cb,

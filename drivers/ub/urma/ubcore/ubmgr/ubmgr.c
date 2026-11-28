@@ -20,7 +20,7 @@ int ubmgr_init(void)
 
 	ret = ubmgr_ping_init();
 	if (ret != 0) {
-		ubcore_log_err("Failed to init ping, ret=%d\n", ret);
+		ubcore_log_err_rl("Failed to init ping, ret=%d\n", ret);
 		return ret;
 	}
 

@@ -20,7 +20,7 @@ int ubcore_destroy_tp(struct ubcore_tp *tp)
 	if (tp == NULL)
 		return -EINVAL;
 	if (!ubcore_have_tp_ops(tp->ub_dev)) {
-		ubcore_log_err("TP ops is NULL");
+		ubcore_log_err_rl("TP ops is NULL");
 		return -EINVAL;
 	}
 	if (tp->peer_ext.len > 0 && tp->peer_ext.addr != 0)
