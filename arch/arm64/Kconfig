@@ -2867,6 +2867,18 @@ config HISI_VIRTCCA_GUEST
 
 	  If unsure, say N.
 
+config HISI_CCA
+	bool "Enable Hisilicon Arm CCA support"
+	select CRYPTO_SHA256 if IMA
+	select CRYPTO_SHA512 if IMA
+	help
+	  Enable Arm CCA Realm support for Hisilicon platforms. This
+	  includes the RSI measurement operations used by the IMA CCA
+	  root of trust and the KVM Realm VM page mapping support. When
+	  IMA is enabled, this option also selects SHA-256 and SHA-512.
+
+	  If unsure, say N.
+
 config HISI_CCADA_GUEST
 	bool "Enable hisilicon CCA device assignment guest feature"
 	depends on DMA_RESTRICTED_POOL

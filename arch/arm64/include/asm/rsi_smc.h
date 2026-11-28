@@ -124,6 +124,9 @@
 
 #ifndef __ASSEMBLY__
 
+#define RSI_REALM_HASH_SHA256			0
+#define RSI_REALM_HASH_SHA512			1
+
 struct realm_config {
 	union {
 		struct {
