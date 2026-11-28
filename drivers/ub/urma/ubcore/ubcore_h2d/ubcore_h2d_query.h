@@ -12,10 +12,34 @@
 #ifndef UBCORE_H2D_QUERY_H
 #define UBCORE_H2D_QUERY_H
 
+#include <linux/string.h>
 #include <linux/types.h>
 
 #include "ubcore_cmd.h"
 #include "ubcore_h2d_hdp_msg.h"
+
+/*
+ * Generic Host-side query key.  The netlink layer fills it from the command
+ * attributes before calling the H2D helper;
+ */
+struct ubcore_h2d_query_key {
+	char dev_name[UBCORE_MAX_DEV_NAME];
+	uint32_t type;
+	uint32_t key;
+	uint32_t key_ext;
+	uint32_t key_cnt;
+};
+
+static inline void
+ubcore_h2d_query_key_from_cmd(struct ubcore_h2d_query_key *key,
+			      const struct ubcore_cmd_query_res *arg)
+{
+	(void)strscpy(key->dev_name, arg->in.dev_name, sizeof(key->dev_name));
+	key->type = arg->in.type;
+	key->key = arg->in.key;
+	key->key_ext = arg->in.key_ext;
+	key->key_cnt = arg->in.key_cnt;
+}
 
 /* Host-Side Interfaces */
 int ubcore_h2d_set_log_level(uint32_t npu_id, uint32_t level);

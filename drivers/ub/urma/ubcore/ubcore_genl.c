@@ -61,6 +61,8 @@ static const struct nla_policy ubcore_policy[NUM_UBCORE_ATTR] = {
 				     .len = sizeof(struct ubcore_stats) },
 	[UBCORE_ATTR_TPID_QUERY_FLAG] = { .type = NLA_U8 },
 	[UBCORE_ATTR_TPID]            = { .type = NLA_U64 },
+	[UBCORE_ATTR_NPU_ID]          = { .type = NLA_U32 },
+	[UBCORE_ATTR_LOG_LEVEL]       = { .type = NLA_U32 },
 };
 
 static const struct genl_ops ubcore_genl_ops[] = {
@@ -224,6 +226,37 @@ static const struct genl_ops ubcore_genl_ops[] = {
 		.policy = ubcore_policy,
 		.maxattr = ARRAY_SIZE(ubcore_policy) - 1,
 		.doit = ubcore_show_system_ops,
+	},
+	{
+		.cmd = UBCORE_CMD_H2D_QUERY_RES,
+		.policy = ubcore_policy,
+		.maxattr = ARRAY_SIZE(ubcore_policy) - 1,
+		.start = ubcore_h2d_query_res_start,
+		.dumpit = ubcore_h2d_query_res_dump,
+		.done = ubcore_h2d_query_res_done,
+	},
+	{
+		.cmd = UBCORE_CMD_H2D_SHOW_TPID_LIST,
+		.policy = ubcore_policy,
+		.maxattr = ARRAY_SIZE(ubcore_policy) - 1,
+		.start = ubcore_h2d_show_tpid_list_start,
+		.dumpit = ubcore_h2d_show_tpid_list_dump,
+		.done = ubcore_h2d_show_tpid_list_done,
+	},
+	{
+		.cmd = UBCORE_CMD_H2D_SHOW_TPID_REUSE,
+		.policy = ubcore_policy,
+		.maxattr = ARRAY_SIZE(ubcore_policy) - 1,
+		.start = ubcore_h2d_show_tpid_reuse_start,
+		.dumpit = ubcore_h2d_show_tpid_reuse_dump,
+		.done = ubcore_h2d_show_tpid_reuse_done,
+	},
+	{
+		.cmd = UBCORE_CMD_H2D_SET_LOG_LEVEL,
+		.policy = ubcore_policy,
+		.maxattr = ARRAY_SIZE(ubcore_policy) - 1,
+		.flags = GENL_ADMIN_PERM,
+		.doit = ubcore_h2d_set_log_level_ops,
 	},
 };
 

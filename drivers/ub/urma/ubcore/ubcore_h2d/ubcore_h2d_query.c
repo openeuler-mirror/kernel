@@ -73,6 +73,8 @@ static int ubcore_h2d_set_log_level_handler(struct ubcore_h2d_context *ctx,
 	if (payload_len < (uint32_t)sizeof(*req))
 		return -EINVAL;
 
+	if (req->level >= UBCORE_LOG_LEVEL_MAX)
+		return -EINVAL;
 	g_ubcore_log_level = req->level;
 	ubcore_log_info_rl("h2d set log level to %u.\n", req->level);
 
