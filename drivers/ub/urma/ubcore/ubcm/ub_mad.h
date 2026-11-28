@@ -84,6 +84,8 @@ struct ubmad_jetty_cfg {
 	uint32_t write_sge_num; /* write sge num, reserved for write path */
 	uint32_t max_write_len; /* max write length, reserved for write path */
 	bool reliable; /* reliable communication (ack & retransmit) or not */
+	enum ubcore_tp_type tp_type; /* tp type used by the jetty */
+	enum ubcore_transport_mode trans_mode; /* transport mode used by the jetty */
 };
 
 /* agent cfg, describes the jetty resources owned by the agent */

@@ -104,7 +104,7 @@ struct msg_isref_conn_resp {
 #define UBCORE_ENABLE_SHARED_CTP_DEFAULT false
 
 /* Default as 30s */
-uint32_t ubcore_conn_timeout = UBCORE_CONN_MAX_TIMEOUT;
+uint32_t ubcore_conn_timeout = UBCORE_CONN_DEFAULT_TIMEOUT;
 
 uint32_t ubcore_get_conn_timeout(void)
 {

@@ -7,11 +7,6 @@
  * Create: 2026-11-03
  * Note:
  * History: 2026-11-03: Create file
- * History: 2026-11-06: Remove all structures and interfaces
- * History: 2026-11-06: Host the h2d set_log_level interface
- * History: 2026-11-06: Add the ubcore_h2d_query_dev_info interface
- * History: 2026-11-09: Rename to ubcore_h2d_query_npu_res
- * History: 2026-11-09: Include ubcore_cmd.h for struct ubcore_cmd_query_res
  */
 
 #ifndef UBCORE_H2D_QUERY_H
@@ -20,6 +15,7 @@
 #include <linux/types.h>
 
 #include "ubcore_cmd.h"
+#include "ubcore_h2d_hdp_msg.h"
 
 /* Host-Side Interfaces */
 int ubcore_h2d_set_log_level(uint32_t npu_id, uint32_t level);
@@ -27,10 +23,19 @@ int ubcore_h2d_set_log_level(uint32_t npu_id, uint32_t level);
 /*
  * Query resource info of the npu-side device addressed by npu_id: same
  * contract as the local ubcore_query_dev_info(), arg / res_len and the
- * returned buffer (kfree by the caller, NULL on failure) are identical.
+ * returned buffer are identical.
  */
 void *ubcore_h2d_query_npu_res(uint32_t npu_id,
 				struct ubcore_cmd_query_res *arg,
-				uint32_t res_len);
+				uint32_t res_len, uint32_t *data_len);
+
+void *ubcore_h2d_query_tpid_list(uint32_t npu_id, const char *dev_name,
+	const struct ubcore_h2d_hdp_tpid_list_cursor *cursor, uint32_t *data_len);
+
+int ubcore_h2d_query_tpid_state(uint32_t npu_id, const char *dev_name,
+	uint64_t tp_id, struct ubcore_h2d_hdp_tpid_state_resp *resp_val);
+
+void *ubcore_h2d_query_tpid_reuse(uint32_t npu_id, const char *dev_name,
+	const struct ubcore_h2d_hdp_tpid_reuse_cursor *cursor, uint32_t *data_len);
 
 #endif /* UBCORE_H2D_QUERY_H */

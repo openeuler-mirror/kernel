@@ -989,7 +989,6 @@ put_id:
 	return ret;
 }
 
-// for write, src/dst seg and len are provided by caller directly
 static int ubmad_do_post_write(struct ubmad_jetty_resource *rsrc,
 			      struct ubmad_tjetty *tjetty,
 			      struct ubcore_target_seg *src_tseg,
@@ -1004,7 +1003,6 @@ static int ubmad_do_post_write(struct ubmad_jetty_resource *rsrc,
 	struct ubcore_jfs_wr jfs_wr = { 0 };
 	int ret;
 
-	// prepare wr, fill src and dst tseg into wr directly
 	jfs_wr.opcode = UBCORE_OPC_WRITE;
 	jfs_wr.tjetty = tjetty->tjetty;
 	src_sge.addr = src_tseg->seg.ubva.va;
@@ -1019,7 +1017,6 @@ static int ubmad_do_post_write(struct ubmad_jetty_resource *rsrc,
 	jfs_wr.rw.dst.num_sge = 1;
 	jfs_wr.flag.bs.complete_enable = 1;
 
-	/* post */
 	ret = ubcore_post_jetty_send_wr(jetty, &jfs_wr, &jfs_bad_wr);
 	if (ret != 0) {
 		ubcore_log_err_rl("ubcore post write failed. eid " EID_FMT "\n",
@@ -1032,7 +1029,24 @@ static int ubmad_do_post_write(struct ubmad_jetty_resource *rsrc,
 	return 0;
 }
 
-// for UBMAD_CONN_DATA, UBMAD_AUTHN_DATA
+/*	if jetty_work_handler failed, release the write gate. */
+static void ubmad_report_write_failure(struct ubmad_agent_priv *agent_priv)
+{
+	struct ubmad_send_cr send_cr = {0};
+	struct ubcore_cr cr = {0};
+
+	if (agent_priv->agent.send_handler == NULL) {
+		/* no completion channel: the drop cannot be reported */
+		ubcore_log_err_rl("write dropped without a send handler.\n");
+		return;
+	}
+
+	/* Temporarily use status 3 to indicate jetty_work fail.*/
+	cr.status = UBCORE_CR_LOC_OPERATION_ERR;
+	send_cr.cr = &cr;
+	(void)agent_priv->agent.send_handler(&agent_priv->agent, &send_cr);
+}
+
 static void ubmad_jetty_work_handler(struct work_struct *work)
 {
 	struct ubmad_jetty_work *jetty_work = container_of(work, struct ubmad_jetty_work, work);
@@ -1049,6 +1063,8 @@ static void ubmad_jetty_work_handler(struct work_struct *work)
 	if (!agent_priv->valid || IS_ERR_OR_NULL(jetty_work->rsrc->jetty)) {
 		ubcore_log_err_rl("agent rsrc not inited. jetty_id: %u.\n",
 			     jetty_work->rsrc->cfg.jetty_id);
+		if (jetty_work->do_write)
+			ubmad_report_write_failure(agent_priv);
 		goto put_agent_priv;
 	}
 
@@ -1057,18 +1073,20 @@ static void ubmad_jetty_work_handler(struct work_struct *work)
 	if (IS_ERR_OR_NULL(wk_tjetty)) {
 		ubcore_log_err_rl("import jetty failed. eid " EID_FMT "\n",
 			     EID_ARGS(jetty_work->dst_primary_eid));
+		if (jetty_work->do_write)
+			ubmad_report_write_failure(agent_priv);
 		goto put_agent_priv;
 	}
 	if (jetty_work->do_write) {
-		/* post write */
 		ret = ubmad_do_post_write(jetty_work->rsrc, wk_tjetty,
 					  jetty_work->write_src,
 					  jetty_work->write_dst,
 					  jetty_work->write_len);
-		if (ret != 0)
+		if (ret != 0) {
 			ubcore_log_err_rl("do post write failed, ret: %d\n", ret);
+			ubmad_report_write_failure(agent_priv);
+		}
 	} else {
-		/* post send */
 		ret = ubmad_do_post_send(
 			jetty_work->rsrc, wk_tjetty, jetty_work->send_buf,
 			jetty_work->send_buf->session_id,
@@ -1336,11 +1354,9 @@ int ubmad_post_write(struct ubmad_agent *agent, uint32_t jetty_id,
 	tjetty = ubmad_get_tjetty_lockless(rsrc, hash, &dst_primary_eid); // put by user
 	spin_unlock_irqrestore(&rsrc->tjetty_hlist_lock, flag);
 	if (!IS_ERR_OR_NULL(tjetty)) {
-		ubcore_log_info_rl("tjetty0 already imported. eid " EID_FMT "\n",
-			EID_ARGS(dst_primary_eid));
+		ubcore_log_info_rl("tjetty0 imported. vtpn: %u, eid " EID_FMT "\n",
+			tjetty->tjetty->vtpn->vtpn, EID_ARGS(dst_primary_eid));
 
-		ubcore_log_info_rl("tjetty0 imported, vtpn: %u\n", tjetty->tjetty->vtpn->vtpn);
-		/* post write */
 		ret = ubmad_do_post_write(rsrc, tjetty, src_tseg, dst_tseg, write_len);
 		if (ret != 0)
 			ubcore_log_err_rl("do post write failed, ret: %d\n", ret);
@@ -1880,7 +1896,6 @@ uint32_t ubmad_get_jetty_id_by_msg_type(uint32_t msg_type)
 	}
 }
 
-/* send_ops for ubcore connection manager */
 // for UBMAD_UBC_CONN_DATA
 int ubmad_ubc_send(struct ubcore_device *device,
 		   struct ubcore_cm_send_buf *send_buf)
@@ -1954,6 +1969,7 @@ static void ubmad_send_work_handler(struct ubmad_agent_priv *agent_priv,
 	uint32_t sge_idx;
 	int ret;
 	int cr_cnt;
+	bool is_write_cr;
 	struct ubcore_cr cr = {0};
 	struct ubcore_jfc *jfc = jfce_work->jfc;
 	struct ubmad_send_cr send_cr = {0};
@@ -1977,9 +1993,13 @@ static void ubmad_send_work_handler(struct ubmad_agent_priv *agent_priv,
 
 		/* cr_cnt == 1 */
 		/* cr of write has no user_ctx in send seg, do not dec tx_in_queue */
-		if (cr.user_ctx >= rsrc->send_seg->seg.ubva.va)
+		is_write_cr = cr.user_ctx < rsrc->send_seg->seg.ubva.va;
+		if (!is_write_cr)
 			atomic_dec(&rsrc->tx_in_queue);
-		if (cr.status == UBCORE_CR_SUCCESS) {
+
+		/* report the cr to the handler: cr of a write is reported even on
+		 * failure, so that the writer is always woken up and recycled */
+		if (cr.status == UBCORE_CR_SUCCESS || is_write_cr) {
 			send_cr.cr = &cr;
 			if (agent_priv->agent.send_handler != NULL &&
 			    agent_priv->agent.send_handler(&agent_priv->agent,
@@ -1989,10 +2009,7 @@ static void ubmad_send_work_handler(struct ubmad_agent_priv *agent_priv,
 		}
 
 		// put ack msg sge id, cr of write has no sge id to put
-		if (cr.user_ctx < rsrc->send_seg->seg.ubva.va) {
-			ubcore_log_warn_rl(
-				"invalid cr.user_ctx. sge addr should not < seg addr\n");
-		} else {
+		if (!is_write_cr) {
 			msg = (struct ubmad_msg *)cr.user_ctx;
 			sge_idx = (cr.user_ctx - rsrc->send_seg->seg.ubva.va) /
 				  rsrc->cfg.sge_size;
@@ -2084,6 +2101,12 @@ static void ubmad_jfce_work_handler(struct work_struct *work)
 		ubcore_log_info_rl("[WQ_INFO]poll_wq consumes: %llu, type: %u.\n",
 			duration, jfce_work->type);
 
+	if (!jfce_work->agent_priv->valid) {
+		ubcore_log_err_rl("agent rsrc not valid, skip jfce work, type: %u.\n",
+				  jfce_work->type);
+		goto put_agent_priv;
+	}
+
 	switch (jfce_work->type) {
 	case UBMAD_SEND_WORK:
 		ubmad_send_work_handler(jfce_work->agent_priv, jfce_work);
@@ -2095,6 +2118,7 @@ static void ubmad_jfce_work_handler(struct work_struct *work)
 		ubcore_log_err_rl("unknown work type %d\n", jfce_work->type);
 	}
 
+put_agent_priv:
 	ubmad_put_agent_priv(jfce_work->agent_priv); // get in ubmad_jfce_handler()
 	kfree(jfce_work); // alloc in ubmad_jfce_handler()
 }
