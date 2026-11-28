@@ -16,6 +16,7 @@
 #include "ima.h"
 #include "ima_tpm.h"
 #include "ima_virtcca.h"
+#include "ima_cca.h"
 
 static const char *name_rot_prefered;
 
@@ -42,6 +43,15 @@ static struct ima_rot ima_rots[] = {
 		.extend = ima_virtcca_extend,
 		.calc_boot_aggregate = ima_calc_virtcca_boot_aggregate,
 		.default_pcr = IMA_VIRTCCA_DEFAULT_PCR,
+	},
+#endif
+#ifdef CONFIG_HISI_CCA
+	{
+		.name = "cca",
+		.init = ima_cca_init,
+		.extend = ima_cca_extend,
+		.calc_boot_aggregate = ima_calc_cca_boot_aggregate,
+		.default_pcr = IMA_CCA_DEFAULT_PCR,
 	},
 #endif
 };
