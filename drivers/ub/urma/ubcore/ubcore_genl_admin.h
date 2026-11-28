@@ -56,6 +56,19 @@ int ubcore_show_tpid_reuse_start(struct netlink_callback *cb);
 int ubcore_show_tpid_reuse_dump(struct sk_buff *skb, struct netlink_callback *cb);
 int ubcore_show_tpid_reuse_done(struct netlink_callback *cb);
 
+int ubcore_h2d_query_res_start(struct netlink_callback *cb);
+int ubcore_h2d_query_res_dump(struct sk_buff *skb, struct netlink_callback *cb);
+int ubcore_h2d_query_res_done(struct netlink_callback *cb);
+int ubcore_h2d_show_tpid_list_start(struct netlink_callback *cb);
+int ubcore_h2d_show_tpid_list_dump(struct sk_buff *skb,
+				   struct netlink_callback *cb);
+int ubcore_h2d_show_tpid_list_done(struct netlink_callback *cb);
+int ubcore_h2d_show_tpid_reuse_start(struct netlink_callback *cb);
+int ubcore_h2d_show_tpid_reuse_dump(struct sk_buff *skb,
+				    struct netlink_callback *cb);
+int ubcore_h2d_show_tpid_reuse_done(struct netlink_callback *cb);
+int ubcore_h2d_set_log_level_ops(struct sk_buff *skb, struct genl_info *info);
+
 extern struct genl_family ubcore_genl_family;
 
 #endif // UBCORE_GENERIC_NETLINK_ADMIN_H
