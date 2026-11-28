@@ -7,9 +7,6 @@
  * Create: 2026-11-03
  * Note:
  * History: 2026-11-03: Create file
- * History: 2026-11-06: Implement agent adaptation and hdp send primitive
- * History: 2026-11-06: Move the opt table and hdp request / response handling here
- * History: 2026-11-06: Move errno_to_status to main.c, post_hdp to comm.c
  */
 
 #include <linux/errno.h>
@@ -64,7 +61,7 @@ void ubcore_h2d_unregister_opt(enum ubcore_h2d_hdp_msg_type msg_type)
 	spin_unlock(&g_ubcore_h2d_opt_lock);
 }
 
-static const struct ubcore_h2d_opt *ubcore_h2d_lookup_opt(uint32_t msg_type)
+const struct ubcore_h2d_opt *ubcore_h2d_lookup_opt(uint32_t msg_type)
 {
 	const struct ubcore_h2d_opt *opt;
 
@@ -245,7 +242,6 @@ complete:
 	return 0;
 }
 
-/* H2D agent jetty cfg: well-known jetty 80, unreliable GEN_DATA / GEN_RESP */
 static const struct ubmad_jetty_cfg g_ubcore_h2d_jetty_cfg[] = {
 	{
 		.jetty_id = UBMAD_H2D_JETTY_ID_0,
@@ -255,6 +251,8 @@ static const struct ubmad_jetty_cfg g_ubcore_h2d_jetty_cfg[] = {
 		.write_sge_num = 0,
 		.max_write_len = 0,
 		.reliable = false,
+		.tp_type = UBCORE_CTP,
+		.trans_mode = UBCORE_TP_RM,
 	},
 };
 
@@ -262,9 +260,7 @@ static int ubcore_h2d_send_handler(struct ubmad_agent *agent,
 				   struct ubmad_send_cr *send_cr)
 {
 	struct ubcore_h2d_context *ctx;
-	union ubcore_eid dst_eid;
-	uint32_t msn;
-	int ret;
+	uint32_t status;
 
 	if (IS_ERR_OR_NULL(agent) || IS_ERR_OR_NULL(send_cr) ||
 	    IS_ERR_OR_NULL(send_cr->cr)) {
@@ -272,14 +268,9 @@ static int ubcore_h2d_send_handler(struct ubmad_agent *agent,
 		return -EINVAL;
 	}
 
-	if (send_cr->cr->status != UBCORE_CR_SUCCESS) {
-		ubcore_log_err_rl("Send cr status error: %d.\n",
-			       (int)send_cr->cr->status);
-		return -EINVAL;
-	}
-
 	/* cr of a write carries no user_ctx: the completion of the write
-	 * guarded by the write gate, reply the OK response to the peer.
+	 * guarded by the write gate. Report the write result to the peer and
+	 * recycle whatever the cr status is, so that the gate is not leaked.
 	 * cr of a normal send is handled by the ubmad layer itself. */
 	if (send_cr->cr->user_ctx != 0)
 		return 0;
@@ -290,21 +281,18 @@ static int ubcore_h2d_send_handler(struct ubmad_agent *agent,
 		return -ENODEV;
 	}
 
-	ret = ubcore_h2d_write_gate_get_msn(ctx, &msn);
-	if (ret != 0)
-		goto put_ctx;
+	status = UBCORE_H2D_STATUS_OK;
+	if (send_cr->cr->status != UBCORE_CR_SUCCESS) {
+		ubcore_log_err_rl("h2d write cr status error: %d.\n",
+				  (int)send_cr->cr->status);
+		status = UBCORE_H2D_STATUS_EIO;
+	}
 
-	ret = ubcore_h2d_write_gate_get_dst_eid(ctx, &dst_eid);
-	if (ret != 0)
-		goto put_ctx;
+	/* the write is done: reply the result and recycle */
+	ubcore_h2d_write_complete(ctx, status);
 
-	ret = ubcore_h2d_send_response(ctx, &dst_eid,
-		UBCORE_H2D_HDP_MSG_RESP, msn, 0,
-		UBCORE_H2D_STATUS_OK, NULL, 0);
-
-put_ctx:
 	ubcore_h2d_put_context(ctx);
-	return ret;
+	return 0;
 }
 
 static int ubcore_h2d_recv_handler(struct ubmad_agent *agent,

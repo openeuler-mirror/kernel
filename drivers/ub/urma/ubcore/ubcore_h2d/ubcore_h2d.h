@@ -7,11 +7,6 @@
  * Create: 2026-11-03
  * Note:
  * History: 2026-11-03: Create file
- * History: 2026-11-06: Host the internal interfaces (from ubcore_h2d_types.h)
- * History: 2026-11-06: Group all declarations by the implementing file
- * History: 2026-11-07: Export ubcore_h2d_eid_ops
- * History: 2026-11-07: Move all structs to ubcore_h2d_types.h, include it here
- * History: 2026-11-07: Export the single-flight gate
  */
 
 #ifndef UBCORE_H2D_H
@@ -23,14 +18,15 @@
 #include "ubcore_h2d_types.h"
 #include "ubcore_h2d_query.h"
 
-#define UBCORE_H2D_JETTY_ID 80U
-
 /* ubcore_h2d_main.c */
 int ubcore_h2d_init(void);
 void ubcore_h2d_uninit(void);
 
 void ubcore_h2d_put_context(struct ubcore_h2d_context *ctx);
 struct ubcore_h2d_context *ubcore_h2d_lookup_context_by_dev(struct ubcore_device *dev);
+
+struct ubcore_h2d_context *ubcore_h2d_get_context_by_npu(uint32_t npu_id,
+							 union ubcore_eid *remote_eid);
 
 uint32_t ubcore_h2d_errno_to_status(int err);
 int ubcore_h2d_status_to_errno(uint32_t status);
@@ -49,46 +45,66 @@ void ubcore_h2d_agent_release(struct ubcore_h2d_context *ctx);
 int ubcore_h2d_register_opt(const struct ubcore_h2d_opt *opt);
 void ubcore_h2d_unregister_opt(enum ubcore_h2d_hdp_msg_type msg_type);
 
+const struct ubcore_h2d_opt *ubcore_h2d_lookup_opt(uint32_t msg_type);
+
 /* ubcore_h2d_comm.c */
 int ubcore_h2d_send_response(struct ubcore_h2d_context *ctx, const union ubcore_eid *dst_eid,
 			      uint16_t hdp_msg_type, uint32_t msn, uint16_t flag,
 			      uint32_t status, const void *data, uint32_t data_len);
-int ubcore_h2d_sync_send(struct ubcore_h2d_context *ctx, uint16_t hdp_msg_type,
-			 uint16_t cap, uint16_t flag, const void *data, uint32_t data_len,
-			 void *resp, uint32_t resp_cap, uint32_t *resp_len);
 
 /*
- * Sync send on the h2d normal data channel: req is a hdp base header
- * followed by the request data area, both contiguous (the caller fills
- * version / msg_type / flag). resp receives the response data area, i.e.
- * everything after resp_meta. Returns 0 with the response copied, or a
- * negative errno (-ETIMEDOUT when no response arrives in time).
+ * Sync send on the h2d normal data channel: data is the request data area
+ * only, the hdp base header is built here from hdp_msg_type. resp receives
+ * the response data area, i.e. everything after resp_meta. Returns 0 with
+ * the response copied, or a negative errno (-ETIMEDOUT when no response
+ * arrives in time).
  */
 int ubcore_h2d_normal_sync_send(struct ubcore_h2d_context *ctx,
-				const void *req, uint32_t req_len,
+				const union ubcore_eid *dst_eid,
+				uint16_t hdp_msg_type,
+				const void *data, uint32_t data_len,
 				void *resp, uint32_t resp_cap,
 				uint32_t *resp_len);
+
+int ubcore_h2d_write_sync_send(struct ubcore_h2d_context *ctx,
+			       const union ubcore_eid *dst_eid,
+			       uint16_t hdp_msg_type,
+			       const void *data, uint32_t data_len,
+			       void *resp, uint32_t resp_cap,
+			       uint32_t *resp_len);
 
 /* ubcore_h2d_query.c */
 int ubcore_h2d_set_log_level_register_opt(void);
 void ubcore_h2d_set_log_level_unregister_opt(void);
+int ubcore_h2d_query_res_register_opt(void);
+void ubcore_h2d_query_res_unregister_opt(void);
+int ubcore_h2d_tpid_list_register_opt(void);
+void ubcore_h2d_tpid_list_unregister_opt(void);
+int ubcore_h2d_tpid_state_register_opt(void);
+void ubcore_h2d_tpid_state_unregister_opt(void);
+int ubcore_h2d_tpid_reuse_register_opt(void);
+void ubcore_h2d_tpid_reuse_unregister_opt(void);
 
 /* ubcore_h2d_write.c */
-
-/*
- * Per-ctx write gate: acquire records the msn and dst eid of this write on
- * ctx and returns 0, or returns -EBUSY when ctx already holds the gate, so
- * at most one write per ctx is in flight at any time. Every successful
- * acquire must be paired with one release.
- */
+struct ubcore_target_seg *ubcore_h2d_write_register_seg(struct ubcore_device *dev,
+							  struct ubcore_seg_cfg *cfg);
+void ubcore_h2d_write_unregister_seg(struct ubcore_target_seg *tseg);
 int ubcore_h2d_write_gate_acquire(struct ubcore_h2d_context *ctx,
-				  uint32_t *msn, const union ubcore_eid *dst_eid);
-void ubcore_h2d_write_gate_release(struct ubcore_h2d_context *ctx);
+				  const struct ubcore_h2d_write_info *info);
+int ubcore_h2d_write_gate_get(struct ubcore_h2d_context *ctx,
+			      struct ubcore_h2d_write_info *info);
 
-/* internal: read the msn / dst eid of the in-flight write of ctx,
- * -EINVAL when the gate is not held */
-int ubcore_h2d_write_gate_get_msn(struct ubcore_h2d_context *ctx, uint32_t *msn);
-int ubcore_h2d_write_gate_get_dst_eid(struct ubcore_h2d_context *ctx,
-				      union ubcore_eid *dst_eid);
+int ubcore_h2d_huge_sync_send(struct ubcore_h2d_context *ctx,
+			      const union ubcore_eid *dst_eid,
+			      uint16_t hdp_msg_type,
+			      const void *data, uint32_t data_len,
+			      void *resp, uint32_t resp_cap,
+			      uint32_t *resp_len);
+int ubcore_h2d_write_request(struct ubcore_h2d_context *ctx,
+			     const struct ubcore_h2d_hdp_base_header *hdr,
+			     const union ubcore_eid *src_eid,
+			     const struct ubcore_h2d_hdp_write_seg_desc *desc,
+			     const void *payload, uint32_t payload_len);
+void ubcore_h2d_write_complete(struct ubcore_h2d_context *ctx, uint32_t status);
 
 #endif /* UBCORE_H2D_H */

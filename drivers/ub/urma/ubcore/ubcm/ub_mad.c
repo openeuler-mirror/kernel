@@ -43,7 +43,7 @@ static int
 ubmad_create_device_priv_agent_resources(struct ubmad_agent_priv *agent_priv);
 static void
 ubmad_destroy_device_priv_agent_resources(struct ubmad_agent_priv *agent_priv,
-	bool need_uninit_msn);
+		bool need_uninit_msn);
 static struct ubmad_device_priv *
 ubmad_get_device_priv_lockless(struct ubcore_device *device);
 
@@ -244,7 +244,6 @@ static int ubmad_update_device_priv_agent_resources(struct ubmad_agent_priv *age
 			"eid_info is not changed, no need to update rsrc\n");
 		return 0;
 	}
-	/* without draining: defer tjetty release to uninit msn */
 	ubmad_destroy_device_priv_agent_resources(agent_priv, false);
 
 	(void)memcpy(&agent_priv->eid_info.eid, &eid_info->eid,
@@ -461,14 +460,14 @@ static struct ubcore_jfc *ubmad_create_jfc_r(struct ubcore_device *device,
 
 static struct ubcore_jfr *ubmad_create_jfr(struct ubmad_agent_priv *agent_priv,
 					   struct ubcore_jfc *jfc_r,
-					   uint32_t depth)
+					   const struct ubmad_jetty_cfg *cfg)
 {
 	struct ubcore_jfr_cfg jfr_cfg = { 0 };
 
 	jfr_cfg.id = 0U;
-	jfr_cfg.depth = depth;
+	jfr_cfg.depth = cfg->recv_sge_num;
 	jfr_cfg.flag.bs.token_policy = UBCORE_TOKEN_NONE;
-	jfr_cfg.trans_mode = UBCORE_TP_UM;
+	jfr_cfg.trans_mode = cfg->trans_mode;
 	jfr_cfg.eid_index = agent_priv->eid_info.eid_index;
 	jfr_cfg.max_sge = UBMAD_JFR_MAX_SGE_NUM;
 	jfr_cfg.jfc = jfc_r;
@@ -476,8 +475,24 @@ static struct ubcore_jfr *ubmad_create_jfr(struct ubmad_agent_priv *agent_priv,
 	return ubcore_create_jfr(agent_priv->agent.device, &jfr_cfg, NULL, NULL);
 }
 
+static bool ubmad_priority_support_tp_type(const struct ubcore_sl_info *sl_info,
+						enum ubcore_tp_type tp_type)
+{
+	switch (tp_type) {
+	case UBCORE_RTP:
+		return sl_info->tp_type.bs.rtp == 1;
+	case UBCORE_CTP:
+		return sl_info->tp_type.bs.ctp == 1;
+	case UBCORE_UTP:
+		return sl_info->tp_type.bs.utp == 1;
+	default:
+		return false;
+	}
+}
+
 static int ubmad_jetty_set_priority(struct ubmad_device_priv *dev_priv,
-		  struct ubcore_jetty_cfg *jetty_cfg)
+		  struct ubcore_jetty_cfg *jetty_cfg,
+		  enum ubcore_tp_type tp_type)
 {
 	struct ubcore_device_attr attr = {0};
 	int ret = 0;
@@ -490,24 +505,27 @@ static int ubmad_jetty_set_priority(struct ubmad_device_priv *dev_priv,
 	}
 
 	for (i = 0; i < UBCORE_MAX_PRIORITY_CNT; ++i) {
-		if (attr.dev_cap.priority_info[i].tp_type.bs.utp == 1) {
-			jetty_cfg->priority = i;
+		if (ubmad_priority_support_tp_type(&attr.dev_cap.priority_info[i],
+							tp_type)) {
+			jetty_cfg->priority = (uint8_t)i;
 			ubcore_log_info_rl(
-				"ubmad create jetty set priority: %d, tp_type: utp\n", i);
+				"ubmad create jetty set priority: %d, tp_type: %d\n", i, tp_type);
 			return 0;
 		}
 	}
 	/* Fall back to RTP for legacy environments where no UTP SL is provisioned. */
-	for (i = 0; i < UBCORE_MAX_PRIORITY_CNT; ++i) {
-		if (attr.dev_cap.priority_info[i].tp_type.bs.rtp == 1) {
-			jetty_cfg->priority = i;
-			ubcore_log_info_rl(
-				"ubmad create jetty set priority: %d, tp_type: rtp\n", i);
-			return 0;
+	if (tp_type == UBCORE_UTP) {
+		for (i = 0; i < UBCORE_MAX_PRIORITY_CNT; ++i) {
+			if (attr.dev_cap.priority_info[i].tp_type.bs.rtp == 1) {
+				jetty_cfg->priority = (uint8_t)i;
+				ubcore_log_info_rl(
+					"ubmad create jetty set priority: %d, tp_type: rtp\n", i);
+				return 0;
+			}
 		}
 	}
 
-	ubcore_log_err_rl("set priority default value: 0\n");
+	ubcore_log_err_rl("set priority default value: 0, tp_type: %d\n", tp_type);
 	return -EINVAL;
 }
 
@@ -521,11 +539,11 @@ ubmad_create_jetty(struct ubmad_agent_priv *agent_priv, struct ubcore_jfc *jfc_s
 
 	jetty_cfg.id = cfg->jetty_id;
 	jetty_cfg.flag.bs.share_jfr = 1;
-	jetty_cfg.trans_mode = UBCORE_TP_UM;
+	jetty_cfg.trans_mode = cfg->trans_mode;
 	jetty_cfg.eid_index = agent_priv->eid_info.eid_index;
 	jetty_cfg.jfs_depth = cfg->send_sge_num;
 	jetty_cfg.priority = 0;
-	ret = ubmad_jetty_set_priority(agent_priv->dev_priv, &jetty_cfg);
+	ret = ubmad_jetty_set_priority(agent_priv->dev_priv, &jetty_cfg, cfg->tp_type);
 	if (ret)
 		ubcore_log_info_rl("ubmad create jetty set priority : 0\n");
 	jetty_cfg.max_send_sge = UBMAD_JFS_MAX_SGE_NUM;
@@ -585,7 +603,7 @@ static void ubmad_tjetty_release_work_handler(struct work_struct *work)
 	unsigned long flag;
 	uint32_t idx;
 
-	/* kref is zero, no concurrent access to ini_rt_hlist. */
+	/* kref is zero, no concurrent access to ini_rt_hlist */
 	for (idx = 0; idx < UBMAD_INI_RTBUFFER_SIZE; idx++) {
 		hlist_for_each_entry_safe(ini_rtbuffer, next,
 					  &tjetty->ini_rt_hlist[idx], node) {
@@ -614,11 +632,6 @@ static void ubmad_tjetty_release_work_handler(struct work_struct *work)
 	vfree(tjetty);
 }
 
-/*
- * The last put may come from any context (rt_work, poster, recv work).
- * Running the teardown inline there would either self-deadlock (the msn
- * cleanup cancels the calling rt_work). Defer to g_ubmad_release_wq
- */
 static void ubmad_release_tjetty(struct kref *kref)
 {
 	struct ubmad_tjetty *tjetty =
@@ -650,6 +663,12 @@ struct ubmad_tjetty *ubmad_import_jetty(struct ubcore_device *device,
 	struct ubcore_tjetty *new_target = NULL;
 	struct ubcore_tjetty_cfg tjetty_cfg = { 0 };
 
+	if (IS_ERR_OR_NULL(rsrc->jetty)) {
+		ubcore_log_err_rl("rsrc jetty not inited, jetty_id: %u.\n",
+				  rsrc->cfg.jetty_id);
+		return ERR_PTR(-ENODEV);
+	}
+
 	/* get first */
 	spin_lock_irqsave(&rsrc->tjetty_hlist_lock, flag);
 	tjetty = ubmad_get_tjetty_lockless(rsrc, hash, dst_eid); // put by user
@@ -671,10 +690,10 @@ struct ubmad_tjetty *ubmad_import_jetty(struct ubcore_device *device,
 	tjetty_cfg.id.id = rsrc->cfg.jetty_id;
 	tjetty_cfg.id.eid = *dst_eid;
 	tjetty_cfg.flag.bs.token_policy = UBCORE_TOKEN_NONE;
-	tjetty_cfg.trans_mode = UBCORE_TP_UM;
+	tjetty_cfg.trans_mode = rsrc->cfg.trans_mode;
 	tjetty_cfg.type = UBCORE_JETTY;
 	tjetty_cfg.eid_index = rsrc->jetty->jetty_cfg.eid_index;
-	tjetty_cfg.tp_type = UBCORE_UTP;
+	tjetty_cfg.tp_type = rsrc->cfg.tp_type;
 	new_target = ubcore_import_jetty(device, &tjetty_cfg, NULL);
 	if (IS_ERR_OR_NULL(new_target)) {
 		ubcore_log_err_rl("import tjetty: %u failed. eid " EID_FMT "\n",
@@ -755,6 +774,7 @@ void ubmad_remove_tjetty(union ubcore_eid *seid,
 	ubcore_log_info_rl("Remove tjetty, leid: " EID_FMT ", reid: " EID_FMT ".\n",
 		      EID_ARGS(rsrc->jetty->jetty_id.eid), EID_ARGS(*seid));
 
+	/* detach under lock, unimport outside as it may sleep in cancel_delayed_work */
 	spin_lock_irqsave(&rsrc->tjetty_hlist_lock, flag);
 	hlist_for_each_entry_safe(tjetty, next, &rsrc->tjetty_hlist[hash],
 				  node) {
@@ -907,15 +927,22 @@ unreg_send_seg:
 
 static void ubmad_destroy_seg(struct ubmad_jetty_resource *rsrc)
 {
-	ubmad_destroy_bitmap(rsrc->recv_seg_bitmap);
-	rsrc->recv_seg_bitmap = NULL;
-	ubmad_unregister_seg(rsrc->recv_seg);
-	rsrc->recv_seg = NULL;
+	struct ubcore_target_seg *send_seg = rsrc->send_seg;
+	struct ubcore_target_seg *recv_seg = rsrc->recv_seg;
+	struct ubmad_bitmap *send_seg_bitmap = rsrc->send_seg_bitmap;
+	struct ubmad_bitmap *recv_seg_bitmap = rsrc->recv_seg_bitmap;
 
-	ubmad_destroy_bitmap(rsrc->send_seg_bitmap);
+	/* clear before free, see ubmad_uninit_jetty_rsrc() */
+	rsrc->recv_seg_bitmap = NULL;
+	rsrc->recv_seg = NULL;
 	rsrc->send_seg_bitmap = NULL;
-	ubmad_unregister_seg(rsrc->send_seg);
 	rsrc->send_seg = NULL;
+
+	ubmad_destroy_bitmap(recv_seg_bitmap);
+	ubmad_unregister_seg(recv_seg);
+
+	ubmad_destroy_bitmap(send_seg_bitmap);
+	ubmad_unregister_seg(send_seg);
 }
 
 /* jetty rsrc */
@@ -948,7 +975,7 @@ static int ubmad_init_jetty_rsrc(struct ubmad_jetty_resource *rsrc,
 	}
 	rsrc->jfc_r = jfc_r;
 
-	jfr = ubmad_create_jfr(agent_priv, jfc_r, rsrc->cfg.recv_sge_num);
+	jfr = ubmad_create_jfr(agent_priv, jfc_r, &rsrc->cfg);
 	if (IS_ERR_OR_NULL(jfr)) {
 		ubcore_log_err_rl("fail to create jfr. dev_name: %s\n",
 			     device->dev_name);
@@ -979,12 +1006,10 @@ static int ubmad_init_jetty_rsrc(struct ubmad_jetty_resource *rsrc,
 		goto del_jetty;
 	}
 
-	/* tjetty */
 	for (idx = 0; idx < UBMAD_MAX_TJETTY_NUM; idx++)
 		INIT_HLIST_HEAD(&rsrc->tjetty_hlist[idx]);
 	spin_lock_init(&rsrc->tjetty_hlist_lock);
 
-	/* first batch of post_recv */
 	for (idx = 0; idx < rsrc->cfg.recv_sge_num; idx++) {
 		ret = ubmad_post_recv(rsrc);
 		if (ret != 0) {
@@ -1043,13 +1068,22 @@ static void ubmad_delete_jfc(struct ubcore_jfc *jfc)
 }
 
 static void ubmad_uninit_jetty_rsrc(struct ubmad_jetty_resource *rsrc,
-				     bool need_uninit_msn)
+						bool need_uninit_msn)
 {
 	struct ubmad_tjetty *tjetty;
 	struct hlist_node *next;
 	struct hlist_head rm_tjetty_list;
 	unsigned long flag;
 	int i;
+	struct ubcore_jetty *jetty = rsrc->jetty;
+	struct ubcore_jfr *jfr = rsrc->jfr;
+	struct ubcore_jfc *jfc_r = rsrc->jfc_r;
+	struct ubcore_jfc *jfc_s = rsrc->jfc_s;
+
+	rsrc->jetty = NULL;
+	rsrc->jfr = NULL;
+	rsrc->jfc_r = NULL;
+	rsrc->jfc_s = NULL;
 
 	/* like remove tjetty, detach to avoid sleep in lock
 		because of cancel_delayed_work */
@@ -1077,17 +1111,10 @@ static void ubmad_uninit_jetty_rsrc(struct ubmad_jetty_resource *rsrc,
 	}
 
 	ubmad_destroy_seg(rsrc);
-	ubmad_delete_jetty(rsrc->jetty);
-	rsrc->jetty = NULL;
-
-	ubmad_delete_jfr(rsrc->jfr);
-	rsrc->jfr = NULL;
-
-	ubmad_delete_jfc(rsrc->jfc_r);
-	rsrc->jfc_r = NULL;
-
-	ubmad_delete_jfc(rsrc->jfc_s);
-	rsrc->jfc_s = NULL;
+	ubmad_delete_jetty(jetty);
+	ubmad_delete_jfr(jfr);
+	ubmad_delete_jfc(jfc_r);
+	ubmad_delete_jfc(jfc_s);
 }
 
 /* device */
@@ -1106,7 +1133,6 @@ static int ubmad_create_device_priv_agent_resources(struct ubmad_agent_priv *age
 		return 0;
 	}
 
-	// todo: maybe eid list leak
 	eid_list = ubcore_get_eid_list(device, &cnt);
 	if (eid_list == NULL || cnt == 0) {
 		ubcore_log_warn_rl(
@@ -1137,8 +1163,8 @@ uninit_rsrc:
 	return ret;
 }
 
-static void ubmad_destroy_device_priv_agent_resources(
-	struct ubmad_agent_priv *agent_priv, bool need_uninit_msn)
+static void ubmad_destroy_device_priv_agent_resources(struct ubmad_agent_priv *agent_priv,
+			bool need_uninit_msn)
 {
 	int i;
 
@@ -1359,13 +1385,6 @@ void ubmad_uninit(void)
 	(void)ubcore_unregister_main_ue_eid_event_cb(ubmad_on_main_ue_eid_event);
 	ubcore_unregister_client(&g_ubmad_client);
 
-	/*
-	 * Agents are unregistered by their owners (ubcm) before ubmad_uninit(),
-	 * but the final kref may still be held by an in-flight work, and the
-	 * release is deferred to g_ubmad_release_wq. Wait until all agents are
-	 * fully released, otherwise a late put could queue_work() on a freed
-	 * release wq (and run module text being unloaded).
-	 */
 	if (atomic_read(&g_ubmad_agent_cnt) != 0)
 		wait_for_completion(&g_ubmad_agents_released);
 	destroy_workqueue(g_ubmad_release_wq);
@@ -1399,7 +1418,7 @@ static void ubmad_agent_release_work_handler(struct work_struct *work)
 	if (!IS_ERR_OR_NULL(agent_priv->rt_wq))
 		drain_workqueue(agent_priv->rt_wq);
 
-	/* has drain rt_wq, no in-flight work, so the tjetty msn cleanup inline */
+	/* destroyed agent resources */
 	ubmad_destroy_device_priv_agent_resources(agent_priv, true);
 
 	if (!IS_ERR_OR_NULL(agent_priv->rt_wq))
@@ -1422,11 +1441,6 @@ static void ubmad_release_agent_priv(struct kref *kref)
 	struct ubmad_agent_priv *agent_priv =
 		container_of(kref, struct ubmad_agent_priv, kref);
 
-	/*
-	 * The last kref is often dropped by the agent's own work handler
-	 * Draining or destroying that wq in its own work context self-deadlocks,
-	 * so defer release to g_ubmad_release_wq instead.
-	 */
 	INIT_WORK(&agent_priv->release_work, ubmad_agent_release_work_handler);
 	if (queue_work(g_ubmad_release_wq, &agent_priv->release_work) == 0) {
 		/* should not happen: release work is queued only once */
@@ -1511,6 +1525,18 @@ static int ubmad_check_agent_cfg(const struct ubmad_agent_cfg *cfg)
 			ubcore_log_err_rl(
 				"invalid jetty cfg, index: %u, send_sge_num: %u, recv_sge_num: %u.\n",
 				    i, jetty_cfg->send_sge_num, jetty_cfg->recv_sge_num);
+			return -EINVAL;
+		}
+		if (!ubcore_check_trans_mode_valid(jetty_cfg->trans_mode)) {
+			ubcore_log_err_rl(
+				"invalid jetty cfg, index: %u, trans_mode: %u.\n",
+				i, jetty_cfg->trans_mode);
+			return -EINVAL;
+		}
+		if ((uint32_t)jetty_cfg->tp_type > (uint32_t)UBCORE_UTP) {
+			ubcore_log_err_rl(
+				"invalid jetty cfg, index: %u, tp_type: %u.\n",
+				i, jetty_cfg->tp_type);
 			return -EINVAL;
 		}
 		/* check jetty id duplicate */

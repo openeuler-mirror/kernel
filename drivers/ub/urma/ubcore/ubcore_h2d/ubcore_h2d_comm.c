@@ -7,11 +7,6 @@
  * Create: 2026-11-03
  * Note:
  * History: 2026-11-03: Create file
- * History: 2026-11-06: Implement opt dispatch, sync send and set_log_level
- * History: 2026-11-06: Move set_log_level to ubcore_h2d_query.c
- * History: 2026-11-06: Move init / uninit opt registration to ubcore_h2d_main.c
- * History: 2026-11-06: Move the opt table and request / response handling to agent.c
- * History: 2026-11-06: Host the static hdp post primitive (from the agent layer)
  */
 
 #include <linux/errno.h>
@@ -121,56 +116,64 @@ int ubcore_h2d_send_response(struct ubcore_h2d_context *ctx, const union ubcore_
 /* ---------- sync send ---------- */
 
 /* Core of the h2d sync send: one ubcore_session per request, msn = session id,
- * response routed back by the recv handler through the session xarray. */
-int ubcore_h2d_sync_send(struct ubcore_h2d_context *ctx, uint16_t hdp_msg_type,
-			 uint16_t cap, uint16_t flag, const void *data, uint32_t data_len,
-			 void *resp, uint32_t resp_cap, uint32_t *resp_len)
+ * response routed back by the recv handler through the session xarray. The
+ * inline response area is capped by the caller's resp_cap. */
+static int ubcore_h2d_do_sync_send(struct ubcore_h2d_context *ctx,
+				   const union ubcore_eid *dst_eid,
+				   uint16_t hdp_msg_type,
+				   const void *data, uint32_t data_len,
+				   void *resp, uint32_t resp_cap,
+				   uint32_t *resp_len, uint32_t timeout)
 {
-	struct ubcore_h2d_session_data *sd;
+	struct ubcore_h2d_session_data *session_data;
 	struct ubcore_session *session;
 	uint16_t resp_msg_type;
+	uint16_t cap;
 	int ret;
 
-	if (IS_ERR_OR_NULL(ctx) || IS_ERR_OR_NULL(ctx->agent) ||
-	    (data == NULL && data_len != 0) || (resp == NULL && resp_cap != 0)) {
+	if (IS_ERR_OR_NULL(ctx) || IS_ERR_OR_NULL(dst_eid) ||
+	    IS_ERR_OR_NULL(ctx->agent) ||
+	    (data == NULL && data_len != 0) || (resp == NULL && resp_cap != 0) ||
+	    resp_len == NULL) {
 		ubcore_log_err_rl("Invalid parameter.\n");
 		return -EINVAL;
 	}
+
 	if (data_len > UBCORE_H2D_MAX_REQ_LEN ||
 	    data_len > UBCORE_H2D_HDP_MAX_DATA_LEN) {
 		ubcore_log_err_rl("h2d req data len %u too long.\n", data_len);
 		return -E2BIG;
 	}
-	/* even request types only, and the response type must be defined */
+
+	/* request types only even numbers, response type must be odd */
 	if ((hdp_msg_type & 1U) != 0 ||
 	    (uint32_t)(hdp_msg_type | 1U) >= UBCORE_H2D_HDP_MSG_TYPE_MAX) {
 		ubcore_log_err_rl("Invalid h2d req msg_type: %u.\n", hdp_msg_type);
 		return -EINVAL;
 	}
 	resp_msg_type = (uint16_t)(hdp_msg_type | 1U);
+	cap = (uint16_t)min_t(uint32_t, resp_cap, (uint32_t)U16_MAX);
 
-	sd = kzalloc(sizeof(*sd), GFP_KERNEL);
-	if (sd == NULL)
+	session_data = kzalloc(sizeof(*session_data), GFP_KERNEL);
+	if (session_data == NULL)
 		return -ENOMEM;
-	sd->dev = ctx->ub_dev;
-	sd->resp_msg_type = resp_msg_type;
-	sd->resp = resp;
-	sd->resp_cap = resp_cap;
-	sd->resp_len = 0;
-	/* stays ETIMEDOUT when no valid response arrives in time */
-	sd->status = UBCORE_H2D_STATUS_ETIMEDOUT;
+	session_data->dev = ctx->ub_dev;
+	session_data->resp_msg_type = resp_msg_type;
+	session_data->resp = resp;
+	session_data->resp_cap = resp_cap;
+	session_data->resp_len = 0;
+	session_data->status = UBCORE_H2D_STATUS_ETIMEDOUT;
 
-	/* session data is freed by kfree on the last session ref release */
-	session = ubcore_session_create(ctx->ub_dev, sd,
-					ubcore_get_conn_timeout(), NULL, NULL);
+	session = ubcore_session_create(ctx->ub_dev, session_data, timeout,
+					NULL, NULL);
 	if (session == NULL) {
-		kfree(sd);
+		kfree(session_data);
 		return -ENOMEM;
 	}
-	sd->msn = ubcore_session_get_id(session);
+	session_data->msn = ubcore_session_get_id(session);
 
-	ret = ubcore_h2d_post_hdp(ctx, NULL, UBMAD_GEN_DATA,
-				  hdp_msg_type, sd->msn, cap, flag, data,
+	ret = ubcore_h2d_post_hdp(ctx, dst_eid, UBMAD_GEN_DATA,
+				  hdp_msg_type, session_data->msn, cap, 0, data,
 				  data_len);
 	if (ret != 0) {
 		/* no response will ever arrive: fail the session at once */
@@ -181,44 +184,32 @@ int ubcore_h2d_sync_send(struct ubcore_h2d_context *ctx, uint16_t hdp_msg_type,
 
 	ubcore_session_wait(session);
 
-	/* read the results before releasing the last session ref frees sd */
-	if (resp_len != NULL)
-		*resp_len = sd->resp_len;
-	ret = ubcore_h2d_status_to_errno(sd->status);
+	*resp_len = session_data->resp_len;
+	ret = ubcore_h2d_status_to_errno(session_data->status);
 
 	ubcore_session_ref_release(session);
 	return ret;
 }
 
 int ubcore_h2d_normal_sync_send(struct ubcore_h2d_context *ctx,
-				const void *req, uint32_t req_len,
+				const union ubcore_eid *dst_eid,
+				uint16_t hdp_msg_type,
+				const void *data, uint32_t data_len,
 				void *resp, uint32_t resp_cap, uint32_t *resp_len)
 {
-	const struct ubcore_h2d_hdp_base_header *hdr;
-	uint16_t msg_type;
-	uint16_t flag;
-	uint32_t cap;
+	return ubcore_h2d_do_sync_send(ctx, dst_eid, hdp_msg_type, data,
+				       data_len, resp, resp_cap, resp_len,
+				       ubcore_get_conn_timeout());
+}
 
-	if (IS_ERR_OR_NULL(ctx) || IS_ERR_OR_NULL(req) ||
-	    req_len < (uint32_t)sizeof(struct ubcore_h2d_hdp_base_header)) {
-		ubcore_log_err_rl("Invalid parameter.\n");
-		return -EINVAL;
-	}
-
-	/* the caller fills version / msg_type / flag; length / msn / cap are
-	 * managed by ubcore_h2d_sync_send / ubcore_h2d_post_hdp */
-	hdr = (const struct ubcore_h2d_hdp_base_header *)req;
-	if (hdr->version != UBCORE_H2D_HDP_VERSION) {
-		ubcore_log_err_rl("Invalid hdp version: %u.\n", hdr->version);
-		return -EPROTO;
-	}
-	msg_type = hdr->msg_type;
-	flag = hdr->flag;
-	/* cap: byte capacity of the response data area, clamped to u16 */
-	cap = min_t(uint32_t, resp_cap, (uint32_t)U16_MAX);
-
-	return ubcore_h2d_sync_send(ctx, msg_type, cap, flag,
-				   (const uint8_t *)req + sizeof(*hdr),
-				   req_len - (uint32_t)sizeof(*hdr),
-				   resp, resp_cap, resp_len);
+int ubcore_h2d_write_sync_send(struct ubcore_h2d_context *ctx,
+			       const union ubcore_eid *dst_eid,
+			       uint16_t hdp_msg_type,
+			       const void *data, uint32_t data_len,
+			       void *resp, uint32_t resp_cap,
+			       uint32_t *resp_len)
+{
+	return ubcore_h2d_do_sync_send(ctx, dst_eid, hdp_msg_type, data,
+				       data_len, resp, resp_cap, resp_len,
+				       UBCORE_CONN_MAX_TIMEOUT);
 }

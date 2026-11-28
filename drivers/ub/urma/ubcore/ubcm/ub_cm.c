@@ -43,6 +43,8 @@ static const struct ubmad_jetty_cfg g_ubcm_jetty_cfg[] = {
 		.write_sge_num = 0,
 		.max_write_len = 0,
 		.reliable = true,
+		.tp_type = UBCORE_UTP,
+		.trans_mode = UBCORE_TP_UM,
 	},
 	{
 		.jetty_id = UBMAD_CM_JETTY_ID_1,
@@ -52,6 +54,8 @@ static const struct ubmad_jetty_cfg g_ubcm_jetty_cfg[] = {
 		.write_sge_num = 0,
 		.max_write_len = 0,
 		.reliable = true,
+		.tp_type = UBCORE_UTP,
+		.trans_mode = UBCORE_TP_UM,
 	},
 };
 

@@ -5,12 +5,8 @@
  * Description: ubcore H2D internal types
  * Author: Xu Chao
  * Create: 2026-11-06
- * Note: included by ubcore_h2d.h, do not include elsewhere directly
+ * Note:
  * History: 2026-11-06: Create file
- * History: 2026-11-06: Move the interface declarations to ubcore_h2d.h
- * History: 2026-11-06: Add the ubcore_h2d_route type and the npu count macro
- * History: 2026-11-07: Host all structs, included by ubcore_h2d.h
- * History: 2026-11-09: Make the write gate per context
  */
 
 #ifndef UBCORE_H2D_TYPES_H
@@ -29,7 +25,7 @@
 
 /* sge size of the h2d agent jetty: covers the ubmad msg header, the hdp
  * base header and a full request / inline response */
-#define UBCORE_H2D_SGE_SIZE 8192U
+#define UBCORE_H2D_SGE_SIZE 4096U
 
 /* jfs / jfr depth of the h2d agent: query-like traffic, low volume */
 #define UBCORE_H2D_JFS_DEPTH 64U
@@ -48,30 +44,30 @@
 	(UBCORE_H2D_HDP_MAX_DATA_LEN - \
 	(uint32_t)sizeof(struct ubcore_h2d_hdp_resp_meta))
 
-/*
- * Write gate of one h2d context: at most one write is in flight per ctx.
- * msn / dst_eid are valid only while the gate is held.
- */
-struct ubcore_h2d_write_gate {
-	atomic_t held;			/* 0: free, 1: held */
-	uint32_t msn;			/* msn of the in-flight write */
-	union ubcore_eid dst_eid;	/* dst eid of the in-flight write */
+struct ubcore_h2d_write_info {
+	uint32_t msn;
+	uint16_t resp_type;
+	uint16_t reserved;
+	uint32_t write_len;
+	union ubcore_eid dst_eid;
+	struct ubcore_target_seg *src_tseg;
+	struct ubcore_target_seg *dst_tseg;
 };
 
-/*
- * Per ubcore_device h2d context. Every lookup takes a kref; the agent is
- * unregistered only when the last reference drops, so in-flight senders
- * and queued recv works always reach their context. The ubmad recv handler
- * must look the ctx up by device, never use agent->usr_ctx.
- */
+struct ubcore_h2d_write_gate {
+	spinlock_t lock;
+	bool held;
+	struct ubcore_h2d_write_info info;
+};
+
 struct ubcore_h2d_context {
-	struct list_head node;		/* g_ubcore_h2d_ctx_list */
+	struct list_head node;	/* g_ubcore_h2d_ctx_list */
 	struct kref kref;
 
-	struct ubcore_device *ub_dev;	/* use_cnt ref held by the context */
+	struct ubcore_device *ub_dev;
 	struct ubmad_agent *agent;
 
-	struct ubcore_h2d_write_gate write_gate;	/* per ctx write gate */
+	struct ubcore_h2d_write_gate write_gate;
 };
 
 /*
@@ -89,6 +85,11 @@ struct ubcore_h2d_opt {
 		       const struct ubcore_h2d_hdp_base_header *hdr,
 		       const union ubcore_eid *src_eid,
 		       const void *payload, uint32_t payload_len);
+
+	int (*build)(struct ubcore_h2d_context *ctx,
+		     const struct ubcore_h2d_hdp_base_header *hdr,
+		     const void *payload, uint32_t payload_len,
+		     uint32_t buf_len, void *resp_buf, uint32_t *resp_len);
 };
 
 /*
