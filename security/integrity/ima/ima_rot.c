@@ -32,6 +32,7 @@ static struct ima_rot ima_rots[] = {
 		.init = ima_tpm_init,
 		.extend = ima_tpm_extend,
 		.calc_boot_aggregate = ima_tpm_calc_boot_aggregate,
+		.default_pcr = CONFIG_IMA_TPM_MEASURE_PCR_IDX,
 	},
 #endif
 #ifdef CONFIG_HISI_VIRTCCA_GUEST
@@ -40,9 +41,18 @@ static struct ima_rot ima_rots[] = {
 		.init = ima_virtcca_init,
 		.extend = ima_virtcca_extend,
 		.calc_boot_aggregate = ima_calc_virtcca_boot_aggregate,
+		.default_pcr = IMA_VIRTCCA_DEFAULT_PCR,
 	},
 #endif
 };
+
+int ima_rot_get_default_pcr(void)
+{
+	if (ima_rot_inst)
+		return ima_rot_inst->default_pcr;
+
+	return CONFIG_IMA_TPM_MEASURE_PCR_IDX;
+}
 
 static int __init ima_rot_name(char *str)
 {

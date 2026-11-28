@@ -86,9 +86,9 @@ static int __init ima_add_boot_aggregate(void)
 	result = ima_store_template(entry, violation, NULL,
 				    boot_aggregate_name,
 #ifdef CONFIG_IMA_DIGEST_LIST
-				    CONFIG_IMA_MEASURE_PCR_IDX, NULL);
+				    ima_rot_get_default_pcr(), NULL);
 #else
-				    CONFIG_IMA_MEASURE_PCR_IDX);
+				    ima_rot_get_default_pcr());
 #endif
 	if (result < 0) {
 		ima_free_template_entry(entry);
@@ -124,6 +124,17 @@ int __init ima_init(void)
 	ima_rot_inst = ima_rot_init();
 	if (!ima_rot_inst)
 		pr_info("No RoT found, activating RoT-bypass!\n");
+
+#ifdef CONFIG_IMA_DIGEST_LIST
+	/* The selected RoT can override the check done at cmdline parsing. */
+	if (ima_digest_list_pcr == ima_rot_get_default_pcr()) {
+		pr_err("Invalid PCR %d for digest lists, disabling digest list measurements\n",
+		       ima_digest_list_pcr);
+		ima_digest_list_pcr = -1;
+		ima_plus_standard_pcr = false;
+		ima_digest_list_actions &= ~IMA_MEASURE;
+	}
+#endif
 
 	rc = integrity_init_keyring(INTEGRITY_KEYRING_IMA);
 	if (rc)
