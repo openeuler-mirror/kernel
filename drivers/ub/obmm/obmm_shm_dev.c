@@ -31,9 +31,55 @@ static struct device *obmm_shm_rootdev;
 static void obmm_vma_open(struct vm_area_struct *vma)
 {
 	struct obmm_region *reg = vma->vm_file->private_data;
+	struct vm_area_struct *other;
+	uint8_t access;
+	int ret;
 
 	/* atomic to avoid deadlock: update_range holds state_mutex when calling split_vma */
 	atomic_inc(&reg->mmap_count);
+
+	/*
+	 * ->open() is only called for a VMA the kernel derived from an
+	 * existing one, while ->close() releases the ownership counters of
+	 * the VMA's *current* range.  The two derivations need opposite
+	 * treatment:
+	 *
+	 *  - split_vma(): the new VMA is carved out of a VMA that is still in
+	 *    the tree.  The parent's range shrinks when the split completes,
+	 *    so its later ->close() releases only the remaining range and the
+	 *    two closes together partition the range charged at mmap().
+	 *    Charging here as well would over-count the carved-out range for
+	 *    the rest of the region's life.
+	 *
+	 *  - copy_vma() (mremap move): the VMA is duplicated at an address
+	 *    range copy_vma() verified to be empty, and the source keeps its
+	 *    own range.  Until one of them dies the same region pages are
+	 *    covered twice, so the copy must own a counter reference;
+	 *    otherwise the ->close() that mremap's rollback (or a failed
+	 *    vma_link()) runs on the copy would drop the reference the source
+	 *    still holds.
+	 *
+	 * Split and copy are told apart by the address range: at split time
+	 * the new VMA is still inside the parent, whereas a copy never
+	 * intersects an existing VMA.  (fork() also calls ->open(), after
+	 * linking the VMA, but OBMM VMAs are VM_DONTCOPY.)
+	 */
+	other = find_vma_intersection(vma->vm_mm, vma->vm_start, vma->vm_end);
+	if (other && other != vma)
+		return;
+
+	if (vma->vm_file->f_flags & O_SYNC)
+		return;
+
+	access = vm_flags_to_access(vma->vm_flags);
+	mutex_lock(&reg->state_mutex);
+	ret = update_vma_perm_count(reg, vma->vm_pgoff,
+				    (vma->vm_end - vma->vm_start) >> PAGE_SHIFT,
+				    OBMM_SHM_MEM_NO_ACCESS, access, NULL, NULL);
+	mutex_unlock(&reg->state_mutex);
+	if (ret)
+		pr_err("vma open: failed to take ownership counters: vma=[%#lx, %#lx) ret=%pe\n",
+		       vma->vm_start, vma->vm_end, ERR_PTR(ret));
 }
 
 static void obmm_vma_close(struct vm_area_struct *vma)
