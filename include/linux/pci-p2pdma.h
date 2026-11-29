@@ -14,6 +14,9 @@
 #include <linux/pci.h>
 
 struct block_device;
+struct dev_pagemap;
+struct dev_pagemap_ops;
+struct range;
 struct scatterlist;
 
 /**
@@ -33,6 +36,12 @@ int pcim_p2pdma_init(struct pci_dev *pdev);
 struct p2pdma_provider *pcim_p2pdma_provider(struct pci_dev *pdev, int bar);
 int pci_p2pdma_add_resource(struct pci_dev *pdev, int bar, size_t size,
 		u64 offset);
+struct dev_pagemap *pci_p2pdma_alloc_pagemap(struct pci_dev *pdev, int bar,
+					     const struct range *ranges,
+					     int nr_range,
+					     unsigned int vmemmap_shift,
+					     const struct dev_pagemap_ops *ops);
+void pci_p2pdma_free_pagemap(struct dev_pagemap *pgmap);
 size_t pci_p2pdma_max_pagemap_align(struct pci_dev *pdev, int bar,
 				    size_t size, u64 offset);
 int pci_p2pdma_distance_many(struct pci_dev *provider, struct device **clients,
@@ -66,6 +75,19 @@ static inline int pci_p2pdma_add_resource(struct pci_dev *pdev, int bar,
 		size_t size, u64 offset)
 {
 	return -EOPNOTSUPP;
+}
+
+static inline struct dev_pagemap *
+pci_p2pdma_alloc_pagemap(struct pci_dev *pdev, int bar,
+			 const struct range *ranges, int nr_range,
+			 unsigned int vmemmap_shift,
+			 const struct dev_pagemap_ops *ops)
+{
+	return ERR_PTR(-EOPNOTSUPP);
+}
+
+static inline void pci_p2pdma_free_pagemap(struct dev_pagemap *pgmap)
+{
 }
 static inline size_t pci_p2pdma_max_pagemap_align(struct pci_dev *pdev, int bar,
 						  size_t size, u64 offset)

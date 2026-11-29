@@ -474,6 +474,138 @@ pgmap_free:
 }
 EXPORT_SYMBOL_GPL(pci_p2pdma_add_resource);
 
+/**
+ * pci_p2pdma_alloc_pagemap - map PCI BAR ranges as ZONE_DEVICE P2PDMA memory
+ * @pdev: the provider PCI device
+ * @bar: PCI BAR containing @ranges
+ * @ranges: array of CPU physical ranges inside @bar
+ * @nr_range: number of ranges in @ranges (>= 1)
+ * @vmemmap_shift: compound page order for vmemmap (0 for order-0 base pages)
+ * @ops: dev_pagemap_ops for the mapped pages
+ *
+ * Maps @ranges without adding them to a gen_pool or attaching devres actions
+ * for the pagemap to @pdev. The caller must have initialized @pdev with
+ * pcim_p2pdma_init() and owns the returned dev_pagemap, releasing it with
+ * pci_p2pdma_free_pagemap(). The pagemap keeps its own copy of the BAR
+ * provider metadata and a reference on @pdev so it remains safe to unmap
+ * even if the provider driver unbinds.
+ *
+ * Return: Pointer to the mapped &struct dev_pagemap or an ERR_PTR() on error.
+ */
+struct dev_pagemap *pci_p2pdma_alloc_pagemap(struct pci_dev *pdev, int bar,
+					     const struct range *ranges,
+					     int nr_range,
+					     unsigned int vmemmap_shift,
+					     const struct dev_pagemap_ops *ops)
+{
+	struct pci_p2pdma_pagemap *p2p_pgmap;
+	struct p2pdma_provider prov, *mem;
+	struct pci_p2pdma *p2p;
+	struct dev_pagemap *pgmap;
+	resource_size_t bar_start, bar_end;
+	size_t min_align, alloc_size;
+	void *addr;
+	int i;
+
+	if ((unsigned int)bar >= PCI_STD_NUM_BARS || nr_range <= 0 ||
+	    !ops || !ops->page_free)
+		return ERR_PTR(-EINVAL);
+
+	if (!(pci_resource_flags(pdev, bar) & IORESOURCE_MEM) ||
+	    !pci_resource_len(pdev, bar))
+		return ERR_PTR(-EINVAL);
+
+	if (vmemmap_shift) {
+		size_t align;
+
+		if (vmemmap_shift >= BITS_PER_LONG - PAGE_SHIFT)
+			return ERR_PTR(-EINVAL);
+
+		align = (size_t)PAGE_SIZE << vmemmap_shift;
+		if (align != PMD_SIZE && align != PUD_SIZE)
+			return ERR_PTR(-EINVAL);
+		if (!pci_p2pdma_vmemmap_can_optimize(align))
+			return ERR_PTR(-EOPNOTSUPP);
+		min_align = max_t(size_t, memremap_compat_align(), align);
+	} else {
+		min_align = memremap_compat_align();
+	}
+
+	bar_start = pci_resource_start(pdev, bar);
+	bar_end = pci_resource_end(pdev, bar);
+	for (i = 0; i < nr_range; i++) {
+		u64 len;
+
+		if (ranges[i].start > ranges[i].end ||
+		    ranges[i].start < bar_start || ranges[i].end > bar_end)
+			return ERR_PTR(-EINVAL);
+		len = range_len(&ranges[i]);
+		if (!len || !IS_ALIGNED(ranges[i].start | len, min_align))
+			return ERR_PTR(-EINVAL);
+	}
+
+	rcu_read_lock();
+	p2p = rcu_dereference(pdev->p2pdma);
+	if (p2p)
+		prov = p2p->mem[bar];
+	rcu_read_unlock();
+	if (!p2p)
+		return ERR_PTR(-ENODEV);
+
+	mem = kmemdup(&prov, sizeof(*mem), GFP_KERNEL);
+	if (!mem)
+		return ERR_PTR(-ENOMEM);
+
+	alloc_size = struct_size(p2p_pgmap, pgmap.ranges, nr_range);
+	p2p_pgmap = kvzalloc(alloc_size, GFP_KERNEL);
+	if (!p2p_pgmap) {
+		kfree(mem);
+		return ERR_PTR(-ENOMEM);
+	}
+
+	p2p_pgmap->mem = mem;
+	pci_dev_get(pdev);
+
+	pgmap = &p2p_pgmap->pgmap;
+	pgmap->type = MEMORY_DEVICE_PCI_P2PDMA;
+	pgmap->ops = ops;
+	pgmap->vmemmap_shift = vmemmap_shift;
+	pgmap->nr_range = nr_range;
+	memcpy(pgmap->ranges, ranges, nr_range * sizeof(*ranges));
+
+	addr = memremap_pages(pgmap, dev_to_node(&pdev->dev));
+	if (IS_ERR(addr)) {
+		pci_dev_put(pdev);
+		kfree(mem);
+		kvfree(p2p_pgmap);
+		return ERR_CAST(addr);
+	}
+
+	return pgmap;
+}
+EXPORT_SYMBOL_GPL(pci_p2pdma_alloc_pagemap);
+
+/**
+ * pci_p2pdma_free_pagemap - unmap and free a pagemap from pci_p2pdma_alloc_pagemap
+ * @pgmap: pagemap to release
+ */
+void pci_p2pdma_free_pagemap(struct dev_pagemap *pgmap)
+{
+	struct pci_p2pdma_pagemap *p2p_pgmap;
+	struct pci_dev *pdev;
+
+	if (!pgmap)
+		return;
+
+	p2p_pgmap = to_p2p_pgmap(pgmap);
+	pdev = to_pci_dev(p2p_pgmap->mem->owner);
+	memunmap_pages(pgmap);
+	pci_dev_put(pdev);
+	kfree(p2p_pgmap->mem);
+	kvfree(p2p_pgmap);
+}
+EXPORT_SYMBOL_GPL(pci_p2pdma_free_pagemap);
+
 /*
  * Note this function returns the parent PCI device with a
  * reference taken. It is the caller's responsibility to drop
