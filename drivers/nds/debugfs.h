@@ -15,7 +15,6 @@ void p2p_debugfs_exit(void);
 int p2p_debugfs_memory_show(struct seq_file *seq, void *unused);
 
 void p2p_stats_io_issued(u32 op, u64 bytes);
-void p2p_stats_io_issue_failed(u32 op);
 /* One issue and one completion for each logical I/O; @err is 0 or -errno. */
 void p2p_stats_io_complete(u32 op, int err);
 
