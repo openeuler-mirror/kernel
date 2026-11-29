@@ -56,17 +56,6 @@ void p2p_stats_io_issued(u32 op, u64 bytes)
 	preempt_enable();
 }
 
-void p2p_stats_io_issue_failed(u32 op)
-{
-	struct p2p_io_stats *stats;
-	u32 index = p2p_io_stats_index(op);
-
-	preempt_disable();
-	stats = this_cpu_ptr(&p2p_io_stats);
-	stats->io_issue_failed[index]++;
-	preempt_enable();
-}
-
 void p2p_stats_io_complete(u32 op, int err)
 {
 	struct p2p_io_stats *stats;
