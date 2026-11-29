@@ -21,12 +21,14 @@
 #include <linux/random.h>
 #include <linux/seq_buf.h>
 #include <linux/xarray.h>
+#include <linux/kabi.h>
 
 struct pci_p2pdma {
 	struct gen_pool *pool;
 	bool p2pmem_published;
 	struct xarray map_types;
-	struct p2pdma_provider mem[PCI_STD_NUM_BARS];
+	/* hidden from the kABI checker */
+	KABI_EXTEND(struct p2pdma_provider mem[PCI_STD_NUM_BARS])
 };
 
 struct pci_p2pdma_pagemap {
