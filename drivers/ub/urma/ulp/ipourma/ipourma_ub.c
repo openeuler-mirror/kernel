@@ -352,14 +352,14 @@ free_skb_out:
 	ipourma_advance_tx_tail(priv, tx_req);
 }
 
-static inline int ipourma_get_jetty_index(struct net_device *dev, union ubcore_eid *eid)
+static inline int ipourma_get_eid_index(struct net_device *dev, union ubcore_eid *eid)
 {
 	struct ipourma_dev_priv *priv = netdev_priv(dev);
 
 	for (u32 i = 0; i < UBCORE_MAX_SIP; i++) {
 		if (!eid_is_empty(&priv->eid_info[i].eid)
 				&& ipourma_are_eids_equal(&priv->eid_info[i].eid, eid))
-			return 0;
+			return i;
 	}
 	return -IPOURMA_SRC_IP_ADDR_EID_MISMATCH;
 }
@@ -506,7 +506,7 @@ static void ipourma_import_tjetty_work(struct work_struct *work);
 
 static void ipourma_create_pending_node(struct ipourma_dev_priv *priv,
 			struct sk_buff *skb, union ubcore_eid *src_eid,
-			union ubcore_eid *dst_eid)
+			union ubcore_eid *dst_eid, u32 seid_idx)
 {
 	struct ipourma_tjetty_lru *tjetty_lru = &priv->tjetty_lru;
 	struct ipourma_tjetty_hmap *tjetty_hmap = &tjetty_lru->tjetty_hmap;
@@ -523,6 +523,7 @@ static void ipourma_create_pending_node(struct ipourma_dev_priv *priv,
 
 	tjetty_node->key[0] = *src_eid;
 	tjetty_node->key[1] = *dst_eid;
+	tjetty_node->seid_idx = seid_idx;
 	tjetty_node->state = IPOURMA_TJETTY_PENDING;
 	tjetty_node->tjetty_lru = tjetty_lru;
 	refcount_set(&tjetty_node->refcount, 1);
@@ -548,7 +549,8 @@ create_failed:
 
 static struct ipourma_tjetty_hash_node *ipourma_get_tjetty_node(
 			struct ipourma_dev_priv *priv, struct sk_buff *skb,
-			union ubcore_eid *src_eid, union ubcore_eid *dst_eid)
+			union ubcore_eid *src_eid, union ubcore_eid *dst_eid,
+			u32 seid_idx)
 {
 	struct ipourma_tjetty_lru *tjetty_lru = &priv->tjetty_lru;
 	struct ipourma_tjetty_hash_node *tjetty_node;
@@ -556,7 +558,7 @@ static struct ipourma_tjetty_hash_node *ipourma_get_tjetty_node(
 	spin_lock(&tjetty_lru->lock);
 	tjetty_node = ipourma_lookup_tjetty_node(tjetty_lru, src_eid, dst_eid);
 	if (IS_ERR_OR_NULL(tjetty_node)) {
-		ipourma_create_pending_node(priv, skb, src_eid, dst_eid);
+		ipourma_create_pending_node(priv, skb, src_eid, dst_eid, seid_idx);
 		spin_unlock(&tjetty_lru->lock);
 		return NULL;
 	}
@@ -594,7 +596,7 @@ static void ipourma_import_tjetty_work(struct work_struct *work)
 
 	if (test_bit(IPOURMA_DEV_ADMIN_UP, &priv->flags))
 		tjetty = ipourma_import_jetty(priv->dev, &tjetty_node->key[1],
-				IPOURMA_WELL_KNOWN_JETTY_ID, (u32)READ_ONCE(priv->anchor_eid_idx));
+				IPOURMA_WELL_KNOWN_JETTY_ID, tjetty_node->seid_idx);
 	else
 		tjetty = NULL;
 	spin_lock_bh(&tjetty_lru->lock);
@@ -646,14 +648,15 @@ int ipourma_xmit(struct net_device *dev, struct sk_buff *skb,
 	struct ipourma_tjetty_hash_node *tjetty_node = NULL;
 	struct ipourma_dev_priv *priv = netdev_priv(dev);
 	int ret;
-	u32 jetty_idx;
+	u32 jetty_idx = 0;
+	u32 seid_idx;
 
 	ret = ipourma_add_header(skb);
 	if (ret < 0) {
 		netdev_dbg(dev, "skb headroom too short\n");
 		return IPOURMA_INSUFFICIENT_MEMORY;
 	}
-	ret = ipourma_get_jetty_index(dev, src_eid);
+	ret = ipourma_get_eid_index(dev, src_eid);
 	if (unlikely(ret < 0)) {
 		priv->runtime_stats.tx_stats.ip_eid_not_equal++;
 		netdev_dbg(dev, "%s:IP=0x%llx-0x%llx\n",
@@ -662,9 +665,9 @@ int ipourma_xmit(struct net_device *dev, struct sk_buff *skb,
 			src_eid->in6.interface_id);
 		return IPOURMA_SRC_IP_ADDR_EID_MISMATCH;
 	}
-	jetty_idx = (u32)ret;
+	seid_idx = (u32)ret;
 
-	tjetty_node = ipourma_get_tjetty_node(priv, skb, src_eid, dst_eid);
+	tjetty_node = ipourma_get_tjetty_node(priv, skb, src_eid, dst_eid, seid_idx);
 	if (IS_ERR_OR_NULL(tjetty_node))
 		return IPOURMA_OK;
 
