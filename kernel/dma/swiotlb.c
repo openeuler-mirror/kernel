@@ -261,6 +261,13 @@ int __init swiotlb_init_with_tbl(char *tlb, unsigned long nslabs, int verbose)
 	return 0;
 }
 
+static void *swiotlb_memblock_alloc(unsigned long nslabs, phys_addr_t align)
+{
+	size_t bytes = PAGE_ALIGN(nslabs << IO_TLB_SHIFT);
+
+	return memblock_alloc_low(bytes, align);
+}
+
 /*
  * Statically reserve bounce buffer space and initialize bounce buffer data
  * structures for the software IO TLB used to implement the DMA API.
@@ -270,8 +277,8 @@ swiotlb_init(int verbose)
 {
 	size_t default_size = IO_TLB_DEFAULT_SIZE;
 	unsigned char *vstart;
-	unsigned long bytes;
 	phys_addr_t align = PAGE_SIZE;
+	unsigned long default_nslabs;
 
 	if (cc_platform_has_csv3()) {
 		if (memblock_phys_mem_size() > SZ_1G)
@@ -285,19 +292,29 @@ swiotlb_init(int verbose)
 		io_tlb_nslabs = ALIGN(io_tlb_nslabs, IO_TLB_SEGSIZE);
 	}
 
-	bytes = io_tlb_nslabs << IO_TLB_SHIFT;
+	default_nslabs = io_tlb_nslabs;
 
-	/* Get IO TLB memory from the low pages */
-	vstart = memblock_alloc_low(PAGE_ALIGN(bytes), align);
-	if (vstart && !swiotlb_init_with_tbl(vstart, io_tlb_nslabs, verbose))
+	while ((vstart = swiotlb_memblock_alloc(io_tlb_nslabs, align)) == NULL) {
+		if (io_tlb_nslabs <= IO_TLB_MIN_SLABS)
+			break;
+
+		io_tlb_nslabs = ALIGN(io_tlb_nslabs >> 1, IO_TLB_SEGSIZE);
+	}
+
+	if (vstart && !swiotlb_init_with_tbl(vstart, io_tlb_nslabs, verbose)) {
+		if (default_nslabs != io_tlb_nslabs)
+			pr_info("SWIOTLB bounce buffer size adjusted %lu -> %lu slabs\n",
+				default_nslabs, io_tlb_nslabs);
 		return;
+	}
 
 	if (io_tlb_start) {
 		memblock_free_early(io_tlb_start,
 				    PAGE_ALIGN(io_tlb_nslabs << IO_TLB_SHIFT));
 		io_tlb_start = 0;
 	}
-	pr_warn("Cannot allocate buffer");
+	pr_warn("SWIOTLB: cannot allocate %lu slabs (%zu bytes) of bounce buffer\n",
+		default_nslabs, PAGE_ALIGN(default_nslabs << IO_TLB_SHIFT));
 	no_iotlb_memory = true;
 }
 
