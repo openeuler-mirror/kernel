@@ -84,12 +84,11 @@ struct pending_guest_rd_s {
 };
 
 struct migration_info {
-	unsigned char msk[32];
-	unsigned char rand_iv[32];
-	unsigned char tag[16];
+	__u64 rand_iv;
+	__u64 rd;
 	struct pending_guest_rd_s *pending_guest_rds;
-	unsigned short slot_status;
-	int is_src;
+	__u16 slot_status;
+	__u8 set_key;
 };
 
 struct virtcca_migvm_info {
@@ -98,9 +97,7 @@ struct virtcca_migvm_info {
 		OP_MIGRATE_SET_SLOT,
 		OP_MIGRATE_PEEK_RDS
 	} ops;
-	/* if ops == OP_MIGRATE_GET_ATTR, the size is sizeof(content) */
 	void *content;
-	/* if ops == OP_MIGRATE_SET_SLOT, the size is sizeof(guest_rd) */
 	unsigned long long guest_rd;
 	unsigned long size;
 };
