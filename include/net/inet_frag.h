@@ -92,7 +92,7 @@ struct inet_frag_queue {
 	int			meat;
 	__u8			flags;
 	u16			max_size;
-	unsigned int		truesize;
+	KABI_FILL_HOLE(unsigned int truesize)
 	struct fqdir		*fqdir;
 	struct rcu_head		rcu;
 };
