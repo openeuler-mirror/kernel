@@ -275,6 +275,11 @@ static int __init cmdline_parse_csv_cma_pct(char *str)
 }
 early_param("csv_mem_percentage", cmdline_parse_csv_cma_pct);
 
+bool cc_platform_has_csv3(void)
+{
+	return csv3_active();
+}
+
 static int __init cmdline_parse_csv_smcr_size(char *str)
 {
 	unsigned long size;
