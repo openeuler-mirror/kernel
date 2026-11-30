@@ -2018,8 +2018,10 @@ static int __set_memory_enc_dec(unsigned long addr, int numpages, bool enc)
 	 * by secure processor. Private pages live in isolated memory region,
 	 * while shared pages live out of isolated memory region.
 	 */
-	if (csv3_active())
+	if (csv3_active()) {
 		csv_memory_enc_dec(addr, numpages, enc);
+		clflush_cache_range((void *)addr, numpages << PAGE_SHIFT);
+	}
 
 	/*
 	 * Notify hypervisor that a given memory range is mapped encrypted
