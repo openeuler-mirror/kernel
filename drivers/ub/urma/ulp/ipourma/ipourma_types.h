@@ -284,6 +284,7 @@ struct ipourma_tjetty_hash_node {
 	struct hlist_node hlist;
 	struct list_head lru_list;
 	union ubcore_eid key[2];
+	u32 seid_idx;
 	enum ipourma_tjetty_state state;
 	struct ubcore_tjetty *tjetty;
 	refcount_t refcount;
