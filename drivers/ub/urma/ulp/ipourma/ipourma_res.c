@@ -767,6 +767,8 @@ void ipourma_uninit_tjetty_hmap(struct net_device *dev)
 {
 	struct ipourma_dev_priv *priv = netdev_priv(dev);
 
+	if (IS_ERR_OR_NULL(priv->tjetty_lru.tjetty_hmap.buckets))
+		return;
 	cancel_delayed_work_sync(&priv->tjetty_lru.tjetty_aging_work);
 	ipourma_lru_clear(&priv->tjetty_lru);
 	kfree(priv->tjetty_lru.tjetty_hmap.buckets);
