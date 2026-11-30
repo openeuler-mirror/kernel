@@ -526,6 +526,7 @@
 /drivers/mtd/nand/raw/intel-nand-controller.c @zeng_zhaorong @juntianlinux
 /drivers/mtd/nand/raw/nand_amd.c @kile2009 @sming56_admin
 /drivers/mux/ @chen-jun-hw
+/drivers/nds/ @htforge
 /drivers/net/ @yuehaibing_planb
 /drivers/net/ethernet/hisilicon/hns3/ @WangBoe2022 @linyunsheng
 /drivers/net/ethernet/hisilicon/hns/ @WangBoe2022 @linyunsheng
@@ -1840,6 +1841,7 @@
 /include/uapi/linux/nbd* @zhangyi089
 /include/uapi/linux/ncsi.h @yuehaibing_planb
 /include/uapi/linux/ndctl.h @chen-jun-hw
+/include/uapi/linux/p2p_dev_uapi.h @htforge
 /include/uapi/linux/neighbour.h @yuehaibing_planb
 /include/uapi/linux/net.h @yuehaibing_planb
 /include/uapi/linux/net_* @yuehaibing_planb
@@ -2222,8 +2224,10 @@
 /tools/arch/x86/include/asm/amd-ibs.h @kile2009 @sming56_admin
 /tools/arch/loongarch/ @lixuefeng-loongson @gaojuxin09 @robinorg @bibo_mao
 /tools/arch/sw_64/ @guzitao
+/tools/include/uapi/linux/p2p_dev_uapi.h @htforge
 /tools/lib/ @UNMAINTAINED
 /tools/lib/bpf/ @xukuohai @yeweihua999
+/tools/lib/nds/ @htforge
 /tools/lib/perf/ @xukuohai @SuperSix173 @stavewu
 /tools/lib/traceevent/ @xukuohai @yeweihua999
 /tools/perf/ @xukuohai @SuperSix173 @stavewu

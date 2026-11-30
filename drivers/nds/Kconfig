@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: GPL-2.0-only
+
+menu "NDS Support"
+
+config NDS
+	tristate "NDS NVMe peer-to-peer I/O"
+	depends on m
+	depends on PCI_P2PDMA
+	depends on BLOCK && BLK_DEV_NVME
+	default m
+	help
+	  NDS provides a character device and UAPI for PCI P2PDMA I/O
+	  against registered device memory (e.g. NPU HBM).
+
+	  This driver can only be built as a module. The module will be
+	  called p2p_dev.
+
+	  If unsure, say N.
+
+endmenu
