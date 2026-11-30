@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: GPL-2.0
+config RNS
+	tristate "RNS task-attributed file history"
+	depends on m
+	depends on ARM64 || X86_64
+	depends on BPF_LSM && DEBUG_INFO_BTF_MODULES && SECURITY_PATH
+	depends on SECURITY_NETWORK
+	depends on DYNAMIC_FTRACE_WITH_ARGS || DYNAMIC_FTRACE_WITH_REGS
+	depends on KPROBES
+	help
+	  Record supported filesystem modifications by explicitly attributed
+	  tasks and restore them to application checkpoints. RNS maintains
+	  file history; it does not checkpoint process memory or CPU state.
+
+	  This builds the rns module. The matching BPF programs, loader and
+	  application library are in tools/rns.
+	  See Documentation/admin-guide/rns.md for configuration and usage.

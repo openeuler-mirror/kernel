@@ -1,0 +1,17 @@
+[Unit]
+Description=RNS kernel capture runtime
+After=local-fs.target
+RequiresMountsFor=/sys/fs/bpf
+
+[Service]
+Type=forking
+PIDFile=/run/rns/service-pid
+ExecStart=/usr/sbin/rnsctl --service-start
+ExecStop=/usr/sbin/rnsctl --service-stop ${MAINPID}
+TimeoutStartSec=infinity
+TimeoutStopSec=infinity
+KillMode=none
+Restart=no
+
+[Install]
+WantedBy=multi-user.target
