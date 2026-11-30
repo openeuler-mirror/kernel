@@ -103,7 +103,8 @@ static inline int convert_error(struct zcrypt_queue *zq,
 	case REP88_ERROR_KEY_TYPE:		 /* 0x34 */
 		/* RY indicates malformed request */
 		if (ehdr->reply_code == REP82_ERROR_FILTERED_BY_HYPERVISOR &&
-		    ehdr->type == TYPE86_RSP_CODE) {
+		    ehdr->type == TYPE86_RSP_CODE &&
+		    reply->len >= sizeof(*t86hdr)) {
 			ZCRYPT_DBF_WARN("%s dev=%02x.%04x RY=0x%02x apfs=0x%x => rc=EINVAL\n",
 					__func__, card, queue,
 					ehdr->reply_code, t86hdr->fmt2.apfs);
@@ -122,7 +123,8 @@ static inline int convert_error(struct zcrypt_queue *zq,
 		atomic_set(&zcrypt_rescan_req, 1);
 		/* For type 86 response show the apfs value (failure reason) */
 		if (ehdr->reply_code == REP82_ERROR_TRANSPORT_FAIL &&
-		    ehdr->type == TYPE86_RSP_CODE) {
+		    ehdr->type == TYPE86_RSP_CODE &&
+		    reply->len >= sizeof(*t86hdr)) {
 			ZCRYPT_DBF_WARN(
 				"%s dev=%02x.%04x RY=0x%02x apfs=0x%x => bus rescan, rc=EAGAIN\n",
 				__func__, card, queue, ehdr->reply_code,
