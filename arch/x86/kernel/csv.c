@@ -371,3 +371,72 @@ void csv_memory_enc_dec(u64 vaddr, u64 pages, bool enc)
 
 	__csv3_memory_enc_dec(csv3_secure_call, vaddr & PAGE_MASK, pages, enc);
 }
+
+int csv3_issue_request_rtmr(void *req_buffer, size_t buffer_size)
+{
+	struct secure_call_pages *sc_page_info;
+	struct csv3_secure_call_cmd *sc_wr, *sc_rd;
+	unsigned long flags;
+	int sc_page_idx;
+	enum csv3_secure_command_type sc_return_code;
+
+	/*
+	 * The subcommand buffer is supplied by the caller and must fit in the
+	 * RTMR area of the secure call page, otherwise the copies below would
+	 * overflow the csv_rtmr_subcmd member.
+	 */
+	if (!req_buffer ||
+	    buffer_size < sizeof(struct csv_rtmr_subcmd_hdr) ||
+	    buffer_size > sizeof(((struct csv3_secure_call_cmd *)0)->csv_rtmr_subcmd))
+		return -EINVAL;
+
+	/*
+	 * secure call pages needs to access with IRQs disabled because it is
+	 * using a per-CPU data.
+	 */
+	local_irq_save(flags);
+
+	sc_page_info = this_cpu_read(secure_call_data);
+	if (!sc_page_info) {
+		local_irq_restore(flags);
+		return -EIO;
+	}
+
+	sc_page_idx = this_cpu_read(secure_call_page_idx);
+
+	sc_wr = sc_page_idx ? &sc_page_info->page_a : &sc_page_info->page_b;
+	sc_rd = sc_page_idx ? &sc_page_info->page_b : &sc_page_info->page_a;
+
+	sc_wr->cmd_type = CSV3_SECURE_CMD_RTMR;
+	sc_wr->nums = 1;
+	sc_wr->unused = 0;
+	/* The RTMR subcommand buffer lives in the secure call page. */
+	memcpy((void *)&sc_wr->csv_rtmr_subcmd, req_buffer, buffer_size);
+
+	/*
+	 * Write command in sc_wr must be done before retrieve status code
+	 * from sc_rd, and it's ensured by the smp_mb below.
+	 */
+	smp_mb();
+
+	sc_return_code = sc_rd->cmd_type;
+
+	/* If the firmware support RTMR, copy the response data. */
+	if (sc_return_code == CSV3_SECURE_CMD_ACK)
+		memcpy(req_buffer, &sc_rd->csv_rtmr_subcmd, buffer_size);
+
+	this_cpu_write(secure_call_page_idx, sc_page_idx ^ 1);
+
+	/* Leave per-CPU data access */
+	local_irq_restore(flags);
+
+	/* Print return code of the secure call */
+	print_secure_call_error(sc_return_code);
+
+	/*
+	 * If the secure call returns an error, the RTMR is considered
+	 * unsupported.
+	 */
+	return sc_return_code == CSV3_SECURE_CMD_ACK ? 0 : -ENODEV;
+}
+EXPORT_SYMBOL_GPL(csv3_issue_request_rtmr);
