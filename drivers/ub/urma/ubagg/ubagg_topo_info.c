@@ -8,20 +8,19 @@
  * Note:
  * History: 2025-06-07 Create file
  */
+#include <linux/rcupdate.h>
+#include <linux/refcount.h>
+#include <linux/mutex.h>
 #include <linux/slab.h>
 #include <linux/sort.h>
 #include <linux/string.h>
 #include <linux/uaccess.h>
-#include <linux/vmalloc.h>
+#include "ubagg_device.h"
 #include "ubagg_log.h"
 #include "ubagg_topo_info.h"
 
-/*
- * Topology updates and lookups run in separate phases. The caller guarantees
- * that create, update, and delete operations do not overlap topology readers,
- * so the global topology map and its EID index need no internal locking.
- */
-static struct ubagg_topo_map *g_topo_map;
+/* Immutable snapshots: RCU for bounded queries, references for sleeping users. */
+static DEFINE_MUTEX(g_topo_mutex);
 
 struct ubagg_topo_eid_index_entry {
 	union ubcore_eid eid;
@@ -29,51 +28,63 @@ struct ubagg_topo_eid_index_entry {
 	uint32_t dev_idx;
 };
 
-static struct ubagg_topo_eid_index_entry *g_topo_eid_index;
-static size_t g_topo_eid_index_cnt;
+struct ubagg_topo {
+	refcount_t refs;
+	struct ubagg_topo_eid_index_entry *index;
+	size_t index_cnt;
+	u32 node_num;
+	struct ubagg_topo_node topo_infos[];
+};
 
-static void ubagg_invalidate_topo_eid_index(void)
+static struct ubagg_topo __rcu *g_topo;
+
+static void ubagg_topo_free(struct ubagg_topo *topo)
 {
-	struct ubagg_topo_eid_index_entry *old_index;
-
-	old_index = g_topo_eid_index;
-	g_topo_eid_index = NULL;
-	g_topo_eid_index_cnt = 0;
-
-	kvfree(old_index);
-}
-
-struct ubagg_topo_map *
-create_global_ubagg_topo_map(struct ubagg_topo_node *topo_infos,
-			     uint32_t node_num)
-{
-	g_topo_map = create_ubagg_topo_map_from_user(topo_infos, node_num);
-	return g_topo_map;
-}
-
-void delete_global_ubagg_topo_map(void)
-{
-	if (g_topo_map == NULL)
+	if (topo == NULL)
 		return;
-	ubagg_invalidate_topo_eid_index();
-	delete_ubagg_topo_map(g_topo_map);
-	g_topo_map = NULL;
+	kvfree(topo->index);
+	kvfree(topo);
 }
 
-struct ubagg_topo_map *get_global_ubagg_map(void)
+/* The published reference is retained until the RCU grace period ends. */
+static struct ubagg_topo *ubagg_topo_get(void)
 {
-	return g_topo_map;
+	struct ubagg_topo *topo;
+
+	rcu_read_lock();
+	topo = rcu_dereference(g_topo);
+	if (topo != NULL)
+		refcount_inc(&topo->refs);
+	rcu_read_unlock();
+	return topo;
 }
 
-struct ubagg_topo_node *get_current_topo_node(void)
+/* Process context only: final release can free vmalloc-backed storage. */
+static void ubagg_topo_put(struct ubagg_topo *topo)
 {
-	if (g_topo_map == NULL)
-		return NULL;
+	if (topo != NULL && refcount_dec_and_test(&topo->refs))
+		ubagg_topo_free(topo);
+}
 
-	for (uint32_t i = 0; i < g_topo_map->node_num; i++)
-		if (g_topo_map->topo_infos[i].is_current)
-			return &g_topo_map->topo_infos[i];
-	return NULL;
+/* Caller must hold g_topo_mutex; consumes the new published reference. */
+static void ubagg_topo_replace(struct ubagg_topo *topo)
+{
+	struct ubagg_topo *old;
+
+	old = rcu_dereference_protected(g_topo,
+				      lockdep_is_held(&g_topo_mutex));
+	rcu_assign_pointer(g_topo, topo);
+	if (old != NULL) {
+		synchronize_rcu();
+		ubagg_topo_put(old);
+	}
+}
+
+void ubagg_topo_clear(void)
+{
+	mutex_lock(&g_topo_mutex);
+	ubagg_topo_replace(NULL);
+	mutex_unlock(&g_topo_mutex);
 }
 
 static int ubagg_topo_eid_index_cmp(const void *lhs, const void *rhs)
@@ -92,113 +103,196 @@ static int ubagg_topo_eid_index_cmp(const void *lhs, const void *rhs)
 	return 0;
 }
 
-static void ubagg_fill_topo_eid_index_entry(
-	struct ubagg_topo_eid_index_entry *entry, const char *eid,
+static void ubagg_append_topo_eid_index_entry(
+	struct ubagg_topo_eid_index_entry *index, size_t *count, const char *eid,
 	uint32_t node_idx, uint32_t dev_idx)
 {
-	(void)memcpy(entry->eid.raw, eid, EID_LEN);
-	entry->node_idx = node_idx;
-	entry->dev_idx = dev_idx;
+	if (memchr_inv(eid, 0, EID_LEN) == NULL)
+		return;
+	if (index != NULL) {
+		memcpy(index[*count].eid.raw, eid, EID_LEN);
+		index[*count].node_idx = node_idx;
+		index[*count].dev_idx = dev_idx;
+	}
+	(*count)++;
 }
 
-int ubagg_rebuild_topo_eid_index(struct ubagg_topo_map *topo_map)
+/* A NULL index counts entries; otherwise fill the exactly sized index. */
+static size_t ubagg_collect_topo_eids(const struct ubagg_topo *topo,
+	struct ubagg_topo_eid_index_entry *index)
 {
-	struct ubagg_topo_eid_index_entry *new_index;
-	struct ubagg_topo_eid_index_entry *old_index;
-	size_t entry_idx = 0;
 	size_t entry_cnt = 0;
 	uint32_t node_idx;
 	uint32_t dev_idx;
 	uint32_t ue_idx;
 	uint32_t port_idx;
 
-	if (topo_map == NULL)
-		return -EINVAL;
-
-	for (node_idx = 0; node_idx < topo_map->node_num; node_idx++) {
+	for (node_idx = 0; node_idx < topo->node_num; node_idx++) {
 		for (dev_idx = 0; dev_idx < DEV_NUM; dev_idx++) {
-			struct ubagg_topo_agg_dev *agg_dev =
-				&topo_map->topo_infos[node_idx].agg_devs[dev_idx];
+			const struct ubagg_topo_agg_dev *agg_dev =
+				&topo->topo_infos[node_idx].agg_devs[dev_idx];
 
 			if (memchr_inv(agg_dev->agg_eid, 0, EID_LEN) == NULL)
 				continue;
-			entry_cnt++;
-			for (ue_idx = 0; ue_idx < IODIE_NUM; ue_idx++) {
-				if (memchr_inv(agg_dev->ues[ue_idx].primary_eid,
-					       0, EID_LEN) != NULL)
-					entry_cnt++;
-				for (port_idx = 0; port_idx < PORT_NUM;
-				     port_idx++) {
-					if (memchr_inv(agg_dev->ues[ue_idx]
-							       .port_eid[port_idx],
-						       0, EID_LEN) != NULL)
-						entry_cnt++;
-				}
-			}
-		}
-	}
-
-	new_index = kvmalloc_array(entry_cnt, sizeof(*new_index), GFP_KERNEL);
-	if (entry_cnt != 0 && new_index == NULL) {
-		ubagg_invalidate_topo_eid_index();
-		return -ENOMEM;
-	}
-
-	for (node_idx = 0; node_idx < topo_map->node_num; node_idx++) {
-		for (dev_idx = 0; dev_idx < DEV_NUM; dev_idx++) {
-			struct ubagg_topo_agg_dev *agg_dev =
-				&topo_map->topo_infos[node_idx].agg_devs[dev_idx];
-
-			if (memchr_inv(agg_dev->agg_eid, 0, EID_LEN) == NULL)
-				continue;
-			ubagg_fill_topo_eid_index_entry(&new_index[entry_idx++],
+			ubagg_append_topo_eid_index_entry(index, &entry_cnt,
 				agg_dev->agg_eid, node_idx, dev_idx);
-
 			for (ue_idx = 0; ue_idx < IODIE_NUM; ue_idx++) {
-				if (memchr_inv(agg_dev->ues[ue_idx].primary_eid,
-					       0, EID_LEN) != NULL)
-					ubagg_fill_topo_eid_index_entry(
-						&new_index[entry_idx++],
-						agg_dev->ues[ue_idx].primary_eid,
-						node_idx, dev_idx);
-
+				ubagg_append_topo_eid_index_entry(index, &entry_cnt,
+					agg_dev->ues[ue_idx].primary_eid,
+					node_idx, dev_idx);
 				for (port_idx = 0; port_idx < PORT_NUM;
-				     port_idx++) {
-					char *port_eid = agg_dev->ues[ue_idx]
-							 .port_eid[port_idx];
-
-					if (memchr_inv(port_eid, 0, EID_LEN) == NULL)
-						continue;
-					ubagg_fill_topo_eid_index_entry(
-						&new_index[entry_idx++], port_eid,
+				     port_idx++)
+					ubagg_append_topo_eid_index_entry(index, &entry_cnt,
+						agg_dev->ues[ue_idx].port_eid[port_idx],
 						node_idx, dev_idx);
-				}
 			}
 		}
 	}
+
+	return entry_cnt;
+}
+
+static int ubagg_build_topo_eid_index(const struct ubagg_topo *topo,
+	struct ubagg_topo_eid_index_entry **index, size_t *index_cnt)
+{
+	struct ubagg_topo_eid_index_entry *new_index;
+	size_t entry_cnt;
+
+	entry_cnt = ubagg_collect_topo_eids(topo, NULL);
+	new_index = kvmalloc_array(entry_cnt, sizeof(*new_index), GFP_KERNEL);
+	if (entry_cnt != 0 && new_index == NULL)
+		return -ENOMEM;
+	ubagg_collect_topo_eids(topo, new_index);
 
 	sort(new_index, entry_cnt, sizeof(*new_index),
 	     ubagg_topo_eid_index_cmp, NULL);
 
-	old_index = g_topo_eid_index;
-	g_topo_eid_index = new_index;
-	g_topo_eid_index_cnt = entry_cnt;
-
-	kvfree(old_index);
+	*index = new_index;
+	*index_cnt = entry_cnt;
 	return 0;
 }
 
-static int ubagg_lookup_topo_eid_index(const union ubcore_eid *eid,
-	uint32_t *node_idx, uint32_t *dev_idx)
+/* Count distinct additions, including duplicate IDs in the same update. */
+static int ubagg_count_merged_nodes(const struct ubagg_topo *old,
+	const struct ubagg_topo_node *nodes, u32 count, u32 *total)
+{
+	u32 i, j, old_num = old == NULL ? 0 : old->node_num;
+
+	*total = old_num;
+	for (i = 0; i < count; i++) {
+		for (j = 0; j < old_num; j++)
+			if (old->topo_infos[j].node_id == nodes[i].node_id)
+				break;
+		if (j < old_num)
+			continue;
+		for (j = 0; j < i; j++)
+			if (nodes[j].node_id == nodes[i].node_id)
+				break;
+		if (j < i)
+			continue;
+		if (*total == MAX_NODE_NUM)
+			return -ENOSPC;
+		(*total)++;
+	}
+	return 0;
+}
+
+/* Only the unpublished snapshot is modified; any failure discards it. */
+static int ubagg_merge_topo_nodes(struct ubagg_topo *topo,
+	const struct ubagg_topo_node *nodes, u32 count)
+{
+	u32 i, j, dev_idx, local_idx, remote_idx;
+
+	for (i = 0; i < count; i++) {
+		const struct ubagg_topo_node *src = &nodes[i];
+		struct ubagg_topo_node *dst;
+
+		for (j = 0; j < topo->node_num; j++)
+			if (topo->topo_infos[j].node_id == src->node_id)
+				break;
+		if (j == topo->node_num) {
+			topo->topo_infos[topo->node_num++] = *src;
+			continue;
+		}
+		dst = &topo->topo_infos[j];
+		for (dev_idx = 0; dev_idx < DEV_NUM; dev_idx++) {
+			const struct ubagg_topo_agg_dev *new_dev = &src->agg_devs[dev_idx];
+			struct ubagg_topo_agg_dev *old_dev = &dst->agg_devs[dev_idx];
+
+			if (memchr_inv(new_dev, 0, sizeof(*new_dev)) == NULL)
+				continue;
+			if (memchr_inv(old_dev, 0, sizeof(*old_dev)) != NULL &&
+			    memcmp(old_dev, new_dev, sizeof(*old_dev)) != 0) {
+				ubagg_log_err("Conflicting device %u on node %u\n",
+					      dev_idx, src->node_id);
+				return -EINVAL;
+			}
+			*old_dev = *new_dev;
+		}
+		for (local_idx = 0; local_idx < IODIE_NUM * PORT_NUM; local_idx++)
+			for (remote_idx = 0; remote_idx < IODIE_NUM * PORT_NUM; remote_idx++)
+				dst->links[local_idx][remote_idx] |=
+					src->links[local_idx][remote_idx];
+	}
+	return 0;
+}
+
+int ubagg_topo_update(const struct ubagg_topo_node *nodes, u32 count)
+{
+	struct ubagg_topo *topo = NULL, *old;
+	u32 node_num;
+	int ret;
+
+	if (nodes == NULL || count == 0 || count > MAX_NODE_NUM)
+		return -EINVAL;
+
+	mutex_lock(&g_topo_mutex);
+	old = rcu_dereference_protected(g_topo,
+				      lockdep_is_held(&g_topo_mutex));
+	ret = ubagg_count_merged_nodes(old, nodes, count, &node_num);
+	if (ret)
+		goto out;
+	topo = kvzalloc(struct_size(topo, topo_infos, node_num), GFP_KERNEL);
+	if (topo == NULL) {
+		ret = -ENOMEM;
+		goto out;
+	}
+	refcount_set(&topo->refs, 1);
+	if (old != NULL) {
+		topo->node_num = old->node_num;
+		memcpy(topo->topo_infos, old->topo_infos,
+		       sizeof(topo->topo_infos[0]) * old->node_num);
+	}
+	ret = ubagg_merge_topo_nodes(topo, nodes, count);
+	if (ret)
+		goto out;
+	ret = ubagg_build_topo_eid_index(topo, &topo->index,
+					 &topo->index_cnt);
+	if (ret)
+		goto out;
+	ubagg_topo_replace(topo);
+	ubagg_log_notice_rl("Topo node count: %u, topo memory size: %zu bytes.\n",
+			    topo->node_num,
+			    struct_size(topo, topo_infos, node_num));
+	topo = NULL;
+out:
+	ubagg_topo_free(topo);
+	mutex_unlock(&g_topo_mutex);
+	return ret;
+}
+
+/* Caller must hold RCU or a snapshot reference while using this snapshot. */
+static int ubagg_lookup_topo_eid_index(const struct ubagg_topo *topo,
+	const union ubcore_eid *eid, uint32_t *node_idx, uint32_t *dev_idx)
 {
 	size_t left = 0;
 	size_t right;
 	int ret = -ENOENT;
 
-	right = g_topo_eid_index_cnt;
+	right = topo->index_cnt;
 	while (left < right) {
 		size_t mid = left + (right - left) / 2;
-		int cmp = memcmp(g_topo_eid_index[mid].eid.raw, eid->raw,
+		int cmp = memcmp(topo->index[mid].eid.raw, eid->raw,
 				 EID_LEN);
 
 		if (cmp < 0)
@@ -207,19 +301,25 @@ static int ubagg_lookup_topo_eid_index(const union ubcore_eid *eid,
 			right = mid;
 	}
 
-	if (left < g_topo_eid_index_cnt &&
-	    memcmp(g_topo_eid_index[left].eid.raw, eid->raw, EID_LEN) == 0) {
-		*node_idx = g_topo_eid_index[left].node_idx;
-		*dev_idx = g_topo_eid_index[left].dev_idx;
+	if (left < topo->index_cnt &&
+	    memcmp(topo->index[left].eid.raw, eid->raw, EID_LEN) == 0) {
+		*node_idx = topo->index[left].node_idx;
+		*dev_idx = topo->index[left].dev_idx;
 		ret = 0;
 	}
 
 	return ret;
 }
 
-static int ubagg_find_topo_by_eid(const union ubcore_eid *eid,
-	struct ubagg_topo_node **matched_node,
-	struct ubagg_topo_agg_dev **matched_dev, uint32_t *matched_dev_idx)
+/*
+ * Caller must hold RCU or a snapshot reference; returned pointers are only valid
+ * while that protection is held. Capture the snapshot once so topology data
+ * and the EID index always belong to the same generation.
+ */
+static int ubagg_find_topo_by_eid(const struct ubagg_topo *topo,
+	const union ubcore_eid *eid,
+	const struct ubagg_topo_node **matched_node,
+	const struct ubagg_topo_agg_dev **matched_dev, uint32_t *matched_dev_idx)
 {
 	uint32_t node_idx;
 	uint32_t dev_idx;
@@ -227,47 +327,69 @@ static int ubagg_find_topo_by_eid(const union ubcore_eid *eid,
 
 	if (eid == NULL || memchr_inv(eid->raw, 0, EID_LEN) == NULL)
 		return -EINVAL;
-	if (g_topo_map == NULL)
+	if (topo == NULL)
 		return -ENXIO;
 
-	ret = ubagg_lookup_topo_eid_index(eid, &node_idx, &dev_idx);
+	ret = ubagg_lookup_topo_eid_index(topo, eid, &node_idx, &dev_idx);
 	if (ret != 0)
 		return ret;
-	if (node_idx >= g_topo_map->node_num || dev_idx >= DEV_NUM)
+	if (node_idx >= topo->node_num || dev_idx >= DEV_NUM)
 		return -EIO;
 
 	if (matched_node != NULL)
-		*matched_node = &g_topo_map->topo_infos[node_idx];
+		*matched_node = &topo->topo_infos[node_idx];
 	if (matched_dev != NULL)
 		*matched_dev =
-			&g_topo_map->topo_infos[node_idx].agg_devs[dev_idx];
+			&topo->topo_infos[node_idx].agg_devs[dev_idx];
 	if (matched_dev_idx != NULL)
 		*matched_dev_idx = dev_idx;
 	return 0;
 }
 
-static struct ubagg_topo_node *get_topo_node(union ubcore_eid *eid)
+static int ubagg_find_topo_agg_by_eid(const struct ubagg_topo *topo,
+	const union ubcore_eid *eid,
+	const struct ubagg_topo_node **matched_node,
+	const struct ubagg_topo_agg_dev **matched_dev)
 {
-	struct ubagg_topo_node *node = NULL;
+	const struct ubagg_topo_node *node;
+	const struct ubagg_topo_agg_dev *dev;
+	int ret;
 
-	if (ubagg_find_topo_by_eid(eid, &node, NULL, NULL) != 0)
-		return NULL;
-	return node;
+	ret = ubagg_find_topo_by_eid(topo, eid, &node, &dev, NULL);
+	if (ret)
+		return ret;
+	if (memcmp(eid->raw, dev->agg_eid, EID_LEN) != 0)
+		return -ENOENT;
+	if (matched_node != NULL)
+		*matched_node = node;
+	*matched_dev = dev;
+	return 0;
 }
+
+static const struct ubagg_topo_node *
+find_cur_topo_node(const struct ubagg_topo *topo);
 
 int find_linked_port(union ubcore_eid *dst_eid,
 		     bool connected[UBAGG_DEV_MAX_NUM][UBAGG_DEV_MAX_NUM])
 {
-	struct ubagg_topo_node *src_node = get_current_topo_node();
-	struct ubagg_topo_node *dst_node = get_topo_node(dst_eid);
+	struct ubagg_topo *topo;
+	const struct ubagg_topo_node *src_node = NULL;
+	const struct ubagg_topo_node *dst_node = NULL;
+	int ret;
 
+	rcu_read_lock();
+	topo = rcu_dereference(g_topo);
+	src_node = topo == NULL ? NULL : find_cur_topo_node(topo);
 	if (src_node == NULL) {
 		ubagg_log_err("Failed to get current topo node\n");
-		return -EINVAL;
+		ret = -EINVAL;
+		goto unlock;
 	}
-	if (dst_node == NULL) {
+	ret = ubagg_find_topo_by_eid(topo, dst_eid, &dst_node, NULL, NULL);
+	if (ret) {
 		ubagg_log_err("Failed to get target topo node\n");
-		return -EINVAL;
+		ret = -EINVAL;
+		goto unlock;
 	}
 
 	for (uint32_t local_idx = 0; local_idx < IODIE_NUM * PORT_NUM; local_idx++) {
@@ -323,123 +445,83 @@ int find_linked_port(union ubcore_eid *dst_eid,
 		}
 	}
 
-	return 0;
+	ret = 0;
+
+unlock:
+	rcu_read_unlock();
+	return ret;
 }
 
-struct ubagg_topo_map *
-create_ubagg_topo_map_from_user(struct ubagg_topo_node *user_topo_infos,
-				uint32_t node_num)
+static const struct ubagg_topo_node *
+find_cur_topo_node(const struct ubagg_topo *topo)
 {
-	struct ubagg_topo_map *topo_map = NULL;
-	int ret = 0;
-
-	if (user_topo_infos == NULL || node_num <= 0 ||
-	    node_num > MAX_NODE_NUM) {
-		ubagg_log_err("Invalid param\n");
-		return NULL;
-	}
-	topo_map = vzalloc(sizeof(struct ubagg_topo_map));
-	if (topo_map == NULL)
-		return NULL;
-	ret = copy_from_user(topo_map->topo_infos,
-			     (void __user *)user_topo_infos,
-			     sizeof(struct ubagg_topo_node) * node_num);
-	if (ret != 0) {
-		ubagg_log_err("Failed to copy topo info.ret is %d.\n", ret);
-		vfree(topo_map);
-		return NULL;
-	}
-	topo_map->node_num = node_num;
-	return topo_map;
-}
-
-void delete_ubagg_topo_map(struct ubagg_topo_map *topo_map)
-{
-	if (topo_map == NULL)
-		return;
-	vfree(topo_map);
-}
-
-struct ubagg_topo_node *find_cur_topo_node(struct ubagg_topo_map *topo_map)
-{
-	for (int i = 0; i < topo_map->node_num; i++)
-		if (topo_map->topo_infos[i].is_current)
-			return &(topo_map->topo_infos[i]);
+	for (int i = 0; i < topo->node_num; i++)
+		if (topo->topo_infos[i].is_current)
+			return &(topo->topo_infos[i]);
 	ubagg_log_err("can not find cur node index\n");
-	return NULL;
-}
-
-struct ubagg_topo_agg_dev *
-find_cur_topo_agg_dev(struct ubagg_topo_map *topo_map,
-		      const union ubcore_eid *bonding_eid)
-{
-	struct ubagg_topo_node *cur_node = NULL;
-
-	cur_node = find_cur_topo_node(topo_map);
-	if (cur_node == NULL) {
-		ubagg_log_err("find cur node index failed\n");
-		return NULL;
-	}
-	for (int i = 0; i < DEV_NUM; i++) {
-		char *bonding_eid_i = cur_node->agg_devs[i].agg_eid;
-
-		if (memcmp(bonding_eid_i, bonding_eid->raw, EID_LEN) == 0)
-			return &(cur_node->agg_devs[i]);
-	}
 	return NULL;
 }
 
 int ubagg_get_primary_eid_by_agg_eid(union ubcore_eid *agg_eid,
 	union ubcore_eid *primary_eid, uint32_t ue_id)
 {
-	struct ubagg_topo_map *topo_map;
-	int node_id, dev_id;
+	struct ubagg_topo *topo;
+	const struct ubagg_topo_agg_dev *agg_dev;
+	int ret;
 
+	if (agg_eid == NULL || primary_eid == NULL)
+		return -EINVAL;
 	if (ue_id >= IODIE_NUM) {
 		ubagg_log_err("Invalid ue_id: %u.\n", ue_id);
 		return -EINVAL;
 	}
 
-	topo_map = get_global_ubagg_map();
-	if (!topo_map) {
-		ubagg_log_err("Failed get global topo map");
-		return -EINVAL;
+	rcu_read_lock();
+	topo = rcu_dereference(g_topo);
+	ret = ubagg_find_topo_agg_by_eid(topo, agg_eid, NULL, &agg_dev);
+	if (ret) {
+		ret = -EINVAL;
+		goto unlock;
 	}
-
-	for (node_id = 0; node_id < topo_map->node_num; node_id++) {
-		for (dev_id = 0; dev_id < DEV_NUM; dev_id++) {
-			struct ubagg_topo_agg_dev *agg_dev =
-				&topo_map->topo_infos[node_id].agg_devs[dev_id];
-
-			if (memcmp(agg_eid, agg_dev->agg_eid, sizeof(*agg_eid)) == 0) {
-				*primary_eid = *((union ubcore_eid *)
-				agg_dev->ues[ue_id].primary_eid);
-				return 0;
-			}
-		}
-	}
-	return -EINVAL;
+	memcpy(primary_eid->raw, agg_dev->ues[ue_id].primary_eid, EID_LEN);
+unlock:
+	rcu_read_unlock();
+	return ret;
 }
 
 bool ubagg_eid_belongs_to_agg(const union ubcore_eid *eid,
 	const union ubcore_eid *agg_eid)
 {
-	struct ubagg_topo_agg_dev *agg_dev;
+	struct ubagg_topo *topo;
+	const struct ubagg_topo_agg_dev *agg_dev;
+	bool belongs = false;
 
-	if (agg_eid == NULL ||
-	    ubagg_find_topo_by_eid(eid, NULL, &agg_dev, NULL) != 0)
+	if (agg_eid == NULL)
 		return false;
 
-	return memcmp(agg_dev->agg_eid, agg_eid->raw, EID_LEN) == 0;
+	rcu_read_lock();
+	topo = rcu_dereference(g_topo);
+	if (ubagg_find_topo_by_eid(topo, eid, NULL, &agg_dev, NULL) == 0)
+		belongs = memcmp(agg_dev->agg_eid, agg_eid->raw, EID_LEN) == 0;
+	rcu_read_unlock();
+	return belongs;
 }
 
 bool ubagg_eid_is_known(const union ubcore_eid *eid)
 {
-	return ubagg_find_topo_by_eid(eid, NULL, NULL, NULL) == 0;
+	struct ubagg_topo *topo;
+	bool known;
+
+	rcu_read_lock();
+	topo = rcu_dereference(g_topo);
+	known = ubagg_find_topo_by_eid(topo, eid, NULL, NULL, NULL) == 0;
+	rcu_read_unlock();
+	return known;
 }
 
-static int ubagg_get_path_set_primary(struct ubagg_topo_node *dst_topo_info,
-	struct ubagg_topo_agg_dev *src_agg_dev, struct ubagg_topo_agg_dev *dst_agg_dev,
+static int ubagg_get_path_set_primary(const struct ubagg_topo_node *dst_topo_info,
+	const struct ubagg_topo_agg_dev *src_agg_dev,
+	const struct ubagg_topo_agg_dev *dst_agg_dev,
 	struct ubcore_path_set *path_set)
 {
 	uint32_t path_idx = 0;
@@ -503,8 +585,9 @@ static int ubagg_get_path_set_primary(struct ubagg_topo_node *dst_topo_info,
 	return 0;
 }
 
-static int ubagg_get_path_set_port(struct ubagg_topo_node *dst_topo_info,
-	struct ubagg_topo_agg_dev *src_agg_dev, struct ubagg_topo_agg_dev *dst_agg_dev,
+static int ubagg_get_path_set_port(const struct ubagg_topo_node *dst_topo_info,
+	const struct ubagg_topo_agg_dev *src_agg_dev,
+	const struct ubagg_topo_agg_dev *dst_agg_dev,
 	struct ubcore_path_set *path_set)
 {
 	uint32_t path_idx = 0;
@@ -566,34 +649,41 @@ int ubagg_get_path_set(union ubcore_eid *src_bonding_eid,
 	union ubcore_eid *dst_bonding_eid, enum ubcore_tp_type tp_type,
 	bool iodie_level, struct ubcore_path_set *path_set)
 {
-	struct ubagg_topo_agg_dev *src_agg_dev;
-	struct ubagg_topo_agg_dev *dst_agg_dev;
-	struct ubagg_topo_node *src_topo_info;
-	struct ubagg_topo_node *dst_topo_info;
+	struct ubagg_topo *topo;
+	const struct ubagg_topo_agg_dev *src_agg_dev;
+	const struct ubagg_topo_agg_dev *dst_agg_dev;
+	const struct ubagg_topo_node *src_topo_info;
+	const struct ubagg_topo_node *dst_topo_info;
 	int ret;
 
 	if (IS_ERR_OR_NULL(src_bonding_eid) || IS_ERR_OR_NULL(dst_bonding_eid) ||
 	    IS_ERR_OR_NULL(path_set))
 		return -EINVAL;
-	if (g_topo_map == NULL)
-		return -EINVAL;
+	rcu_read_lock();
+	topo = rcu_dereference(g_topo);
+	ret = -EINVAL;
+	if (topo == NULL)
+		goto out;
 
 	(void)memset(path_set, 0, sizeof(*path_set));
-	ret = ubagg_find_topo_by_eid(src_bonding_eid, &src_topo_info,
-				     &src_agg_dev, NULL);
-	if (ret != 0 || memcmp(src_bonding_eid->raw, src_agg_dev->agg_eid, EID_LEN) != 0) {
+	ret = ubagg_find_topo_agg_by_eid(topo, src_bonding_eid,
+				      &src_topo_info, &src_agg_dev);
+	if (ret) {
 		ubagg_log_err("Failed to get source topology by bonding EID.\n");
-		return -EINVAL;
+		ret = -EINVAL;
+		goto out;
 	}
-	ret = ubagg_find_topo_by_eid(dst_bonding_eid, &dst_topo_info,
-				     &dst_agg_dev, NULL);
-	if (ret != 0 || memcmp(dst_bonding_eid->raw, dst_agg_dev->agg_eid, EID_LEN) != 0) {
+	ret = ubagg_find_topo_agg_by_eid(topo, dst_bonding_eid,
+				      &dst_topo_info, &dst_agg_dev);
+	if (ret) {
 		ubagg_log_err("Failed to get destination topology by bonding EID.\n");
-		return -EINVAL;
+		ret = -EINVAL;
+		goto out;
 	}
 	if (src_topo_info->type != dst_topo_info->type) {
 		ubagg_log_err("Source and destination topology types differ.\n");
-		return -EINVAL;
+		ret = -EINVAL;
+		goto out;
 	}
 
 	path_set->topo_type = src_topo_info->type;
@@ -606,29 +696,36 @@ int ubagg_get_path_set(union ubcore_eid *src_bonding_eid,
 
 	/* Iodie-level RTP returns topology metadata without any paths. */
 	if (iodie_level && tp_type == UBCORE_RTP)
-		return 0;
+		goto out;
 	if (iodie_level && tp_type == UBCORE_CTP)
-		return ubagg_get_path_set_primary(dst_topo_info, src_agg_dev,
-					  dst_agg_dev, path_set);
+		ret = ubagg_get_path_set_primary(dst_topo_info, src_agg_dev,
+					       dst_agg_dev, path_set);
+	else
+		ret = ubagg_get_path_set_port(dst_topo_info, src_agg_dev,
+					    dst_agg_dev, path_set);
 
-	return ubagg_get_path_set_port(dst_topo_info, src_agg_dev,
-				       dst_agg_dev, path_set);
+out:
+	rcu_read_unlock();
+	return ret;
 }
 
 int ubagg_get_topo_by_eid(const union ubcore_eid *eid,
 	struct ubagg_topo_by_eid_out *out)
 {
-	struct ubagg_topo_agg_dev *agg_dev = NULL;
-	struct ubagg_topo_node *node = NULL;
+	struct ubagg_topo *topo;
+	const struct ubagg_topo_agg_dev *agg_dev = NULL;
+	const struct ubagg_topo_node *node = NULL;
 	uint32_t dev_idx;
 	int ret;
 
 	if (out == NULL)
 		return -EINVAL;
 
-	ret = ubagg_find_topo_by_eid(eid, &node, &agg_dev, &dev_idx);
+	rcu_read_lock();
+	topo = rcu_dereference(g_topo);
+	ret = ubagg_find_topo_by_eid(topo, eid, &node, &agg_dev, &dev_idx);
 	if (ret != 0)
-		return ret;
+		goto unlock;
 
 	(void)memset(out, 0, sizeof(*out));
 	out->type = node->type;
@@ -638,5 +735,174 @@ int ubagg_get_topo_by_eid(const union ubcore_eid *eid,
 	out->dev_idx = dev_idx;
 	(void)memcpy(out->links, node->links, sizeof(out->links));
 	(void)memcpy(&out->agg_dev, agg_dev, sizeof(out->agg_dev));
-	return 0;
+	ret = 0;
+unlock:
+	rcu_read_unlock();
+	return ret;
+}
+
+int ubagg_topo_get_peer_eid(uint32_t peer_node_id,
+				 union ubcore_eid *peer_eid)
+{
+	struct ubagg_topo *topo;
+	const struct ubagg_topo_node *peer_node = NULL;
+	const struct ubagg_topo_agg_dev *agg_dev;
+	int node_id, dev_id, ue_id, port_id;
+	int ret;
+
+	if (peer_eid == NULL)
+		return -EINVAL;
+
+	rcu_read_lock();
+	topo = rcu_dereference(g_topo);
+	if (topo == NULL) {
+		ubagg_log_err("Failed to get global topo.\n");
+		ret = -EINVAL;
+		goto unlock;
+	}
+
+	for (node_id = 0; node_id < topo->node_num; node_id++) {
+		if (topo->topo_infos[node_id].node_id == peer_node_id) {
+			peer_node = &topo->topo_infos[node_id];
+			break;
+		}
+	}
+	if (peer_node == NULL) {
+		ubagg_log_err("Failed to find peer node:%u.\n", peer_node_id);
+		ret = -ENODEV;
+		goto unlock;
+	}
+
+	for (dev_id = 0; dev_id < DEV_NUM; dev_id++) {
+		agg_dev = &peer_node->agg_devs[dev_id];
+		if (is_eid_valid(agg_dev->agg_eid)) {
+			(void)memcpy(peer_eid->raw, agg_dev->agg_eid, EID_LEN);
+			ret = 0;
+			goto unlock;
+		}
+
+		for (ue_id = 0; ue_id < IODIE_NUM; ue_id++) {
+			if (is_eid_valid(agg_dev->ues[ue_id].primary_eid)) {
+				(void)memcpy(peer_eid->raw,
+					     agg_dev->ues[ue_id].primary_eid,
+					     EID_LEN);
+				ret = 0;
+				goto unlock;
+			}
+
+			for (port_id = 0; port_id < PORT_NUM; port_id++) {
+				if (!is_eid_valid(
+					    agg_dev->ues[ue_id].port_eid[port_id]))
+					continue;
+
+				(void)memcpy(
+					peer_eid->raw,
+					agg_dev->ues[ue_id].port_eid[port_id],
+					EID_LEN);
+				ret = 0;
+				goto unlock;
+			}
+		}
+	}
+
+	ubagg_log_err("No valid eid found for peer node:%u.\n", peer_node_id);
+	ret = -ENOENT;
+unlock:
+	rcu_read_unlock();
+	return ret;
+}
+
+int ubagg_topo_get_local_agg(const union ubcore_eid *eid,
+	struct ubagg_topo_agg_dev *out)
+{
+	struct ubagg_topo *topo;
+	const struct ubagg_topo_node *node;
+	const struct ubagg_topo_agg_dev *dev;
+	int ret = -ENXIO;
+
+	if (eid == NULL || out == NULL)
+		return -EINVAL;
+	rcu_read_lock();
+	topo = rcu_dereference(g_topo);
+	if (topo == NULL)
+		goto out;
+	ret = ubagg_find_topo_agg_by_eid(topo, eid, &node, &dev);
+	if (ret || node != find_cur_topo_node(topo)) {
+		ret = -ENODEV;
+		goto out;
+	}
+	*out = *dev;
+	ret = 0;
+out:
+	rcu_read_unlock();
+	return ret;
+}
+
+int ubagg_topo_get_node(u32 index, struct ubagg_topo_node *out, u32 *total)
+{
+	struct ubagg_topo *topo;
+	int ret = -ENXIO;
+
+	if (out == NULL || total == NULL)
+		return -EINVAL;
+	rcu_read_lock();
+	topo = rcu_dereference(g_topo);
+	if (topo == NULL)
+		goto out;
+	*total = topo->node_num;
+	if (index >= *total) {
+		ret = -EINVAL;
+		goto out;
+	}
+	*out = topo->topo_infos[index];
+	ret = 0;
+out:
+	rcu_read_unlock();
+	return ret;
+}
+
+static int ubagg_topo_export_user_inner(struct ubagg_topo_node __user *dst,
+	u32 capacity, u32 *required, bool truncate)
+{
+	struct ubagg_topo *topo;
+	int ret = 0;
+
+	if (required == NULL)
+		return -EINVAL;
+	*required = 0;
+	topo = ubagg_topo_get();
+	if (topo == NULL)
+		return -ENXIO;
+	*required = topo->node_num;
+	if (capacity == 0)
+		goto out;
+	if (capacity < *required) {
+		if (!truncate) {
+			ret = -ENOSPC;
+			goto out;
+		}
+		*required = capacity;
+	}
+	if (dst == NULL) {
+		ret = -EINVAL;
+		goto out;
+	}
+	if (copy_to_user(dst, topo->topo_infos,
+			sizeof(*dst) * *required))
+		ret = -EFAULT;
+out:
+	ubagg_topo_put(topo);
+	return ret;
+}
+
+int ubagg_topo_export_user(struct ubagg_topo_node __user *dst,
+	u32 capacity, u32 *required)
+{
+	return ubagg_topo_export_user_inner(dst, capacity, required, false);
+}
+
+int ubagg_topo_export_legacy_user(struct ubagg_topo_node __user *dst,
+	u32 capacity, u32 *copied)
+{
+	return ubagg_topo_export_user_inner(dst, capacity, copied, true);
 }

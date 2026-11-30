@@ -29,7 +29,17 @@ struct ubagg_cmd_hdr {
 	uint64_t args_addr;
 };
 
+struct ubagg_get_topo_info_legacy_arg {
+	struct {
+		void *topo;
+		uint32_t topo_num;
+	} out;
+};
+
 struct ubagg_get_topo_info_arg {
+	struct {
+		uint32_t cap;
+	} in;
 	struct {
 		void *topo;
 		uint32_t topo_num;
@@ -204,12 +214,13 @@ struct ubagg_physical_device_out {
 	struct ubagg_physical_device physical_devs[IODIE_NUM];
 };
 
+/* Keep the legacy user_ctl ABI independent of the global topology limit. */
+#define UBAGG_USER_CTL_MAX_NODE_NUM 1024
+
 struct ubagg_topo_info_out {
-	struct ubagg_topo_node topo_info[MAX_NODE_NUM];
+	struct ubagg_topo_node topo_info[UBAGG_USER_CTL_MAX_NODE_NUM];
 	uint32_t node_num;
 };
-
-void ubagg_delete_topo_map(void);
 
 struct ubagg_bonding_physical_device {
 	char dev_name[UBAGG_MAX_DEV_NAME_LEN];
@@ -225,7 +236,6 @@ struct ubagg_cmd_physical_device {
 };
 
 long ubagg_ioctl(struct file *filp, unsigned int cmd, unsigned long arg);
-bool is_agg_dev_valid(struct ubagg_topo_agg_dev *agg_dev);
 void ubagg_clear_dev_list(void);
 int query_eid_idx(struct ubcore_device *dev, union ubcore_eid *eid, uint32_t *eid_idx);
 int get_physical_device(struct ubagg_device *ubagg_dev,
