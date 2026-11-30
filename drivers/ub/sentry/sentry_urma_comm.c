@@ -349,7 +349,19 @@ static int sentry_add_device(struct ubcore_device *dev)
 
 	INIT_LIST_HEAD(&dev_node->list);
 	dev_node->dev = dev;
+
+	/*
+	 * ub_dev_list_head is shared with sentry_remove_device(), which walks
+	 * the list under sentry_urma_mutex and list_del()+kfree()s the matching
+	 * node. Take the same mutex while linking so a concurrent hot-remove
+	 * cannot free a node we are inserting (or that match_dev_by_local_eid()
+	 * is walking) -- otherwise list corruption / use-after-free. The node is
+	 * fully initialized before linking, so only the list_add_tail() needs the
+	 * lock; kmalloc stays outside it.
+	 */
+	urma_mutex_lock_op(URMA_LOCK);
 	list_add_tail(&dev_node->list, &ub_dev_list_head);
+	urma_mutex_lock_op(URMA_UNLOCK);
 
 	return 0;
 }
@@ -1145,7 +1157,17 @@ static struct ubcore_device *match_dev_by_local_eid(const union ubcore_eid *eid,
 	int cnt = 0;
 	struct ubcore_dev_list *dev_node;
 	struct ubcore_eid_info *eid_list;
+	struct ubcore_device *matched_dev = NULL;
 
+	/*
+	 * sentry_remove_device() walks this same list under sentry_urma_mutex and
+	 * list_del()+kfree()s the matching node. Without this lock, a hot-remove
+	 * racing this traversal frees dev_node while we dereference
+	 * dev_node->list.next (to advance) and dev_node->dev -> use-after-free.
+	 * ubcore_get_eid_list() may sleep, so a mutex (not a spinlock) is required;
+	 * reuse the same mutex sentry_remove_device() takes.
+	 */
+	urma_mutex_lock_op(URMA_LOCK);
 	list_for_each_entry(dev_node, &ub_dev_list_head, list) {
 		struct ubcore_eid_info *eid_info = ubcore_get_eid_list(dev_node->dev, &cnt);
 		int i;
@@ -1163,7 +1185,8 @@ static struct ubcore_device *match_dev_by_local_eid(const union ubcore_eid *eid,
 					dev_node->dev->dev_name);
 				*eid_index = eid_info->eid_index;
 				ubcore_free_eid_list(eid_list);
-				return dev_node->dev;
+				matched_dev = dev_node->dev;
+				goto out_unlock;
 			}
 			eid_info++;
 		}
@@ -1172,7 +1195,10 @@ static struct ubcore_device *match_dev_by_local_eid(const union ubcore_eid *eid,
 
 	pr_err("Cannot find dev by eid: %llx, %x, %x\n",
 	       eid->in4.reserved, eid->in4.prefix, eid->in4.addr);
-	return NULL;
+
+out_unlock:
+	urma_mutex_lock_op(URMA_UNLOCK);
+	return matched_dev;
 }
 
 /**
@@ -1687,32 +1713,54 @@ static ssize_t proc_heartbeat_write(struct file *file, const char __user *ubuf,
 	if (cnt > 0 && enable_str[cnt - 1] == '\n')
 		enable_str[cnt - 1] = '\0';
 
+	urma_mutex_lock_op(URMA_LOCK);
 	if (strcmp(enable_str, "on") == 0) {
 		if (!g_is_created_ubcore_resource) {
 			sentry_urma_ctx.heartbeat_enable = false;
+			urma_mutex_lock_op(URMA_UNLOCK);
 			pr_warn("Failed to start heartbeat: local eid not set\n");
 			return -EINVAL;
+		}
+
+		/*
+		 * If a heartbeat thread is already running, reuse it instead of
+		 * stopping and restarting. heartbeat_thread() only exits on
+		 * kthread_should_stop(), so without this guard a second "on" write
+		 * (echo on > /proc/.../heartbeat) would overwrite hb_thread with a
+		 * fresh kthread_run() and orphan the previous thread -- which then
+		 * cannot be stopped (every kthread_stop(hb_thread) site, including
+		 * module exit, only sees the latest pointer) and keeps running inside
+		 * freed module text after unload -> oops.
+		 */
+		if (sentry_urma_ctx.hb_thread) {
+			sentry_urma_ctx.heartbeat_enable = true;
+			urma_mutex_lock_op(URMA_UNLOCK);
+			pr_info("heartbeat thread already running, reuse it\n");
+			return cnt;
 		}
 
 		sentry_urma_ctx.hb_thread = kthread_run(heartbeat_thread, NULL, "urma_hb_all");
 		if (IS_ERR(sentry_urma_ctx.hb_thread)) {
 			sentry_urma_ctx.heartbeat_enable = false;
-			pr_err("failed to start heartbeat thread\n");
 			sentry_urma_ctx.hb_thread = NULL;
+			urma_mutex_lock_op(URMA_UNLOCK);
+			pr_err("failed to start heartbeat thread\n");
 			return -EINVAL;
 		}
 		sentry_urma_ctx.heartbeat_enable = true;
+		urma_mutex_lock_op(URMA_UNLOCK);
 		pr_info("heartbeat thread enabled\n");
 
 	} else if (strcmp(enable_str, "off") == 0) {
 		sentry_urma_ctx.heartbeat_enable = false;
-		pr_info("heartbeat thread disabled\n");
-
 		if (sentry_urma_ctx.hb_thread) {
 			kthread_stop(sentry_urma_ctx.hb_thread);
 			sentry_urma_ctx.hb_thread = NULL;
 		}
+		urma_mutex_lock_op(URMA_UNLOCK);
+		pr_info("heartbeat thread disabled\n");
 	} else {
+		urma_mutex_lock_op(URMA_UNLOCK);
 		pr_err("invalid value for /proc/%s/%s\n",
 		       PROC_DEVICE_PATH, PROC_HEARTBEAT_SWITCH);
 		return -EINVAL;
