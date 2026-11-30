@@ -85,7 +85,7 @@ static int __init tlbid_data_init(void)
 	u64 tlbididr = read_sanitised_ftr_reg(SYS_TLBIDIDR_EL1);
 	u8 nvos, nos, nvis, nis;
 	int type, cpu;
-	u16 max_id;
+	s32 max_id;
 
 	nvos = FIELD_GET(TLBIDIDR_EL1_NVOS, tlbididr);
 	nos = FIELD_GET(TLBIDIDR_EL1_NOS, tlbididr);
