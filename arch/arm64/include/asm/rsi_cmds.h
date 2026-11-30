@@ -213,6 +213,22 @@ static inline unsigned long rsi_validate_dev(unsigned long bdf, bool *is_realm_d
 	return regs.a0;
 }
 
+static inline unsigned long rsi_validate_ub_dev(u64 entity_lo, u64 entity_hi,
+						u64 bi_lo, u64 bi_hi,
+						bool *is_realm_dev)
+{
+	struct arm_smccc_1_2_regs regs = {
+		SMC_RSI_VALIDATE_UB_DEV,
+		entity_lo, entity_hi, bi_lo, bi_hi
+	};
+
+	arm_smccc_1_2_smc(&regs, &regs);
+
+	if (is_realm_dev)
+		*is_realm_dev = !!regs.a1;
+	return regs.a0;
+}
+
 /**
  * rsi_rdev_start - Set dev started, smmu set ste valid, enable dev dma ability.
  *
