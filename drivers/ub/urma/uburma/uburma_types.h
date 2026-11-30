@@ -20,6 +20,7 @@
 #include <linux/module.h>
 #include <linux/completion.h>
 #include <linux/mmu_notifier.h>
+#include <linux/workqueue.h>
 #include "ub/urma/ubcore_types.h"
 
 enum uburma_remove_reason {
@@ -33,9 +34,23 @@ enum uburma_remove_reason {
 	UBURMA_REMOVE_DURING_CLEANUP
 };
 
+/* Release state of a uburma_file, transition rules:
+ * NONE -> RELEASING: mmu_release with delay-free enabled (write rwsem held)
+ * NONE -> DONE: synchronous close cleanup finished
+ * RELEASING -> DONE: async cleanup work or sync fallback finished
+ */
+enum uburma_release_state {
+	UBURMA_RELEASE_NONE = 0,
+	UBURMA_RELEASE_RELEASING,
+	UBURMA_RELEASE_DONE,
+};
+
 struct uburma_mn {
 	struct mmu_notifier mn;
 	struct mm_struct *mm;
+	/* Set before mmu_notifier_unregister(); the unregister-triggered
+	 * ->release callback must not start another cleanup. */
+	bool unregistering;
 };
 
 struct uburma_file {
@@ -60,6 +75,11 @@ struct uburma_file {
 	struct list_head umaps_list;
 	struct page *fault_page;
 	struct uburma_mn ub_mn;
+
+	/* file-level release state, see enum uburma_release_state */
+	atomic_t release_state;
+	/* delayed-free cleanup work, queued at most once per file */
+	struct work_struct cleanup_work;
 };
 
 enum BATCH_DELETE_ID {
@@ -93,6 +113,13 @@ struct uburma_device {
 	struct list_head uburma_file_list;
 	uint64_t irq_thresh_count_table[UBURMA_JFC_TABLE_SIZE];
 	uint64_t irq_total_count_table[UBURMA_JFC_TABLE_SIZE];
+
+	/* delayed-free (async release) state, serialized by cleanup_lock */
+	struct workqueue_struct *cleanup_wq; /* lazily created, destroyed on remove */
+	struct mutex cleanup_lock; /* serialize async submit vs device stopping */
+	bool cleanup_stopping; /* device no longer accepts new async cleanups */
+	atomic_t async_used; /* sticky: at least one async work ever queued */
+	bool invalidate_supported; /* driver implements invalidate_ucontext */
 };
 
 struct uburma_umap_priv {

@@ -233,6 +233,14 @@ static int uburma_add_device(struct ubcore_device *ubc_dev)
 	mutex_init(&ubu_dev->uburma_file_list_mutex);
 	INIT_LIST_HEAD(&ubu_dev->uburma_file_list);
 
+	/* delayed-free (async release) state, see async_release_ub.md section 6.5 */
+	mutex_init(&ubu_dev->cleanup_lock);
+	ubu_dev->cleanup_stopping = false;
+	ubu_dev->cleanup_wq = NULL;
+	atomic_set(&ubu_dev->async_used, 0);
+	ubu_dev->invalidate_supported =
+		ubc_dev->ops != NULL && ubc_dev->ops->invalidate_ucontext != NULL;
+
 	rcu_assign_pointer(ubu_dev->ubc_dev, ubc_dev);
 
 	if (uburma_cdev_create(ubu_dev, ubc_dev) != 0) {
@@ -251,8 +259,30 @@ err:
 
 	wait_for_completion(&ubu_dev->comp);
 	mutex_destroy(&ubu_dev->uburma_file_list_mutex);
+	mutex_destroy(&ubu_dev->cleanup_lock);
 	kfree(ubu_dev);
 	return -EPERM;
+}
+
+/* Stop accepting new async cleanup handoffs and drain the pending ones.
+ * Must be called from the device stop/remove paths BEFORE ubc_dev is
+ * cleared, so that every queued uburma_cleanup_work() observes a live
+ * ubc_dev and can free its ucontext. Idempotent, safe to call from both
+ * stop and remove. */
+static void uburma_cleanup_gate_device(struct uburma_device *ubu_dev)
+{
+	struct workqueue_struct *wq;
+
+	mutex_lock(&ubu_dev->cleanup_lock);
+	ubu_dev->cleanup_stopping = true;
+	wq = ubu_dev->cleanup_wq;
+	mutex_unlock(&ubu_dev->cleanup_lock);
+
+	/* Drain outside cleanup_lock: once cleanup_stopping is set no new
+	 * work can be queued (both checks happen under the lock), and the
+	 * drain may wait for slow device-side batch destructions. */
+	if (wq)
+		drain_workqueue(wq);
 }
 
 static void uburma_free_ucontext(struct uburma_device *ubu_dev,
@@ -261,6 +291,8 @@ static void uburma_free_ucontext(struct uburma_device *ubu_dev,
 	struct uburma_file *file;
 
 	uburma_log_debug("Start uburma free ucontext.\n");
+	/* Gate and drain async cleanups before clearing ubc_dev below. */
+	uburma_cleanup_gate_device(ubu_dev);
 	rcu_assign_pointer(ubu_dev->ubc_dev, NULL);
 	synchronize_srcu(&ubu_dev->ubc_dev_srcu);
 
@@ -293,6 +325,15 @@ static void uburma_free_ucontext(struct uburma_device *ubu_dev,
 	}
 	mutex_unlock(&ubu_dev->uburma_file_list_mutex);
 	mutex_destroy(&ubu_dev->uburma_file_list_mutex);
+
+	/* Remove tail: all async works were gated and drained above, no new
+	 * one can appear (device is going away). Destroy the wq before the
+	 * uburma_device itself is freed. */
+	if (ubu_dev->cleanup_wq) {
+		destroy_workqueue(ubu_dev->cleanup_wq);
+		ubu_dev->cleanup_wq = NULL;
+	}
+	mutex_destroy(&ubu_dev->cleanup_lock);
 }
 
 static void uburma_remove_device(struct ubcore_device *ubc_dev,
@@ -332,10 +373,21 @@ static void uburma_stop_device(struct ubcore_device *ubc_dev, void *client_ctx)
 	struct uburma_device *ubu_dev = client_ctx;
 	struct uburma_file *cur_file, *next_file;
 
-	if (!ubu_dev || list_empty(&ubu_dev->uburma_file_list))
+	if (!ubu_dev)
 		return;
 
 	uburma_log_debug("Start uburma stop device.\n");
+
+	/* Gate and drain BEFORE clearing ubc_dev: every queued async cleanup
+	 * work must run against a live ubc_dev. This must NOT be skipped by
+	 * the list_empty check below: files handed off to async cleanup are
+	 * still owned by their cleanup works, so an empty file list says
+	 * nothing about pending works. */
+	uburma_cleanup_gate_device(ubu_dev);
+
+	if (list_empty(&ubu_dev->uburma_file_list))
+		return;
+
 	rcu_assign_pointer(ubu_dev->ubc_dev, NULL);
 	synchronize_srcu(&ubu_dev->ubc_dev_srcu);
 	uburma_log_debug("Rcu synchronize finish.\n");
