@@ -22,6 +22,7 @@ static int ipourma_send_ipv6_netlink_n(struct net_device *dev, union ubcore_eid 
 	struct nlmsghdr *nlh;
 	struct ifaddrmsg *ifa;
 	struct in6_addr addr;
+	int nlmsg_flags;
 	int ret;
 
 	ret = ipourma_resolve_ipaddr(dev, ETH_P_IPV6, eid, &addr);
@@ -36,8 +37,12 @@ static int ipourma_send_ipv6_netlink_n(struct net_device *dev, union ubcore_eid 
 		return -ENOMEM;
 	}
 
-	nlh = nlmsg_put(skb, 0, 0, msg_type, sizeof(struct ifaddrmsg),
-		NLM_F_REQUEST | NLM_F_CREATE | NLM_F_EXCL);
+	if (msg_type == RTM_NEWADDR)
+		nlmsg_flags = NLM_F_REQUEST | NLM_F_CREATE | NLM_F_EXCL;
+	else
+		nlmsg_flags = NLM_F_REQUEST;
+
+	nlh = nlmsg_put(skb, 0, 0, msg_type, sizeof(struct ifaddrmsg), nlmsg_flags);
 	if (IS_ERR_OR_NULL(nlh)) {
 		kfree_skb(skb);
 		pr_err("send_ipv6_netlink:construct netlink msg failed\n");
