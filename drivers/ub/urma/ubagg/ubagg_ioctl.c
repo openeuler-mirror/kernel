@@ -70,13 +70,6 @@ static struct ubagg_ht_param g_ubagg_ht_params[] = {
 			       sizeof(struct ubcore_jfc), sizeof(uint32_t) },
 };
 
-bool is_agg_dev_valid(struct ubagg_topo_agg_dev *agg_dev)
-{
-	struct ubagg_topo_agg_dev empty_dev = {0};
-
-	return (memcmp(agg_dev, &empty_dev, sizeof(struct ubagg_topo_agg_dev)) == 0) ? false : true;
-}
-
 int query_eid_idx(struct ubcore_device *dev, union ubcore_eid *eid, uint32_t *eid_idx)
 {
 	spin_lock(&dev->eid_table.lock);
@@ -98,21 +91,12 @@ int get_physical_device(struct ubagg_device *ubagg_dev,
 			       struct ubagg_physical_device_out *out,
 			       union ubcore_eid *bonding_eid)
 {
-	struct ubagg_topo_map *topo_map;
-	struct ubagg_topo_agg_dev *topo_agg_dev;
+	struct ubagg_topo_agg_dev topo_agg_dev;
 	int ret;
 
-	topo_map = get_global_ubagg_map();
-	if (topo_map == NULL) {
-		ubagg_log_err("global topo map is NULL\n");
-		return -EINVAL;
-	}
-
-	topo_agg_dev = find_cur_topo_agg_dev(topo_map, bonding_eid);
-	if (topo_agg_dev == NULL) {
-		ubagg_log_err("find cur node index failed\n");
-		return -EINVAL;
-	}
+	ret = ubagg_topo_get_local_agg(bonding_eid, &topo_agg_dev);
+	if (ret)
+		return ret;
 
 	out->physical_dev_num = IODIE_NUM;
 	for (int i = 0; i < IODIE_NUM; i++) {
@@ -121,7 +105,7 @@ int get_physical_device(struct ubagg_device *ubagg_dev,
 		union ubcore_eid *primary_eid;
 		struct ubcore_device *dev;
 
-		topo_ue = &topo_agg_dev->ues[i];
+		topo_ue = &topo_agg_dev.ues[i];
 
 		primary_eid = (union ubcore_eid *)&topo_ue->primary_eid;
 		dev = ubcore_get_device_by_eid(primary_eid, UBCORE_TRANSPORT_UB);
@@ -200,53 +184,27 @@ static int ubagg_get_physical_device(struct ubcore_device *dev,
 	return 0;
 }
 
-static struct ubagg_topo_info_out *get_topo_info(void)
-{
-	struct ubagg_topo_info_out *out = NULL;
-	struct ubagg_topo_map *topo_map = NULL;
-
-	topo_map = get_global_ubagg_map();
-	if (topo_map == NULL)
-		return NULL;
-	out = vzalloc(sizeof(struct ubagg_topo_info_out));
-	if (out == NULL)
-		return NULL;
-	(void)memcpy(out->topo_info, topo_map->topo_infos,
-		     sizeof(topo_map->topo_infos));
-	out->node_num = topo_map->node_num;
-	return out;
-}
-
 static int ubagg_get_topo_info(struct ubcore_device *dev,
 			       struct ubcore_user_ctl *user_ctl)
 {
-	struct ubagg_topo_info_out *topo_info_out = NULL;
+	struct ubagg_topo_info_out __user *out =
+		(void __user *)(uintptr_t)user_ctl->out.addr;
+	u32 node_num;
 	int ret;
 
-	topo_info_out = get_topo_info();
-	if (!topo_info_out) {
-		ubagg_log_err("ubagg dev topo info does not exist:%s",
-			      dev->dev_name);
-		return -ENXIO;
-	}
-
-	if (user_ctl->out.len < sizeof(struct ubagg_topo_info_out)) {
-		ubagg_log_err(
-			"ubagg user ctl has no enough space, buffer size:%u, needed size:%lu",
-			user_ctl->out.len, sizeof(struct ubagg_topo_info_out));
-		vfree(topo_info_out);
+	if (user_ctl->out.len < sizeof(*out))
 		return -ENOSPC;
-	}
-
-	ret = copy_to_user((void __user *)user_ctl->out.addr,
-			   (void *)topo_info_out,
-			   sizeof(struct ubagg_topo_info_out));
-	if (ret != 0) {
-		ubagg_log_err("copy to user fail, ret:%d", ret);
-		vfree(topo_info_out);
+	/* Keep the legacy prefix usable while userspace is upgraded in stages. */
+	ret = ubagg_topo_export_legacy_user(out->topo_info,
+					    UBAGG_USER_CTL_MAX_NODE_NUM, &node_num);
+	if (ret)
+		return ret;
+	/* Preserve the fixed ABI's zero-filled unused entries. */
+	if (clear_user(&out->topo_info[node_num],
+		       sizeof(out->topo_info[0]) *
+		       (UBAGG_USER_CTL_MAX_NODE_NUM - node_num)) ||
+	    put_user(node_num, &out->node_num))
 		return -EFAULT;
-	}
-	vfree(topo_info_out);
 	return 0;
 }
 
@@ -1172,97 +1130,6 @@ static void free_ubagg_dev_bitmap(struct ubagg_device *ubagg_dev)
 	ubagg_dev->jfc_bitmap = NULL;
 }
 
-static int update_dev_info(struct ubagg_topo_node *new_topo_info,
-					struct ubagg_topo_node *old_topo_info)
-{
-	int dev_id;
-	bool new_valid, old_valid;
-
-	for (dev_id = 0; dev_id < DEV_NUM; dev_id++) {
-		new_valid = is_agg_dev_valid(&new_topo_info->agg_devs[dev_id]);
-		old_valid = is_agg_dev_valid(&old_topo_info->agg_devs[dev_id]);
-		if (old_valid && new_valid) {
-			/* if both dev are valid, return error */
-			if (memcmp(&old_topo_info->agg_devs[dev_id],
-				&new_topo_info->agg_devs[dev_id],
-				sizeof(struct ubagg_topo_agg_dev)) != 0) {
-				ubagg_log_err("dev %d is not the same\n", dev_id);
-				return -1;
-			}
-		}
-		if (!old_valid && new_valid) {
-			/* if old dev is not valid, update it */
-			(void)memcpy(&old_topo_info->agg_devs[dev_id],
-				&new_topo_info->agg_devs[dev_id],
-				sizeof(struct ubagg_topo_agg_dev));
-		}
-	}
-
-	return 0;
-}
-
-static int update_link_info(struct ubagg_topo_node *new_topo_info,
-				struct ubagg_topo_node *old_topo_info)
-{
-	int local_idx, remote_idx;
-
-	for (local_idx = 0; local_idx < IODIE_NUM * PORT_NUM; local_idx++) {
-		for (remote_idx = 0; remote_idx < IODIE_NUM * PORT_NUM; remote_idx++) {
-			// if new link is not connected, skip it
-			if (!new_topo_info->links[local_idx][remote_idx])
-				continue;
-			// if old link is not connected, update it
-			if (!old_topo_info->links[local_idx][remote_idx])
-				old_topo_info->links[local_idx][remote_idx] = true;
-		}
-	}
-	return 0;
-}
-
-static int ubagg_update_topo_info(struct ubagg_topo_map *new_topo_map,
-				  struct ubagg_topo_map *old_topo_map)
-{
-	struct ubagg_topo_node *new_node, *old_node;
-	uint32_t i, j;
-
-	if (!new_topo_map || !old_topo_map) {
-		ubagg_log_err("Invalid topo map\n");
-		return -EINVAL;
-	}
-
-	for (i = 0; i < new_topo_map->node_num; i++) {
-		bool found = false;
-
-		new_node = &new_topo_map->topo_infos[i];
-		for (j = 0; j < old_topo_map->node_num; j++) {
-			old_node = &old_topo_map->topo_infos[j];
-			if (new_node->node_id == old_node->node_id) {
-				found = true;
-				if (update_link_info(new_node, old_node)) {
-					ubagg_log_err("update link info fail.");
-					return -EINVAL;
-				}
-				if (update_dev_info(new_node, old_node)) {
-					ubagg_log_err("update dev info fail.");
-					return -EINVAL;
-				}
-				break;
-			}
-		}
-		if (!found) {
-			if (old_topo_map->node_num >= MAX_NODE_NUM) {
-				ubagg_log_err("topo map is full\n");
-				return -ENOSPC;
-			}
-			(void)memcpy(&old_topo_map->topo_infos[old_topo_map->node_num],
-				     new_node, sizeof(*new_node));
-			old_topo_map->node_num++;
-		}
-	}
-
-	return 0;
-}
-
 static void
 set_ubagg_device_attr_by_ubcore_cap(struct ubcore_device *dev,
 				    struct ubcore_device_cap *dev_cap)
@@ -1477,80 +1344,10 @@ static bool is_eid_empty(const char *eid)
 	return true;
 }
 
-static void print_topo_map(struct ubagg_topo_map *topo_map)
-{
-	int node_idx, dev_idx, iodie_idx, port_idx, local_idx, remote_idx;
-	struct ubagg_topo_node *node;
-
-	if (!topo_map) {
-		ubagg_log_err("topo_map is NULL\n");
-		return;
-	}
-
-	ubagg_log_info(
-		"========================== topo map start =============================\n");
-	for (node_idx = 0; node_idx < topo_map->node_num; node_idx++) {
-		node = &topo_map->topo_infos[node_idx];
-
-		ubagg_log_info(
-			"===================== node %u start(is_current:%d) =======================\n",
-			node->node_id, node->is_current);
-
-		/* print link table for this node */
-		for (local_idx = 0; local_idx < IODIE_NUM * PORT_NUM; local_idx++) {
-			for (remote_idx = 0; remote_idx < IODIE_NUM * PORT_NUM; remote_idx++) {
-				if (!node->links[local_idx][remote_idx])
-					continue;
-				ubagg_log_info(
-					"link: local iodie%d port%d <-> remote iodie%d port%d connected\n",
-					local_idx / PORT_NUM, local_idx % PORT_NUM,
-					remote_idx / PORT_NUM, remote_idx % PORT_NUM);
-			}
-		}
-
-		/* print device list (only devices with valid agg_eid) */
-		for (dev_idx = 0; dev_idx < DEV_NUM; dev_idx++) {
-			if (!is_eid_valid(node->agg_devs[dev_idx].agg_eid))
-				continue;
-
-			ubagg_log_info("---- dev %d agg_eid: " EID_FMT "\n", dev_idx,
-				EID_RAW_ARGS(node->agg_devs[dev_idx].agg_eid));
-
-			for (iodie_idx = 0; iodie_idx < IODIE_NUM; iodie_idx++) {
-				ubagg_log_info("------ chip_id[%d]: %u\n", iodie_idx,
-					node->agg_devs[dev_idx].ues[iodie_idx].chip_id);
-
-				ubagg_log_info("------ entity_id[%d]: %u\n", iodie_idx,
-					node->agg_devs[dev_idx].ues[iodie_idx].entity_id);
-
-				ubagg_log_info("------ primary_eid[%d]: " EID_FMT "\n", iodie_idx,
-					EID_RAW_ARGS(
-					node->agg_devs[dev_idx].ues[iodie_idx].primary_eid));
-
-				for (port_idx = 0; port_idx < MAX_PORT_NUM; port_idx++) {
-					ubagg_log_info("-------- port_eid[%d][%d]: " EID_FMT "\n",
-					iodie_idx, port_idx,
-					EID_RAW_ARGS(
-					node->agg_devs[dev_idx].ues[
-						iodie_idx].port_eid[port_idx]
-					));
-				}
-			}
-		}
-
-		ubagg_log_info(
-			"===================== node %d end =======================\n",
-			node->node_id);
-	}
-	ubagg_log_info(
-		"========================== topo map end =============================\n");
-}
-
 static int ubagg_cmd_set_topo_info(struct ubagg_cmd_hdr *hdr)
 {
 	struct ubagg_set_topo_info arg;
-	struct ubagg_topo_map *new_topo_map;
-	struct ubagg_topo_map *topo_map;
+	struct ubagg_topo_node *nodes;
 	int ret;
 
 	if (hdr->args_len != sizeof(struct ubagg_set_topo_info)) {
@@ -1572,47 +1369,53 @@ static int ubagg_cmd_set_topo_info(struct ubagg_cmd_hdr *hdr)
 		return -EINVAL;
 	}
 
-	topo_map = get_global_ubagg_map();
-	if (topo_map == NULL) {
-		topo_map = create_global_ubagg_topo_map(arg.in.topo,
-							arg.in.topo_num);
-		if (topo_map == NULL) {
-			ubagg_log_err("Failed to create topo map\n");
-			return -ENOMEM;
-		}
-	} else {
-		// update topo_map
-		new_topo_map = create_ubagg_topo_map_from_user(arg.in.topo,
-							       arg.in.topo_num);
-		if (ubagg_update_topo_info(new_topo_map, topo_map) != 0) {
-			delete_ubagg_topo_map(new_topo_map);
-			ubagg_log_err("Failed to update topo info\n");
-			return -EINVAL;
-		}
-		delete_ubagg_topo_map(new_topo_map);
+	nodes = vzalloc(array_size(arg.in.topo_num, sizeof(*nodes)));
+	if (nodes == NULL)
+		return -ENOMEM;
+	if (copy_from_user(nodes, (void __user *)arg.in.topo,
+			   sizeof(*nodes) * arg.in.topo_num)) {
+		vfree(nodes);
+		return -EFAULT;
 	}
+	ret = ubagg_topo_update(nodes, arg.in.topo_num);
+	vfree(nodes);
+	if (ret)
+		ubagg_log_err("Failed to update topo info, ret:%d\n", ret);
+	return ret;
+}
 
-	ret = ubagg_rebuild_topo_eid_index(topo_map);
-	if (ret != 0) {
-		ubagg_log_err("Failed to rebuild topo eid index, ret:%d\n", ret);
+static int ubagg_cmd_get_topo_info_legacy(struct ubagg_cmd_hdr *hdr)
+{
+	struct ubagg_get_topo_info_legacy_arg __user *uarg =
+		(void __user *)hdr->args_addr;
+	struct ubagg_get_topo_info_legacy_arg arg;
+	int ret;
+
+	if (hdr->args_len != sizeof(arg))
+		return -EINVAL;
+	if (copy_from_user(&arg, uarg, sizeof(arg)))
+		return -EFAULT;
+	if (arg.out.topo == NULL)
+		return -EINVAL;
+	ret = ubagg_topo_export_legacy_user((void __user *)arg.out.topo,
+		UBAGG_USER_CTL_MAX_NODE_NUM, &arg.out.topo_num);
+	if (ret)
 		return ret;
-	}
-
-	print_topo_map(topo_map);
-
-	ubagg_log_notice_rl("Finish to set topo info, node_num: %u.\n",
-		topo_map->node_num);
-
+	if (put_user(arg.out.topo_num, &uarg->out.topo_num))
+		return -EFAULT;
 	return 0;
 }
 
 static int ubagg_cmd_get_topo_info(struct ubagg_cmd_hdr *hdr)
 {
-	struct ubagg_topo_info_out *topo_info_out = NULL;
 	struct ubagg_get_topo_info_arg __user *uarg =
 		(void __user *)hdr->args_addr;
 	struct ubagg_get_topo_info_arg arg;
 	int ret;
+
+	/* The legacy layout has no capacity; its buffer holds 1024 nodes. */
+	if (hdr->args_len == sizeof(struct ubagg_get_topo_info_legacy_arg))
+		return ubagg_cmd_get_topo_info_legacy(hdr);
 
 	if (hdr->args_len != sizeof(struct ubagg_get_topo_info_arg)) {
 		ubagg_log_err(
@@ -1627,42 +1430,14 @@ static int ubagg_cmd_get_topo_info(struct ubagg_cmd_hdr *hdr)
 		ubagg_log_err("copy_from_user fail.");
 		return -EFAULT;
 	}
-	if (arg.out.topo == NULL) {
-		ubagg_log_err("Invalid get_topo_info param\n");
-		return -EINVAL;
-	}
 
-	topo_info_out = get_topo_info();
-	if (!topo_info_out) {
-		ubagg_log_err("ubagg topo info does not exist\n");
-		return -ENXIO;
-	}
-
-	ret = copy_to_user((void __user *)arg.out.topo,
-			   (void *)topo_info_out->topo_info,
-			   sizeof(struct ubagg_topo_node) *
-			   topo_info_out->node_num);
-	if (ret != 0) {
-		ubagg_log_err("copy to user fail, ret:%d", ret);
-		vfree(topo_info_out);
+	ret = ubagg_topo_export_user((void __user *)arg.out.topo,
+				     arg.in.cap, &arg.out.topo_num);
+	if (ret != 0 && ret != -ENOSPC)
+		return ret;
+	if (put_user(arg.out.topo_num, &uarg->out.topo_num))
 		return -EFAULT;
-	}
-
-	arg.out.topo_num = topo_info_out->node_num;
-	ret = copy_to_user(&uarg->out.topo_num, &arg.out.topo_num,
-			   sizeof(arg.out.topo_num));
-	vfree(topo_info_out);
-	if (ret != 0) {
-		ubagg_log_err("copy topo num to user fail, ret:%d", ret);
-		return -EFAULT;
-	}
-
-	return 0;
-}
-
-void ubagg_delete_topo_map(void)
-{
-	delete_global_ubagg_topo_map();
+	return ret;
 }
 
 /* uburma requires canonical device names to derive stable minor numbers. */
@@ -1697,8 +1472,7 @@ static int ubagg_validate_dev_name(const char *dev_name)
 static int ubagg_create_dev(const char *dev_name,
 			    const union ubcore_eid *agg_eid)
 {
-	struct ubagg_topo_agg_dev *agg_dev = NULL;
-	struct ubagg_topo_map *topo_map;
+	struct ubagg_topo_agg_dev agg_dev;
 	struct ubagg_device *dev;
 	uint32_t dev_name_len = 0;
 	int ret;
@@ -1728,20 +1502,11 @@ static int ubagg_create_dev(const char *dev_name,
 		return -EEXIST;
 	}
 
-	topo_map = get_global_ubagg_map();
-	if (topo_map == NULL) {
-		ubagg_log_err("global topo map is NULL\n");
-		return -EINVAL;
-	}
+	ret = ubagg_topo_get_local_agg(agg_eid, &agg_dev);
+	if (ret)
+		return ret;
 
-	agg_dev = find_cur_topo_agg_dev(topo_map, agg_eid);
-	if (agg_dev == NULL) {
-		ubagg_log_err("eid: " EID_FMT " not found in current node\n",
-					EID_RAW_ARGS(agg_eid->raw));
-		return -ENODEV;
-	}
-
-	ret = add_dev_from_topo(dev_name, agg_dev);
+	ret = add_dev_from_topo(dev_name, &agg_dev);
 	if (ret != 0) {
 		ubagg_log_err("add ubagg dev from topo failed, ret:%d\n", ret);
 		return ret;

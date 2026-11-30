@@ -314,8 +314,6 @@ free_arg:
 static int ubagg_nl_get_topo_node(uint64_t args_addr)
 {
 	struct ubagg_nl_topo_info *arg = NULL;
-	struct ubagg_topo_map *topo_map;
-	int node_num;
 	int ret;
 
 	arg = kzalloc(sizeof(*arg), GFP_KERNEL);
@@ -327,40 +325,27 @@ static int ubagg_nl_get_topo_node(uint64_t args_addr)
 	if (ret != 0) {
 		ubagg_log_err("Failed to copy topo info from user, ret = %d\n",
 			      ret);
-		kfree(arg);
-		return -EFAULT;
+		ret = -EFAULT;
+		goto free_arg;
 	}
 
-	topo_map = get_global_ubagg_map();
-	if (topo_map == NULL) {
-		ubagg_log_err("topo map is empty\n");
-		kfree(arg);
-		return -ENXIO;
-	}
+	ret = ubagg_topo_get_node(arg->in.node_idx, &arg->out.topo_info,
+				  &arg->out.node_num);
+	if (ret != 0)
+		goto free_arg;
 
-	node_num = (int)topo_map->node_num;
-	if (arg->in.node_idx < 0 || arg->in.node_idx >= node_num) {
-		ubagg_log_err("Invalid topo node index %d, node_num:%u\n",
-			      arg->in.node_idx, topo_map->node_num);
-		kfree(arg);
-		return -EINVAL;
-	}
-
-	arg->out.node_num = topo_map->node_num;
-	(void)memcpy(&arg->out.topo_info,
-		     &topo_map->topo_infos[arg->in.node_idx],
-		     sizeof(arg->out.topo_info));
 	ret = (int)copy_to_user((void __user *)(uintptr_t)args_addr, arg,
 				sizeof(*arg));
 	if (ret != 0) {
 		ubagg_log_err("Failed to copy topo info to user, ret = %d\n",
 			      ret);
-		kfree(arg);
-		return -EFAULT;
+		ret = -EFAULT;
+		goto free_arg;
 	}
 
+free_arg:
 	kfree(arg);
-	return 0;
+	return ret;
 }
 
 static int ubagg_nl_get_topo_ops(struct sk_buff *skb, struct genl_info *info)
