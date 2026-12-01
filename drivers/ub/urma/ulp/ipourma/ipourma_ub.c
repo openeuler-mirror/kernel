@@ -213,16 +213,8 @@ void ipourma_lru_clear(struct ipourma_tjetty_lru *tjetty_lru)
 	spin_unlock_bh(&tjetty_lru->lock);
 
 	list_for_each_entry_safe(tjetty_node, next, &dead_list, lru_list) {
-		struct sk_buff *skb;
-
 		cancel_work_sync(&tjetty_node->import_work);
-		if (refcount_read(&tjetty_node->refcount) == 0) {
-			while ((skb = skb_dequeue(&tjetty_node->skb_q)) != NULL)
-				dev_kfree_skb_any(skb);
-			kfree(tjetty_node);
-		} else {
-			ipourma_tjetty_node_put(tjetty_node);
-		}
+		ipourma_tjetty_node_put(tjetty_node);
 	}
 }
 
