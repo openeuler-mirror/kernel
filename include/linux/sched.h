@@ -595,18 +595,8 @@ struct sched_entity {
 	u64				sum_exec_runtime;
 	u64				prev_sum_exec_runtime;
 	u64				vruntime;
-	KABI_BROKEN_REPLACE(
-	s64                     vlag,
-	union {
-		/*
-		 * When !@on_rq this field is vlag.
-		 * When cfs_rq->curr == se (which implies @on_rq)
-		 * this field is vprot. See protect_slice().
-		 */
-		s64                     vlag;
-		u64                     vprot;
-	}
-	)
+	/* Approximated virtual lag: */
+	s64				vlag;
 	u64				slice;
 
 	u64				nr_migrations;
@@ -633,7 +623,8 @@ struct sched_entity {
 #endif
 	KABI_USE(1, u64 min_slice)
 	KABI_USE(2, u64 max_slice)
-	KABI_RESERVE(3)
+	/* 'Protected' deadline, to give out minimum quantums: */
+	KABI_USE(3, u64 vprot)
 	KABI_RESERVE(4)
 };
 
@@ -1858,7 +1849,7 @@ static inline int is_global_init(struct task_struct *tsk)
 	return task_tgid_nr(tsk) == 1;
 }
 
-extern struct pid *cad_pid;
+extern struct pid __rcu *cad_pid;
 
 /*
  * Per process flags
@@ -1892,7 +1883,7 @@ extern struct pid *cad_pid;
 #else
 #define PF__HOLE__00800000	0x00800000
 #endif
-#define PF__HOLE__01000000	0x01000000
+#define PF_NO_NOTIFY_SIGNAL	0x01000000	/* see no_notify_signal_save() */
 #define PF__HOLE__02000000	0x02000000
 #define PF_NO_SETAFFINITY	0x04000000	/* Userland is not allowed to meddle with cpus_mask */
 #define PF_MCE_EARLY		0x08000000      /* Early kill for mce process policy */
