@@ -1,0 +1,28 @@
+config XMFS_FS
+	tristate "XMFS (Log Structured Filesystem for UB) support"
+	depends on X86_64 || ARM64
+	help
+	  XMFS is a high-performance log-structured filesystem specifically
+	  designed for distributed storage environments. It leverages advanced
+	  hardware and transport technologies such as UB, URMA, CXL, PMEM,
+	  and HCCS to achieve ultra-low latency and high throughput.
+
+	  It provides robust crash consistency, efficient log management, and
+	  optimized data placement strategies for modern storage architectures.
+
+	  Supported on x86_64 and ARM64.
+
+	  If unsure, say N.
+
+config XMFS_FS_URMA
+	bool "XMFS URMA support"
+	depends on XMFS_FS && UB_URMA
+	default y
+	help
+	  Say Y here if you want to enable URMA (Unified Remote Memory Access)
+	  transport support for XMFS, allowing high-speed network communication
+	  and remote memory operations.
+
+	  UB_URMA is only available with UB, which depends on ARM64. On other
+	  architectures this option stays off and XMFS builds the shared-memory
+	  path.

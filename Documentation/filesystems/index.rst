@@ -127,4 +127,5 @@ Documentation for filesystem implementations.
    xfs-maintainer-entry-profile
    xfs-self-describing-metadata
    xfs-online-fsck-design
+   xmfs
    zonefs
