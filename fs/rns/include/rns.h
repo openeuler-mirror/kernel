@@ -358,13 +358,15 @@ struct rns_del {
  * struct rns_setup - manager operation and immutable configuration transfer
  * @action: enum rns_setup_action
  * @flags: must be zero
- * @seed_map_fd: HASH map fd for MAP or ADOPT; ignored for other actions
+ * @seed_map_fd: HASH map fd for MAP; original ADOPT fd or -1 if its pin is gone;
+ *	ignored for other actions
  * @storage_root_fd: trusted storage directory fd for configuration
  * @memory_limit_mb: CKPT reference threshold, not a capture memory hard limit
  * @config_ptr: user address of the complete versioned configuration snapshot
  * @config_bytes: snapshot byte count
  * @links_count: number of required BPF link descriptors
- * @links_ptr: user address of the BPF link descriptor array
+ * @links_ptr: user address of the BPF link descriptor array; ADOPT uses -1 for
+ *	a pin that is gone while preserving the complete required-link count
  * @generation_out: current manager generation
  * @state_out: current controller readiness state
  * @reserved: must be zero

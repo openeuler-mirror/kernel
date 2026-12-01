@@ -56,8 +56,9 @@ int rns_admin_setup(int fd, const struct rns_config *config, int storage,
  * rns_admin_adopt - request the original manager generation and resources
  * @fd: caller-owned replacement management descriptor
  * @generation: original nonzero manager generation
- * @map: descriptor to the original pinned seed map
- * @links: original pinned link descriptors, not replacement attachments
+ * @map: original pinned seed map descriptor, or -1 if its pin is gone
+ * @links: original link descriptors; -1 marks a gone pin, not a replacement
+ *	attachment
  * @count: complete link count
  * Return: Zero or -1/errno, preserving the existing stop/admission state.
  */

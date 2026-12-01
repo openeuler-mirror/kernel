@@ -500,14 +500,17 @@ int rns_runtime_adopt(struct rns_policy *policy, int map_fd, const s32 *fds,
 		      u32 count, u64 generation, struct rns_adopt_result *result)
 {
 	DECLARE_BITMAP(seen, ARRAY_SIZE(rns_required));
-	struct bpf_map *map;
+	struct bpf_map *map = NULL;
 	struct bpf_link *link;
 	u32 i, slot;
 	int ret;
 
 	*result = (struct rns_adopt_result) {};
-	if (!fds || count != ARRAY_SIZE(rns_required))
+	if (!fds || count != ARRAY_SIZE(rns_required) || map_fd < -1)
 		return -EINVAL;
+	for (i = 0; i < count; i++)
+		if (fds[i] < -1)
+			return -EINVAL;
 	mutex_lock(&rns_runtime_lock);
 	if (generation == rns_runtime_generation && policy == rns_runtime_policy &&
 	    rns_runtime_state == RNS_STOP_SAVED) {
@@ -517,7 +520,7 @@ int rns_runtime_adopt(struct rns_policy *policy, int map_fd, const s32 *fds,
 		 */
 		ret = 0;
 		for (i = 0; !ret && i < count; i++) {
-			if (fds[i] < 0)
+			if (fds[i] == -1)
 				continue;
 			link = bpf_link_get_from_fd(fds[i]);
 			if (IS_ERR(link)) {
@@ -548,20 +551,27 @@ int rns_runtime_adopt(struct rns_policy *policy, int map_fd, const s32 *fds,
 		return ret;
 	}
 	mutex_unlock(&rns_runtime_lock);
-	map = bpf_map_get(map_fd);
-	if (IS_ERR(map))
-		return PTR_ERR(map);
+	if (map_fd >= 0) {
+		map = bpf_map_get(map_fd);
+		if (IS_ERR(map))
+			return PTR_ERR(map);
+	}
 	bitmap_zero(seen, ARRAY_SIZE(rns_required));
 	mutex_lock(&rns_runtime_lock);
 	ret = generation != rns_runtime_generation || policy != rns_runtime_policy ||
-		map != rns_runtime_map ? -ESTALE : 0;
+		(map && map != rns_runtime_map) ? -ESTALE : 0;
 	for (i = 0; !ret && i < count; i++) {
+		/* A missing userspace pin is not a missing kernel reference. */
+		if (fds[i] == -1)
+			continue;
 		link = bpf_link_get_from_fd(fds[i]);
 		if (IS_ERR(link)) {
 			ret = PTR_ERR(link);
 			break;
 		}
 		ret = rns_runtime_link_check(link, &slot);
+		if (!ret && slot != i)
+			ret = -ESTALE;
 		if (!ret && (rns_links[slot] != link || test_and_set_bit(slot, seen)))
 			ret = -ESTALE;
 		bpf_link_put(link);
@@ -573,7 +583,8 @@ int rns_runtime_adopt(struct rns_policy *policy, int map_fd, const s32 *fds,
 		result->ready = rns_runtime_state == RNS_STOP_NOT_STARTED;
 	}
 	mutex_unlock(&rns_runtime_lock);
-	bpf_map_put(map);
+	if (map)
+		bpf_map_put(map);
 	return ret;
 }
 
