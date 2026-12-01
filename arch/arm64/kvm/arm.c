@@ -41,6 +41,7 @@
 #include <asm/kvm_pkvm.h>
 #include <asm/kvm_emulate.h>
 #include <asm/kvm_rme.h>
+#include <asm/hisi_cca_da.h>
 #include <asm/sections.h>
 #include <asm/kvm_tmi.h>
 #include <asm/tlbid.h>
@@ -58,6 +59,7 @@ static enum kvm_mode kvm_mode = KVM_MODE_DEFAULT;
 #include "sys_regs.h"
 
 DEFINE_STATIC_KEY_FALSE(kvm_rme_is_available);
+EXPORT_SYMBOL_GPL(kvm_rme_is_available);
 
 DECLARE_KVM_HYP_PER_CPU(unsigned long, kvm_hyp_vector);
 
@@ -2816,6 +2818,23 @@ int kvm_arch_vm_ioctl(struct file *filp, unsigned int ioctl, unsigned long arg)
 
 		return 0;
 	}
+#ifdef CONFIG_HISI_CCA_UB
+	case KVM_ARM_VUMMU_INIT: {
+		struct kvm_arm_vummu_init args;
+
+		if (copy_from_user(&args, argp, sizeof(args)))
+			return -EFAULT;
+		if (args.flags)
+			return -EINVAL;
+		if (!kvm_is_realm(kvm) || !kvm->arch.realm.rd)
+			return -EINVAL;
+		if (kvm_realm_state(kvm) != REALM_STATE_NEW)
+			return -EBUSY;
+		return realm_init_vummu(&kvm->arch.realm, args.ipa_base,
+					args.ipa_base + args.ipa_size);
+	}
+#endif
+
 	default:
 		return -EINVAL;
 	}

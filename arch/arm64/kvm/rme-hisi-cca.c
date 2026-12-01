@@ -12,7 +12,6 @@
 #define RMM_PAGE_SIZE		BIT(RMM_PAGE_SHIFT)
 
 #define RMM_RTT_BLOCK_LEVEL	2
-#define RMM_RTT_MAX_LEVEL	3
 
 /* See ARM64_HW_PGTABLE_LEVEL_SHIFT() */
 #define RMM_RTT_LEVEL_SHIFT(l)	\
@@ -40,11 +39,6 @@ static inline int _rmi_cca_hisi_delegate_range(unsigned long start_addr,
 	arm_smccc_1_2_smc(&regs, &regs);
 
 	return regs.a0;
-}
-
-static int get_start_level(struct realm *realm)
-{
-	return 4 - ((realm->ia_bits - 8) / (RMM_PAGE_SHIFT - 3));
 }
 
 static inline unsigned long rme_rtt_level_mapsize(int level)

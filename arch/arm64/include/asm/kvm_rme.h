@@ -171,6 +171,8 @@ int realm_create_protected_data_page(struct realm *realm,
 				     unsigned long flags);
 int realm_create_rtt_levels(struct realm *realm, unsigned long ipa, int level,
 			    int max_level, struct kvm_mmu_memory_cache *mc);
+int realm_tear_down_rtt_range(struct realm *realm,
+			      unsigned long start, unsigned long end);
 int fold_rtt(struct realm *realm, unsigned long addr, int level);
 
 static inline bool kvm_realm_is_private_address(struct realm *realm,
