@@ -215,6 +215,8 @@ struct ubcore_h2d_feature {
 static const struct ubcore_h2d_feature g_ubcore_h2d_features[] = {
 	{ ubcore_h2d_set_log_level_register_opt,
 	  ubcore_h2d_set_log_level_unregister_opt },
+	{ ubcore_h2d_set_ratelimit_burst_register_opt,
+	  ubcore_h2d_set_ratelimit_burst_unregister_opt },
 	{ ubcore_h2d_query_res_register_opt,
 	  ubcore_h2d_query_res_unregister_opt },
 	{ ubcore_h2d_tpid_list_register_opt,
