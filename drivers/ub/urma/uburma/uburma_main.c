@@ -78,7 +78,7 @@ static const struct kernel_param_ops uburma_ratelimit_burst_ops = {
 
 module_param_cb(uburma_ratelimit_burst, &uburma_ratelimit_burst_ops,
 		&uburma_ratelimit_burst, UBURMA_LOG_FILE_PERMISSION);
-MODULE_PARM_DESC(uburma_ratelimit_burst, "ratelimit burst for _rl logs (default: 10)");
+MODULE_PARM_DESC(uburma_ratelimit_burst, "ratelimit burst for _rl logs (default: 2)");
 module_param(uburma_irq_handle_threshold, uint, UBURMA_IRQ_HANDLE_THRESHOLD);
 MODULE_PARM_DESC(uburma_irq_handle_threshold, "IRQ handle threshold in ns (default 5000)");
 module_param(uburma_irq_handle_threshold_enable, uint, UBURMA_IRQ_HANDLE_THRESHOLD);
@@ -149,7 +149,7 @@ static int uburma_device_create(struct uburma_device *ubu_dev,
 				     ubu_dev->cdev.dev, ubu_dev, "%s",
 				     ubc_dev->dev_name);
 	if (IS_ERR(ubu_dev->dev)) {
-		uburma_log_err("device create failed, device:%s.\n",
+		uburma_log_err_rl("device create failed, device:%s.\n",
 			       ubc_dev->dev_name);
 		return -ENOMEM;
 	}
@@ -171,7 +171,7 @@ static int uburma_cdev_create(struct uburma_device *ubu_dev,
 
 	ret = uburma_devnum_alloc(ubc_dev, &base);
 	if (ret != 0) {
-		uburma_log_err("failed to allocate device number, ret:%d.\n",
+		uburma_log_err_rl("failed to allocate device number, ret:%d.\n",
 			       ret);
 		return ret;
 	}
@@ -188,7 +188,7 @@ static int uburma_cdev_create(struct uburma_device *ubu_dev,
 		goto free_bit;
 
 	if (uburma_device_create(ubu_dev, ubc_dev) != 0) {
-		uburma_log_err("device create failed, device:%s.\n",
+		uburma_log_err_rl("device create failed, device:%s.\n",
 			       ubc_dev->dev_name);
 		goto del_cdev;
 	}
@@ -207,7 +207,7 @@ static int uburma_add_device(struct ubcore_device *ubc_dev)
 	struct uburma_device *ubu_dev;
 	int ret;
 
-	uburma_log_info("uburma add dev:%s\n", ubc_dev->dev_name);
+	uburma_log_info_rl("uburma add dev:%s\n", ubc_dev->dev_name);
 
 	ubu_dev = kzalloc(sizeof(struct uburma_device), GFP_KERNEL);
 	if (!ubu_dev)
@@ -244,13 +244,13 @@ static int uburma_add_device(struct ubcore_device *ubc_dev)
 	rcu_assign_pointer(ubu_dev->ubc_dev, ubc_dev);
 
 	if (uburma_cdev_create(ubu_dev, ubc_dev) != 0) {
-		uburma_log_err("can not create cdev.\n");
+		uburma_log_err_rl("can not create cdev.\n");
 		goto err;
 	}
 
 	ubcore_set_client_ctx_data(ubc_dev, &g_urma_client, ubu_dev);
 	atomic_inc(&g_dev_cnt);
-	uburma_log_info("uburma finish add dev:%s\n", ubc_dev->dev_name);
+	uburma_log_info_rl("uburma finish add dev:%s\n", ubc_dev->dev_name);
 	return 0;
 
 err:
@@ -290,13 +290,13 @@ static void uburma_free_ucontext(struct uburma_device *ubu_dev,
 {
 	struct uburma_file *file;
 
-	uburma_log_debug("Start uburma free ucontext.\n");
+	uburma_log_debug_rl("Start uburma free ucontext.\n");
 	/* Gate and drain async cleanups before clearing ubc_dev below. */
 	uburma_cleanup_gate_device(ubu_dev);
 	rcu_assign_pointer(ubu_dev->ubc_dev, NULL);
 	synchronize_srcu(&ubu_dev->ubc_dev_srcu);
 
-	uburma_log_debug("Rcu synchronize finish.\n");
+	uburma_log_debug_rl("Rcu synchronize finish.\n");
 	mutex_lock(&ubu_dev->uburma_file_list_mutex);
 	while (list_empty(&ubu_dev->uburma_file_list) == false) {
 		struct ubcore_ucontext *ucontext;
@@ -314,7 +314,7 @@ static void uburma_free_ucontext(struct uburma_device *ubu_dev,
 			if (ubc_dev->ops->disassociate_ucontext)
 				ubc_dev->ops->disassociate_ucontext(ucontext);
 
-			uburma_log_info("Start ubcore free ucontext.\n");
+			uburma_log_info_rl("Start ubcore free ucontext.\n");
 			ubcore_free_ucontext(ubc_dev, ucontext);
 		}
 
@@ -363,7 +363,7 @@ static void uburma_remove_device(struct ubcore_device *ubc_dev,
 	if (atomic_dec_and_test(&g_dev_cnt))
 		complete(&g_dev_flush_comp);
 
-	uburma_log_info("uburma finish rmv dev:%s\n", ubc_dev->dev_name);
+	uburma_log_info_rl("uburma finish rmv dev:%s\n", ubc_dev->dev_name);
 }
 
 /* The driver needs to stay and resolve the memory mapping first, */
@@ -376,7 +376,7 @@ static void uburma_stop_device(struct ubcore_device *ubc_dev, void *client_ctx)
 	if (!ubu_dev)
 		return;
 
-	uburma_log_debug("Start uburma stop device.\n");
+	uburma_log_debug_rl("Start uburma stop device.\n");
 
 	/* Gate and drain BEFORE clearing ubc_dev: every queued async cleanup
 	 * work must run against a live ubc_dev. This must NOT be skipped by
@@ -390,7 +390,7 @@ static void uburma_stop_device(struct ubcore_device *ubc_dev, void *client_ctx)
 
 	rcu_assign_pointer(ubu_dev->ubc_dev, NULL);
 	synchronize_srcu(&ubu_dev->ubc_dev_srcu);
-	uburma_log_debug("Rcu synchronize finish.\n");
+	uburma_log_debug_rl("Rcu synchronize finish.\n");
 
 	mutex_lock(&ubu_dev->uburma_file_list_mutex);
 	list_for_each_entry_safe(cur_file, next_file,
@@ -402,7 +402,7 @@ static void uburma_stop_device(struct ubcore_device *ubc_dev, void *client_ctx)
 		mutex_lock(&ubu_dev->uburma_file_list_mutex);
 	}
 	mutex_unlock(&ubu_dev->uburma_file_list_mutex);
-	uburma_log_info("uburma finish stop dev:%s\n", ubc_dev->dev_name);
+	uburma_log_info_rl("uburma finish stop dev:%s\n", ubc_dev->dev_name);
 }
 
 static void uburma_register_client(void)
@@ -411,15 +411,15 @@ static void uburma_register_client(void)
 
 	ret = ubcore_register_client(&g_urma_client);
 	if (ret != 0)
-		uburma_log_err("register client failed, ret: %d.\n", ret);
+		uburma_log_err_rl("register client failed, ret: %d.\n", ret);
 	else
-		uburma_log_info("register client succeed.\n");
+		uburma_log_info_rl("register client succeed.\n");
 }
 
 static void uburma_unregister_client(void)
 {
 	ubcore_unregister_client(&g_urma_client);
-	uburma_log_info("unregister client succeed.\n");
+	uburma_log_info_rl("unregister client succeed.\n");
 }
 
 static int uburma_class_create(void)
@@ -428,14 +428,14 @@ static int uburma_class_create(void)
 
 	ret = uburma_devnum_init();
 	if (ret != 0) {
-		uburma_log_err("couldn't register device number.\n");
+		uburma_log_err_rl("couldn't register device number.\n");
 		goto out;
 	}
 
 	/* create /sys/class/uburma */
 	ret = class_register(&g_uburma_class);
 	if (ret) {
-		uburma_log_err("couldn't create class %s.\n",
+		uburma_log_err_rl("couldn't create class %s.\n",
 			       UBURMA_MODULE_NAME);
 		goto out_chrdev;
 	}
@@ -459,7 +459,7 @@ static int __init uburma_init(void)
 
 	ret = uburma_class_create();
 	if (ret != 0) {
-		uburma_log_err("uburma dev create failed.\n");
+		uburma_log_err_rl("uburma dev create failed.\n");
 		return ret;
 	}
 
@@ -468,7 +468,7 @@ static int __init uburma_init(void)
 
 	uburma_register_client();
 
-	uburma_log_info("uburma module init success.\n");
+	uburma_log_info_rl("uburma module init success.\n");
 	return 0;
 }
 
@@ -481,7 +481,7 @@ static void __exit uburma_exit(void)
 		wait_for_completion(&g_dev_flush_comp);
 
 	uburma_class_destroy();
-	uburma_log_info("uburma module exits.\n");
+	uburma_log_info_rl("uburma module exits.\n");
 }
 
 module_init(uburma_init);

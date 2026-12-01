@@ -222,7 +222,7 @@ ubcore_create_tlv_attr(struct ubcore_cmd_hdr *hdr, uint32_t *attr_size)
 
 	if (hdr->args_len % sizeof(struct ubcore_cmd_attr) != 0 ||
 	    hdr->args_len >= UBCORE_CMD_TLV_MAX_LEN) {
-		ubcore_log_err("Invalid args_len: %u.\n", hdr->args_len);
+		ubcore_log_err_rl("Invalid args_len: %u.\n", hdr->args_len);
 		return NULL;
 	}
 	attr = kzalloc(hdr->args_len, GFP_KERNEL);
@@ -252,7 +252,7 @@ static int ubcore_cmd_tlv_parse_type(struct ubcore_cmd_spec *spec,
 	/* as length of uvs ioctl attr should be strictly equal to length of ubcore */
 	if (spec->field_size != attr->field_size ||
 	    spec_el_num != attr_el_num) {
-		ubcore_log_err(
+		ubcore_log_err_rl(
 			"Invalid attr, spec/attr, field_size: %u/%u, el_num: %u/%u, type: %u.\n",
 			spec->field_size, attr->field_size, spec_el_num,
 			attr_el_num, spec->type);
@@ -295,7 +295,7 @@ static int ubcore_cmd_tlv_parse(struct ubcore_cmd_spec *spec,
 			}
 		}
 		if (!match) {
-			ubcore_log_err(
+			ubcore_log_err_rl(
 				"Failed to match mandatory in type: %u.\n",
 				spec[spec_idx].type);
 			return -1;
@@ -318,7 +318,7 @@ static int ubcore_cmd_tlv_append_type(struct ubcore_cmd_spec *spec,
 	/* as length of uvs ioctl attr should be strictly equal to length of ubcore */
 	if (spec->field_size != attr->field_size ||
 	    spec_el_num != attr_el_num) {
-		ubcore_log_err(
+		ubcore_log_err_rl(
 			"Invalid attr, spec/attr, field_size: %u/%u, array_size: %u/%u, type: %u.\n",
 			spec->field_size, attr->field_size, spec_el_num,
 			attr_el_num, spec->type);
@@ -370,7 +370,7 @@ int ubcore_tlv_parse(ubcore_fill_spec_func fill_spec, size_t spec_size,
 
 	/* Command of hdr is valid, no need to check it */
 	if (fill_spec == NULL) {
-		ubcore_log_err("Invalid command: %u.\n", hdr->command);
+		ubcore_log_err_rl("Invalid command: %u.\n", hdr->command);
 		return -EINVAL;
 	}
 
@@ -404,7 +404,7 @@ int ubcore_tlv_append(ubcore_fill_spec_func fill_spec, size_t spec_size,
 
 	/* Command of hdr is valid, no need to check it */
 	if (fill_spec == NULL) {
-		ubcore_log_err("Invalid command: %u.\n", hdr->command);
+		ubcore_log_err_rl("Invalid command: %u.\n", hdr->command);
 		return -EINVAL;
 	}
 

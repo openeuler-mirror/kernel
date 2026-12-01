@@ -137,7 +137,7 @@ static void ubcore_lookup_host_info_local_and_peer(
 			*local_cna = local_host_info.cna;
 			*peer_cna = peer_host_info.cna;
 		}
-		ubcore_log_info("local_host_eid=" EID_FMT " , peer_host_eid=" EID_FMT "\n",
+		ubcore_log_info_rl("local_host_eid=" EID_FMT " , peer_host_eid=" EID_FMT "\n",
 			EID_ARGS(local_host_info.eid), EID_ARGS(peer_host_info.eid));
 	}
 	if (local_ret != 0)
@@ -405,7 +405,7 @@ create_session_for_create_connection(struct ubcore_device *dev)
 	session_data =
 		kzalloc(sizeof(struct session_data_create_conn), GFP_KERNEL);
 	if (IS_ERR_OR_NULL(session_data)) {
-		ubcore_log_err("Failed to alloc create user arg");
+		ubcore_log_err_rl("Failed to alloc create user arg");
 		return NULL;
 	}
 
@@ -414,7 +414,7 @@ create_session_for_create_connection(struct ubcore_device *dev)
 	session = ubcore_session_create(dev, session_data,
 		ubcore_get_conn_timeout(), NULL, NULL);
 	if (!session) {
-		ubcore_log_err("Failed to alloc session for create connection");
+		ubcore_log_err_rl("Failed to alloc session for create connection");
 		kfree(session_data);
 		return NULL;
 	}
@@ -435,7 +435,7 @@ static int send_isref_req(struct ubcore_device *dev, uint32_t session_id,
 
 	ret = ubcore_send_comm_msg_to(dev, &msg, req->peer_eid);
 	if (ret != 0) {
-		ubcore_log_err("Failed to send isref req, dev_name is %s, peer_eid is "EID_FMT"\n",
+		ubcore_log_err_rl("Failed to send isref req, dev_name is %s, peer_eid is "EID_FMT"\n",
 			dev->dev_name, EID_ARGS(req->peer_eid));
 		return ret;
 	}
@@ -453,7 +453,7 @@ static int ubcore_exchange_isref_msg(struct ubcore_tpid_reuse *tpid_reuse)
 		return -EINVAL;
 
 	if (ubcore_is_loopback(tpid_reuse->ub_dev, &tpid_reuse->rk.lk.peer_eid)) {
-		ubcore_log_info("loop back, do not send isref tphdl: %llu.\n",
+		ubcore_log_info_rl("loop back, do not send isref tphdl: %llu.\n",
 			tpid_reuse->tp_handle.value);
 		return 0;
 	}
@@ -485,7 +485,7 @@ static int ubcore_exchange_isref_msg(struct ubcore_tpid_reuse *tpid_reuse)
 			session);
 	ret = session_data->ret;
 	if (ret != ISREF_CONN_SUCCESS) {
-		ubcore_log_err("Failed to send isref req message, ret: %d.\n",
+		ubcore_log_err_rl("Failed to send isref req message, ret: %d.\n",
 			       ret);
 		ubcore_session_ref_release(session);
 		return ret;
@@ -508,11 +508,11 @@ static struct ubcore_tpid_reuse *ubcore_reuse_tpid(struct ubcore_tpid_reuse *tpi
 			ret = ubcore_exchange_isref_msg(tpid_reuse);
 			mutex_lock(&tpid_reuse->lock);
 			if (ret != 0) {
-				ubcore_log_err(
+				ubcore_log_err_rl(
 					"Exchange_isref_msg Failed: dev_name is %s, local_tp_handle is %llu",
 					tpid_reuse->ub_dev->dev_name,
 					tpid_reuse->tp_handle.value);
-				ubcore_log_err("localeid " EID_FMT ", peereid " EID_FMT,
+				ubcore_log_err_rl("localeid " EID_FMT ", peereid " EID_FMT,
 					EID_ARGS(tpid_reuse->rk.lk.local_eid),
 					EID_ARGS(tpid_reuse->rk.lk.peer_eid));
 				atomic_dec(&tpid_reuse->use_cnt);
@@ -538,11 +538,11 @@ static struct ubcore_tpid_reuse *ubcore_reuse_tpid(struct ubcore_tpid_reuse *tpi
 				ret = ubcore_exchange_isref_msg(tpid_reuse);
 				mutex_lock(&tpid_reuse->lock);
 				if (ret != 0) {
-					ubcore_log_err(
+					ubcore_log_err_rl(
 						"Exchange_isref_msg Failed: dev_name is %s, local_tp_handle is %llu",
 						tpid_reuse->ub_dev->dev_name,
 						tpid_reuse->tp_handle.value);
-					ubcore_log_err("localeid " EID_FMT ", peereid " EID_FMT,
+					ubcore_log_err_rl("localeid " EID_FMT ", peereid " EID_FMT,
 						EID_ARGS(tpid_reuse->rk.lk.local_eid),
 						EID_ARGS(tpid_reuse->rk.lk.peer_eid));
 					atomic_dec(&tpid_reuse->use_cnt);
@@ -583,7 +583,7 @@ int ubcore_free_tpid_reuse(struct ubcore_tpid_reuse *tpid_reuse)
 
 	if (tpid_reuse == NULL || tpid_reuse->ub_dev == NULL) {
 		ret = -EINVAL;
-		ubcore_log_err("Failed to release tpid reuse, ret = %d.\n", ret);
+		ubcore_log_err_rl("Failed to release tpid reuse, ret = %d.\n", ret);
 		return ret;
 	}
 
@@ -596,7 +596,7 @@ int ubcore_free_tpid_reuse(struct ubcore_tpid_reuse *tpid_reuse)
 	if (tpid_reuse->tp_handle_valid)	{
 		ret = ubcore_delete_tpid_priv(tpid_reuse->ub_dev, tpid_reuse->tp_handle.bs.tpid);
 		if (ret != 0)
-			ubcore_log_err("Failed to delete tpid, ret = %d.\n", ret);
+			ubcore_log_err_rl("Failed to delete tpid, ret = %d.\n", ret);
 		tpid_reuse->tp_handle_valid = false;
 	}
 
@@ -616,11 +616,11 @@ int ubcore_active_tp(struct ubcore_device *dev,
 
 	if (!dev || !dev->ops || !dev->ops->active_tp ||
 	    active_cfg == NULL) {
-		ubcore_log_err("Invalid parameter.\n");
+		ubcore_log_err_rl("Invalid parameter.\n");
 		return -EINVAL;
 	}
 
-	ubcore_log_info("Active tp, local tp_hdl: %llu, peer tp_hdl: %llu, dev_name: %s.\n",
+	ubcore_log_info_rl("Active tp, local tp_hdl: %llu, peer tp_hdl: %llu, dev_name: %s.\n",
 			active_cfg->tp_handle.value,
 			active_cfg->peer_tp_handle.value,
 			dev->dev_name);
@@ -631,7 +631,7 @@ int ubcore_active_tp(struct ubcore_device *dev,
 	duration = (ktime_get_ns() - start) / UBCORE_NS_TO_MS;
 	UBCORE_PERF_TRACE_END(PERF_UB_ACTIVE_TP);
 	if (ret != 0)
-		ubcore_log_err(
+		ubcore_log_err_rl(
 			"Failed to active tp, ret: %d, local tpid: %u.\n", ret,
 			(uint32_t)active_cfg->tp_handle.bs.tpid);
 
@@ -649,7 +649,7 @@ int ubcore_deactive_tp(struct ubcore_device *dev,
 	int ret;
 
 	if (!dev || !dev->ops || !dev->ops->deactive_tp) {
-		ubcore_log_err("Invalid parameter.\n");
+		ubcore_log_err_rl("Invalid parameter.\n");
 		return -EINVAL;
 	}
 
@@ -659,7 +659,7 @@ int ubcore_deactive_tp(struct ubcore_device *dev,
 	ret = dev->ops->deactive_tp(dev, tp_handle, udata);
 	UBCORE_PERF_TRACE_END(PERF_UB_DEACTIVE_TP);
 	if (ret != 0) {
-		ubcore_log_err("[DRV_ERROR]Failed to deactivate tp, ret: %d.\n", ret);
+		ubcore_log_err_rl("[DRV_ERROR]Failed to deactivate tp, ret: %d.\n", ret);
 		return ret;
 	}
 
@@ -680,7 +680,7 @@ static int send_isref_resp(struct ubcore_device *dev, void *conn,
 
 	ret = ubcore_send_comm_msg(dev, &msg, conn);
 	if (ret != 0) {
-		ubcore_log_err("Failed to send isref resp");
+		ubcore_log_err_rl("Failed to send isref resp");
 		return ret;
 	}
 	return 0;
@@ -699,7 +699,7 @@ static int send_create_req(struct ubcore_device *dev, uint32_t session_id,
 
 	ret = ubcore_send_comm_msg_to(dev, &msg, req->get_tp_cfg.peer_eid);
 	if (ret != 0) {
-		ubcore_log_err("Failed to send msg, dev_name is %s, peer_eid is "EID_FMT"\n",
+		ubcore_log_err_rl("Failed to send msg, dev_name is %s, peer_eid is "EID_FMT"\n",
 			dev->dev_name, EID_ARGS(req->get_tp_cfg.peer_eid));
 		return ret;
 	}
@@ -720,7 +720,7 @@ static int send_create_resp(struct ubcore_device *dev, void *conn,
 
 	ret = ubcore_send_comm_msg(dev, &msg, conn);
 	if (ret != 0) {
-		ubcore_log_err("Failed to send msg");
+		ubcore_log_err_rl("Failed to send msg");
 		return ret;
 	}
 	return 0;
@@ -742,7 +742,7 @@ static int ubcore_add_ex_tp_info(struct ubcore_device *dev, uint64_t tp_handle)
 	ret = ubcore_hash_table_find_add(&dev->ht[UBCORE_HT_EX_TP],
 					 &ex_tp_info->hnode, hash);
 	if (ret != 0) {
-		ubcore_log_err("Failed to add ex tp info, tp_handle: %llu.\n",
+		ubcore_log_err_rl("Failed to add ex tp info, tp_handle: %llu.\n",
 			       tp_handle);
 		kfree(ex_tp_info);
 	}
@@ -767,7 +767,7 @@ ubcore_find_remove_ex_tp_info(struct ubcore_device *dev, uint64_t tp_handle)
 						     hash, &tp_handle);
 	if (!ex_tp_info) {
 		spin_unlock(&dev->ht[UBCORE_HT_EX_TP].lock);
-		ubcore_log_info("Do not find ex_tp_info, tp_handle: %llu.\n",
+		ubcore_log_info_rl("Do not find ex_tp_info, tp_handle: %llu.\n",
 				tp_handle);
 		return NULL;
 	}
@@ -804,7 +804,7 @@ int ubcore_exchange_tp_info(struct ubcore_device *dev,
 	if (ubcore_is_loopback(dev, &get_tp_cfg->peer_eid)) {
 		*peer_tp_handle = tp_handle;
 		*rx_psn = tx_psn;
-		ubcore_log_info("Finish to handle loop back tp: %llu.\n", tp_handle);
+		ubcore_log_info_rl("Finish to handle loop back tp: %llu.\n", tp_handle);
 		return 0;
 	}
 
@@ -833,7 +833,7 @@ int ubcore_exchange_tp_info(struct ubcore_device *dev,
 			session);
 	ret = session_data->ret;
 	if (ret != CREATE_CONN_SUCCESS && ret != ESTABLISHED_TP_CHANNEL) {
-		ubcore_log_err("Failed to send create req message, ret: %d.\n",
+		ubcore_log_err_rl("Failed to send create req message, ret: %d.\n",
 			       ret);
 		ubcore_session_ref_release(session);
 		return ret;
@@ -857,14 +857,14 @@ int ubcore_exchange_tpid_info(struct ubcore_device *dev,
 	int ret;
 
 	if (!dev || !cfg || !info) {
-		ubcore_log_err("Invalid parameter.\n");
+		ubcore_log_err_rl("Invalid parameter.\n");
 		return -EINVAL;
 	}
 
 	if (ubcore_is_loopback(dev, &cfg->peer_eid)) {
 		info->peer_tp_handle = info->tp_handle;
 		info->rx_psn = info->tx_psn;
-		ubcore_log_info("Finish to handle loop back tp: %llu.\n",
+		ubcore_log_info_rl("Finish to handle loop back tp: %llu.\n",
 			info->tp_handle);
 		return 0;
 	}
@@ -880,7 +880,7 @@ int ubcore_exchange_tpid_info(struct ubcore_device *dev,
 	req.dst_jetty_id = info->peer_jetty_id;
 	ret = send_create_req(dev, ubcore_session_get_id(session), &req);
 	if (ret != 0) {
-		ubcore_log_err("Failed to send create req message");
+		ubcore_log_err_rl("Failed to send create req message");
 		ubcore_session_complete(session);
 		ubcore_session_ref_release(session);
 		return ret;
@@ -892,7 +892,7 @@ int ubcore_exchange_tpid_info(struct ubcore_device *dev,
 			session);
 	ret = session_data->ret;
 	if (ret != 0) {
-		ubcore_log_err("Failed to send create req message, ret: %d.\n",
+		ubcore_log_err_rl("Failed to send create req message, ret: %d.\n",
 			       ret);
 		ubcore_session_ref_release(session);
 		return ret;
@@ -902,11 +902,11 @@ int ubcore_exchange_tpid_info(struct ubcore_device *dev,
 	ubcore_session_ref_release(session);
 
 	ret = ubcore_add_ex_tp_info(dev, info->tp_handle);
-	ubcore_log_info("exchange tp_handle is %llu\n",
+	ubcore_log_info_rl("exchange tp_handle is %llu\n",
 		(unsigned long long)info->tp_handle);
 	/* ubcore_add_ex_tp_info result will not have effect on excange_tp_info result */
 	if (ret != 0)
-		ubcore_log_err("Failed to add ex tp info, ret: %d.\n", ret);
+		ubcore_log_err_rl("Failed to add ex tp info, ret: %d.\n", ret);
 	return 0;
 }
 
@@ -924,7 +924,7 @@ struct ubcore_tpid_ctx *ubcore_fget_tpid_ctx(
 	hash = ubcore_get_tpid_hash(key);
 	ctx = ubcore_hash_table_lookup_get(&dev->ht[UBCORE_HT_RC_TP_ID],
 		hash, key);
-	ubcore_log_info("Find tpid_ctx result: %d, hash: %u.\n",
+	ubcore_log_info_rl("Find tpid_ctx result: %d, hash: %u.\n",
 		(int)(ctx != NULL), hash);
 
 	return ctx;
@@ -958,21 +958,21 @@ void ubcore_reuse_target_rtp_tpid(struct ubcore_device *dev,
 	int ret;
 
 	if (cfg->flag.bs.rtp != 1 || cfg->trans_mode != UBCORE_TP_RC) {
-		ubcore_log_err("Invalid operation.\n");
+		ubcore_log_err_rl("Invalid operation.\n");
 		ubcore_tpid_put(ctx);
 		ret = -EINVAL;
 		goto send_resp;
 	}
 
 	if (!ctx->is_init) {
-		ubcore_log_err("Duplicate operation.\n");
+		ubcore_log_err_rl("Duplicate operation.\n");
 		ubcore_tpid_put(ctx);
 		ret = -EINVAL;
 		goto send_resp;
 	}
 
 	/* Reuse */
-	ubcore_log_info("Reuse tpid: %llu.\n", ctx->tp_handle);
+	ubcore_log_info_rl("Reuse tpid: %llu.\n", ctx->tp_handle);
 	resp.tp_handle = ctx->tp_handle;
 	resp.tx_psn = ctx->tx_psn;
 	ret = CREATE_CONN_SUCCESS;
@@ -980,7 +980,7 @@ void ubcore_reuse_target_rtp_tpid(struct ubcore_device *dev,
 send_resp:
 	resp.result = ret;
 	if (send_create_resp(dev, conn, msg->session_id, &resp) != 0)
-		ubcore_log_err("Failed to send create resp message.\n");
+		ubcore_log_err_rl("Failed to send create resp message.\n");
 }
 
 static inline void fill_tpid_ctx(struct ubcore_tpid_ctx *ctx,
@@ -1019,20 +1019,20 @@ void ubcore_fadd_target_tpid_ctx(struct ubcore_device *dev,
 	if (ctx && ctx->is_init) {
 		resp->tp_handle = ctx->tp_handle;
 		spin_unlock(&ht->lock);
-		ubcore_log_info("Find tpid in initiator, hash: %u.\n", hash);
+		ubcore_log_info_rl("Find tpid in initiator, hash: %u.\n", hash);
 		(void)ubcore_deactive_tp(dev, cfg->tp_handle, NULL);
 		kfree(add_ctx);
 		return;
 	}
 	if (ctx && !ctx->is_init) {
 		spin_unlock(&ht->lock);
-		ubcore_log_info("Find tpid in target, hash: %u.\n", hash);
+		ubcore_log_info_rl("Find tpid in target, hash: %u.\n", hash);
 		kfree(add_ctx);
 		return;
 	}
 
 	fill_tpid_ctx(add_ctx, key, cfg, false);
-	ubcore_log_info("add_ctx tp_handle is %llu, peer_tp_handle is %llu.",
+	ubcore_log_info_rl("add_ctx tp_handle is %llu, peer_tp_handle is %llu.",
 		add_ctx->tp_handle, add_ctx->peer_tp_handle);
 	add_ctx->tp_state = UBCORE_TP_ACTIVE;
 	ubcore_hash_table_add_nolock(ht, &add_ctx->hnode, hash);
@@ -1068,7 +1068,7 @@ static int target_reuse_tpid(struct ubcore_device *dev, struct ubcore_tpid_reuse
 				ret = ubcore_modify_tpid(dev, UBCORE_TPID_STATE_RTS,
 										 &modify_tpid_cfg);
 				if (ret != 0) {
-					ubcore_log_err(
+					ubcore_log_err_rl(
 						"Failed to modify tpid:%u to RTS, ret:%d.\n",
 						(uint32_t)active_cfg.tp_handle.bs.tpid, ret);
 					tpid_reuse->reuse_state = UBCORE_TPID_REUSE_ERROR;
@@ -1156,7 +1156,7 @@ static void handle_create_req_with_tpid_reuse(struct ubcore_device *dev,
 		ubcore_fill_tpid_reuse_key_cna(&key, local_cna, peer_cna);
 		tpid_reuse = ubcore_find_get_tpid_reuse(dev, &key);
 		if (tpid_reuse != NULL)
-			ubcore_log_debug("CNA reuse hit (create_req): local_eid=" EID_FMT
+			ubcore_log_debug_rl("CNA reuse hit (create_req): local_eid=" EID_FMT
 				      " peer_eid=" EID_FMT "\n",
 				EID_ARGS(key.lk.local_eid), EID_ARGS(key.lk.peer_eid));
 	}
@@ -1167,13 +1167,13 @@ static void handle_create_req_with_tpid_reuse(struct ubcore_device *dev,
 		ubcore_tpid_reuse_kref_put(tpid_reuse);
 		resp.result = ret;
 		if (send_create_resp(dev, conn, msg->session_id, &resp) != 0)
-			ubcore_log_err("Failed to send create resp message.\n");
+			ubcore_log_err_rl("Failed to send create resp message.\n");
 		return;
 	}
 
 	tpid_reuse = ubcore_create_tpid_reuse(dev, &key);
 	if (IS_ERR_OR_NULL(tpid_reuse)) {
-		ubcore_log_err("failed to alloc tpid_reuse!");
+		ubcore_log_err_rl("failed to alloc tpid_reuse!");
 		ret = GET_TP_LIST_ERROR;
 		goto send_resp;
 	}
@@ -1187,13 +1187,13 @@ static void handle_create_req_with_tpid_reuse(struct ubcore_device *dev,
 		(void)ubcore_free_tpid_reuse(tpid_reuse);
 		resp.result = ret;
 		if (send_create_resp(dev, conn, msg->session_id, &resp) != 0)
-			ubcore_log_err("Failed to send create resp message.\n");
+			ubcore_log_err_rl("Failed to send create resp message.\n");
 		return;
 	}
 
 	ret = ubcore_fill_tpid_cfg(&tpid_cfg, &get_tp_cfg);
 	if (ret != 0) {
-		ubcore_log_err("Failed to fill tpid cfg, ret=%d", ret);
+		ubcore_log_err_rl("Failed to fill tpid cfg, ret=%d", ret);
 		ret = GET_TP_LIST_ERROR;
 		ubcore_hash_table_rmv_tpid_reuse(dev, tpid_reuse);
 		ubcore_tpid_reuse_kref_put(tpid_reuse);
@@ -1203,7 +1203,7 @@ static void handle_create_req_with_tpid_reuse(struct ubcore_device *dev,
 
 	ret = ubcore_create_tpid_priv(dev, &tpid_cfg, NULL, &tp_handle);
 	if (ret != 0) {
-		ubcore_log_err("Failed to create tpid, ret=%d", ret);
+		ubcore_log_err_rl("Failed to create tpid, ret=%d", ret);
 		ubcore_hash_table_rmv_tpid_reuse(dev, tpid_reuse);
 		ubcore_tpid_reuse_kref_put(tpid_reuse);
 		(void)ubcore_free_tpid_reuse(tpid_reuse);
@@ -1218,7 +1218,7 @@ static void handle_create_req_with_tpid_reuse(struct ubcore_device *dev,
 	active_cfg.tp_attr.rx_psn = req->tx_psn;
 	active_cfg.tp_attr.tx_psn = tx_psn;
 
-	ubcore_log_info("Rcv req, local eid " EID_FMT ", peer eid " EID_FMT
+	ubcore_log_info_rl("Rcv req, local eid " EID_FMT ", peer eid " EID_FMT
 		", tphdl: %llu, p_tphdl: %llu, tx_psn: %u, rx_psn: %u.\n",
 		EID_ARGS(tpid_cfg.local_eid),
 		EID_ARGS(tpid_cfg.peer_eid), tp_handle.value,
@@ -1229,7 +1229,7 @@ static void handle_create_req_with_tpid_reuse(struct ubcore_device *dev,
 	tpid_reuse->tp_handle_valid = true;
 	ret = ubcore_modify_tpid(dev, UBCORE_TPID_STATE_RTS, &modify_tpid_cfg);
 	if (ret != 0) {
-		ubcore_log_err("Failed to modify tpid:%u to RTS, ret:%d.\n",
+		ubcore_log_err_rl("Failed to modify tpid:%u to RTS, ret:%d.\n",
 				(uint32_t)active_cfg.tp_handle.bs.tpid, ret);
 		tpid_reuse->reuse_state = UBCORE_TPID_REUSE_ERROR;
 		mutex_unlock(&tpid_reuse->lock);
@@ -1252,7 +1252,7 @@ static void handle_create_req_with_tpid_reuse(struct ubcore_device *dev,
 send_resp:
 	resp.result = ret;
 	if (send_create_resp(dev, conn, msg->session_id, &resp) != 0)
-		ubcore_log_err("Failed to send create resp message.\n");
+		ubcore_log_err_rl("Failed to send create resp message.\n");
 }
 
 static void handle_create_resp(struct ubcore_device *dev, struct ubcore_comm_msg *msg, void *conn)
@@ -1263,7 +1263,7 @@ static void handle_create_resp(struct ubcore_device *dev, struct ubcore_comm_msg
 
 	session = ubcore_session_find(msg->session_id);
 	if (!session) {
-		ubcore_log_err(
+		ubcore_log_err_rl(
 			"Failed to find session %u on handle create-resp",
 			msg->session_id);
 		return;
@@ -1272,7 +1272,7 @@ static void handle_create_resp(struct ubcore_device *dev, struct ubcore_comm_msg
 	session_data->rx_psn = resp->tx_psn;
 	session_data->peer_tp_handle = resp->tp_handle;
 	session_data->ret = resp->result;
-	ubcore_log_info("Create response result: %d.\n", resp->result);
+	ubcore_log_info_rl("Create response result: %d.\n", resp->result);
 
 	ubcore_session_complete(session);
 	ubcore_session_ref_release(session);
@@ -1286,14 +1286,14 @@ static void handle_isref_resp(struct ubcore_device *dev, struct ubcore_comm_msg 
 
 	session = ubcore_session_find(msg->session_id);
 	if (!session) {
-		ubcore_log_err(
+		ubcore_log_err_rl(
 			"Failed to find session %u on handle isref-resp",
 			msg->session_id);
 		return;
 	}
 	session_data = (struct session_data_isref_conn *)ubcore_session_get_data(session);
 	session_data->ret = resp->result;
-	ubcore_log_info("Isref response result: %d.\n", resp->result);
+	ubcore_log_info_rl("Isref response result: %d.\n", resp->result);
 
 	ubcore_session_complete(session);
 	ubcore_session_ref_release(session);
@@ -1321,7 +1321,7 @@ static int send_destroy_req(struct ubcore_tpid_reuse *tpid_reuse)
 
 	ret = ubcore_send_comm_msg_to(tpid_reuse->ub_dev, &msg, tpid_reuse->rk.lk.peer_eid);
 	if (ret != 0) {
-		ubcore_log_err("Failed to send msg");
+		ubcore_log_err_rl("Failed to send msg");
 		return ret;
 	}
 
@@ -1346,7 +1346,7 @@ int ubcore_disconnect_tpid_with_tpid_reuse(struct ubcore_tpid_reuse *tpid_reuse)
 	mutex_lock(&tpid_reuse->lock);
 	if (tpid_reuse->reuse_state == UBCORE_TPID_REUSE_ERROR) {
 		mutex_unlock(&tpid_reuse->lock);
-		ubcore_log_warn("tpid_reuse already in ERROR state, skip disconnect.\n");
+		ubcore_log_warn_rl("tpid_reuse already in ERROR state, skip disconnect.\n");
 		return 0;
 	}
 
@@ -1359,7 +1359,7 @@ int ubcore_disconnect_tpid_with_tpid_reuse(struct ubcore_tpid_reuse *tpid_reuse)
 		!ubcore_is_loopback(tpid_reuse->ub_dev, &tpid_reuse->rk.lk.peer_eid)) {
 		ret = send_destroy_req(tpid_reuse);
 		if (ret != 0) {
-			ubcore_log_err("Failed to send destroy req message");
+			ubcore_log_err_rl("Failed to send destroy req message");
 			/* Rollback use_cnt on failure */
 			atomic_inc(&tpid_reuse->use_cnt);
 			mutex_unlock(&tpid_reuse->lock);
@@ -1381,7 +1381,7 @@ int ubcore_disconnect_tpid_with_tpid_reuse(struct ubcore_tpid_reuse *tpid_reuse)
 
 	ret = ubcore_modify_tpid(dev, UBCORE_TPID_STATE_ERR, &cfg);
 	if (ret != 0) {
-		ubcore_log_err("Failed to modify tpid to ERROR, ret: %d, tphdl: %llu.\n",
+		ubcore_log_err_rl("Failed to modify tpid to ERROR, ret: %d, tphdl: %llu.\n",
 			ret, tpid_reuse->tp_handle.value);
 	}
 
@@ -1411,13 +1411,13 @@ int ubcore_adapter_layer_disconnect(struct ubcore_vtpn *vtpn)
 	ret = ubcore_modify_tpid(dev, UBCORE_TPID_STATE_ERR, &cfg);
 
 	if (ret != 0) {
-		ubcore_log_err("Failed to modify tpid to ERROR, ret: %d, tphdl: %llu.\n",
+		ubcore_log_err_rl("Failed to modify tpid to ERROR, ret: %d, tphdl: %llu.\n",
 			ret, tp_handle.value);
 		return ret;
 	}
 
 	if (ubcore_is_loopback(dev, &peer_eid)) {
-		ubcore_log_info(
+		ubcore_log_info_rl(
 			"Loop-back, tp_handle: %llu,peer_tp_handle: %llu.\n",
 			vtpn->tp_handle, vtpn->peer_tp_handle);
 		return 0;
@@ -1451,7 +1451,7 @@ static int send_destroy_stp_req(struct ubcore_device *dev,
 
 	ret = ubcore_send_comm_msg_to(dev, &msg, key->peer_eid);
 	if (ret != 0) {
-		ubcore_log_err("Failed to send msg");
+		ubcore_log_err_rl("Failed to send msg");
 		return ret;
 	}
 	return 0;
@@ -1466,7 +1466,7 @@ static int refput_for_deactive_rmstp(struct ubcore_hash_table *ht, uint32_t hash
 	spin_lock(&ht->lock);
 	tp_info = ubcore_hash_table_lookup_nolock(ht, hash, key);
 	if (IS_ERR_OR_NULL(tp_info)) {
-		ubcore_log_err("[refput] Failed to find rm stp\n");
+		ubcore_log_err_rl("[refput] Failed to find rm stp\n");
 		ret = -RM_STP_ERROR;
 		goto refput_out;
 	}
@@ -1502,7 +1502,7 @@ static void ubcore_deactive_stp(struct work_struct *work)
 	else
 		ret = ubcore_deactive_tp(dev, tp_handle, NULL);
 	if (ret != 0)
-		ubcore_log_err("Failed to queue deactivate tp\n");
+		ubcore_log_err_rl("Failed to queue deactivate tp\n");
 	kfree(deactive_work);
 }
 
@@ -1545,14 +1545,14 @@ int ubcore_adapter_layer_rm_stp_disconnect(struct ubcore_tjetty *tjetty)
 					&deactive_work->work);
 		if (ret != 0) {
 			kfree(deactive_work);
-			ubcore_log_err("Failed to queue deactivate tp\n");
+			ubcore_log_err_rl("Failed to queue deactivate tp\n");
 			return ret;
 		}
 	}
 
 	/* maybe unnecessary */
 	if (ubcore_is_loopback(dev, &key.peer_eid)) {
-		ubcore_log_info(
+		ubcore_log_info_rl(
 			"Loop-back, tp_handle: %llu,peer_tp_handle: %llu.\n",
 			vtpn->tp_handle, vtpn->peer_tp_handle);
 		return 0;
@@ -1561,7 +1561,7 @@ int ubcore_adapter_layer_rm_stp_disconnect(struct ubcore_tjetty *tjetty)
 	if (ubcore_check_ctrlplane_compat(dev->ops->import_jetty)) {
 		ret = send_destroy_stp_req(dev, &key, peer_tp_handle);
 		if (ret != 0)
-			ubcore_log_err("Failed to send destroy req message");
+			ubcore_log_err_rl("Failed to send destroy req message");
 	}
 	return 0;
 }
@@ -1609,12 +1609,12 @@ static void handle_destroy_req_with_tpid_reuse(struct ubcore_device *dev,
 		ubcore_fill_tpid_reuse_key_cna(&key, destroy_local_cna, destroy_peer_cna);
 		tpid_reuse = ubcore_find_get_tpid_reuse(dev, &key);
 		if (tpid_reuse != NULL)
-			ubcore_log_debug("CNA reuse hit (destroy_req): local_eid=" EID_FMT
+			ubcore_log_debug_rl("CNA reuse hit (destroy_req): local_eid=" EID_FMT
 				      " peer_eid=" EID_FMT "\n",
 				EID_ARGS(key.lk.local_eid), EID_ARGS(key.lk.peer_eid));
 	}
 	if (tpid_reuse == NULL) {
-		ubcore_log_err("tpid not found in tpid_reuse table in handle destroy req.\n");
+		ubcore_log_err_rl("tpid not found in tpid_reuse table in handle destroy req.\n");
 		return;
 	}
 
@@ -1648,7 +1648,7 @@ static void handle_destroy_req_with_tpid_reuse(struct ubcore_device *dev,
 
 	ret = ubcore_modify_tpid(dev, UBCORE_TPID_STATE_ERR, &cfg);
 	if (ret != 0) {
-		ubcore_log_err("Failed to modify tpid to ERROR, ret: %d, tphdl: %llu.\n",
+		ubcore_log_err_rl("Failed to modify tpid to ERROR, ret: %d, tphdl: %llu.\n",
 			ret, tpid_reuse->tp_handle.value);
 	}
 
@@ -1720,12 +1720,12 @@ static void handle_isref_req(struct ubcore_device *dev,
 		ubcore_fill_tpid_reuse_key_cna(&key, isref_local_cna, isref_peer_cna);
 		tpid_reuse = ubcore_find_get_tpid_reuse(dev, &key);
 		if (tpid_reuse != NULL)
-			ubcore_log_debug("CNA reuse hit (isref_req): local_eid=" EID_FMT
+			ubcore_log_debug_rl("CNA reuse hit (isref_req): local_eid=" EID_FMT
 				      " peer_eid=" EID_FMT "\n",
 				EID_ARGS(key.lk.local_eid), EID_ARGS(key.lk.peer_eid));
 	}
 	if (tpid_reuse == NULL) {
-		ubcore_log_err("tpid not found in tpid_reuse table.\n");
+		ubcore_log_err_rl("tpid not found in tpid_reuse table.\n");
 		ret = ISREF_CONN_FAIL;
 		goto send_resp_isref;
 	}
@@ -1740,7 +1740,7 @@ send_resp_isref:
 			tpid_reuse->is_ref = false;
 			mutex_unlock(&tpid_reuse->lock);
 		}
-		ubcore_log_err("Failed to send isref resp message.\n");
+		ubcore_log_err_rl("Failed to send isref resp message.\n");
 	}
 	ubcore_tpid_reuse_kref_put(tpid_reuse);
 }
@@ -1766,7 +1766,7 @@ static int ubcore_fill_get_tp_cfg(struct ubcore_device *dev,
 	    dev->eid_table.eid_entries == NULL ||
 	    dev->eid_table.eid_entries[eid_index].valid == false) {
 		spin_unlock(&dev->eid_table.lock);
-		ubcore_log_err("Invalid parameter, eid_index: %u.\n",
+		ubcore_log_err_rl("Invalid parameter, eid_index: %u.\n",
 			       eid_index);
 		return -EINVAL;
 	}
@@ -1795,7 +1795,7 @@ struct ubcore_tjetty *ubcore_import_jfr_compat(struct ubcore_device *dev,
 
 	if (cfg->trans_mode != UBCORE_TP_RM &&
 	    cfg->trans_mode != UBCORE_TP_UM) {
-		ubcore_log_err("Invalid trans_mode %d.\n",
+		ubcore_log_err_rl("Invalid trans_mode %d.\n",
 			       (int)cfg->trans_mode);
 		return ERR_PTR(-EINVAL);
 	}
@@ -1809,7 +1809,7 @@ struct ubcore_tjetty *ubcore_import_jfr_compat(struct ubcore_device *dev,
 	ret = ubcore_fill_tpid_reuse_key(&key, &get_tp_cfg, cfg,
 				 &jfr_local_cna, &jfr_peer_cna);
 	if (ret != 0) {
-		ubcore_log_err("Failed to fill tpid reuse key, ret=%d", ret);
+		ubcore_log_err_rl("Failed to fill tpid reuse key, ret=%d", ret);
 		return NULL;
 	}
 	tpid_reuse = ubcore_find_get_tpid_reuse(dev, &key);
@@ -1822,7 +1822,7 @@ struct ubcore_tjetty *ubcore_import_jfr_compat(struct ubcore_device *dev,
 		ubcore_fill_tpid_reuse_key_cna(&key, jfr_local_cna, jfr_peer_cna);
 		tpid_reuse = ubcore_find_get_tpid_reuse(dev, &key);
 		if (tpid_reuse != NULL)
-			ubcore_log_debug("CNA reuse hit (import_jfr): local_eid=" EID_FMT
+			ubcore_log_debug_rl("CNA reuse hit (import_jfr): local_eid=" EID_FMT
 				      " peer_eid=" EID_FMT "\n",
 				EID_ARGS(key.lk.local_eid), EID_ARGS(key.lk.peer_eid));
 	}
@@ -1842,7 +1842,7 @@ struct ubcore_tjetty *ubcore_import_jfr_compat(struct ubcore_device *dev,
 
 	tpid_reuse = ubcore_create_tpid_reuse(dev, &key);
 	if (IS_ERR_OR_NULL(tpid_reuse)) {
-		ubcore_log_err("failed to alloc tpid_reuse!");
+		ubcore_log_err_rl("failed to alloc tpid_reuse!");
 		return ERR_PTR(-ENOMEM);
 	}
 
@@ -1865,13 +1865,13 @@ struct ubcore_tjetty *ubcore_import_jfr_compat(struct ubcore_device *dev,
 
 	ret = ubcore_fill_tpid_cfg(&tpid_cfg, &get_tp_cfg);
 	if (ret != 0) {
-		ubcore_log_err("Failed to fill tpid cfg, ret=%d", ret);
+		ubcore_log_err_rl("Failed to fill tpid cfg, ret=%d", ret);
 		goto err_out;
 	}
 
 	ret = ubcore_create_tpid_priv(dev, &tpid_cfg, udata, &tp_handle);
 	if (ret != 0) {
-		ubcore_log_err("Failed to create tpid for reuse, ret: %d.\n", ret);
+		ubcore_log_err_rl("Failed to create tpid for reuse, ret: %d.\n", ret);
 		goto err_out;
 	}
 
@@ -1889,9 +1889,9 @@ struct ubcore_tjetty *ubcore_import_jfr_compat(struct ubcore_device *dev,
 		ret = ubcore_exchange_tp_info(dev, &get_tp_cfg,
 				      &active_tp_cfg, cfg, udata);
 		if (ret != 0) {
-			ubcore_log_err("Exchange_tp_info Failed: dev_name is %s,local_tp_handle is %llu",
+			ubcore_log_err_rl("Exchange_tp_info Failed: dev_name is %s,local_tp_handle is %llu",
 				dev->dev_name, tp_handle.value);
-			ubcore_log_err("  local eid " EID_FMT ", peer eid " EID_FMT,
+			ubcore_log_err_rl("  local eid " EID_FMT ", peer eid " EID_FMT,
 				EID_ARGS(tpid_cfg.local_eid),
 				EID_ARGS(tpid_cfg.peer_eid));
 			goto err_out;
@@ -1904,7 +1904,7 @@ struct ubcore_tjetty *ubcore_import_jfr_compat(struct ubcore_device *dev,
 
 	tjfr = ubcore_import_jfr_ex(dev, cfg, &active_tp_cfg, udata);
 	if (IS_ERR_OR_NULL(tjfr)) {
-		ubcore_log_err("Failed to import jfr ex.\n");
+		ubcore_log_err_rl("Failed to import jfr ex.\n");
 		goto err_out;
 	}
 
@@ -1957,7 +1957,7 @@ struct ubcore_tjetty *ubcore_import_jetty_compat(struct ubcore_device *dev,
 	ret = ubcore_fill_tpid_reuse_key(&key, &get_tp_cfg, cfg,
 				 &jetty_local_cna, &jetty_peer_cna);
 	if (ret != 0) {
-		ubcore_log_err("Failed to fill tpid reuse key, ret=%d", ret);
+		ubcore_log_err_rl("Failed to fill tpid reuse key, ret=%d", ret);
 		return NULL;
 	}
 
@@ -1980,7 +1980,7 @@ struct ubcore_tjetty *ubcore_import_jetty_compat(struct ubcore_device *dev,
 		ubcore_fill_tpid_reuse_key_cna(&key, jetty_local_cna, jetty_peer_cna);
 		tpid_reuse = ubcore_find_get_tpid_reuse(dev, &key);
 		if (tpid_reuse != NULL)
-			ubcore_log_debug("CNA reuse hit (import_jetty): local_eid=" EID_FMT
+			ubcore_log_debug_rl("CNA reuse hit (import_jetty): local_eid=" EID_FMT
 				      " peer_eid=" EID_FMT "\n",
 				EID_ARGS(key.lk.local_eid), EID_ARGS(key.lk.peer_eid));
 	}
@@ -2001,7 +2001,7 @@ struct ubcore_tjetty *ubcore_import_jetty_compat(struct ubcore_device *dev,
 
 	tpid_reuse = ubcore_create_tpid_reuse(dev, &key);
 	if (IS_ERR_OR_NULL(tpid_reuse)) {
-		ubcore_log_err("failed to alloc tpid_reuse!");
+		ubcore_log_err_rl("failed to alloc tpid_reuse!");
 		return ERR_PTR(-ENOMEM);
 	}
 
@@ -2045,9 +2045,9 @@ struct ubcore_tjetty *ubcore_import_jetty_compat(struct ubcore_device *dev,
 		ret = ubcore_exchange_tp_info(dev, &get_tp_cfg,
 						&active_tp_cfg, cfg, udata);
 		if (ret != 0) {
-			ubcore_log_err("Exchange_tp_info Failed: dev_name is %s, local_tp_handle is %llu",
+			ubcore_log_err_rl("Exchange_tp_info Failed: dev_name is %s, local_tp_handle is %llu",
 				dev->dev_name, tp_handle.value);
-			ubcore_log_err("localeid " EID_FMT ", peereid " EID_FMT,
+			ubcore_log_err_rl("localeid " EID_FMT ", peereid " EID_FMT,
 				EID_ARGS(tpid_cfg.local_eid),
 				EID_ARGS(tpid_cfg.peer_eid));
 			goto err_out;
@@ -2060,7 +2060,7 @@ struct ubcore_tjetty *ubcore_import_jetty_compat(struct ubcore_device *dev,
 
 	tjetty = ubcore_import_jetty_ex(dev, cfg, &active_tp_cfg, udata);
 	if (IS_ERR_OR_NULL(tjetty)) {
-		ubcore_log_err("Failed to import jetty ex.\n");
+		ubcore_log_err_rl("Failed to import jetty ex.\n");
 		goto err_out;
 	}
 
@@ -2104,12 +2104,12 @@ void ubcore_fadd_init_tpid_ctx(struct ubcore_device *dev,
 	ctx = ubcore_hash_table_lookup_nolock(ht, hash, key);
 	if (ctx && ctx->is_init) {
 		spin_unlock(&ht->lock);
-		ubcore_log_warn("Find tpid in initiator, hash: %u.\n", hash);
+		ubcore_log_warn_rl("Find tpid in initiator, hash: %u.\n", hash);
 		kfree(add_ctx);
 		return;
 	}
 	if (ctx && !ctx->is_init) {
-		ubcore_log_info("Find tpid in target, hash: %u.\n", hash);
+		ubcore_log_info_rl("Find tpid in target, hash: %u.\n", hash);
 		spin_unlock(&ht->lock);
 		(void)ubcore_deactive_tp(dev, cfg->tp_handle, NULL);
 		kfree(add_ctx);
@@ -2117,7 +2117,7 @@ void ubcore_fadd_init_tpid_ctx(struct ubcore_device *dev,
 	}
 
 	fill_tpid_ctx(add_ctx, key, cfg, true);
-	ubcore_log_info("add_ctx has tp_handle:%llu, peer_tp_handle:%llu.\n",
+	ubcore_log_info_rl("add_ctx has tp_handle:%llu, peer_tp_handle:%llu.\n",
 		add_ctx->tp_handle, add_ctx->peer_tp_handle);
 	add_ctx->tp_state = UBCORE_TP_ENABLE;
 	ubcore_hash_table_add_nolock(ht, &add_ctx->hnode, hash);
@@ -2133,7 +2133,7 @@ int ubcore_reuse_init_rtp_tpid(struct ubcore_jetty *jetty,
 	int ret;
 
 	if (ctx->is_init) {
-		ubcore_log_err("Invalid operation, tp_handle: %llu.\n",
+		ubcore_log_err_rl("Invalid operation, tp_handle: %llu.\n",
 			ctx->tp_handle);
 		ubcore_tpid_put(ctx);
 		return -EINVAL;
@@ -2145,12 +2145,12 @@ int ubcore_reuse_init_rtp_tpid(struct ubcore_jetty *jetty,
 	active_tp_cfg.tp_attr.tx_psn = ctx->tx_psn;
 	active_tp_cfg.tp_attr.rx_psn = ctx->rx_psn;
 	active_tp_cfg.tag = 0;
-	ubcore_log_info("tp_handle is %llu, peer_tp_handle is %llu.",
+	ubcore_log_info_rl("tp_handle is %llu, peer_tp_handle is %llu.",
 		ctx->tp_handle, ctx->peer_tp_handle);
 
 	ret = ubcore_bind_jetty_ex(jetty, tjetty, &active_tp_cfg, udata);
 	if (ret != 0) {
-		ubcore_log_err("Failed to bind jetty in target, ret: %d.\n", ret);
+		ubcore_log_err_rl("Failed to bind jetty in target, ret: %d.\n", ret);
 		ubcore_tpid_put(ctx);
 	}
 	ubcore_tpid_get(ctx);
@@ -2182,7 +2182,7 @@ int ubcore_bind_jetty_reuse_compat(struct ubcore_jetty *jetty,
 	ret = ubcore_fill_bind_tpid_reuse_key(&key, &get_tp_cfg, &cfg, jetty,
 				      &bind_local_cna, &bind_peer_cna);
 	if (ret != 0) {
-		ubcore_log_err("Failed to fill bind tpid reuse key, ret=%d\n", ret);
+		ubcore_log_err_rl("Failed to fill bind tpid reuse key, ret=%d\n", ret);
 		return ret;
 	}
 	tpid_reuse = ubcore_find_get_tpid_reuse(dev, &key);
@@ -2195,7 +2195,7 @@ int ubcore_bind_jetty_reuse_compat(struct ubcore_jetty *jetty,
 		ubcore_fill_tpid_reuse_key_cna(&key, bind_local_cna, bind_peer_cna);
 		tpid_reuse = ubcore_find_get_tpid_reuse(dev, &key);
 		if (tpid_reuse != NULL)
-			ubcore_log_debug("CNA reuse hit (bind_jetty): local_eid=" EID_FMT
+			ubcore_log_debug_rl("CNA reuse hit (bind_jetty): local_eid=" EID_FMT
 				      " peer_eid=" EID_FMT "\n",
 				EID_ARGS(key.lk.local_eid), EID_ARGS(key.lk.peer_eid));
 	}
@@ -2209,7 +2209,7 @@ int ubcore_bind_jetty_reuse_compat(struct ubcore_jetty *jetty,
 		active_tp_cfg.tp_attr.tx_psn = tpid_reuse->tx_psn;
 		ret = ubcore_bind_jetty_ex(jetty, tjetty, &active_tp_cfg, udata);
 		if (ret != 0) {
-			ubcore_log_err("Failed to bind jetty ex, ret: %d.\n", ret);
+			ubcore_log_err_rl("Failed to bind jetty ex, ret: %d.\n", ret);
 			ubcore_tpid_reuse_dec_usecnt(tpid_reuse);
 			return ret;
 		}
@@ -2219,7 +2219,7 @@ int ubcore_bind_jetty_reuse_compat(struct ubcore_jetty *jetty,
 
 	tpid_reuse = ubcore_create_tpid_reuse(dev, &key);
 	if (IS_ERR_OR_NULL(tpid_reuse)) {
-		ubcore_log_err("failed to alloc tpid_reuse!");
+		ubcore_log_err_rl("failed to alloc tpid_reuse!");
 		return -ENOMEM;
 	}
 
@@ -2236,7 +2236,7 @@ int ubcore_bind_jetty_reuse_compat(struct ubcore_jetty *jetty,
 		active_tp_cfg.tp_attr.tx_psn = exist_tpid_reuse->tx_psn;
 		ret = ubcore_bind_jetty_ex(jetty, tjetty, &active_tp_cfg, udata);
 		if (ret != 0) {
-			ubcore_log_err("Failed to bind jetty ex, ret: %d.\n", ret);
+			ubcore_log_err_rl("Failed to bind jetty ex, ret: %d.\n", ret);
 			/* Rollback use_cnt since bind failed */
 			ubcore_tpid_reuse_dec_usecnt(exist_tpid_reuse);
 			return ret;
@@ -2247,13 +2247,13 @@ int ubcore_bind_jetty_reuse_compat(struct ubcore_jetty *jetty,
 
 	ret = ubcore_fill_tpid_cfg(&tpid_cfg, &get_tp_cfg);
 	if (ret != 0) {
-		ubcore_log_err("Failed to fill tpid cfg, ret=%d\n", ret);
+		ubcore_log_err_rl("Failed to fill tpid cfg, ret=%d\n", ret);
 		goto err_out;
 	}
 
 	ret = ubcore_create_tpid_priv(dev, &tpid_cfg, udata, &tp_handle);
 	if (ret != 0) {
-		ubcore_log_err("Failed to create tpid for reuse, ret: %d.\n", ret);
+		ubcore_log_err_rl("Failed to create tpid for reuse, ret: %d.\n", ret);
 		goto err_out;
 	}
 
@@ -2273,10 +2273,10 @@ int ubcore_bind_jetty_reuse_compat(struct ubcore_jetty *jetty,
 		ret = ubcore_exchange_tp_info(dev, &get_tp_cfg,
 			&active_tp_cfg, &cfg, udata);
 		if (ret != 0) {
-			ubcore_log_err("Failed to exchange tp info, ret: %d.\n", ret);
+			ubcore_log_err_rl("Failed to exchange tp info, ret: %d.\n", ret);
 			goto err_out;
 		}
-		ubcore_log_info("Finish to exchange tp info.\n");
+		ubcore_log_info_rl("Finish to exchange tp info.\n");
 	}
 
 	mutex_lock(&tpid_reuse->lock);
@@ -2285,7 +2285,7 @@ int ubcore_bind_jetty_reuse_compat(struct ubcore_jetty *jetty,
 
 	ret = ubcore_bind_jetty_ex(jetty, tjetty, &active_tp_cfg, udata);
 	if (ret != 0) {
-		ubcore_log_err("Failed to bind jetty ex, ret: %d.\n", ret);
+		ubcore_log_err_rl("Failed to bind jetty ex, ret: %d.\n", ret);
 		goto err_out;
 	}
 	atomic_dec(&tjetty->use_cnt);

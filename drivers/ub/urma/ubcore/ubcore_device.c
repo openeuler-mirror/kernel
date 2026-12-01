@@ -97,7 +97,7 @@ static void ubcore_global_release_file(struct kref *ref)
 {
 	struct ubcore_global_file *file;
 
-	ubcore_log_info("release ubcore global file.\n");
+	ubcore_log_info_rl("release ubcore global file.\n");
 	file = container_of(ref, struct ubcore_global_file, ref);
 	kfree(file);
 }
@@ -113,7 +113,7 @@ static int ubcore_global_open(struct inode *i_node, struct file *filp)
 	kref_init(&file->ref);
 	filp->private_data = file;
 
-	ubcore_log_info("open ubcore global file succeed.\n");
+	ubcore_log_info_rl("open ubcore global file succeed.\n");
 	return 0;
 }
 
@@ -125,7 +125,7 @@ static long ubcore_global_ioctl(struct file *filp, unsigned int cmd,
 	int ret;
 
 	if (filp == NULL || filp->private_data == NULL) {
-		ubcore_log_err("invalid param");
+		ubcore_log_err_rl("invalid param");
 		return -EINVAL;
 	}
 
@@ -135,13 +135,13 @@ static long ubcore_global_ioctl(struct file *filp, unsigned int cmd,
 		ret = ubcore_copy_from_user(&hdr, (void *)arg,
 					    sizeof(struct ubcore_cmd_hdr));
 		if ((ret != 0) || (hdr.args_len > UBCORE_MAX_CMD_SIZE)) {
-			ubcore_log_err(
+			ubcore_log_err_rl(
 				"length of ioctl input parameter is out of range.\n");
 			return -EINVAL;
 		}
 
 		if ((hdr.args_len == 0) || (hdr.args_addr == 0)) {
-			ubcore_log_err(
+			ubcore_log_err_rl(
 				"hdr args len and args addr can't be 0.\n");
 			return -EINVAL;
 		}
@@ -152,7 +152,7 @@ static long ubcore_global_ioctl(struct file *filp, unsigned int cmd,
 		return ret;
 	}
 
-	ubcore_log_err("bad ioctl command.\n");
+	ubcore_log_err_rl("bad ioctl command.\n");
 	return -ENOIOCTLCMD;
 }
 
@@ -160,7 +160,7 @@ static int ubcore_global_close(struct inode *i_node, struct file *filp)
 {
 	struct ubcore_global_file *file = filp->private_data;
 
-	ubcore_log_info("closing ubcore global device.\n");
+	ubcore_log_info_rl("closing ubcore global device.\n");
 	kref_put(&file->ref, ubcore_global_release_file);
 
 	return 0;
@@ -245,7 +245,7 @@ static const void *ubcore_net_namespace(const struct device *dev)
 	struct ubcore_device *ubc_dev;
 
 	if (ldev == NULL || ldev->ub_dev == NULL) {
-		ubcore_log_info("init net %pK", ldev);
+		ubcore_log_info_rl("init net %pK", ldev);
 		return &init_net;
 	}
 
@@ -295,7 +295,7 @@ void ubcore_set_client_ctx_data(struct ubcore_device *dev,
 		    UBCORE_MAX_DEV_NAME ||
 	    strnlen(client->client_name, UBCORE_MAX_DEV_NAME) >=
 		    UBCORE_MAX_DEV_NAME) {
-		ubcore_log_err("dev or client is null");
+		ubcore_log_err_rl("dev or client is null");
 		return;
 	}
 
@@ -306,7 +306,7 @@ void ubcore_set_client_ctx_data(struct ubcore_device *dev,
 			goto out;
 		}
 	}
-	ubcore_log_err(
+	ubcore_log_err_rl(
 		"no client ctx found, device_name: %s, client_name: %s.\n",
 		dev->dev_name, client->client_name);
 
@@ -323,7 +323,7 @@ ubcore_lookup_client_context(struct ubcore_device *dev,
 	struct ubcore_client_ctx *ctx, *tmp;
 
 	if (dev == NULL || client == NULL) {
-		ubcore_log_err("dev is null");
+		ubcore_log_err_rl("dev is null");
 		return NULL;
 	}
 
@@ -348,13 +348,13 @@ void *ubcore_get_client_ctx_data(struct ubcore_device *dev,
 		    UBCORE_MAX_DEV_NAME ||
 	    strnlen(client->client_name, UBCORE_MAX_DEV_NAME) >=
 		    UBCORE_MAX_DEV_NAME) {
-		ubcore_log_err("dev or client is null");
+		ubcore_log_err_rl("dev or client is null");
 		return NULL;
 	}
 
 	found_ctx = ubcore_lookup_client_context(dev, client);
 	if (found_ctx == NULL) {
-		ubcore_log_warn(
+		ubcore_log_warn_rl(
 			"no client ctx found, dev_name: %s, client_name: %s.\n",
 			dev->dev_name, client->client_name);
 		return NULL;
@@ -407,20 +407,20 @@ int ubcore_register_client(struct ubcore_client *new_client)
 
 	if (new_client == NULL || new_client->client_name == NULL ||
 	    new_client->add == NULL || new_client->remove == NULL) {
-		ubcore_log_err("Invalid parameter.\n");
+		ubcore_log_err_rl("Invalid parameter.\n");
 		return -1;
 	}
 
 	if (strnlen(new_client->client_name, UBCORE_MAX_DEV_NAME) >=
 	    UBCORE_MAX_DEV_NAME) {
-		ubcore_log_err("Invalid parameter, client name.\n");
+		ubcore_log_err_rl("Invalid parameter, client name.\n");
 		return -1;
 	}
 
 	down_write(&g_device_rwsem);
 	list_for_each_entry(dev, &g_device_list, list_node) {
 		if (create_client_ctx(dev, new_client) != 0)
-			ubcore_log_warn(
+			ubcore_log_warn_rl(
 				"ubcore device: %s add client:%s context failed.\n",
 				dev->dev_name, new_client->client_name);
 	}
@@ -443,12 +443,12 @@ void ubcore_unregister_client(struct ubcore_client *rm_client)
 
 	if (rm_client == NULL || rm_client->client_name == NULL ||
 	    rm_client->add == NULL || rm_client->remove == NULL) {
-		ubcore_log_err("Invalid parameter");
+		ubcore_log_err_rl("Invalid parameter");
 		return;
 	}
 	if (strnlen(rm_client->client_name, UBCORE_MAX_DEV_NAME) >=
 	    UBCORE_MAX_DEV_NAME) {
-		ubcore_log_err("Invalid parameter, client name.\n");
+		ubcore_log_err_rl("Invalid parameter, client name.\n");
 		return;
 	}
 
@@ -462,7 +462,7 @@ void ubcore_unregister_client(struct ubcore_client *rm_client)
 	list_for_each_entry(dev, &g_device_list, list_node) {
 		found_ctx = ubcore_lookup_client_context(dev, rm_client);
 		if (found_ctx == NULL) {
-			ubcore_log_warn(
+			ubcore_log_warn_rl(
 				"no client ctx found, dev_name: %s, client_name: %s.\n",
 				dev->dev_name, rm_client->client_name);
 			continue;
@@ -471,7 +471,7 @@ void ubcore_unregister_client(struct ubcore_client *rm_client)
 			rm_client->remove(dev, found_ctx->data);
 
 		destroy_client_ctx(dev, found_ctx);
-		ubcore_log_info(
+		ubcore_log_info_rl(
 			"dev remove client, dev_name: %s, client_name: %s.\n",
 			dev->dev_name, rm_client->client_name);
 	}
@@ -538,7 +538,7 @@ bool ubcore_check_dev_is_exist(const char *dev_name)
 void ubcore_get_device(struct ubcore_device *dev)
 {
 	if (IS_ERR_OR_NULL(dev)) {
-		ubcore_log_err("Invalid parameter\n");
+		ubcore_log_err_rl("Invalid parameter\n");
 		return;
 	}
 
@@ -548,7 +548,7 @@ void ubcore_get_device(struct ubcore_device *dev)
 void ubcore_put_device(struct ubcore_device *dev)
 {
 	if (IS_ERR_OR_NULL(dev)) {
-		ubcore_log_err("Invalid parameter\n");
+		ubcore_log_err_rl("Invalid parameter\n");
 		return;
 	}
 
@@ -561,12 +561,12 @@ struct ubcore_device *
 ubcore_find_mue_device_legacy(enum ubcore_transport_type type)
 {
 	if (g_ub_mue == NULL) {
-		ubcore_log_info("mue is not registered yet\n");
+		ubcore_log_info_rl("mue is not registered yet\n");
 		return NULL;
 	}
 
 	if (g_ub_mue->transport_type != type) {
-		ubcore_log_info("mue of tran type:%d, not registered yet\n",
+		ubcore_log_info_rl("mue of tran type:%d, not registered yet\n",
 				(int)type);
 		return NULL;
 	}
@@ -594,14 +594,14 @@ struct ubcore_device *ubcore_find_mue_device_by_name(char *dev_name)
 
 	dev = ubcore_find_device_with_name(dev_name);
 	if (dev == NULL) {
-		ubcore_log_err("can not find dev by name:%s", dev_name);
+		ubcore_log_err_rl("can not find dev by name:%s", dev_name);
 		return NULL;
 	}
 
 	if (dev->attr.tp_maintainer)
 		return dev;
 
-	ubcore_log_err("dev:%s is not mue", dev_name);
+	ubcore_log_err_rl("dev:%s is not mue", dev_name);
 	ubcore_put_device(dev);
 	return NULL;
 }
@@ -655,7 +655,7 @@ static void ubcore_free_driver_obj(void *obj,
 		return;
 	}
 	// obj alloced by driver, should not free by ubcore
-	ubcore_log_err("obj was not free correctly, type: %d.", type);
+	ubcore_log_err_rl("obj was not free correctly, type: %d.", type);
 }
 
 static void ubcore_free_jfs_obj(void *obj)
@@ -812,7 +812,7 @@ static int ubcore_alloc_hash_tables(struct ubcore_device *dev)
 			continue;
 		ret = ubcore_hash_table_alloc(&dev->ht[i], &g_ht_params[i]);
 		if (ret != 0) {
-			ubcore_log_err("alloc hash tables failed.\n");
+			ubcore_log_err_rl("alloc hash tables failed.\n");
 			goto free_tables;
 		}
 	}
@@ -843,7 +843,7 @@ static int ubcore_create_eidtable(struct ubcore_device *dev)
 
 	if (dev->attr.dev_cap.max_eid_cnt > UBCORE_MAX_EID_CNT ||
 	    dev->attr.dev_cap.max_eid_cnt == 0) {
-		ubcore_log_err("dev max_eid_cnt invalid:%u\n",
+		ubcore_log_err_rl("dev max_eid_cnt invalid:%u\n",
 			       dev->attr.dev_cap.max_eid_cnt);
 		return -EINVAL;
 	}
@@ -881,19 +881,19 @@ static struct ubcore_cc_entry *ubcore_get_cc_entry(struct ubcore_device *dev,
 	*cc_entry_cnt = 0;
 
 	if (dev->ops == NULL || dev->ops->query_cc == NULL) {
-		ubcore_log_err("Invalid parameter!\n");
+		ubcore_log_err_rl("Invalid parameter!\n");
 		return NULL;
 	}
 
 	cc_entry = dev->ops->query_cc(dev, cc_entry_cnt);
 	if (cc_entry == NULL) {
-		ubcore_log_err("Failed to query cc entry\n");
+		ubcore_log_err_rl("Failed to query cc entry\n");
 		return NULL;
 	}
 
 	if (*cc_entry_cnt > UBCORE_CC_IDX_TABLE_SIZE || *cc_entry_cnt == 0) {
 		kfree(cc_entry);
-		ubcore_log_err("cc_entry_cnt invalid, %u.\n", *cc_entry_cnt);
+		ubcore_log_err_rl("cc_entry_cnt invalid, %u.\n", *cc_entry_cnt);
 		return NULL;
 	}
 
@@ -975,7 +975,7 @@ static int ubcore_create_main_device(struct ubcore_device *dev)
 		device_del(&dev->dev);
 		put_device(&dev->dev);
 		ldev->dev = NULL;
-		ubcore_log_err("failed to fill attributes, device:%s.\n",
+		ubcore_log_err_rl("failed to fill attributes, device:%s.\n",
 			       dev->dev_name);
 		return -EPERM;
 	}
@@ -1018,7 +1018,7 @@ static int init_ubcore_device(struct ubcore_device *dev)
 {
 	if (dev->ops->query_device_attr != NULL &&
 	    dev->ops->query_device_attr(dev, &dev->attr) != 0) {
-		ubcore_log_err("Failed to query device attributes");
+		ubcore_log_err_rl("Failed to query device attributes");
 		return -1;
 	}
 
@@ -1036,12 +1036,12 @@ static int init_ubcore_device(struct ubcore_device *dev)
 	atomic_set(&dev->use_cnt, 1);
 
 	if (ubcore_create_eidtable(dev) != 0) {
-		ubcore_log_err("create eidtable failed.\n");
+		ubcore_log_err_rl("create eidtable failed.\n");
 		goto destroy_upi;
 	}
 
 	if (ubcore_alloc_hash_tables(dev) != 0) {
-		ubcore_log_err("alloc hash tables failed.\n");
+		ubcore_log_err_rl("alloc hash tables failed.\n");
 		goto destroy_eidtable;
 	}
 
@@ -1085,7 +1085,7 @@ int ubcore_config_rsvd_jetty(struct ubcore_device *dev, uint32_t min_jetty_id,
 
 	ret = dev->ops->config_device(dev, &cfg);
 	if (ret) {
-		ubcore_log_info("dev:%s, not support reserved jetty\n",
+		ubcore_log_info_rl("dev:%s, not support reserved jetty\n",
 				dev->dev_name);
 		dev->attr.reserved_jetty_id_max = U32_MAX;
 		dev->attr.reserved_jetty_id_min = U32_MAX;
@@ -1102,7 +1102,7 @@ static int ubcore_config_device_default(struct ubcore_device *dev)
 
 	if (dev == NULL || dev->ops == NULL ||
 	    dev->ops->config_device == NULL) {
-		ubcore_log_err("Invalid parameter.\n");
+		ubcore_log_err_rl("Invalid parameter.\n");
 		return -EINVAL;
 	}
 
@@ -1133,7 +1133,7 @@ static void ubcore_clients_add(struct ubcore_device *dev)
 	down_read(&g_clients_rwsem);
 	list_for_each_entry(client, &g_client_list, list_node) {
 		if (create_client_ctx(dev, client) != 0)
-			ubcore_log_warn(
+			ubcore_log_warn_rl(
 				"ubcore device: %s add client:%s context failed.\n",
 				dev->dev_name, client->client_name);
 	}
@@ -1170,7 +1170,7 @@ static int ubcore_create_logic_device(struct ubcore_logic_device *ldev,
 	ldev->dev = device_create(&g_ubcore_class, dev->dev.parent, MKDEV(0, 0),
 				  ldev, "%s", dev->dev_name);
 	if (IS_ERR(ldev->dev)) {
-		ubcore_log_err("device create failed, device:%s.\n",
+		ubcore_log_err_rl("device create failed, device:%s.\n",
 			       dev->dev_name);
 		return -ENOMEM;
 	}
@@ -1178,7 +1178,7 @@ static int ubcore_create_logic_device(struct ubcore_logic_device *ldev,
 	if (ubcore_fill_logic_device_attr(ldev, dev) != 0) {
 		device_unregister(ldev->dev);
 		ldev->dev = NULL;
-		ubcore_log_err("failed to fill attributes, device:%s.\n",
+		ubcore_log_err_rl("failed to fill attributes, device:%s.\n",
 			       dev->dev_name);
 		return -EPERM;
 	}
@@ -1251,7 +1251,7 @@ static int ubcore_add_one_logic_device(struct ubcore_device *dev,
 	if (ret) {
 		kfree(ldev);
 		mutex_unlock(&dev->ldev_mutex);
-		ubcore_log_err("add device failed %s in net %u", dev->dev_name,
+		ubcore_log_err_rl("add device failed %s in net %u", dev->dev_name,
 			       net->ns.inum);
 		return ret;
 	}
@@ -1276,7 +1276,7 @@ static int ubcore_copy_logic_devices(struct ubcore_device *dev)
 			continue;
 		ret = ubcore_add_one_logic_device(dev, read_pnet(&unet->net));
 		if (ret != 0) {
-			ubcore_log_err("add device failed %s in net %u", dev->dev_name,
+			ubcore_log_err_rl("add device failed %s in net %u", dev->dev_name,
 			       read_pnet(&unet->net)->ns.inum);
 			break;
 		}
@@ -1300,7 +1300,7 @@ int ubcore_cdev_register(void)
 	ret = alloc_chrdev_region(&g_ubcore_ctx.ubcore_devno, 0, 1,
 				  UBCORE_DEVICE_NAME);
 	if (ret != 0) {
-		ubcore_log_err("alloc chrdev region failed, ret:%d.\n", ret);
+		ubcore_log_err_rl("alloc chrdev region failed, ret:%d.\n", ret);
 		return ret;
 	}
 
@@ -1309,7 +1309,7 @@ int ubcore_cdev_register(void)
 
 	ret = cdev_add(&g_ubcore_ctx.ubcore_cdev, g_ubcore_ctx.ubcore_devno, 1);
 	if (ret != 0) {
-		ubcore_log_err("chrdev add failed, ret:%d.\n", ret);
+		ubcore_log_err_rl("chrdev add failed, ret:%d.\n", ret);
 		goto unreg_cdev_region;
 	}
 
@@ -1319,17 +1319,17 @@ int ubcore_cdev_register(void)
 						UBCORE_DEVICE_NAME);
 	if (IS_ERR(g_ubcore_ctx.ubcore_dev)) {
 		ret = (int)PTR_ERR(g_ubcore_ctx.ubcore_dev);
-		ubcore_log_err("couldn't create device %s, ret:%d.\n",
+		ubcore_log_err_rl("couldn't create device %s, ret:%d.\n",
 			       UBCORE_DEVICE_NAME, ret);
 		g_ubcore_ctx.ubcore_dev = NULL;
 		goto del_cdev;
 	}
 	ret = sysfs_create_group(&g_ubcore_ctx.ubcore_dev->kobj, &ubcore_global_attr_group);
 	if (ret != 0) {
-		ubcore_log_err("sysfs create group failed, ret:%d.\n", ret);
+		ubcore_log_err_rl("sysfs create group failed, ret:%d.\n", ret);
 		goto destroy_device;
 	}
-	ubcore_log_info("ubcore device created success.\n");
+	ubcore_log_info_rl("ubcore device created success.\n");
 	return 0;
 
 destroy_device:
@@ -1354,7 +1354,7 @@ int ubcore_cdev_unregister(void)
 	device_destroy(&g_ubcore_class, g_ubcore_ctx.ubcore_cdev.dev);
 	cdev_del(&g_ubcore_ctx.ubcore_cdev);
 	unregister_chrdev_region(g_ubcore_ctx.ubcore_devno, 1);
-	ubcore_log_info("ubcore sysfs device destroyed success.\n");
+	ubcore_log_info_rl("ubcore sysfs device destroyed success.\n");
 	return 0;
 }
 
@@ -1369,31 +1369,31 @@ int ubcore_register_device(struct ubcore_device *dev)
 	    strnlen(dev->dev_name, UBCORE_MAX_DEV_NAME) == 0 ||
 	    strnlen(dev->dev_name, UBCORE_MAX_DEV_NAME) >=
 		    UBCORE_MAX_DEV_NAME) {
-		ubcore_log_err("Invalid parameter.\n");
+		ubcore_log_err_rl("Invalid parameter.\n");
 		return -EINVAL;
 	}
 
 	find_dev = ubcore_find_device_with_name(dev->dev_name);
 	if (find_dev != NULL) {
-		ubcore_log_err("Duplicate device name %s.\n", dev->dev_name);
+		ubcore_log_err_rl("Duplicate device name %s.\n", dev->dev_name);
 		ubcore_put_device(find_dev);
 		return -EEXIST;
 	}
 
 	if (init_ubcore_device(dev) != 0) {
-		ubcore_log_err("failed to init ubcore device.\n");
+		ubcore_log_err_rl("failed to init ubcore device.\n");
 		return -EINVAL;
 	}
 
 	ret = ubcore_create_main_device(dev);
 	if (ret) {
 		uninit_ubcore_device(dev);
-		ubcore_log_err("create main device failed.\n");
+		ubcore_log_err_rl("create main device failed.\n");
 		return ret;
 	}
 
 	if (ubcore_config_device_in_register(dev) != 0) {
-		ubcore_log_err("failed to config ubcore device.\n");
+		ubcore_log_err_rl("failed to config ubcore device.\n");
 		ret = -EPERM;
 		goto destroy_mdev;
 	}
@@ -1411,7 +1411,7 @@ int ubcore_register_device(struct ubcore_device *dev)
 			up_write(&g_device_rwsem);
 			up_read(&g_ubcore_net_rwsem);
 
-			ubcore_log_err("copy logic device failed, device:%s.\n",
+			ubcore_log_err_rl("copy logic device failed, device:%s.\n",
 					dev->dev_name);
 			goto err;
 		}
@@ -1438,7 +1438,7 @@ void ubcore_unregister_device(struct ubcore_device *dev)
 
 	if (dev == NULL || strnlen(dev->dev_name, UBCORE_MAX_DEV_NAME) >=
 				   UBCORE_MAX_DEV_NAME) {
-		ubcore_log_warn("Invalid input dev is null ptr.\n");
+		ubcore_log_warn_rl("Invalid input dev is null ptr.\n");
 		return;
 	}
 
@@ -1491,7 +1491,7 @@ void ubcore_stop_requests(struct ubcore_device *dev)
 
 	if (dev == NULL || strnlen(dev->dev_name, UBCORE_MAX_DEV_NAME) >=
 				   UBCORE_MAX_DEV_NAME) {
-		ubcore_log_err("Invalid parameter");
+		ubcore_log_err_rl("Invalid parameter");
 		return;
 	}
 	down_read(&dev->client_ctx_rwsem);
@@ -1500,7 +1500,7 @@ void ubcore_stop_requests(struct ubcore_device *dev)
 			ctx->client->stop(dev, ctx->data);
 	}
 	up_read(&dev->client_ctx_rwsem);
-	ubcore_log_notice("ubcore device: %s stop success.\n", dev->dev_name);
+	ubcore_log_notice_rl("ubcore device: %s stop success.\n", dev->dev_name);
 }
 EXPORT_SYMBOL(ubcore_stop_requests);
 
@@ -1513,14 +1513,14 @@ void ubcore_register_event_handler(struct ubcore_device *dev,
 				   struct ubcore_event_handler *handler)
 {
 	if (dev == NULL || handler == NULL) {
-		ubcore_log_err("Invalid argument.\n");
+		ubcore_log_err_rl("Invalid argument.\n");
 		return;
 	}
 
 	down_write(&dev->event_handler_rwsem);
 	if (list_is_uninitialized(&dev->event_handler_list)) {
 		up_write(&dev->event_handler_rwsem);
-		ubcore_log_err("Linked list is not initialized.\n");
+		ubcore_log_err_rl("Linked list is not initialized.\n");
 		return;
 	}
 	list_add_tail(&handler->node, &dev->event_handler_list);
@@ -1562,7 +1562,7 @@ int ubcore_dispatch_event(struct ubcore_event *event)
 	if (ubcore_queue_work((int)UBCORE_DISPATCH_EVENT_WQ,
 			      &l_ubcore_event->work) != 0) {
 		kfree(l_ubcore_event);
-		ubcore_log_err("Queue work failed");
+		ubcore_log_err_rl("Queue work failed");
 	}
 
 	return 0;
@@ -1572,7 +1572,7 @@ void ubcore_unregister_event_handler(struct ubcore_device *dev,
 				     struct ubcore_event_handler *handler)
 {
 	if (dev == NULL || handler == NULL) {
-		ubcore_log_err("Invalid argument.\n");
+		ubcore_log_err_rl("Invalid argument.\n");
 		return;
 	}
 
@@ -1605,7 +1605,7 @@ static bool ubcore_preprocess_event(struct ubcore_event *event)
 void ubcore_dispatch_async_event(struct ubcore_event *event)
 {
 	if (event == NULL || event->ub_dev == NULL) {
-		ubcore_log_err("Invalid argument.\n");
+		ubcore_log_err_rl("Invalid argument.\n");
 		return;
 	}
 
@@ -1613,7 +1613,7 @@ void ubcore_dispatch_async_event(struct ubcore_event *event)
 		return;
 
 	if (ubcore_dispatch_event(event) != 0)
-		ubcore_log_err("ubcore_dispatch_event failed");
+		ubcore_log_err_rl("ubcore_dispatch_event failed");
 }
 EXPORT_SYMBOL(ubcore_dispatch_async_event);
 
@@ -1636,13 +1636,13 @@ int ubcore_eid_valid(struct ubcore_device *dev, uint32_t eid_index,
 	if (udata != NULL) {
 		/* uctx must be set */
 		if (udata->uctx == NULL) {
-			ubcore_log_err("Invalid parameter.\n");
+			ubcore_log_err_rl("Invalid parameter.\n");
 			return -EINVAL;
 		}
 
 		/* compare uctx->eid_index with the given eid_index */
 		if (udata->uctx->eid_index != eid_index) {
-			ubcore_log_err(
+			ubcore_log_err_rl(
 				"eid_indx: %u is consistent with the eid_indx: %u in uctx.\n",
 				eid_index, udata->uctx->eid_index);
 			return -EINVAL;
@@ -1654,7 +1654,7 @@ int ubcore_eid_valid(struct ubcore_device *dev, uint32_t eid_index,
 	spin_lock(&dev->eid_table.lock);
 	if (eid_index >= dev->eid_table.eid_cnt) {
 		spin_unlock(&dev->eid_table.lock);
-		ubcore_log_err("eid_indx: %u is over the up limit: %u",
+		ubcore_log_err_rl("eid_indx: %u is over the up limit: %u",
 			       eid_index, dev->eid_table.eid_cnt);
 		return -EINVAL;
 	}
@@ -1690,7 +1690,7 @@ bool ubcore_eid_accessible(struct ubcore_device *dev, uint32_t eid_index)
 	struct net *net;
 
 	if (eid_index >= dev->eid_table.eid_cnt) {
-		ubcore_log_err("eid_indx: %u is over the up limit: %u",
+		ubcore_log_err_rl("eid_indx: %u is over the up limit: %u",
 			       eid_index, dev->eid_table.eid_cnt);
 		return false;
 	}
@@ -1743,7 +1743,7 @@ void ubcore_clear_pattern3_eid(struct ubcore_device *dev, union ubcore_eid *eid)
 		cfg.upi = pattern3_upi;
 		(void)ubcore_delete_ueid(dev, dev->attr.ue_idx, &cfg);
 	} else {
-		ubcore_log_err("upi not configured\n");
+		ubcore_log_err_rl("upi not configured\n");
 	}
 }
 
@@ -1759,7 +1759,7 @@ int ubcore_process_mue_update_eid_tbl_notify_msg(struct ubcore_device *dev,
 	uint32_t i;
 
 	if (dev->eid_table.eid_entries == NULL) {
-		ubcore_log_err("eid_table is NULL\n");
+		ubcore_log_err_rl("eid_table is NULL\n");
 		ret = -EINVAL;
 		goto free_resp;
 	}
@@ -1789,7 +1789,7 @@ int ubcore_process_mue_update_eid_tbl_notify_msg(struct ubcore_device *dev,
 	if (ubcore_update_eidtbl_by_idx(dev, &msg_notify->eid,
 					msg_notify->eid_idx,
 					msg_notify->is_alloc_eid, net) != 0) {
-		ubcore_log_err("ubcore_update_eidtbl_by_idx fail\n");
+		ubcore_log_err_rl("ubcore_update_eidtbl_by_idx fail\n");
 		ret = -1;
 		goto free_resp;
 	}
@@ -1833,14 +1833,14 @@ ubcore_alloc_ucontext(struct ubcore_device *dev, uint32_t eid_index,
 		    UBCORE_MAX_DEV_NAME ||
 	    dev->ops == NULL || dev->ops->alloc_ucontext == NULL ||
 	    eid_index >= UBCORE_MAX_EID_CNT) {
-		ubcore_log_err("Invalid argument.\n");
+		ubcore_log_err_rl("Invalid argument.\n");
 		UBCORE_PERF_TRACE_END(PERF_CORE_ALLOC_UCONTEXT);
 		return ERR_PTR(-EINVAL);
 	}
 
 	if (!ubcore_dev_accessible(dev, current->nsproxy->net_ns) ||
 		!ubcore_eid_accessible(dev, eid_index)) {
-		ubcore_log_err("Device or EID not accessible.\n");
+		ubcore_log_err_rl("Device or EID not accessible.\n");
 		UBCORE_PERF_TRACE_END(PERF_CORE_ALLOC_UCONTEXT);
 		return ERR_PTR(-EPERM);
 	}
@@ -1849,7 +1849,7 @@ ubcore_alloc_ucontext(struct ubcore_device *dev, uint32_t eid_index,
 	ret = ubcore_cgroup_try_charge(&cg_obj, dev,
 				       UBCORE_RESOURCE_HCA_HANDLE);
 	if (ret != 0) {
-		ubcore_log_err("cgroup charge fail:%d ,dev_name :%s\n", ret,
+		ubcore_log_err_rl("cgroup charge fail:%d ,dev_name :%s\n", ret,
 			       dev->dev_name);
 		UBCORE_PERF_TRACE_END(PERF_CORE_ALLOC_UCONTEXT);
 		return ERR_PTR(ret);
@@ -1865,7 +1865,7 @@ ubcore_alloc_ucontext(struct ubcore_device *dev, uint32_t eid_index,
 	UBCORE_PERF_TRACE_END(perf_alloc_ucontext_type);
 
 	if (IS_ERR_OR_NULL(ucontext)) {
-		ubcore_log_err("failed to alloc ucontext.\n");
+		ubcore_log_err_rl("failed to alloc ucontext.\n");
 		ubcore_cgroup_uncharge(&cg_obj, dev,
 				       UBCORE_RESOURCE_HCA_HANDLE);
 		UBCORE_PERF_TRACE_END(PERF_CORE_ALLOC_UCONTEXT);
@@ -1887,25 +1887,22 @@ void ubcore_free_ucontext(struct ubcore_device *dev,
 	int ret;
 	struct ubcore_cg_object cg_obj;
 
-	ubcore_log_info("Start free ucontext, dev ptr: %p, ucontext ptr: %p.\n",
+	ubcore_log_info_rl("Start free ucontext, dev ptr: %p, ucontext ptr: %p.\n",
 			dev, ucontext);
 	if (dev == NULL || ucontext == NULL || dev->ops == NULL ||
 	    dev->ops->free_ucontext == NULL) {
 		if (dev != NULL) {
-			ubcore_log_info("dev->ops ptr: %p.\n", dev->ops);
-			if (dev->ops != NULL)
-				ubcore_log_info(
-					"dev->ops->free_ucontext ptr: %p.\n",
-					dev->ops->free_ucontext);
+			ubcore_log_info_rl("dev->ops ptr: %p, free_ucontext ptr: %p.\n",
+				dev->ops, dev->ops ? dev->ops->free_ucontext : NULL);
 		}
-		ubcore_log_err("Invalid argument.\n");
+		ubcore_log_err_rl("Invalid argument.\n");
 		return;
 	}
 	cg_obj = ucontext->cg_obj;
 
 	ret = dev->ops->free_ucontext(ucontext);
 	if (ret != 0)
-		ubcore_log_err("failed to free_adu, ret: %d.\n", ret);
+		ubcore_log_err_rl("failed to free_adu, ret: %d.\n", ret);
 
 	ubcore_cgroup_uncharge(&cg_obj, dev, UBCORE_RESOURCE_HCA_HANDLE);
 }
@@ -1928,7 +1925,7 @@ int ubcore_invalidate_ucontext(struct ubcore_ucontext *ucontext)
 
 	ret = dev->ops->invalidate_ucontext(ucontext);
 	if (ret != 0 && ret != -EOPNOTSUPP)
-		ubcore_log_err("failed to invalidate ucontext, dev: %s, ret: %d.\n",
+		ubcore_log_err_rl("failed to invalidate ucontext, dev: %s, ret: %d.\n",
 			       dev->dev_name, ret);
 
 	return ret;
@@ -1942,7 +1939,7 @@ int ubcore_add_ueid(struct ubcore_device *dev, uint16_t ue_idx,
 
 	if (dev == NULL || cfg == NULL || dev->ops == NULL ||
 	    ue_idx >= UBCORE_MAX_UE_CNT) {
-		ubcore_log_err("Invalid argument.\n");
+		ubcore_log_err_rl("Invalid argument.\n");
 		return -EINVAL;
 	}
 
@@ -1951,12 +1948,12 @@ int ubcore_add_ueid(struct ubcore_device *dev, uint16_t ue_idx,
 
 	ret = dev->ops->add_ueid(dev, ue_idx, cfg);
 	if (ret != 0)
-		ubcore_log_err("failed to add ueid, ue_idx:%hu, eid:" EID_FMT
+		ubcore_log_err_rl("failed to add ueid, ue_idx:%hu, eid:" EID_FMT
 			       ", upi:%u, eid_idx:%u, ret:%d\n",
 			       ue_idx, EID_ARGS(cfg->eid), cfg->upi,
 			       cfg->eid_index, ret);
 	else
-		ubcore_log_info("success to add ueid, ue_idx:%hu, eid:" EID_FMT
+		ubcore_log_info_rl("success to add ueid, ue_idx:%hu, eid:" EID_FMT
 				", upi:%u, eid_idx:%u, ret:%d\n",
 				ue_idx, EID_ARGS(cfg->eid), cfg->upi,
 				cfg->eid_index, ret);
@@ -1972,7 +1969,7 @@ int ubcore_delete_ueid(struct ubcore_device *dev, uint16_t ue_idx,
 
 	if (dev == NULL || cfg == NULL || dev->ops == NULL ||
 	    ue_idx >= UBCORE_MAX_UE_CNT) {
-		ubcore_log_err("Invalid argument.\n");
+		ubcore_log_err_rl("Invalid argument.\n");
 		return -EINVAL;
 	}
 
@@ -1981,12 +1978,12 @@ int ubcore_delete_ueid(struct ubcore_device *dev, uint16_t ue_idx,
 
 	ret = dev->ops->delete_ueid(dev, ue_idx, cfg);
 	if (ret != 0)
-		ubcore_log_err("failed to del ueid, ue_idx:%hu, eid:" EID_FMT
+		ubcore_log_err_rl("failed to del ueid, ue_idx:%hu, eid:" EID_FMT
 			       ", upi:%u, eid_idx:%u, ret:%d\n",
 			       ue_idx, EID_ARGS(cfg->eid), cfg->upi,
 			       cfg->eid_index, ret);
 	else
-		ubcore_log_info("success to del ueid, ue_idx:%hu, eid:" EID_FMT
+		ubcore_log_info_rl("success to del ueid, ue_idx:%hu, eid:" EID_FMT
 				", upi:%u, eid_idx:%u, ret:%d\n",
 				ue_idx, EID_ARGS(cfg->eid), cfg->upi,
 				cfg->eid_index, ret);
@@ -2002,13 +1999,13 @@ int ubcore_query_device_attr(struct ubcore_device *dev,
 
 	if (dev == NULL || attr == NULL || dev->ops == NULL ||
 	    dev->ops->query_device_attr == NULL) {
-		ubcore_log_err("Invalid argument.\n");
+		ubcore_log_err_rl("Invalid argument.\n");
 		return -EINVAL;
 	}
 
 	ret = dev->ops->query_device_attr(dev, attr);
 	if (ret != 0) {
-		ubcore_log_err("failed to query device attr, ret: %d.\n", ret);
+		ubcore_log_err_rl("failed to query device attr, ret: %d.\n", ret);
 		return ret;
 	}
 	return 0;
@@ -2022,13 +2019,13 @@ int ubcore_query_device_status(struct ubcore_device *dev,
 
 	if (dev == NULL || status == NULL || dev->ops == NULL ||
 	    dev->ops->query_device_status == NULL) {
-		ubcore_log_err("Invalid argument.\n");
+		ubcore_log_err_rl("Invalid argument.\n");
 		return -EINVAL;
 	}
 
 	ret = dev->ops->query_device_status(dev, status);
 	if (ret != 0) {
-		ubcore_log_err("failed to query device status, ret: %d.\n",
+		ubcore_log_err_rl("failed to query device status, ret: %d.\n",
 			       ret);
 		return -EPERM;
 	}
@@ -2043,12 +2040,12 @@ int ubcore_query_resource(struct ubcore_device *dev, struct ubcore_res_key *key,
 
 	if (dev == NULL || key == NULL || val == NULL || dev->ops == NULL ||
 	    dev->ops->query_res == NULL) {
-		ubcore_log_err("Invalid argument.\n");
+		ubcore_log_err_rl("Invalid argument.\n");
 		return -EINVAL;
 	}
 	ret = dev->ops->query_res(dev, key, val);
 	if (ret != 0) {
-		ubcore_log_err("failed to query res, ret: %d.\n", ret);
+		ubcore_log_err_rl("failed to query res, ret: %d.\n", ret);
 		return -EPERM;
 	}
 	return 0;
@@ -2062,13 +2059,13 @@ int ubcore_config_device(struct ubcore_device *dev,
 
 	if (dev == NULL || cfg == NULL || dev->ops == NULL ||
 	    dev->ops->config_device == NULL) {
-		ubcore_log_err("Invalid argument.\n");
+		ubcore_log_err_rl("Invalid argument.\n");
 		return -EINVAL;
 	}
 
 	ret = dev->ops->config_device(dev, cfg);
 	if (ret != 0) {
-		ubcore_log_err("failed to config device, ret: %d.\n", ret);
+		ubcore_log_err_rl("failed to config device, ret: %d.\n", ret);
 		return -EPERM;
 	}
 	return 0;
@@ -2140,19 +2137,19 @@ int ubcore_user_control(struct ubcore_device *dev,
 	int ret;
 
 	if (k_user_ctl == NULL) {
-		ubcore_log_err("invalid parameter with input nullptr.\n");
+		ubcore_log_err_rl("invalid parameter with input nullptr.\n");
 		return -1;
 	}
 
 	if (dev == NULL || dev->ops == NULL || dev->ops->user_ctl == NULL) {
-		ubcore_log_err("invalid parameter with dev nullptr.\n");
+		ubcore_log_err_rl("invalid parameter with dev nullptr.\n");
 		return -1;
 	}
 
 	ret = dev->ops->user_ctl(dev, k_user_ctl);
 	if (ret != 0) {
 		/* Do not change ret into -UBCORE_DRV_ERRNO, different from other ops */
-		ubcore_log_err("[DRV_ERROR]Failed to exec user_ctl, ret: %d.\n", ret);
+		ubcore_log_err_rl("[DRV_ERROR]Failed to exec user_ctl, ret: %d.\n", ret);
 		return ret;
 	}
 
@@ -2167,13 +2164,13 @@ int ubcore_query_stats(struct ubcore_device *dev, struct ubcore_stats_key *key,
 
 	if (dev == NULL || key == NULL || val == NULL || dev->ops == NULL ||
 	    dev->ops->query_stats == NULL) {
-		ubcore_log_err("Invalid argument.\n");
+		ubcore_log_err_rl("Invalid argument.\n");
 		return -EINVAL;
 	}
 
 	ret = dev->ops->query_stats(dev, key, val);
 	if (ret != 0) {
-		ubcore_log_err("Failed to query stats, ret: %d.\n", ret);
+		ubcore_log_err_rl("Failed to query stats, ret: %d.\n", ret);
 		return -EPERM;
 	}
 	return 0;
@@ -2193,7 +2190,7 @@ struct ubcore_eid_info *ubcore_get_eid_list(struct ubcore_device *dev,
 	    IS_ERR_OR_NULL(dev->eid_table.eid_entries) ||
 	    strnlen(dev->dev_name, UBCORE_MAX_DEV_NAME) >=
 		    UBCORE_MAX_DEV_NAME) {
-		ubcore_log_err("invalid input parameter.\n");
+		ubcore_log_err_rl("invalid input parameter.\n");
 		return NULL;
 	}
 
@@ -2213,7 +2210,7 @@ struct ubcore_eid_info *ubcore_get_eid_list(struct ubcore_device *dev,
 	spin_unlock(&dev->eid_table.lock);
 	if (count == 0) {
 		vfree(tmp);
-		ubcore_log_warn("There is no eids in device: %s eid_table.\n",
+		ubcore_log_warn_rl("There is no eids in device: %s eid_table.\n",
 				dev->dev_name);
 		return NULL;
 	}
@@ -2311,7 +2308,7 @@ static int ubcore_modify_dev_ns(struct ubcore_device *dev, struct net *net,
 	ret = device_rename(dev->ldev.dev, dev_name(dev->ldev.dev));
 	if (ret) {
 		write_pnet(&dev->ldev.net, cur);
-		ubcore_log_err("Failed to rename device in the new ns.\n");
+		ubcore_log_err_rl("Failed to rename device in the new ns.\n");
 		goto out;
 	}
 
@@ -2333,14 +2330,14 @@ int ubcore_set_dev_ns(char *device_name, uint32_t ns_fd)
 	down_read(&g_ubcore_net_rwsem);
 	if (g_dev_ns_shared) {
 		up_read(&g_ubcore_net_rwsem);
-		ubcore_log_err(
+		ubcore_log_err_rl(
 			"Can not set device to ns under shared ns mode.\n");
 		return -EPERM;
 	}
 
 	net = get_net_ns_by_fd(ns_fd);
 	if (IS_ERR(net)) {
-		ubcore_log_err("Failed to get ns by fd.\n");
+		ubcore_log_err_rl("Failed to get ns by fd.\n");
 		ret = PTR_ERR(net);
 		goto up_net_rwsem;
 	}
@@ -2356,7 +2353,7 @@ int ubcore_set_dev_ns(char *device_name, uint32_t ns_fd)
 	}
 	if (dev == NULL || dev->transport_type != UBCORE_TRANSPORT_UB) {
 		ret = -EINVAL;
-		ubcore_log_err("Failed to find device.\n");
+		ubcore_log_err_rl("Failed to find device.\n");
 		goto out;
 	}
 
@@ -2385,7 +2382,7 @@ int ubcore_set_dev_ns_mode(bool shared)
 	/* shared on->off: reject if any namespace exists */
 	if (g_dev_ns_shared && !list_empty(&g_ubcore_net_list)) {
 		up_write(&g_ubcore_net_rwsem);
-		ubcore_log_err("Failed to modify ns mode with existing ns");
+		ubcore_log_err_rl("Failed to modify ns mode with existing ns");
 		return -EPERM;
 	}
 
@@ -2400,7 +2397,7 @@ int ubcore_set_dev_ns_mode(bool shared)
 			if (!list_empty(&dev->ldev_list)) {
 				up_read(&g_device_rwsem);
 				up_write(&g_ubcore_net_rwsem);
-				ubcore_log_err("Failed to switch to shared mode, device %s has logic devices\n",
+				ubcore_log_err_rl("Failed to switch to shared mode, device %s has logic devices\n",
 					       dev->dev_name);
 				return -EPERM;
 			}
@@ -2428,7 +2425,7 @@ int ubcore_set_dev_ns_mode(bool shared)
 	}
 
 	g_dev_ns_shared = shared;
-	ubcore_log_info("Dev ns mode changed to %s\n", shared ? "shared" : "exclusive");
+	ubcore_log_info_rl("Dev ns mode changed to %s\n", shared ? "shared" : "exclusive");
 	up_write(&g_ubcore_net_rwsem);
 	return 0;
 }
@@ -2444,12 +2441,12 @@ int ubcore_set_eid_ns_mode(bool shared)
 	/* shared on->off: reject if any namespace exists */
 	if (g_eid_ns_shared && !list_empty(&g_ubcore_net_list)) {
 		up_write(&g_ubcore_net_rwsem);
-		ubcore_log_err("Failed to modify ns mode with existing ns");
+		ubcore_log_err_rl("Failed to modify ns mode with existing ns");
 		return -EPERM;
 	}
 
 	g_eid_ns_shared = shared;
-	ubcore_log_info("Eid ns mode changed to %s\n", shared ? "shared" : "exclusive");
+	ubcore_log_info_rl("Eid ns mode changed to %s\n", shared ? "shared" : "exclusive");
 	up_write(&g_ubcore_net_rwsem);
 	return 0;
 }
@@ -2462,32 +2459,32 @@ int ubcore_expose_dev_ns(char *device_name, uint32_t ns_fd)
 	int ret = 0;
 
 	if (ubcore_dev_ns_shared()) {
-		ubcore_log_err("Can not expose device under shared ns mode.\n");
+		ubcore_log_err_rl("Can not expose device under shared ns mode.\n");
 		return -EPERM;
 	}
 
 	net = get_net_ns_by_fd(ns_fd);
 	if (IS_ERR(net)) {
-		ubcore_log_err("Failed to get ns by fd.\n");
+		ubcore_log_err_rl("Failed to get ns by fd.\n");
 		return PTR_ERR(net);
 	}
 
 	if (strnlen(device_name, UBCORE_MAX_DEV_NAME) >= UBCORE_MAX_DEV_NAME) {
-		ubcore_log_err("device_name is invalid.\n");
+		ubcore_log_err_rl("device_name is invalid.\n");
 		ret = -EINVAL;
 		goto put_net;
 	}
 
 	dev = ubcore_find_device_with_name(device_name);
 	if (dev == NULL || dev->transport_type != UBCORE_TRANSPORT_UB) {
-		ubcore_log_err("Failed to find device.\n");
+		ubcore_log_err_rl("Failed to find device.\n");
 		ret = -ENODEV;
 		goto put_net;
 	}
 
 	cur = read_pnet(&dev->ldev.net);
 	if (net_eq(net, cur)) {
-		ubcore_log_info("Device %s is already in net: %u\n",
+		ubcore_log_info_rl("Device %s is already in net: %u\n",
 				device_name, net->ns.inum);
 		goto put_device;
 	}
@@ -2495,14 +2492,14 @@ int ubcore_expose_dev_ns(char *device_name, uint32_t ns_fd)
 	down_read(&g_ubcore_net_rwsem);
 	ret = ubcore_add_one_logic_device(dev, net);
 	if (ret != 0) {
-		ubcore_log_err("Failed to expose device %s to %u\n",
+		ubcore_log_err_rl("Failed to expose device %s to %u\n",
 			       device_name, ns_fd);
 		up_read(&g_ubcore_net_rwsem);
 		goto put_device;
 	}
 	up_read(&g_ubcore_net_rwsem);
 
-	ubcore_log_info("Expose device %s to %u\n", device_name, ns_fd);
+	ubcore_log_info_rl("Expose device %s to %u\n", device_name, ns_fd);
 
 put_device:
 	ubcore_put_device(dev);
@@ -2519,19 +2516,19 @@ int ubcore_unexpose_dev_ns(char *device_name, uint32_t ns_fd)
 
 	net = get_net_ns_by_fd(ns_fd);
 	if (IS_ERR(net)) {
-		ubcore_log_err("Failed to get ns by fd.\n");
+		ubcore_log_err_rl("Failed to get ns by fd.\n");
 		return PTR_ERR(net);
 	}
 
 	if (strnlen(device_name, UBCORE_MAX_DEV_NAME) >= UBCORE_MAX_DEV_NAME) {
-		ubcore_log_err("device_name is invalid.\n");
+		ubcore_log_err_rl("device_name is invalid.\n");
 		ret = -EINVAL;
 		goto put_net;
 	}
 
 	dev = ubcore_find_device_with_name(device_name);
 	if (dev == NULL || dev->transport_type != UBCORE_TRANSPORT_UB) {
-		ubcore_log_err("Failed to find device.\n");
+		ubcore_log_err_rl("Failed to find device.\n");
 		ret = -ENODEV;
 		goto put_net;
 	}
@@ -2539,7 +2536,7 @@ int ubcore_unexpose_dev_ns(char *device_name, uint32_t ns_fd)
 	down_read(&g_ubcore_net_rwsem);
 	if (g_dev_ns_shared) {
 		up_read(&g_ubcore_net_rwsem);
-		ubcore_log_err("Can not unexpose device under shared ns mode.\n");
+		ubcore_log_err_rl("Can not unexpose device under shared ns mode.\n");
 		ret = -EPERM;
 		goto put_device;
 	}
@@ -2547,7 +2544,7 @@ int ubcore_unexpose_dev_ns(char *device_name, uint32_t ns_fd)
 	ubcore_reset_eid_ns(dev, net);
 	up_read(&g_ubcore_net_rwsem);
 
-	ubcore_log_info("Unexpose device %s to %u\n", device_name, ns_fd);
+	ubcore_log_info_rl("Unexpose device %s to %u\n", device_name, ns_fd);
 
 put_device:
 	ubcore_put_device(dev);
@@ -2567,7 +2564,7 @@ static int ubcore_set_eid_ns_by_idx(struct ubcore_device *dev, uint32_t eid_idx,
 
 	if (eid_idx >= dev->attr.dev_cap.max_eid_cnt) {
 		spin_unlock(&dev->eid_table.lock);
-		ubcore_log_err("eid_idx is invalid\n, eid_idx:%u, max_eid_cnt:%u\n",
+		ubcore_log_err_rl("eid_idx is invalid\n, eid_idx:%u, max_eid_cnt:%u\n",
 			eid_idx, dev->attr.dev_cap.max_eid_cnt);
 		return -EINVAL;
 	}
@@ -2594,7 +2591,7 @@ static int ubcore_get_eid_by_idx(struct ubcore_device *dev, uint32_t eid_idx,
 
 	if (eid_idx >= dev->attr.dev_cap.max_eid_cnt) {
 		spin_unlock(&dev->eid_table.lock);
-		ubcore_log_err("eid_idx is invalid\n, eid_idx:%u, max_eid_cnt:%u\n",
+		ubcore_log_err_rl("eid_idx is invalid\n, eid_idx:%u, max_eid_cnt:%u\n",
 			eid_idx, dev->attr.dev_cap.max_eid_cnt);
 		return -EINVAL;
 	}
@@ -2616,26 +2613,26 @@ int ubcore_set_dev_eid_ns(char *device_name, uint32_t eid_index, uint32_t ns_fd)
 	int ret = 0;
 
 	if (ubcore_dev_ns_shared()) {
-		ubcore_log_err("Can not set eid ns under shared ns mode.\n");
+		ubcore_log_err_rl("Can not set eid ns under shared ns mode.\n");
 		return -EPERM;
 	}
 
 	dev = ubcore_find_device_with_name(device_name);
 	if (dev == NULL) {
-		ubcore_log_err("find dev_name: %s failed.\n", device_name);
+		ubcore_log_err_rl("find dev_name: %s failed.\n", device_name);
 		return -EPERM;
 	}
 
 	net = get_net_ns_by_fd(ns_fd);
 	if (IS_ERR(net)) {
-		ubcore_log_err("failed to get ns by fd.\n");
+		ubcore_log_err_rl("failed to get ns by fd.\n");
 		ret = PTR_ERR(net);
 		goto put_device;
 	}
 
 	cur = read_pnet(&dev->ldev.net);
 	if (net_eq(net, cur)) {
-		ubcore_log_info("Device %s is already in net: %u\n",
+		ubcore_log_info_rl("Device %s is already in net: %u\n",
 				device_name, net->ns.inum);
 		is_ldev_exist = true;
 	}
@@ -2652,7 +2649,7 @@ int ubcore_set_dev_eid_ns(char *device_name, uint32_t eid_index, uint32_t ns_fd)
 	}
 
 	if (is_ldev_exist == false) {
-		ubcore_log_err("failed to find ldev for dev_name:%s, net_fd:%u.\n",
+		ubcore_log_err_rl("failed to find ldev for dev_name:%s, net_fd:%u.\n",
 			device_name, ns_fd);
 		ret = -EPERM;
 		goto put_net;
@@ -2666,7 +2663,7 @@ int ubcore_set_dev_eid_ns(char *device_name, uint32_t eid_index, uint32_t ns_fd)
 
 	// normal eid
 	ret = ubcore_set_eid_ns_by_idx(dev, eid_index, net);
-	ubcore_log_info("set dev:%s eid: "EID_FMT", idx: %u ns:%u\n",
+	ubcore_log_info_rl("set dev:%s eid: "EID_FMT", idx: %u ns:%u\n",
 		device_name, EID_ARGS(dev->eid_table.eid_entries[eid_index].eid), eid_index, ns_fd);
 
 put_net:
@@ -2685,7 +2682,7 @@ void ubcore_net_exit(struct net *net)
 	if (unet == NULL)
 		return;
 
-	ubcore_log_info("net exit %u, net:0x%p", net->ns.inum, net);
+	ubcore_log_info_rl("net exit %u, net:0x%p", net->ns.inum, net);
 	down_write(&g_ubcore_net_rwsem);
 	if (list_empty(&unet->node)) {
 		up_write(&g_ubcore_net_rwsem);
@@ -2742,7 +2739,7 @@ static int ubcore_net_init(struct net *net)
 	if (unet == NULL)
 		return 0;
 
-	ubcore_log_info("net init %u, net:0x%p", net->ns.inum, net);
+	ubcore_log_info_rl("net init %u, net:0x%p", net->ns.inum, net);
 	write_pnet(&unet->net, net);
 	if (net_eq(net, &init_net)) {
 		INIT_LIST_HEAD(&unet->node);
@@ -2799,7 +2796,7 @@ int ubcore_class_register(void)
 	ret = alloc_chrdev_region(&g_dynamic_mue_devnum, 0, UBCORE_MAX_MUE_NUM,
 				  UBCORE_DEVICE_NAME);
 	if (ret != 0) {
-		ubcore_log_err(
+		ubcore_log_err_rl(
 			"couldn't register dynamic device number for mue.\n");
 		return ret;
 	}
@@ -2808,7 +2805,7 @@ int ubcore_class_register(void)
 	if (ret) {
 		unregister_chrdev_region(g_dynamic_mue_devnum,
 					 UBCORE_MAX_MUE_NUM);
-		ubcore_log_err("couldn't create ubcore class\n");
+		ubcore_log_err_rl("couldn't create ubcore class\n");
 	}
 	return ret;
 }
@@ -2827,7 +2824,7 @@ void ubcore_dispatch_mgmt_event(struct ubcore_mgmt_event *event)
 
 	if (event == NULL || event->ub_dev == NULL ||
 	    event->element.eid_info == NULL) {
-		ubcore_log_err("Invalid parameter.\n");
+		ubcore_log_err_rl("Invalid parameter.\n");
 		return;
 	}
 	eid_info = event->element.eid_info;
@@ -2845,12 +2842,12 @@ void ubcore_dispatch_mgmt_event(struct ubcore_mgmt_event *event)
 						  net);
 		break;
 	default:
-		ubcore_log_err("Invalid event_type: %d.\n", event->event_type);
+		ubcore_log_err_rl("Invalid event_type: %d.\n", event->event_type);
 		return;
 	}
 
 	if (ret != 0)
-		ubcore_log_err(
+		ubcore_log_err_rl(
 			"Failed to update eid table, index: %u, type: %d.\n",
 			eid_info->eid_index, event->event_type);
 
@@ -2867,7 +2864,7 @@ struct ubcore_device *ubcore_get_device_by_eid(union ubcore_eid *eid,
 	uint32_t idx;
 
 	if (eid == NULL || type >= UBCORE_TRANSPORT_MAX) {
-		ubcore_log_err("Invalid parameter.\n");
+		ubcore_log_err_rl("Invalid parameter.\n");
 		return NULL;
 	}
 

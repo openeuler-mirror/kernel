@@ -114,7 +114,7 @@ static void ubcore_handle_service_msg(struct ubcore_device *dev,
 	int srcu_idx;
 
 	if (!dev || !msg) {
-		ubcore_log_err("Invalid param: dev or msg is null");
+		ubcore_log_err_rl("Invalid param: dev or msg is null");
 		return;
 	}
 
@@ -122,7 +122,7 @@ static void ubcore_handle_service_msg(struct ubcore_device *dev,
 	entry = ubcore_lookup_service_srcu(msg->protocol_id);
 	if (!entry) {
 		srcu_read_unlock(&g_service_srcu, srcu_idx);
-		ubcore_log_err("No handler for protocol %u, " MSG_FMT,
+		ubcore_log_err_rl("No handler for protocol %u, " MSG_FMT,
 			       msg->protocol_id, MSG_ARG(msg));
 		return;
 	}
@@ -140,7 +140,7 @@ int ubcore_net_register_msg_handler(enum ubcore_net_msg_type type,
 				    uint16_t msg_len)
 {
 	if (type >= UBCORE_NET_MSG_MAX || g_msg_descriptors[type].handler != NULL) {
-		ubcore_log_err("Failed to register msg handler, type:%s",
+		ubcore_log_err_rl("Failed to register msg handler, type:%s",
 			       msg_type_str(type));
 		return -EINVAL;
 	}
@@ -155,7 +155,7 @@ void ubcore_net_handle_msg(struct ubcore_device *dev,
 	struct ubcore_comm_msg_descriptor *desc;
 
 	if (!dev || !msg) {
-		ubcore_log_err("Invalid param: dev or msg is null");
+		ubcore_log_err_rl("Invalid param: dev or msg is null");
 		return;
 	}
 	if (msg->protocol_id != 0) {
@@ -168,17 +168,17 @@ void ubcore_net_handle_msg(struct ubcore_device *dev,
 		return;
 	}
 	if (msg->type >= UBCORE_NET_MSG_MAX) {
-		ubcore_log_err("Invalid net msg type, " MSG_FMT, MSG_ARG(msg));
+		ubcore_log_err_rl("Invalid net msg type, " MSG_FMT, MSG_ARG(msg));
 		return;
 	}
 	desc = &g_msg_descriptors[msg->type];
 	if (desc->msg_len != 0 && msg->len != desc->msg_len) {
-		ubcore_log_err("Invalid net msg len, expected: %u, " MSG_FMT,
+		ubcore_log_err_rl("Invalid net msg len, expected: %u, " MSG_FMT,
 			       desc->msg_len, MSG_ARG(msg));
 		return;
 	}
 	if (!desc->handler) {
-		ubcore_log_err("No handler for net msg, " MSG_FMT, MSG_ARG(msg));
+		ubcore_log_err_rl("No handler for net msg, " MSG_FMT, MSG_ARG(msg));
 		return;
 	}
 	desc->handler(dev, msg, conn);
@@ -191,11 +191,11 @@ int ubcore_register_comm_msg_handler(uint16_t protocol_id,
 	unsigned long flags;
 
 	if (!handler) {
-		ubcore_log_err("Invalid arg: handler is null");
+		ubcore_log_err_rl("Invalid arg: handler is null");
 		return -EINVAL;
 	}
 	if (protocol_id == 0) {
-		ubcore_log_err("Invalid arg: protocol_id 0 is reserved");
+		ubcore_log_err_rl("Invalid arg: protocol_id 0 is reserved");
 		return -EINVAL;
 	}
 
@@ -263,16 +263,16 @@ int ubcore_send_comm_msg(struct ubcore_device *dev, struct ubcore_comm_msg *msg,
 	struct ubcore_comm_endpoint *ep;
 
 	if (!dev || !msg) {
-		ubcore_log_err("Invalid param: dev or msg is null");
+		ubcore_log_err_rl("Invalid param: dev or msg is null");
 		return -EINVAL;
 	}
 	if (msg->len > 0 && !msg->data) {
-		ubcore_log_err("Invalid tx msg: data is null, " MSG_FMT,
+		ubcore_log_err_rl("Invalid tx msg: data is null, " MSG_FMT,
 			       MSG_ARG(msg));
 		return -EINVAL;
 	}
 	if (!conn) {
-		ubcore_log_info("Loopback detected, using shortcut.");
+		ubcore_log_info_rl("Loopback detected, using shortcut.");
 		ubcore_net_handle_msg(dev, msg, NULL);
 		return 0;
 	}
@@ -285,7 +285,7 @@ int ubcore_send_comm_msg(struct ubcore_device *dev, struct ubcore_comm_msg *msg,
 		return ubcore_ubcm_send(dev, conn, msg);
 	case UBCORE_CONNECT_SOCK:
 	default:
-		ubcore_log_err("connect type unrecognized!");
+		ubcore_log_err_rl("connect type unrecognized!");
 		return -EINVAL;
 	}
 }
@@ -297,16 +297,16 @@ int ubcore_send_comm_msg_to(struct ubcore_device *dev, struct ubcore_comm_msg *m
 	struct ubcore_comm_endpoint *ep;
 
 	if (!dev || !msg) {
-		ubcore_log_err("Invalid param: dev or msg is null");
+		ubcore_log_err_rl("Invalid param: dev or msg is null");
 		return -EINVAL;
 	}
 	if (msg->len > 0 && !msg->data) {
-		ubcore_log_err("Invalid tx msg: data is null, " MSG_FMT,
+		ubcore_log_err_rl("Invalid tx msg: data is null, " MSG_FMT,
 			       MSG_ARG(msg));
 		return -EINVAL;
 	}
 	if (ubcore_is_loopback(dev, &addr)) {
-		ubcore_log_info("Loopback detected, using shortcut.");
+		ubcore_log_info_rl("Loopback detected, using shortcut.");
 		ubcore_net_handle_msg(dev, msg, NULL);
 		return 0;
 	}
@@ -319,7 +319,7 @@ int ubcore_send_comm_msg_to(struct ubcore_device *dev, struct ubcore_comm_msg *m
 		return ubcore_ubcm_send_to(dev, addr, msg);
 	case UBCORE_CONNECT_SOCK:
 	default:
-		ubcore_log_err("connect type unrecognized!");
+		ubcore_log_err_rl("connect type unrecognized!");
 		return -EINVAL;
 	}
 }
@@ -343,7 +343,7 @@ ubcore_comm_create_endpoint(enum ubcore_comm_type type,
 	int ret;
 
 	if (!cfg || !recv_cb) {
-		ubcore_log_err("Invalid param for comm endpoint");
+		ubcore_log_err_rl("Invalid param for comm endpoint");
 		return NULL;
 	}
 
@@ -353,7 +353,7 @@ ubcore_comm_create_endpoint(enum ubcore_comm_type type,
 		break;
 	case UBCORE_COMM_SOCK:
 	default:
-		ubcore_log_err("Unsupported comm type: %d", type);
+		ubcore_log_err_rl("Unsupported comm type: %d", type);
 		return NULL;
 	}
 
@@ -368,7 +368,7 @@ ubcore_comm_create_endpoint(enum ubcore_comm_type type,
 
 	ret = ep->ops->create(ep, cfg);
 	if (ret != 0) {
-		ubcore_log_err("Failed to create comm endpoint, type:%d ret:%d",
+		ubcore_log_err_rl("Failed to create comm endpoint, type:%d ret:%d",
 			      type, ret);
 		kfree(ep);
 		return NULL;
@@ -438,7 +438,7 @@ static int ubcore_comm_ubcm_create(struct ubcore_comm_endpoint *ep, void *cfg)
 	struct ubcore_comm_ubcm_priv *priv;
 
 	if (!ubcm_cfg || !ubcm_cfg->dev) {
-		ubcore_log_err("ubcm cfg is null");
+		ubcore_log_err_rl("ubcm cfg is null");
 		return -EINVAL;
 	}
 
@@ -483,7 +483,7 @@ static int ubcore_comm_ubcm_send_to(struct ubcore_comm_endpoint *ep,
 				    struct ubcore_comm_msg *msg)
 {
 	if (!dev || !msg) {
-		ubcore_log_err("Invalid param: dev or msg is null");
+		ubcore_log_err_rl("Invalid param: dev or msg is null");
 		return -EINVAL;
 	}
 	(void)ep;

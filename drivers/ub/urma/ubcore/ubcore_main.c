@@ -57,7 +57,7 @@ static const struct kernel_param_ops ubcore_ratelimit_burst_ops = {
 
 module_param_cb(ubcore_ratelimit_burst, &ubcore_ratelimit_burst_ops,
 		&ubcore_ratelimit_burst, UBCORE_LOG_FILE_PERMISSION);
-MODULE_PARM_DESC(ubcore_ratelimit_burst, "ratelimit burst for _rl logs (default: 10)");
+MODULE_PARM_DESC(ubcore_ratelimit_burst, "ratelimit burst for _rl logs (default: 2)");
 module_param(ubcore_conn_timeout, uint, UBCORE_LOG_FILE_PERMISSION);
 MODULE_PARM_DESC(ubcore_conn_timeout, "unit milliseconds");
 module_param(ubcore_enable_shared_ctp, bool, UBCORE_LOG_FILE_PERMISSION);
@@ -75,7 +75,7 @@ static int __init ubcore_init(void)
 
 	ret = ubcore_perf_init();
 	if (ret != 0) {
-		ubcore_log_err("Failed to init ubcore perf, ret = %d.\n", ret);
+		ubcore_log_err_rl("Failed to init ubcore perf, ret = %d.\n", ret);
 		return ret;
 	}
 	ret = ubcore_class_register();
@@ -98,12 +98,12 @@ static int __init ubcore_init(void)
 
 	ret = ubcore_create_workqueues();
 	if (ret != 0) {
-		ubcore_log_err("Failed to create all the workqueues, ret = %d\n", ret);
+		ubcore_log_err_rl("Failed to create all the workqueues, ret = %d\n", ret);
 		goto create_wq;
 	}
 
 	if (ubcore_session_init() != 0) {
-		ubcore_log_err("Failed init connect alpha");
+		ubcore_log_err_rl("Failed init connect alpha");
 		goto session;
 	}
 
@@ -119,7 +119,7 @@ static int __init ubcore_init(void)
 		goto ubmgr;
 	}
 
-	ubcore_log_info("ubcore module init success.\n");
+	ubcore_log_info_rl("ubcore module init success.\n");
 	return 0;
 
 ubmgr:
@@ -153,7 +153,7 @@ static void __exit ubcore_exit(void)
 	ubcore_cdev_unregister();
 	ubcore_class_unregister();
 	ubcore_perf_uninit();
-	ubcore_log_info("ubcore module exits.\n");
+	ubcore_log_info_rl("ubcore module exits.\n");
 }
 
 module_init(ubcore_init);

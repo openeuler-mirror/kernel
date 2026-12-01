@@ -30,13 +30,13 @@ static void umem_unpin_pages(struct ubcore_umem *umem, uint64_t nents)
 		struct page *page = NULL;
 
 		if (sg == NULL) {
-			ubcore_log_err("Invalid sg pointer.\n");
+			ubcore_log_err_rl("Invalid sg pointer.\n");
 			continue;
 		}
 
 		page = sg_page(sg);
 		if (page == NULL) {
-			ubcore_log_err("Invalid page pointer.\n");
+			ubcore_log_err_rl("Invalid page pointer.\n");
 			continue;
 		}
 		/* Prevent a large number of concurrent accesses
@@ -106,7 +106,7 @@ static int umem_add_new_pinned(struct ubcore_umem *umem, uint64_t npages)
 	lock_limit = rlimit(RLIMIT_MEMLOCK) >> PAGE_SHIFT;
 	new_pinned = umem_atomic_add(npages, umem->owning_mm);
 	if (new_pinned > lock_limit && !capable(CAP_IPC_LOCK)) {
-		ubcore_log_err(
+		ubcore_log_err_rl(
 			"Npages to be pinned is greater than RLIMIT_MEMLOCK[%llu].\n",
 			lock_limit);
 		return -ENOMEM;
@@ -127,7 +127,7 @@ static uint64_t umem_pin_all_pages(struct ubcore_umem *umem, uint64_t npages,
 		pinned = umem_pin_pages(cur_base, page_count, gup_flags,
 					page_list);
 		if (pinned < 0) {
-			ubcore_log_err(
+			ubcore_log_err_rl(
 				"Pin pages failed, cur_base: %llx, page_count: %llx, pinned: %d.\n",
 				cur_base, page_count, pinned);
 			return npages - page_count;
@@ -145,11 +145,11 @@ static int umem_verify_input(struct ubcore_device *ub_dev, uint64_t va,
 {
 	if (ub_dev == NULL || ((va + len) < va) ||
 	    PAGE_ALIGN(va + len) < (va + len)) {
-		ubcore_log_err("Invalid parameter, va or len is invalid.\n");
+		ubcore_log_err_rl("Invalid parameter, va or len is invalid.\n");
 		return -EINVAL;
 	}
 	if (flag.bs.non_pin == 1) {
-		ubcore_log_err("Non-pin mode is not supported.\n");
+		ubcore_log_err_rl("Non-pin mode is not supported.\n");
 		return -EINVAL;
 	}
 	if (can_do_mlock() == 0)
@@ -165,7 +165,7 @@ static int umem_dma_map(struct ubcore_umem *umem, uint64_t npages,
 	ret = dma_map_sg_attrs(umem->ub_dev->dma_dev, umem->sg_head.sgl,
 			       (int)npages, DMA_BIDIRECTIONAL, dma_attrs);
 	if (ret == 0) {
-		ubcore_log_err("Dma map failed, ret: %d\n", ret);
+		ubcore_log_err_rl("Dma map failed, ret: %d\n", ret);
 		return -ENOMEM;
 	}
 	umem->nmap += (uint32_t)ret;
@@ -182,7 +182,7 @@ static int ubcore_fill_umem(struct ubcore_umem *umem, struct ubcore_device *dev,
 	umem->flag = flag;
 	umem->owning_mm = current->mm;
 	if (!umem->owning_mm) {
-		ubcore_log_err("mm is null.\n");
+		ubcore_log_err_rl("mm is null.\n");
 		return -EINVAL;
 	}
 	mmgrab(umem->owning_mm);
@@ -276,13 +276,13 @@ void ubcore_umem_release(struct ubcore_umem *umem)
 
 	if (IS_ERR_OR_NULL(umem) || umem->ub_dev == NULL ||
 	    umem->owning_mm == NULL) {
-		ubcore_log_err("Invalid parameter.\n");
+		ubcore_log_err_rl("Invalid parameter.\n");
 		return;
 	}
 
 	if (((umem->va + umem->length) < umem->va) ||
 	    PAGE_ALIGN(umem->va + umem->length) < (umem->va + umem->length)) {
-		ubcore_log_err("Invalid parameter, va or len is invalid.\n");
+		ubcore_log_err_rl("Invalid parameter, va or len is invalid.\n");
 		return;
 	}
 
@@ -306,7 +306,7 @@ uint64_t ubcore_umem_find_best_page_size(struct ubcore_umem *umem,
 	int i;
 
 	if (IS_ERR_OR_NULL(umem)) {
-		ubcore_log_err("Invalid parameter.\n");
+		ubcore_log_err_rl("Invalid parameter.\n");
 		return 0;
 	}
 	tmp_ps_bitmap = page_size_bitmap &

@@ -95,7 +95,7 @@ static struct ubcore_client g_ubcm_client = {
 static int ubcm_get_ubc_dev(struct ubcore_device *device)
 {
 	if (IS_ERR_OR_NULL(device)) {
-		ubcore_log_err("Invalid parameter.\n");
+		ubcore_log_err_rl("Invalid parameter.\n");
 		return -EINVAL;
 	}
 
@@ -106,7 +106,7 @@ static int ubcm_get_ubc_dev(struct ubcore_device *device)
 static void ubcm_put_ubc_dev(struct ubcore_device *device)
 {
 	if (IS_ERR_OR_NULL(device)) {
-		ubcore_log_err("Invalid parameter.\n");
+		ubcore_log_err_rl("Invalid parameter.\n");
 		return;
 	}
 
@@ -154,11 +154,11 @@ static int ubcm_send_handler(struct ubmad_agent *agent,
 {
 	/* Note: agent & send_buf cannot be NULL, no need to check */
 	if (IS_ERR_OR_NULL(send_cr->cr)) {
-		ubcore_log_err("Invalid parameter.\n");
+		ubcore_log_err_rl("Invalid parameter.\n");
 		return -EINVAL;
 	}
 	if (send_cr->cr->status != UBCORE_CR_SUCCESS) {
-		ubcore_log_err("Cr status error: %d.\n",
+		ubcore_log_err_rl("Cr status error: %d.\n",
 			     (int)send_cr->cr->status);
 		return -EINVAL;
 	}
@@ -181,12 +181,12 @@ static int ubcm_recv_handler(struct ubmad_agent *agent,
 		ret = ubcore_cm_recv(agent->device,
 				     (struct ubcore_cm_recv_cr *)recv_cr);
 		if (ret != 0)
-			ubcore_log_err(
+			ubcore_log_err_rl(
 				"Failed to handle message by ubcore net, ret: %d.\n",
 				ret);
 		return ret;
 	default:
-		ubcore_log_err("Invalid msg_type: %u.\n", recv_cr->msg_type);
+		ubcore_log_err_rl("Invalid msg_type: %u.\n", recv_cr->msg_type);
 		return -EINVAL;
 	}
 
@@ -218,7 +218,7 @@ static int ubcm_add_device(struct ubcore_device *device)
 					ubcm_send_handler, ubcm_recv_handler,
 					(void *)cm_dev);
 	if (IS_ERR_OR_NULL(cm_dev->agent)) {
-		ubcore_log_err("Failed to register mad agent.\n");
+		ubcore_log_err_rl("Failed to register mad agent.\n");
 		ret = PTR_ERR(cm_dev->agent);
 		ubcm_put_ubc_dev(device);
 		goto put_dev;
@@ -243,7 +243,7 @@ static void ubcm_remove_device(struct ubcore_device *device, void *client_ctx)
 	struct ubcm_context *cm_ctx = get_ubcm_ctx();
 
 	if (cm_dev == NULL || cm_dev->device != device) {
-		ubcore_log_err("Invalid parameter.\n");
+		ubcore_log_err_rl("Invalid parameter.\n");
 		return;
 	}
 	spin_lock(&cm_ctx->device_lock);
@@ -264,13 +264,13 @@ void ubcm_work_handler(struct work_struct *work)
 	int ret;
 
 	if (IS_ERR_OR_NULL(send_buf)) {
-		ubcore_log_err("Invalid parameter.\n");
+		ubcore_log_err_rl("Invalid parameter.\n");
 		goto free_work;
 	}
 
 	cm_dev = ubcm_find_get_device(&send_buf->src_eid);
 	if (IS_ERR_OR_NULL(cm_dev) || IS_ERR_OR_NULL(cm_dev->device)) {
-		ubcore_log_err("Failed to find ubcm device, src_eid: " EID_FMT ".\n",
+		ubcore_log_err_rl("Failed to find ubcm device, src_eid: " EID_FMT ".\n",
 			EID_ARGS(send_buf->src_eid));
 		goto free_send_buf;
 	}
@@ -282,20 +282,20 @@ void ubcm_work_handler(struct work_struct *work)
 	agent = cm_dev->agent;
 	spin_unlock(&cm_dev->agent_lock);
 	if (IS_ERR_OR_NULL(agent)) {
-		ubcore_log_err("Failed to get cm agent.\n");
+		ubcore_log_err_rl("Failed to get cm agent.\n");
 		goto put_device;
 	}
 
 	jetty_id = ubmad_get_jetty_id_by_msg_type(send_buf->msg_type);
 	if (jetty_id == 0U) {
-		ubcore_log_err("Invalid msg_type: %u, jetty id is 0.\n", send_buf->msg_type);
+		ubcore_log_err_rl("Invalid msg_type: %u, jetty id is 0.\n", send_buf->msg_type);
 		goto put_device;
 	}
 
 	ret = ubmad_post_send(agent, jetty_id,
 						(struct ubmad_send_buf *)send_buf, &bad_send_buf);
 	if (ret != 0)
-		ubcore_log_err("Failed to post send mad, ret: %d.\n", ret);
+		ubcore_log_err_rl("Failed to post send mad, ret: %d.\n", ret);
 
 put_device:
 	ubcm_put_device(cm_dev);
@@ -316,13 +316,13 @@ static int ubcm_base_init(void)
 	cm_ctx->wq = alloc_workqueue(UBCM_MODULE_NAME,
 		WQ_UNBOUND | WQ_HIGHPRI | WQ_MEM_RECLAIM, 1);
 	if (IS_ERR_OR_NULL(cm_ctx->wq)) {
-		ubcore_log_err("Failed to alloc ubcm workqueue.\n");
+		ubcore_log_err_rl("Failed to alloc ubcm workqueue.\n");
 		return -ENOMEM;
 	}
 
 	ret = ubcore_register_client(&g_ubcm_client);
 	if (ret != 0) {
-		ubcore_log_err("Failed to register ubcm client, ret: %d.\n", ret);
+		ubcore_log_err_rl("Failed to register ubcm client, ret: %d.\n", ret);
 		destroy_workqueue(cm_ctx->wq);
 		cm_ctx->wq = NULL;
 	}
@@ -387,19 +387,19 @@ int ubcm_init(void)
 
 	ret = ubmad_init();
 	if (ret != 0) {
-		ubcore_log_err("Failed to init ub_mad, ret: %d.\n", ret);
+		ubcore_log_err_rl("Failed to init ub_mad, ret: %d.\n", ret);
 		return ret;
 	}
 
 	ret = ubcm_base_init();
 	if (ret != 0) {
-		ubcore_log_err("Failed to init ubcm base, ret: %d.\n", ret);
+		ubcore_log_err_rl("Failed to init ubcm base, ret: %d.\n", ret);
 		goto uninit_mad;
 	}
 
 	ubcore_register_cm_send_ops(ubmad_ubc_send);
 
-	ubcore_log_info("ubcm module init success.\n");
+	ubcore_log_info_rl("ubcm module init success.\n");
 	return 0;
 uninit_mad:
 	ubmad_uninit();
@@ -410,5 +410,5 @@ void ubcm_uninit(void)
 {
 	ubcm_base_uninit();
 	ubmad_uninit();
-	ubcore_log_info("ubcm module exits.\n");
+	ubcore_log_info_rl("ubcm module exits.\n");
 }
