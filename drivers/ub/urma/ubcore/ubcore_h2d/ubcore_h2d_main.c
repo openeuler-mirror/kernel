@@ -28,7 +28,7 @@
 #ifdef MIRROR_ENABLE
 #define UBCORE_H2D_MAX_EID_PAIR_CNT 1
 #else
-#define UBCORE_H2D_MAX_EID_PAIR_CNT 8
+#define UBCORE_H2D_MAX_EID_PAIR_CNT 16
 #endif
 
 #define UDMA_USER_CTL_GET_DEV_RES_RATIO 6
@@ -459,6 +459,8 @@ static bool ubcore_h2d_eid_in_dev(struct ubcore_device *dev,
 
 	spin_lock(&dev->eid_table.lock);
 	for (idx = 0; idx < dev->attr.dev_cap.max_eid_cnt; idx++) {
+		if (dev->eid_table.eid_entries[idx].valid != true)
+			continue;
 		if (memcmp(&dev->eid_table.eid_entries[idx].eid, eid,
 			   sizeof(union ubcore_eid)) == 0) {
 			found = true;

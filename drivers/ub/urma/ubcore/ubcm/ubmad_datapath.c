@@ -1983,6 +1983,10 @@ static void ubmad_send_work_handler(struct ubmad_agent_priv *agent_priv,
 	}
 
 	do {
+		if (IS_ERR_OR_NULL(rsrc->send_seg) ||
+		    IS_ERR_OR_NULL(rsrc->send_seg_bitmap))
+			break;
+
 		cr_cnt = ubcore_poll_jfc(jfc, 1, &cr);
 		if (cr_cnt < 0) {
 			ubcore_log_err_rl("cr_cnt %d < 0\n", cr_cnt);
@@ -2049,6 +2053,10 @@ static void ubmad_recv_work_handler(struct ubmad_agent_priv *agent_priv,
 	}
 
 	do {
+		if (IS_ERR_OR_NULL(rsrc->recv_seg) ||
+		    IS_ERR_OR_NULL(rsrc->recv_seg_bitmap))
+			break;
+
 		cr_cnt = ubcore_poll_jfc(jfc, 1, &cr);
 		if (cr_cnt < 0) {
 			ubcore_log_err_rl("cr_cnt %d < 0\n", cr_cnt);

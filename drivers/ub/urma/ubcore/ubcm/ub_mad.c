@@ -769,10 +769,16 @@ void ubmad_remove_tjetty(union ubcore_eid *seid,
 	struct ubmad_tjetty *tjetty;
 	struct hlist_node *next;
 	struct hlist_head rm_tjetty_list;
+	struct ubcore_jetty *jetty = rsrc->jetty;
 	unsigned long flag;
 
+	INIT_HLIST_HEAD(&rm_tjetty_list);
+
+	if (IS_ERR_OR_NULL(jetty))
+		return;
+
 	ubcore_log_info_rl("Remove tjetty, leid: " EID_FMT ", reid: " EID_FMT ".\n",
-		      EID_ARGS(rsrc->jetty->jetty_id.eid), EID_ARGS(*seid));
+		      EID_ARGS(jetty->jetty_id.eid), EID_ARGS(*seid));
 
 	/* detach under lock, unimport outside as it may sleep in cancel_delayed_work */
 	spin_lock_irqsave(&rsrc->tjetty_hlist_lock, flag);
@@ -1008,6 +1014,7 @@ static int ubmad_init_jetty_rsrc(struct ubmad_jetty_resource *rsrc,
 
 	for (idx = 0; idx < UBMAD_MAX_TJETTY_NUM; idx++)
 		INIT_HLIST_HEAD(&rsrc->tjetty_hlist[idx]);
+	INIT_HLIST_HEAD(&rsrc->closed_tjetty_hlist);
 	spin_lock_init(&rsrc->tjetty_hlist_lock);
 
 	for (idx = 0; idx < rsrc->cfg.recv_sge_num; idx++) {
