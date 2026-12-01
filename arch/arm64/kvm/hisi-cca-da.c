@@ -13,6 +13,7 @@
 #include <asm/kvm_rme_hisi_cca.h>
 
 #ifdef CONFIG_HISI_CCA_UB
+#include <asm/realm_ub.h>
 #include <ub/ubfi/ubfi.h>
 #include <ub/ubus/ubus.h>
 #endif
@@ -1856,3 +1857,295 @@ int realm_hisi_ccada_ub_iova_to_ipa(struct kvm *kvm, struct arm_rme_ub_iova_to_i
 	return 0;
 }
 #endif
+
+#ifdef CONFIG_HISI_CCA_UB
+static struct ub_dev_hentry *ub_dev_hentry_get(struct device *dev)
+{
+	struct ub_dev_hentry *entry;
+
+	lockdep_assert_held(&g_ub_dev_lock);
+
+	hash_for_each_possible(g_ub_dev_htable, entry, node, (u64)dev) {
+		if (entry->dev == dev)
+			return entry;
+	}
+	return NULL;
+}
+
+bool is_ub_dev_realm(struct device *dev)
+{
+	struct ub_dev_hentry *entry;
+
+	if (!dev || !is_support_rme())
+		return false;
+	guard(spinlock)(&g_ub_dev_lock);
+
+	entry = ub_dev_hentry_get(dev);
+	return entry != NULL && entry->da_state == UB_DA_REALM;
+}
+EXPORT_SYMBOL_GPL(is_ub_dev_realm);
+
+static int rme_ub_dev_mode_init_normal(struct ub_dev_hentry *entry)
+{
+	int ret = 0;
+
+	switch (entry->da_state) {
+	case UB_DA_NONE:
+		entry->da_state = UB_DA_NORMAL;
+		fallthrough;
+	case UB_DA_NORMAL:
+		entry->ref_cnt++;
+		break;
+	case UB_DA_REALM:
+		pr_warn_ratelimited("Failed to assign device, state is %u\n",
+			entry->da_state);
+		ret = -EBUSY;
+		break;
+	default:
+		pr_warn_ratelimited("Invalid assigned state %u\n", entry->da_state);
+		ret = -EINVAL;
+		break;
+	}
+
+	return ret;
+}
+
+/*
+ * Advance the per-device state machine for a realm assignment.  Caller must
+ * hold g_ub_dev_lock.  On the 0->1 reference edge *need_delegate is set so the
+ * caller issues the delegate SMC *after* dropping the lock (the EL3/RMM call is
+ * long and must not run under a spinlock).
+ */
+static int rme_ub_dev_mode_init_realm(struct ub_dev_hentry *entry, bool *need_delegate)
+{
+	int ret = 0;
+
+	switch (entry->da_state) {
+	case UB_DA_NONE:
+		entry->da_state = UB_DA_REALM;
+		fallthrough;
+	case UB_DA_REALM:
+		entry->ref_cnt++;
+		break;
+	case UB_DA_NORMAL:
+		pr_warn_ratelimited("Failed to assign device, state is %u\n",
+			entry->da_state);
+		ret = -EBUSY;
+		break;
+	default:
+		pr_warn_ratelimited("Invalid assigned state %u\n", entry->da_state);
+		ret = -EINVAL;
+		break;
+	}
+
+	if (!ret && entry->ref_cnt == 1)
+		*need_delegate = true;
+
+	return ret;
+}
+
+int rme_ub_dev_mode_init(struct ub_entity *udev, struct kvm *kvm)
+{
+	struct ub_dev_hentry *udev_entry;
+	struct ub_dev_hentry *spare;
+	struct ubrt_fwnode *fw;
+	phys_addr_t pummu_pa;
+	bool need_delegate = false;
+	bool is_realm;
+	int ret;
+
+	if (!is_support_rme())
+		return -EOPNOTSUPP;
+	if (!udev || !kvm)
+		return -EINVAL;
+
+	if (!udev->ubc)
+		return -ENODEV;
+
+	/* Resolve the physical UMMU from the controller's UBRT mapping. */
+	fw = ubrt_fwnode_get_by_idx(udev->ubc->attr.ummu_map, UBRT_UMMU);
+	if (!fw || !fw->ubrt_node)
+		return -ENODEV;
+
+	pummu_pa = ((struct ummu_node *)fw->ubrt_node)->base_addr;
+	if (!pummu_pa)
+		return -ENODEV;
+
+	if (!dev_is_ub(&udev->dev)) {
+		pr_err("%s: dev(%pK) is not a ub device\n", __func__, &udev->dev);
+		return -ENODEV;
+	}
+
+	is_realm = kvm_is_realm(kvm);
+
+	/*
+	 * kzalloc(GFP_KERNEL) may sleep, so the spare entry is allocated before
+	 * taking g_ub_dev_lock.  It is published under the lock only when no
+	 * entry exists yet, and freed again if a concurrent caller won the race.
+	 */
+	spare = kzalloc(sizeof(*spare), GFP_KERNEL);
+	if (!spare)
+		return -ENOMEM;
+	spare->dev = &udev->dev;
+	spare->ref_cnt = 0;
+	spare->da_state = UB_DA_NONE;
+
+	/* Mutate the refcount/state under the lock; keep the SMC outside it. */
+	scoped_guard(spinlock, &g_ub_dev_lock) {
+		udev_entry = ub_dev_hentry_get(&udev->dev);
+		if (!udev_entry) {
+			udev_entry = spare;
+			spare = NULL;
+			hash_add(g_ub_dev_htable, &udev_entry->node, (u64)&udev->dev);
+		}
+		udev_entry->dev = &udev->dev;
+		udev_entry->kvm = kvm;
+		udev_entry->eid = udev->eid;
+		udev_entry->pummu_pa = pummu_pa;
+
+		if (is_realm)
+			ret = rme_ub_dev_mode_init_realm(udev_entry, &need_delegate);
+		else
+			ret = rme_ub_dev_mode_init_normal(udev_entry);
+	}
+	kfree(spare);
+
+	if (ret || !need_delegate)
+		return ret;
+
+	ret = rmi_ub_dev_delegate(udev->eid);
+	if (ret) {
+		/* roll back the state we took the 0->1 edge on */
+		scoped_guard(spinlock, &g_ub_dev_lock) {
+			udev_entry->ref_cnt = 0;
+			udev_entry->da_state = UB_DA_NONE;
+		}
+		return -ENXIO;
+	}
+
+	return 0;
+}
+EXPORT_SYMBOL_GPL(rme_ub_dev_mode_init);
+
+/*
+ * Drop one realm reference.  Caller must hold g_ub_dev_lock.  On the 1->0 edge
+ * the state is cleared and *need_undelegate is set so the caller issues the
+ * undelegate SMC after dropping the lock (the EL3/RMM call must not run under a
+ * spinlock).
+ */
+static int rme_ub_dev_mode_exit_realm(struct ub_dev_hentry *entry, bool *need_undelegate)
+{
+	if (entry->da_state != UB_DA_REALM)
+		return -ENXIO;
+
+	if (--entry->ref_cnt == 0) {
+		entry->da_state = UB_DA_NONE;
+		*need_undelegate = true;
+	}
+
+	return 0;
+}
+
+static int rme_ub_dev_mode_exit_normal(struct ub_dev_hentry *entry)
+{
+	if (entry->da_state != UB_DA_NORMAL)
+		return -ENXIO;
+
+	if (--entry->ref_cnt == 0)
+		entry->da_state = UB_DA_NONE;
+
+	return 0;
+}
+
+int rme_ub_dev_mode_exit(struct ub_entity *udev, struct kvm *kvm)
+{
+	struct ub_dev_hentry *udev_entry;
+	bool need_undelegate = false;
+	int ret;
+
+	if (!udev || !kvm)
+		return -EINVAL;
+
+	/* Mutate the refcount/state under the lock; keep the SMC outside it. */
+	scoped_guard(spinlock, &g_ub_dev_lock) {
+		udev_entry = ub_dev_hentry_get(&udev->dev);
+		if (!udev_entry || !udev_entry->ref_cnt || udev_entry->kvm != kvm)
+			return -ENXIO;
+
+		if (kvm_is_realm(kvm))
+			ret = rme_ub_dev_mode_exit_realm(udev_entry, &need_undelegate);
+		else
+			ret = rme_ub_dev_mode_exit_normal(udev_entry);
+	}
+
+	/*
+	 * Undelegate the entity back to the host on the 1->0 edge.  The RMM
+	 * return is best-effort here: the device is already marked released and
+	 * host reclaim is also enforced by the vUMMU/TECTE teardown, so a buggy
+	 * EL3 EE switch-back must not wedge teardown.
+	 */
+	if (!ret && need_undelegate) {
+		ret = rmi_ub_dev_detach(udev->eid);
+		if (ret) {
+			/* Keep the FE in Realm EE if cache teardown has not completed. */
+			scoped_guard(spinlock, &g_ub_dev_lock) {
+				udev_entry->ref_cnt = 1;
+				udev_entry->da_state = UB_DA_REALM;
+			}
+			return ret;
+		}
+		rmi_ub_dev_undelegate(udev->eid);
+	}
+
+	return ret;
+}
+EXPORT_SYMBOL_GPL(rme_ub_dev_mode_exit);
+
+int kvm_rme_assign_ub_device(struct ub_entity *uent, struct kvm *kvm)
+{
+	if (!is_support_rme() || !uent || !kvm)
+		return -EINVAL;
+
+	if (!kvm_is_realm(kvm))
+		return 0;
+
+	return rme_ub_dev_mode_init(uent, kvm);
+}
+EXPORT_SYMBOL_GPL(kvm_rme_assign_ub_device);
+
+int kvm_rme_unassign_ub_device(struct ub_entity *uent, struct kvm *kvm)
+{
+	if (!is_support_rme() || !uent || !kvm)
+		return -EINVAL;
+
+	if (!kvm_is_realm(kvm))
+		return 0;
+
+	return rme_ub_dev_mode_exit(uent, kvm);
+}
+EXPORT_SYMBOL_GPL(kvm_rme_unassign_ub_device);
+
+void rme_ub_dev_fix_msi_address(struct msi_desc *desc, struct msi_msg *msg)
+{
+	u64 msi_addr;
+
+	if (!is_support_rme() || !is_ub_dev_realm(desc->dev))
+		return;
+
+	msi_addr = rme_get_msi_addr(desc, msg);
+	msg->address_lo = lower_32_bits(msi_addr);
+	msg->address_hi = upper_32_bits(msi_addr);
+}
+EXPORT_SYMBOL_GPL(rme_ub_dev_fix_msi_address);
+
+void kvm_complete_ub_dev_op(struct kvm_vcpu *vcpu)
+{
+	struct kvm_run *run = vcpu->run;
+	struct realm_rec *rec = vcpu->arch.rec;
+
+	rec->run->enter.ub_phys_eid_lo = run->ub_dev.phys_eid_lo;
+	rec->run->enter.ub_phys_eid_hi = run->ub_dev.phys_eid_hi;
+	rec->run->enter.ub_is_realm = run->ub_dev.is_realm;
+	rec->run->enter.vfio_dev = run->ub_dev.vfio_dev;
+}
+#endif /* CONFIG_HISI_CCA_UB */
