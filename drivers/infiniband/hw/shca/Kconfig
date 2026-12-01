@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: GPL-2.0-only
+config INFINIBAND_SHCA
+	tristate "Sugon scaleFabric SHCA InfiniBand support"
+	depends on INFINIBAND && INFINIBAND_USER_ACCESS
+	depends on PCI && 64BIT
+	depends on X86_64
+	depends on PROC_FS && DEBUG_FS
+	depends on HUGETLBFS
+	select NET_DEVLINK
+	select INFINIBAND_PEER_MEMORY
+	help
+	  This driver supports Sugon scaleFabric SHCA InfiniBand
+	  RDMA host channel adapters on x86-64 systems.
+
+	  The current driver implementation requires procfs, debugfs
+	  and HugeTLB filesystem support.
+
+	  To compile this driver as a module, choose M here: the
+	  modules will be called shca_compat, shca_auxiliary,
+	  shca_core and shca_ib.

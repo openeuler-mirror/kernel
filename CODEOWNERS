@@ -466,6 +466,7 @@
 /drivers/infiniband/hw/hns/ @hellotcc
 /drivers/infiniband/hw/nebula-matrix/ @nebulamatrix_rdma @peterpangogogo @howard_lu
 /drivers/infiniband/hw/sxe2rdma/ @Ly526210000
+/drivers/infiniband/hw/shca/ @zong_rb
 /drivers/iommu/ @chen-jun-hw
 /drivers/iommu/hisilicon/ @fangfeng123 @Tankll2021 @gongleihuawei
 /drivers/iommu/intel/ @zeng_zhaorong @juntianlinux
