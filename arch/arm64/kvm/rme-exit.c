@@ -188,6 +188,22 @@ static int rec_exit_dev(struct kvm_vcpu *vcpu)
 }
 #endif
 
+#ifdef CONFIG_HISI_CCA_UB
+static int rec_exit_ub_dev(struct kvm_vcpu *vcpu)
+{
+	struct realm_rec *rec = vcpu->arch.rec;
+
+	vcpu->run->exit_reason = KVM_EXIT_ARM_UB_DEV;
+	vcpu->run->ub_dev.entity_eid_lo = rec->run->exit.ub_entity_eid_lo;
+	vcpu->run->ub_dev.entity_eid_hi = rec->run->exit.ub_entity_eid_hi;
+	vcpu->run->ub_dev.bi_eid_lo = rec->run->exit.ub_bi_eid_lo;
+	vcpu->run->ub_dev.bi_eid_hi = rec->run->exit.ub_bi_eid_hi;
+	vcpu->run->ub_dev.vfio_dev = false;
+
+	return 0;
+}
+#endif
+
 /*
  * Return > 0 to return to guest, < 0 on error, 0 (and set exit_reason) on
  * proper exit to userspace.
@@ -249,6 +265,10 @@ int _handle_rec_exit(struct kvm_vcpu *vcpu, int rec_run_ret)
 	case RMI_EXIT_DEV_VALIDATE:
 	case RMI_EXIT_DEV_START:
 		return rec_exit_dev(vcpu);
+#ifdef CONFIG_HISI_CCA_UB
+	case RMI_EXIT_UB_DEV_RESOLVE:
+		return rec_exit_ub_dev(vcpu);
+#endif
 #endif
 	}
 

@@ -1602,6 +1602,15 @@ static int kvm_create_realm(struct kvm *kvm)
 		 */
 		return ret;
 	}
+
+#ifdef CONFIG_HISI_CCA_UB
+	ret = realm_attach_ub_devs(realm);
+	if (ret) {
+		kvm_err("Fail to attach UB devs to realm: %d\n", ret);
+		kvm_destroy_realm(kvm);
+		return ret;
+	}
+#endif
 #endif
 
 	return 0;
@@ -1725,6 +1734,25 @@ int _kvm_realm_enable_cap(struct kvm *kvm, struct kvm_enable_cap *cap)
 			r = realm_hisi_cca_map_ram(kvm, &args);
 		break;
 	}
+#endif
+#ifdef CONFIG_HISI_CCADA_HOST
+#ifdef CONFIG_HISI_CCA_UB
+	case KVM_CAP_ARM_RME_UB_IOVA_TO_IPA: {
+		struct arm_rme_ub_iova_to_ipa args;
+		void __user *argp = u64_to_user_ptr(cap->args[1]);
+
+		if (copy_from_user(&args, argp, sizeof(args))) {
+			r = -EFAULT;
+			break;
+		}
+		r = realm_hisi_ccada_ub_iova_to_ipa(kvm, &args);
+		if (r)
+			break;
+		if (copy_to_user(argp, &args, sizeof(args)))
+			r = -EFAULT;
+		break;
+	}
+#endif
 #endif
 	default:
 		r = -EINVAL;

@@ -110,11 +110,19 @@ bool is_ub_dev_realm(struct device *dev);
 void rme_ub_dev_fix_msi_address(struct msi_desc *desc, struct msi_msg *msg);
 int realm_attach_ub_devs(struct realm *realm);
 int realm_init_vummu(struct realm *realm, u64 base_ipa, u64 top_ipa);
+int realm_hisi_ccada_ub_iova_to_ipa(struct kvm *kvm,
+				    struct arm_rme_ub_iova_to_ipa *args);
 #else
 static inline int realm_init_vummu(struct realm *realm,
 				   u64 base_ipa, u64 top_ipa)
 {
 	return 0;
+}
+
+static inline int realm_hisi_ccada_ub_iova_to_ipa(struct kvm *kvm,
+						  struct arm_rme_ub_iova_to_ipa *args)
+{
+	return -ENOTTY;
 }
 
 #endif

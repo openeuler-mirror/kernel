@@ -12,9 +12,18 @@
 #include <asm/hisi_cca_da.h>
 #include <asm/kvm_rme_hisi_cca.h>
 
+#ifdef CONFIG_HISI_CCA_UB
+#include <ub/ubfi/ubfi.h>
+#include <ub/ubus/ubus.h>
+#endif
+
 #include "../../../../drivers/iommu/arm/arm-smmu-v3/arm-smmu-v3.h"
 #include "../../../../drivers/iommu/arm/arm-smmu-v3/arm-r-smmu-v3.h"
 #include "../../../../drivers/pci/pci.h"
+
+#ifdef CONFIG_HISI_CCA_UB
+#include "../../../../drivers/iommu/hisilicon/ummu.h"
+#endif
 
 #define MAX_REALM_DEV_NUM_ORDER		8
 #define PCI_DEVICE_ID_HUAWEI_ZIP_PF	0xa250
@@ -28,6 +37,24 @@ struct dev_hash_entry {
 	u32 assigned_cnt; /* The count of devs assigned in VMs */
 	struct hlist_node node; /* hash table */
 };
+
+#ifdef CONFIG_HISI_CCA_UB
+enum da_state {
+	UB_DA_NONE = 0,
+	UB_DA_NORMAL,
+	UB_DA_REALM,
+};
+
+struct ub_dev_hentry {
+	struct device *dev;
+	struct kvm *kvm;
+	phys_addr_t pummu_pa;
+	enum da_state da_state;
+	int ref_cnt;
+	u32 eid;
+	struct hlist_node node;
+};
+#endif
 
 static DEFINE_HASHTABLE(g_root_dev_htable, MAX_REALM_DEV_NUM_ORDER);
 static DEFINE_SPINLOCK(g_dev_htable_lock);
@@ -1038,6 +1065,9 @@ err_detach:
 }
 
 #ifdef CONFIG_HISI_CCA_UB
+static DEFINE_HASHTABLE(g_ub_dev_htable, MAX_REALM_DEV_NUM_ORDER);
+static DEFINE_SPINLOCK(g_ub_dev_lock);
+
 static LIST_HEAD(g_ub_tect_pages);
 static DEFINE_MUTEX(g_ub_tect_pages_lock);
 
@@ -1663,3 +1693,166 @@ err_undelegate:
 }
 #endif
 
+#ifdef CONFIG_HISI_CCA_UB
+static int realm_attach_one_ub_dev(u32 eid, u32 bi_eid, phys_addr_t rd_pa, phys_addr_t pummu_pa)
+{
+	struct rmi_ub_dev_attach_params *params;
+	struct ub_tect_page *page;
+	phys_addr_t params_pa;
+	size_t table_bytes;
+	size_t offset;
+	phys_addr_t pa;
+	int ret;
+
+	/* The request block must be a non-secure granule; only its PA is passed. */
+	params = (struct rmi_ub_dev_attach_params *)get_zeroed_page(GFP_KERNEL);
+	if (!params)
+		return -ENOMEM;
+	params_pa = virt_to_phys(params);
+	params->eid = eid;
+	params->rd = rd_pa;
+	params->pummu = pummu_pa;
+	params->bi_eid = bi_eid;
+
+	guard(mutex)(&g_ub_tect_pages_lock);
+	ret = rmi_ub_dev_attach(params_pa);
+	if (ret != RMI_UB_ATTACH_NEED_TABLE || params->required != RMI_UB_TECT_L2_BYTES)
+		goto out;
+
+	/* The second call rewrites @required, so keep the size we allocated. */
+	table_bytes = params->required;
+	page = kzalloc(sizeof(*page), GFP_KERNEL);
+	if (!page) {
+		ret = -ENOMEM;
+		goto out;
+	}
+	page->addr = (void *)__get_free_pages(GFP_KERNEL | __GFP_ZERO,
+					      get_order(table_bytes));
+	if (!page->addr) {
+		kfree(page);
+		ret = -ENOMEM;
+		goto out;
+	}
+	pa = virt_to_phys(page->addr);
+	for (offset = 0; offset < table_bytes; offset += GRANULE_DELEGATE_SIZE) {
+		ret = rmi_granule_delegate(pa + offset);
+		if (ret)
+			goto rollback;
+	}
+	params->table_pa = pa;
+	params->table_bytes = table_bytes;
+	ret = rmi_ub_dev_attach(params_pa);
+	if (params->accepted == RMI_UB_TECT_L2_BYTES) {
+		/* RMM owns the page even if a later binding step failed. */
+		list_add_tail(&page->node, &g_ub_tect_pages);
+		goto out;
+	}
+rollback:
+	/* Only undo the granules actually delegated by this attempt. */
+	while (offset) {
+		offset -= GRANULE_DELEGATE_SIZE;
+		if (rmi_granule_undelegate(pa + offset)) {
+			pr_err("Cannot reclaim unused Realm TECT allocation at %pa\n", &pa);
+			kfree(page); /* Preserve the allocation if ownership is uncertain. */
+			if (!ret)
+				ret = -EIO;
+			goto out;
+		}
+	}
+	free_pages((unsigned long)page->addr, get_order(table_bytes));
+	kfree(page);
+out:
+	free_page((unsigned long)params);
+	return ret;
+}
+
+int realm_attach_ub_devs(struct realm *realm)
+{
+	struct ub_dev_hentry *entry;
+	struct ub_attach_request *request, *next;
+	LIST_HEAD(requests);
+	phys_addr_t rd_pa;
+	int bkt, ret = 0;
+
+	if (!realm || !realm->rd)
+		return -EINVAL;
+	rd_pa = virt_to_phys(realm->rd);
+
+	/* Snapshot device references; allocation/delegation/SMCs must run outside the spinlock. */
+	scoped_guard(spinlock, &g_ub_dev_lock) {
+		hash_for_each(g_ub_dev_htable, bkt, entry, node) {
+			if (entry->da_state != UB_DA_REALM || !entry->kvm ||
+				&entry->kvm->arch.realm != realm || !entry->pummu_pa)
+				continue;
+			request = kzalloc(sizeof(*request), GFP_ATOMIC);
+			if (!request) {
+				ret = -ENOMEM;
+				break;
+			}
+			request->dev = get_device(entry->dev);
+			request->eid = entry->eid;
+			request->pummu_pa = entry->pummu_pa;
+			list_add_tail(&request->node, &requests);
+		}
+	}
+	list_for_each_entry(request, &requests, node) {
+		struct ub_entity *udev = to_ub_entity(request->dev);
+
+		if (ret)
+			break;
+
+		/* Keep the physical BI stable across allocation and the retry. */
+		guard(mutex)(&udev->instance_lock);
+		ret = udev->bi ? realm_attach_one_ub_dev(request->eid, udev->bi->info.eid,
+							 rd_pa, request->pummu_pa) : -ENODEV;
+		if (ret) {
+			pr_err("Realm UB attach failed eid=%u: %d\n", request->eid, ret);
+			break;
+		}
+		request->attached = true;
+	}
+
+	/*
+	 * Roll back the devices this attempt already attached, mirroring
+	 * realm_attach_devs().  This has to happen before kvm_destroy_realm():
+	 * once the RD is undelegated RMM's ummu_dev_unbind() can no longer find
+	 * it, and the vfio close_device path runs too late to reclaim the
+	 * realm-bank TECTE and TECT L2 granules.
+	 */
+	if (ret) {
+		list_for_each_entry(request, &requests, node) {
+			if (!request->attached)
+				continue;
+			if (rmi_ub_dev_detach(request->eid))
+				pr_err("Realm UB detach rollback failed eid=%u\n",
+				       request->eid);
+		}
+	}
+
+	list_for_each_entry_safe(request, next, &requests, node) {
+		put_device(request->dev);
+		list_del(&request->node);
+		kfree(request);
+	}
+	return ret;
+}
+EXPORT_SYMBOL_GPL(realm_attach_ub_devs);
+#endif /* CONFIG_HISI_CCA_UB */
+
+#ifdef CONFIG_HISI_CCA_UB
+int realm_hisi_ccada_ub_iova_to_ipa(struct kvm *kvm, struct arm_rme_ub_iova_to_ipa *args)
+{
+	unsigned long ipa = 0;
+	int ret;
+
+	if (kvm_realm_state(kvm) != REALM_STATE_ACTIVE)
+		return -EAGAIN;
+
+	ret = rmi_vummu_pte_iova_to_ipa(args->eid, args->tid, args->iova, &ipa);
+	if (ret)
+		return RMI_RETURN_STATUS(ret) == RMI_ERROR_REALM ? -EAGAIN : -EINVAL;
+
+	args->ipa = ipa;
+	return 0;
+}
+#endif
