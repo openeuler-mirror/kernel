@@ -44,13 +44,19 @@ static int prepare_route_rule(struct ipourma_dev_priv *priv, struct sk_buff *skb
 {
 	struct fib_rule_hdr *frh;
 	struct nlmsghdr *nlh;
+	int nlmsg_flags;
 
 	NETLINK_CB(skb).portid = 0;
 	NETLINK_CB(skb).dst_group = 0;
 	NETLINK_CB(skb).flags = NETLINK_SKB_DST;
 
+	if (type == RTM_NEWRULE)
+		nlmsg_flags = NLM_F_REQUEST | NLM_F_CREATE;
+	else
+		nlmsg_flags = NLM_F_REQUEST;
+
 	nlh = nlmsg_put(skb, 0, 0, type,
-		sizeof(struct fib_rule_hdr), NLM_F_REQUEST | NLM_F_CREATE);
+		sizeof(struct fib_rule_hdr), nlmsg_flags);
 	if (IS_ERR_OR_NULL(nlh))
 		return -EMSGSIZE;
 
@@ -144,13 +150,19 @@ static int prepare_route_entry(struct ipourma_dev_priv *priv, struct sk_buff *sk
 {
 	struct nlmsghdr *nlh;
 	struct rtmsg *rtm;
+	int nlmsg_flags;
 
 	NETLINK_CB(skb).portid = 0;
 	NETLINK_CB(skb).dst_group = 0;
 	NETLINK_CB(skb).flags = NETLINK_SKB_DST;
 
+	if (type == RTM_NEWROUTE)
+		nlmsg_flags = NLM_F_REQUEST | NLM_F_CREATE;
+	else
+		nlmsg_flags = NLM_F_REQUEST;
+
 	nlh = nlmsg_put(skb, 0, 0, type,
-		sizeof(struct fib_rule_hdr), NLM_F_REQUEST | NLM_F_CREATE);
+		sizeof(struct fib_rule_hdr), nlmsg_flags);
 	if (IS_ERR_OR_NULL(nlh))
 		return -EMSGSIZE;
 
