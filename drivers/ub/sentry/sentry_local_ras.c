@@ -332,6 +332,9 @@ static int sentry_local_ras_notifier(struct notifier_block *nb, unsigned long ev
 	if (!READ_ONCE(g_local_ras_enable))
 		return NOTIFY_DONE;
 
+	if (!data)
+		return NOTIFY_DONE;
+
 	gdata = (struct acpi_hest_generic_data *)data;
 	/* Only the one custom record we care about. */
 	import_guid(&sec_guid, gdata->section_type);
