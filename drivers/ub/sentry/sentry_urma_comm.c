@@ -1543,7 +1543,7 @@ static ssize_t proc_client_info_write(struct file *file, const char __user *user
 {
 	int n = 0;
 	int ret;
-	union ubcore_eid server_ub_eid_tmp[MAX_DIE_NUM][MAX_NODE_NUM];
+	union ubcore_eid server_ub_eid_tmp[MAX_DIE_NUM][MAX_NODE_NUM] = {0};
 	int server_eid_valid_num[MAX_DIE_NUM] = {0};
 	uint32_t client_jetty_id;
 	int i;
@@ -1600,7 +1600,7 @@ static ssize_t proc_client_info_write(struct file *file, const char __user *user
 	}
 
 	urma_mutex_lock_op(URMA_LOCK);
-	WRITE_ONCE(is_locked, true);
+	is_locked = true;
 	/* Process server EIDs */
 	ret = process_server_eid_str(server_buf_part,
 				     server_ub_eid_tmp, server_eid_valid_num);
@@ -1646,7 +1646,7 @@ static ssize_t proc_client_info_write(struct file *file, const char __user *user
 		       sizeof(union ubcore_eid) * MAX_NODE_NUM);
 		sentry_urma_dev[i].server_eid_valid_num = server_eid_valid_num[i];
 	}
-	WRITE_ONCE(is_locked, false);
+	is_locked = false;
 	urma_mutex_lock_op(URMA_UNLOCK);
 
 	/* Import URMA resources */
@@ -1660,7 +1660,7 @@ static ssize_t proc_client_info_write(struct file *file, const char __user *user
 	ret = count;
 
 free_client_info:
-	if (READ_ONCE(is_locked))
+	if (is_locked)
 		urma_mutex_lock_op(URMA_UNLOCK);
 	kfree(kbuf);
 	kfree(server_buf_part);
