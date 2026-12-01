@@ -9,6 +9,7 @@
 #include <uapi/ub/ubus/ubus.h>
 
 #include "ubus.h"
+#include "ubus_controller.h"
 #include "eid.h"
 #include "resource.h"
 #include "eu.h"
@@ -795,6 +796,8 @@ err:
 
 static int ub_bind_bus_instance(struct ub_entity *uent, struct ub_bus_instance *bi)
 {
+	struct ub_bus_controller_ops *ops;
+
 	if (!uent || uent->bi || !bi || !bi->registered)
 		return -EINVAL;
 
@@ -804,14 +807,24 @@ static int ub_bind_bus_instance(struct ub_entity *uent, struct ub_bus_instance *
 	list_add_tail(&uent->instance_node, &bi->uents);
 	mutex_unlock(&bi->lock);
 
+	ops = uent->ubc ? uent->ubc->ops : NULL;
+	if (ops && ops->realm_bind)
+		ops->realm_bind(uent, bi->info.eid);
+
 	ub_entity_decoder_map_mmio(uent);
 	return 0;
 }
 
 static void ub_unbind_bus_instance(struct ub_entity *uent)
 {
+	struct ub_bus_controller_ops *ops;
+
 	if (!uent || !uent->bi)
 		return;
+
+	ops = uent->ubc ? uent->ubc->ops : NULL;
+	if (ops && ops->realm_unbind)
+		ops->realm_unbind(uent);
 
 	mutex_lock(&uent->bi->lock);
 	list_del(&uent->instance_node);

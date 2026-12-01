@@ -8,11 +8,53 @@
 #include <linux/debugfs.h>
 #include <linux/resource_ext.h>
 #include <ub/ubus/ubus.h>
+#ifdef CONFIG_HISI_CCADA_GUEST
+#include <asm/rsi.h>
+#include "../../ubus.h"
+#endif
 
 #include "../../ubus_controller.h"
 #include "hisi-decoder.h"
 #include "hisi-ubus.h"
 #include "hisi-msg.h"
+
+#ifdef CONFIG_HISI_CCADA_GUEST
+static void hi_cca_dev_validate(struct ub_entity *uent)
+{
+	bool is_realm_dev = false;
+
+	if (!is_realm_world())
+		return;
+
+	/*
+	 * RMM only fills in a1 on the second entry (after the VMM resolves
+	 * the device). The authoritative realm flag is recorded by
+	 * ub_bind_bus_instance() through rsi_ub_bind_dev().
+	 */
+	if (WARN_ON(rsi_validate_ub_dev(uent->eid, 0, 0, 0, &is_realm_dev)))
+		ub_warn(uent, "CCADA-UB validate failed for eid=%u\n", uent->eid);
+}
+
+static void hi_cca_dev_bind(struct ub_entity *uent, u32 bi_eid)
+{
+	bool realm_dev;
+
+	if (!is_realm_world())
+		return;
+
+	realm_dev = rsi_ub_bind_dev(uent->eid, bi_eid);
+	ub_entity_assign_priv_flag(uent, UB_ENTITY_REALM_DEV, realm_dev);
+}
+
+static void hi_cca_dev_unbind(struct ub_entity *uent)
+{
+	if (!is_realm_world())
+		return;
+
+	ub_entity_assign_priv_flag(uent, UB_ENTITY_REALM_DEV, false);
+}
+
+#endif /* CONFIG_HISI_CCADA_GUEST */
 
 static struct ub_bus_controller_ops hi_ubc_ops = {
 	.eu_table_init = hi_eu_table_init,
@@ -30,6 +72,11 @@ static struct ub_bus_controller_ops hi_ubc_ops = {
 	.decoder_map = hi_decoder_map,
 	.decoder_unmap = hi_decoder_unmap,
 	.decoder_event_deal = hi_decoder_event_deal,
+#ifdef CONFIG_HISI_CCADA_GUEST
+	.realm_validate = hi_cca_dev_validate,
+	.realm_bind = hi_cca_dev_bind,
+	.realm_unbind = hi_cca_dev_unbind,
+#endif
 };
 
 static void hi_ver_exch(struct ub_bus_controller *ubc)

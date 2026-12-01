@@ -10,6 +10,7 @@
 #include <linux/resource_ext.h>
 
 #include "ubus.h"
+#include "ubus_controller.h"
 #include "msg.h"
 #include "decoder.h"
 #include "resource.h"
@@ -483,6 +484,9 @@ int _ub_entity_setup_mmio(struct ub_entity *dev)
 		ub_info(dev, "now doesn't support ub bus controller mmio\n");
 		return 0;
 	}
+
+	if (dev->ubc && dev->ubc->ops && dev->ubc->ops->realm_validate)
+		dev->ubc->ops->realm_validate(dev);
 
 	if (is_device(dev) && !is_p_device(dev)) {
 		ret = ub_query_token_info(dev);
