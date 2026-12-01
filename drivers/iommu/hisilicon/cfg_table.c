@@ -8,6 +8,7 @@
 #include <linux/xarray.h>
 #include <linux/ummu_core.h>
 #include <linux/cleanup.h>
+#include <linux/mutex.h>
 #include <linux/uuid.h>
 #include <ub/ubus/ubus.h>
 
@@ -252,6 +253,7 @@ static int ummu_device_delete_kvtbl(struct ummu_device *ummu, u32 tag,
 	if (ret)
 		dev_err(ummu->dev, "failed to issue delete kvtbl cmd(%d)\n",
 			ret);
+	ummu_realm_device_delete_kvtable(ummu, tag, eid, kv_index);
 	return ret;
 }
 
@@ -1237,7 +1239,10 @@ int ummu_add_eid(struct ummu_core_device *core_dev, guid_t *guid, eid_t eid, enu
 			"create kvtbl failed, eid_high=0x%llx, eid_low=0x%llx, ret=%d\n",
 			(u64)(eid >> EID_HIGH_SZ_SHIFT), (u64)eid, ret);
 		os_meta_del_eid(meta, eid);
+		return ret;
 	}
+
+	ummu_realm_device_create_kvtable(ummu, meta->tect_tag, eid, kv_index);
 	return ret;
 }
 

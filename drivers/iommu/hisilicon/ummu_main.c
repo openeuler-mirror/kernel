@@ -435,7 +435,7 @@ static int ummu_device_hw_probe_cap3(struct ummu_device *ummu)
 
 	if (reg & CAP3_COHACC_BIT) {
 		ummu->cap.features |= UMMU_FEAT_COHERENCY;
-		if (ummu->cap.features & UMMU_FEAT_MSI)
+		if (ummu->cap.features & UMMU_FEAT_MSI && !ummu_realm_skip_irqs())
 			ummu->cap.options |= UMMU_OPT_MSIPOLL;
 	}
 
@@ -538,6 +538,8 @@ static int ummu_device_hw_init(struct ummu_device *ummu)
 	ummu_device_hw_probe_cap5(ummu);
 	ummu_device_hw_probe_cap6(ummu);
 	ummu_device_hw_probe_iidr(ummu);
+
+	ummu_realm_device_hw_probe(ummu);
 
 	return 0;
 }
@@ -729,6 +731,8 @@ static int ummu_device_probe(struct platform_device *pdev)
 
 	ummu->dev = dev;
 
+	ummu_realm_prepare_device(dev);
+
 	ret = ummu_device_ubrt_probe(ummu);
 	if (ret) {
 		dev_err(dev, "failed to probe ummu_node: %d\n", ret);
@@ -754,6 +758,8 @@ static int ummu_device_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
+	ummu_realm_set_base(ummu, res->start);
+
 	/* hardware init */
 	ret = ummu_device_hw_init(ummu);
 	if (ret)
@@ -768,6 +774,10 @@ static int ummu_device_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
+	ret = ummu_realm_init_structures(ummu);
+	if (ret)
+		return ret;
+
 	ret = devm_add_action_or_reset(dev, release_ummu_dev_res, ummu);
 	if (ret)
 		return ret;
@@ -776,6 +786,10 @@ static int ummu_device_probe(struct platform_device *pdev)
 	platform_set_drvdata(pdev, ummu);
 
 	ret = ummu_device_reset(ummu);
+	if (ret)
+		goto err_disable_ummu;
+
+	ret = ummu_realm_device_reset(ummu);
 	if (ret)
 		goto err_disable_ummu;
 
@@ -819,6 +833,8 @@ static int ummu_device_remove(struct platform_device *pdev)
 	ummu_device_disable(ummu);
 	ummu_device_unregister(ummu);
 
+	ummu_realm_device_deinit(ummu);
+
 	dev_dbg(&pdev->dev, "Remove ummu successful!\n");
 	return 0;
 }
@@ -828,6 +844,7 @@ static void ummu_device_shutdown(struct platform_device *pdev)
 	struct ummu_device *ummu = platform_get_drvdata(pdev);
 
 	ummu_device_disable(ummu);
+	ummu_realm_device_deinit(ummu);
 }
 
 #ifdef CONFIG_OF

@@ -55,6 +55,7 @@ static int ummu_get_pgtable_cfg(struct ummu_domain *u_domain,
 	cfg->pgtbl_cfg.pgsize_bitmap = ummu->cap.pgsize_bitmap;
 	cfg->pgtbl_cfg.tlb = &ummu_flush_ops;
 
+	ummu_realm_configure_pgtable(u_domain, &cfg->fmt, &cfg->pgtbl_cfg);
 	cfg->pgtbl_cfg.iommu_dev = ummu->dev;
 
 	cfg->pgtbl_ops =
@@ -94,6 +95,9 @@ static int ummu_domain_collect_pgtable_s2(struct ummu_domain *u_domain,
 	typeof(&pgtbl_cfg->arm_lpae_s2_cfg.vtcr) vtcr =
 		&pgtbl_cfg->arm_lpae_s2_cfg.vtcr;
 	struct ummu_s2_cfg *cfg = &u_domain->cfgs.s2_cfg;
+
+	if (ummu_realm_collect_s2(u_domain, pgtbl_cfg))
+		return 0;
 
 	cfg->vmid = u_domain->vmid;
 	cfg->vttbr = pgtbl_cfg->arm_lpae_s2_cfg.vttbr;

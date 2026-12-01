@@ -205,6 +205,9 @@ static void ummu_tlbi_range(struct ummu_tlb_range *range, bool leaf,
 	struct ummu_mcmdq_ent cmd = {0};
 	int err;
 
+	if (ummu_domain_is_realm(u_domain))
+		return;
+
 	if (u_domain->base_domain.domain.type == IOMMU_DOMAIN_SVA)
 		err = ummu_domain_tlbi_cmd(u_domain, UMMU_TLBI_SCOPE_RNG,
 					   UMMU_TLBI_SCENE_SVA, &cmd);
@@ -226,6 +229,9 @@ void ummu_tlbi_context(void *cookie)
 					u_domain->base_domain.core_dev);
 	struct ummu_mcmdq_ent cmd = {0};
 	int err;
+
+	if (ummu_domain_is_realm(u_domain))
+		return;
 
 	if (u_domain->base_domain.domain.type == IOMMU_DOMAIN_SVA && u_domain->tlbi_asid)
 		err = ummu_domain_tlbi_cmd(u_domain, UMMU_TLBI_SCOPE_CTX,
@@ -339,7 +345,7 @@ void ummu_sync_iommu_domain(struct ummu_base_domain *base_domain,
 		nested_domain->domain = domain;
 	} else {
 		u_domain = to_ummu_domain(&base_domain->domain);
-		u_domain->domain = domain;
+		u_domain->domain = ummu_domain_is_realm(u_domain) ? NULL : domain;
 	}
 }
 
