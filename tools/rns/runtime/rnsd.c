@@ -87,32 +87,44 @@ static int object_same(int original, const char *path, bool map)
 	return ret;
 }
 
+static int pins_validate(bool allow_missing);
+
 static int unpin(struct runtime *runtime)
 {
 	char path[128];
 
 	/* Verify every owned pin before removing any; never traverse other pins. */
-	if (!runtime->seed_removed && object_same(runtime->seed, RNS_PINS "/seed", true))
+	if (pins_validate(true))
 		return -1;
+	if (!runtime->seed_removed &&
+	    object_same(runtime->seed, RNS_PINS "/seed", true)) {
+		if (errno != ENOENT)
+			return -1;
+		runtime->seed_removed = true;
+	}
 	for (size_t i = 0; i < HOOKS; i++) {
 		if (runtime->removed[i])
 			continue;
-		if (pin_path(path, sizeof(path), i) ||
-		    object_same(runtime->fds[i], path, false))
+		if (pin_path(path, sizeof(path), i))
 			return -1;
+		if (object_same(runtime->fds[i], path, false)) {
+			if (errno != ENOENT)
+				return -1;
+			runtime->removed[i] = true;
+		}
 	}
 	for (size_t i = 0; i < HOOKS; i++) {
 		if (runtime->removed[i])
 			continue;
 		pin_path(path, sizeof(path), i);
-		if (unlink(path))
+		if (unlink(path) && errno != ENOENT)
 			return -1;
 		runtime->removed[i] = true;
 	}
-	if (!runtime->seed_removed && unlink(RNS_PINS "/seed"))
+	if (!runtime->seed_removed && unlink(RNS_PINS "/seed") && errno != ENOENT)
 		return -1;
 	runtime->seed_removed = true;
-	if (rmdir(RNS_PINS))
+	if (rmdir(RNS_PINS) && errno != ENOENT)
 		return -1;
 	return 0;
 }
@@ -225,14 +237,15 @@ static int load_bpf(struct runtime *runtime)
 
 /**
  * pins_validate - validate the private pin directory under a native bpffs root
+ * @allow_missing: accept an absent private child while retaining bpffs checks
  * Return: Zero or -1/errno. Native bpffs may have a root-owned
  * sticky 1777 root; its root-owned private child cannot be replaced by peers.
  */
-static int pins_validate(void)
+static int pins_validate(bool allow_missing)
 {
 	struct stat status;
 	struct statfs filesystem;
-	int anchor, parent = -1, fd = -1, error;
+	int anchor, parent = -1, fd = -1, error, ret = -1;
 
 	anchor = rns_open_trusted("/sys/fs", O_RDONLY | O_DIRECTORY);
 	if (anchor < 0) {
@@ -254,27 +267,26 @@ static int pins_validate(void)
 		goto out;
 	}
 	fd = openat(parent, "rns", O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
-	if (fd < 0)
+	if (fd < 0) {
+		if (allow_missing && errno == ENOENT)
+			ret = 0;
 		goto out;
+	}
 	if (fstat(fd, &status))
-		error = errno;
-	else if (status.st_uid || status.st_gid || (status.st_mode & 07777) != 0700)
-		error = EPERM;
-	else
 		goto out;
-	close(fd);
-	fd = -1;
-	errno = error;
+	if (status.st_uid || status.st_gid || (status.st_mode & 07777) != 0700)
+		errno = EPERM;
+	else
+		ret = 0;
 out:
 	error = errno;
 	if (parent >= 0)
 		close(parent);
 	close(anchor);
 	errno = error;
-	if (fd < 0)
-		return -1;
-	close(fd);
-	return 0;
+	if (fd >= 0)
+		close(fd);
+	return ret;
 }
 
 /*
@@ -288,7 +300,7 @@ static int stale_pins_remove(void)
 
 	if (access(RNS_PINS, F_OK))
 		return errno == ENOENT ? 0 : -1;
-	if (pins_validate())
+	if (pins_validate(false))
 		return -1;
 	for (size_t i = 0; i < HOOKS; i++) {
 		if (pin_path(path, sizeof(path), i) || (unlink(path) && errno != ENOENT))
@@ -299,24 +311,25 @@ static int stale_pins_remove(void)
 	return rmdir(RNS_PINS);
 }
 
-static int adopt_bpf(struct runtime *runtime, bool saved)
+static int adopt_bpf(struct runtime *runtime)
 {
 	char path[128];
 
-	if (pins_validate())
+	if (pins_validate(true))
 		return -1;
 	runtime->seed = bpf_obj_get(RNS_PINS "/seed");
-	if (runtime->seed < 0 && (!saved || errno != ENOENT))
+	if (runtime->seed < 0 && errno != ENOENT)
 		return -1;
 	runtime->seed_removed = runtime->seed < 0;
 	for (size_t i = 0; i < HOOKS; i++) {
 		if (pin_path(path, sizeof(path), i))
 			return -1;
 		runtime->fds[i] = bpf_obj_get(path);
-		if (runtime->fds[i] < 0 && (!saved || errno != ENOENT))
+		if (runtime->fds[i] < 0 && errno != ENOENT)
 			return -1;
 		runtime->removed[i] = runtime->fds[i] < 0;
 	}
+	/* The kernel validates its retained objects when a userspace pin is gone. */
 	return rns_admin_adopt(runtime->device, runtime->generation, runtime->seed,
 			       runtime->fds, HOOKS);
 }
@@ -386,7 +399,7 @@ load_runtime:
 		verbosity = runtime->config->log_level;
 		if (ioctl(runtime->device, RNS_SAVE_AND_STOP, &stop) || !stop.response_valid)
 			goto out;
-		if (!stop_only && stop.state_out == RNS_STOP_SAVED && pins_validate()) {
+		if (!stop_only && stop.state_out == RNS_STOP_SAVED && pins_validate(false)) {
 			if (errno != ENOENT)
 				goto out;
 			/*
@@ -409,7 +422,7 @@ load_runtime:
 			runtime->loaded = false;
 			goto load_runtime;
 		}
-		ret = adopt_bpf(runtime, stop.state_out == RNS_STOP_SAVED);
+		ret = adopt_bpf(runtime);
 		if (!ret) {
 			runtime->started = true;
 			if (!stop_only && (!rns_admin_query(runtime->device, &query, NULL) ?

@@ -233,14 +233,17 @@ struct rns_adopt_result {
 /**
  * rns_runtime_adopt - verify original resources without replacing runtime state
  * @policy: caller-held original immutable configuration
- * @map_fd: descriptor to compare with the retained seed map
- * @links: final kernel copy of the complete submitted link descriptor array
+ * @map_fd: descriptor to compare with the retained seed map, or -1 if its pin
+ *	is gone
+ * @links: final kernel copy of the required link descriptors; -1 marks a gone
+ *	pin while the complete retained runtime is still validated
  * @count: descriptor count; zero does not access links
  * @generation: retained generation pinned against teardown and replacement
  * @result: cleared output; valid confirms complete map/link/program identity
  *
  * Context: Sleepable, outside controller locks. All inputs remain caller-owned.
- * Verify actual objects, module/configuration generation and current admission.
+ * Verify supplied objects, the complete retained runtime, generation and
+ * current admission.
  * Do not create, replace or discard resources, events, history or restore plans.
  * Incomplete restores retain their own gates and allow explicit continuation;
  * they do not by themselves close the global admission gate. Normal stopping
