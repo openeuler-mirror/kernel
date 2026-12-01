@@ -4,12 +4,13 @@
  *
  * @file: sxe2_cli_drv_priv.h
  * @author: Linkdata
- * @date: 2025.02.16
+ * @date: 2026.11.02
  * @brief:
  * @note:
  */
 
 #include "sxe2_cmd.h"
+#include "sxe2_cli_drv_msg.h"
 
 struct sxe2_adapter;
 struct sxe2_hw;

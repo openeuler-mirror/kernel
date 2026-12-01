@@ -4,7 +4,7 @@
  *
  * @file: sxe2vf_debugfs.h
  * @author: Linkdata
- * @date: 2025.02.16
+ * @date: 2026.11.02
  * @brief:
  * @note:
  */
@@ -14,6 +14,29 @@
 struct sxe2vf_debugfs_command {
 	s8 string[50];
 	void (*debugfs_cb)(struct sxe2vf_adapter *adapter);
+};
+
+#define SXE2VF_DEBUGFS_ARG_MAX		4
+#define SXE2VF_DEBUGFS_STR_MAX_LEN	32
+#define SXE2_DEBUGFS_ONOFF_MAX_LEN	3
+enum sxe2vf_debugfs_arg_type {
+	SXE2VF_DEBUGFS_ARG_NUM,
+	SXE2VF_DEBUGFS_ARG_STR,
+	SXE2VF_DEBUGFS_ARG_ONOFF,
+};
+
+struct sxe2vf_debugfs_arg_val {
+	long num;
+	const char *str;
+	bool on;
+};
+
+struct sxe2vf_debugfs_command_arg {
+	s8 string[50];
+	u32 argc;
+	enum sxe2vf_debugfs_arg_type argt[SXE2VF_DEBUGFS_ARG_MAX];
+	void (*debugfs_cb)(struct sxe2vf_adapter *adapter,
+			   const struct sxe2vf_debugfs_arg_val *argv);
 };
 
 void sxe2vf_debugfs_init(void);
