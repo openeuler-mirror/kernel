@@ -7,7 +7,6 @@
  * Create: 2024-01-18
  * Note:
  * History: 2024-01-18: create file
- * History: 2026-11-20: Implement the H2D tpid list / state / reuse dump bodies
  */
 #include <linux/version.h>
 #include <linux/module.h>
@@ -2069,6 +2068,7 @@ int ubcore_h2d_query_res_dump(struct sk_buff *skb, struct netlink_callback *cb)
 		(struct ubcore_h2d_genl_ctx *)cb->args[CB_ARGS_H2D_CTX];
 	struct ubcore_res_list_val *list;
 	uint32_t *ids;
+	bool cnt_written = false;
 	int cnt_attr;
 	int val_attr;
 	void *hdr;
@@ -2093,27 +2093,29 @@ int ubcore_h2d_query_res_dump(struct sk_buff *skb, struct netlink_callback *cb)
 		ids = (uint32_t *)((uint8_t *)ctx->res_buf + sizeof(*list));
 		if (!ctx->res_count_sent) {
 			if (nla_put_u32(skb, cnt_attr, list->cnt) != 0)
-				goto end;
+				goto cancel;
 			ctx->res_count_sent = true;
+			cnt_written = true;
 		}
 		while (ctx->res_idx < list->cnt) {
 			if (nla_put_u32(skb, val_attr, ids[ctx->res_idx]) != 0)
-				goto end;
+				goto cancel;
 			ctx->res_idx++;
 		}
 		ctx->res_finished = true;
 	} else {
 		if (nla_put(skb, val_attr, (int)ctx->res_len,
 			    ctx->res_buf) != 0)
-			goto end;
+			goto cancel;
 		ctx->res_finished = true;
 	}
 
-end:
 	genlmsg_end(skb, hdr);
 	return (int)skb->len;
 
 cancel:
+	if (cnt_written)
+		ctx->res_count_sent = false;
 	genlmsg_cancel(skb, hdr);
 	return (int)skb->len;
 }
