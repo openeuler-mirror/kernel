@@ -21,6 +21,7 @@
 #include "ubcore_connect_adapter.h"
 #include "ubcore_genl.h"
 #include "ubcm/ub_cm.h"
+#include "ubcore_h2d/ubcore_h2d.h"
 #include "ubmgr/ubmgr.h"
 
 #include "ub/urma/ubcore_perf.h"
@@ -113,6 +114,14 @@ static int __init ubcore_init(void)
 		goto ubcm;
 	}
 
+	/* after ubcm: ubmad must be ready before h2d agents register;
+	 * the h2d client creates one ctx + agent per device */
+	ret = ubcore_h2d_init();
+	if (ret != 0) {
+		pr_err("Failed to init ubcore h2d, ret: %d.\n", ret);
+		goto h2d;
+	}
+
 	ret = ubmgr_init();
 	if (ret != 0) {
 		pr_err("Failed to init ubmgr, ret: %d.\n", ret);
@@ -123,6 +132,8 @@ static int __init ubcore_init(void)
 	return 0;
 
 ubmgr:
+	ubcore_h2d_uninit();
+h2d:
 	ubcm_uninit();
 ubcm:
 	ubcore_session_uninit();
@@ -143,6 +154,9 @@ ubperf:
 
 static void __exit ubcore_exit(void)
 {
+	/* before ubcm: the h2d agents must be unregistered before
+	 * ubmad_uninit() waits for them */
+	ubcore_h2d_uninit();
 	ubcm_uninit();
 	ubcore_unregister_comm_msg_handler(1);
 	ubcore_comm_uninit();
