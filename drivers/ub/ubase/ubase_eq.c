@@ -936,17 +936,16 @@ static int ubase_request_ceq_irqs(struct ubase_dev *udev,
 	if (ubase_dev_pmu_supported(udev))
 		return 0;
 
+	ceq_irq_num = udev->caps.dev_caps.num_ceq_vectors;
 	if (!test_bit(UBASE_STATE_RST_HANDLING_B, &udev->state_bits)) {
-		ceq_irq_num = udev->caps.dev_caps.num_ceq_vectors;
 		ceqs->ceq = devm_kcalloc(udev->dev, ceq_irq_num,
 					 sizeof(struct ubase_ceq), GFP_KERNEL);
 		if (!ceqs->ceq)
 			return -ENOMEM;
-
-		ceqs->num = ceq_irq_num;
 	}
+	ceqs->num = ceq_irq_num;
 
-	for (i = 0; i < ceqs->num; i++) {
+	for (i = 0; i < ceq_irq_num; i++) {
 		ret = ubase_request_ceq_irq(udev, &ceqs->ceq[i], i, affinity);
 		if (ret) {
 			ubase_err(udev,
