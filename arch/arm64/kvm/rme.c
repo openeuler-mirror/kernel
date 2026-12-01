@@ -23,7 +23,6 @@ static unsigned long rmm_feat_reg0;
 #define RMM_PAGE_SIZE		BIT(RMM_PAGE_SHIFT)
 
 #define RMM_RTT_BLOCK_LEVEL	2
-#define RMM_RTT_MAX_LEVEL	3
 
 /* See ARM64_HW_PGTABLE_LEVEL_SHIFT() */
 #define RMM_RTT_LEVEL_SHIFT(l)	\
@@ -495,6 +494,8 @@ static int realm_fold_rtt_level(struct realm *realm, int level,
 			else if (ret == 0)
 				/* Try again at this level */
 				next_addr = addr;
+			else
+				not_folded++;
 			break;
 		default:
 			WARN_ON(1);
@@ -1989,6 +1990,12 @@ int _kvm_rec_pre_enter(struct kvm_vcpu *vcpu)
 	case RMI_EXIT_DEV_VALIDATE:
 	case RMI_EXIT_DEV_START:
 		kvm_complete_dev_op(vcpu);
+		break;
+#ifdef CONFIG_HISI_CCA_UB
+	case RMI_EXIT_UB_DEV_RESOLVE:
+		kvm_complete_ub_dev_op(vcpu);
+		break;
+#endif
 #endif
 	}
 
