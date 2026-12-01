@@ -23,6 +23,7 @@
 #include "cfg_table.h"
 #include "ummu.h"
 #include "ummu_realm.h"
+#include "logic_ummu/logic_ummu.h"
 #include "interrupt.h"
 
 struct ummu_realm_tect_cfg {
@@ -597,8 +598,22 @@ void ummu_realm_attach_prepare(struct ummu_domain *domain, struct device *dev)
 
 void ummu_realm_attach_complete(struct ummu_domain *domain, struct device *dev)
 {
-	if (domain->realm)
-		rme_add_dev_entry(dev, domain->cfgs.s2_cfg.vttbr, true, 0, false);
+	if (!domain->realm)
+		return;
+
+	/*
+	 * A Realm device is attached once per physical UMMU instance, but only
+	 * the agent instance carries the mapping vttbr the RMM resolves Realm
+	 * MSI/MMIO against.  The dev entry is keyed by device, so registering a
+	 * non-agent instance would overwrite the agent's vttbr and break Realm
+	 * mapping.  Non-Realm devices never take this path.
+	 */
+	if (!ummu_domain_is_agent_instance(&domain->base_domain.domain))
+		return;
+
+	dev_info(dev, "realm attach_complete: register vttbr=%#llx\n",
+		 (unsigned long long)domain->cfgs.s2_cfg.vttbr);
+	rme_add_dev_entry(dev, domain->cfgs.s2_cfg.vttbr, true, 0, false);
 }
 
 int ummu_realm_validate_domain(struct iommu_domain *domain)
@@ -654,10 +669,16 @@ void ummu_realm_configure_pgtable(struct ummu_domain *domain,
 
 bool ummu_realm_collect_s2(struct ummu_domain *domain, struct io_pgtable_cfg *cfg)
 {
+	struct ummu_device *ummu;
+
 	if (!domain->realm)
 		return false;
+	ummu = core_to_ummu_device(domain->base_domain.core_dev);
+
 	/* Software root identifies the Realm for MSI mappings. */
 	domain->cfgs.s2_cfg.vttbr = cfg->realm_s2_cfg.vttbr;
+	dev_info(ummu->dev, "realm collect_s2: vttbr=%#llx\n",
+		 (unsigned long long)domain->cfgs.s2_cfg.vttbr);
 	return true;
 }
 
