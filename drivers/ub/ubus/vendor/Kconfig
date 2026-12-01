@@ -15,4 +15,15 @@ config UB_HISI_UBUS
 	  To compile this driver as a module, choose M here.
 	  Say 'M' here unless you know what you are doing
 
+config HISI_CCA_UB
+	bool "HISI CCA UB support"
+	depends on UB_UBUS
+	depends on HISI_CCA
+	depends on HISI_CCADA_HOST
+	help
+		This option enables CCA (Confidential Compute Architecture) support
+		for UB devices. It provides realm world support for UB devices
+		in confidential computing environment.
+		Say 'Y' here if you need CCA support for UB devices.
+
 endmenu

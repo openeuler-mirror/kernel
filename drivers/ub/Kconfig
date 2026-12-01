@@ -6,6 +6,7 @@
 menuconfig UB
        bool "UB (UnifiedBus) support"
        depends on ARM64
+       select AUXILIARY_BUS
        default n
        help
          Support for UB.
