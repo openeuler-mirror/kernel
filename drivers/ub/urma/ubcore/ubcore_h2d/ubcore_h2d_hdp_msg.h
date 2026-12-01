@@ -34,6 +34,8 @@ enum ubcore_h2d_hdp_msg_type {
 	UBCORE_H2D_HDP_MSG_QUERY_TPREUSE_RESP = 0x17,
 	UBCORE_H2D_HDP_MSG_SET_LOG_LEVEL_REQ = 0x20,
 	UBCORE_H2D_HDP_MSG_RESP = 0x21,
+	UBCORE_H2D_HDP_MSG_SET_RATELIMIT_BURST_REQ = 0x22,
+	UBCORE_H2D_HDP_MSG_SET_RATELIMIT_BURST_RESP = 0x23,
 	UBCORE_H2D_HDP_MSG_TYPE_MAX,
 };
 
@@ -76,6 +78,10 @@ struct ubcore_h2d_hdp_resp_meta {
 
 struct ubcore_h2d_hdp_set_log_level_req {
 	uint32_t level;
+};
+
+struct ubcore_h2d_hdp_set_ratelimit_burst_req {
+	uint32_t burst;
 };
 
 /* like query_npu_res_req */
@@ -214,6 +220,8 @@ static_assert(sizeof(struct ubcore_h2d_hdp_base_header) == 16,
 	      "ubcore_h2d_hdp_base_header must be 16 bytes");
 static_assert(sizeof(struct ubcore_h2d_hdp_set_log_level_req) == 4,
 	      "ubcore_h2d_hdp_set_log_level_req must be 4 bytes");
+static_assert(sizeof(struct ubcore_h2d_hdp_set_ratelimit_burst_req) == 4,
+		"ubcore_h2d_hdp_set_ratelimit_burst_req must be 4 bytes");
 static_assert(sizeof(struct ubcore_h2d_hdp_query_res_req) == 88,
 	      "ubcore_h2d_hdp_query_res_req must be 88 bytes");
 static_assert(sizeof(struct ubcore_h2d_hdp_outlen_resp) == 4,

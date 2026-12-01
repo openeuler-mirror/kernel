@@ -102,6 +102,71 @@ void ubcore_h2d_set_log_level_unregister_opt(void)
 	ubcore_h2d_unregister_opt(UBCORE_H2D_HDP_MSG_SET_LOG_LEVEL_REQ);
 }
 
+/* ---------- set_ratelimit_burst ---------- */
+int ubcore_h2d_set_ratelimit_burst(uint32_t npu_id, uint32_t burst)
+{
+	struct ubcore_h2d_hdp_set_ratelimit_burst_req req = {0};
+	struct ubcore_h2d_context *ctx;
+	union ubcore_eid remote_eid;
+	uint32_t resp_len;
+	int ret;
+
+	ctx = ubcore_h2d_get_context_by_npu(npu_id, &remote_eid);
+	if (ctx == NULL) {
+		ubcore_log_err_rl("Failed to find h2d ctx of npu: %u.\n", npu_id);
+		return -ENODEV;
+	}
+
+	req.burst = burst;
+
+	/* no response body: only the status travels back, resp_len reads 0 */
+	ret = ubcore_h2d_normal_sync_send(ctx, &remote_eid,
+		UBCORE_H2D_HDP_MSG_SET_RATELIMIT_BURST_REQ, &req,
+		(uint32_t)sizeof(req), NULL, 0, &resp_len);
+
+	ubcore_h2d_put_context(ctx);
+	return ret;
+}
+
+static int ubcore_h2d_set_ratelimit_burst_handler(struct ubcore_h2d_context *ctx,
+		  const struct ubcore_h2d_hdp_base_header *hdr,
+		  const union ubcore_eid *src_eid, const void *payload, uint32_t payload_len)
+{
+	const struct ubcore_h2d_hdp_set_ratelimit_burst_req *req = payload;
+
+	if (payload_len < (uint32_t)sizeof(*req))
+		return -EINVAL;
+
+	/* burst is later stored into an int field of ratelimit_state, cap the
+	 * uint to S32_MAX to keep the int conversion non-negative.
+	 */
+	if (req->burst > (uint32_t)S32_MAX)
+		return -EINVAL;
+	WRITE_ONCE(ubcore_ratelimit_burst, req->burst);
+	ubcore_log_info_rl("h2d set ratelimit burst to %u.\n", req->burst);
+
+	return ubcore_h2d_send_response(ctx, src_eid,
+		UBCORE_H2D_HDP_MSG_SET_RATELIMIT_BURST_RESP, hdr->msn, 0,
+		UBCORE_H2D_STATUS_OK, NULL, 0);
+}
+
+static const struct ubcore_h2d_opt g_ubcore_h2d_set_ratelimit_burst_opt = {
+	.msg_type = UBCORE_H2D_HDP_MSG_SET_RATELIMIT_BURST_REQ,
+	.min_len = sizeof(struct ubcore_h2d_hdp_set_ratelimit_burst_req),
+	.max_len = sizeof(struct ubcore_h2d_hdp_set_ratelimit_burst_req),
+	.handler = ubcore_h2d_set_ratelimit_burst_handler,
+};
+
+int ubcore_h2d_set_ratelimit_burst_register_opt(void)
+{
+	return ubcore_h2d_register_opt(&g_ubcore_h2d_set_ratelimit_burst_opt);
+}
+
+void ubcore_h2d_set_ratelimit_burst_unregister_opt(void)
+{
+	ubcore_h2d_unregister_opt(UBCORE_H2D_HDP_MSG_SET_RATELIMIT_BURST_REQ);
+}
+
 /* ---------- npu res query ---------- */
 static bool ubcore_h2d_need_huge_sync_send(uint32_t type, uint32_t key_cnt)
 {

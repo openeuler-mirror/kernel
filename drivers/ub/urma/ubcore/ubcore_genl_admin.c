@@ -2630,3 +2630,29 @@ int ubcore_h2d_set_log_level_ops(struct sk_buff *skb, struct genl_info *info)
 
 	return ubcore_h2d_set_log_level(npu_id, level);
 }
+
+int ubcore_h2d_set_ratelimit_burst_ops(struct sk_buff *skb, struct genl_info *info)
+{
+	struct nlattr **attrs;
+	uint32_t npu_id;
+	uint32_t burst;
+
+	(void)skb;
+	if (info == NULL || info->attrs == NULL)
+		return -EINVAL;
+
+	attrs = info->attrs;
+	if (attrs[UBCORE_ATTR_NPU_ID] == NULL ||
+	    attrs[UBCORE_ATTR_RATELIMIT_BURST] == NULL)
+		return -EINVAL;
+
+	npu_id = nla_get_u32(attrs[UBCORE_ATTR_NPU_ID]);
+	burst = nla_get_u32(attrs[UBCORE_ATTR_RATELIMIT_BURST]);
+	/* burst is later stored into an int field of ratelimit_state, cap the
+	 * uint to S32_MAX to keep the int conversion non-negative.
+	 */
+	if (burst > (uint32_t)S32_MAX)
+		return -EINVAL;
+
+	return ubcore_h2d_set_ratelimit_burst(npu_id, burst);
+}
