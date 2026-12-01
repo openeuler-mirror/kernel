@@ -28,7 +28,7 @@ static inline int ccada_ub_unshare_queue(void *addr, size_t size,
 }
 #endif
 
-#if defined(CONFIG_HISI_CCADA_HOST) && defined(CONFIG_HISI_CCA_UB)
+#ifdef CONFIG_HISI_CCA_UB
 void rme_ub_dev_fix_msi_address(struct msi_desc *desc, struct msi_msg *msg);
 #else
 static inline void rme_ub_dev_fix_msi_address(struct msi_desc *desc,

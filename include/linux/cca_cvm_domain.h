@@ -8,11 +8,13 @@
 #include <linux/device.h>
 
 struct pci_dev;
+struct kvm;
 
 #ifdef CONFIG_HISI_CCADA_HOST
 
 bool is_realm_device(struct device *dev, struct device_driver *drv);
 bool is_support_rme(void);
+bool rme_kvm_is_realm(struct kvm *kvm);
 bool is_dev_delegated(struct pci_dev *pdev);
 bool is_dev_ecam_protected(u16 dev_bdf);
 int cca_add_protected_virtfn(struct pci_dev *virtfn);
@@ -33,6 +35,11 @@ static inline bool is_support_rme(void)
 }
 
 static inline bool is_dev_delegated(struct pci_dev *pdev)
+{
+	return false;
+}
+
+static inline bool rme_kvm_is_realm(struct kvm *kvm)
 {
 	return false;
 }

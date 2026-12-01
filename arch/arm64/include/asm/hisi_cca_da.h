@@ -107,7 +107,6 @@ int kvm_rme_unassign_ub_device(struct ub_entity *uent, struct kvm *kvm);
 void kvm_complete_ub_dev_op(struct kvm_vcpu *vcpu);
 void rme_ub_release_tect_pages(void);
 bool is_ub_dev_realm(struct device *dev);
-void rme_ub_dev_fix_msi_address(struct msi_desc *desc, struct msi_msg *msg);
 int realm_attach_ub_devs(struct realm *realm);
 int realm_init_vummu(struct realm *realm, u64 base_ipa, u64 top_ipa);
 int realm_hisi_ccada_ub_iova_to_ipa(struct kvm *kvm,
