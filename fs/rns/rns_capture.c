@@ -2452,6 +2452,7 @@ static struct rns_file_wrapper *rns_closing_current(void)
  * @rmdir: owned directory removal reservation, NULL for other operations
  * @victim: owned original removal inode until deferred cleanup
  * @type: original native creation type
+ * @create_framed: creation has a matching native completion hook
  * @depth: nested observed VFS creations, including failures before their LSM
  */
 struct rns_metadata_context {
@@ -2488,6 +2489,7 @@ struct rns_metadata_context {
 	struct rns_inode_serial *serial;
 	struct inode *victim;
 	umode_t type;
+	bool create_framed;
 	unsigned int depth;
 };
 
@@ -2621,6 +2623,7 @@ static int rns_create_frame(struct file *file)
 	context->task = current;
 	context->file = file;
 	context->type = S_IFREG;
+	context->create_framed = true;
 	INIT_WORK(&context->cleanup, rns_metadata_cleanup);
 	__module_get(THIS_MODULE);
 	if (!rns_metadata_publish(context)) {
@@ -2648,7 +2651,7 @@ static int rns_create_prepare(struct dentry *dentry, umode_t mode,
 	spin_lock_irqsave(&rns_metadata_lock, flags);
 	context = rns_metadata_current();
 	spin_unlock_irqrestore(&rns_metadata_lock, flags);
-	if (!context || !context->parent_view.mnt ||
+	if (!context || !context->create_framed || !context->parent_view.mnt ||
 	    context->view_child != dentry || context->removal_view ||
 	    context->dentry || context->type != (mode & S_IFMT) ||
 	    READ_ONCE(dentry->d_parent) != context->parent_view.dentry)
@@ -2767,10 +2770,14 @@ __bpf_kfunc int rns_kf_metadata_enter(struct dentry *dentry)
 
 	spin_lock_irqsave(&rns_metadata_lock, flags);
 	context = rns_metadata_current();
-	if (context && !(context->parent_view.mnt && !context->removal_view &&
-			 context->view_child == dentry && !context->dentry &&
-			 !context->depth))
-		context->depth++;
+	if (context) {
+		if (context->parent_view.mnt && !context->removal_view &&
+		    context->view_child == dentry && !context->dentry &&
+		    !context->depth)
+			context->create_framed = true;
+		else
+			context->depth++;
+	}
 	spin_unlock_irqrestore(&rns_metadata_lock, flags);
 	return !!context;
 }
