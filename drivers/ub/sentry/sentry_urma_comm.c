@@ -2000,6 +2000,12 @@ static int rebuild_tjetty(int idx, int die_index)
 	struct ubcore_tpid *tpid_tmp = NULL;
 	struct ubcore_tpid *tpid_to_clear = NULL;
 
+	if (die_index < 0 || die_index >= MAX_DIE_NUM) {
+		pr_err("invalid die_index (%d), range is [0, %d]\n",
+		       die_index, MAX_DIE_NUM - 1);
+		return -EINVAL;
+	}
+
 	if (!sentry_urma_dev[die_index].sentry_ubcore_dev) {
 		pr_err("%s failed: urma %d dev is not exist\n", __func__, die_index);
 		return -EINVAL;
@@ -2011,12 +2017,6 @@ static int rebuild_tjetty(int idx, int die_index)
 		.trans_mode = UBCORE_TP_RM,
 		.type = UBCORE_JETTY,
 	};
-
-	if (die_index < 0 || die_index >= MAX_DIE_NUM) {
-		pr_err("invalid die_index (%d), range is [0, %d]\n",
-		       die_index, MAX_DIE_NUM - 1);
-		return -EINVAL;
-	}
 
 	if (!sentry_urma_ctx.is_panic_mode &&
 	    !mutex_trylock(&sentry_urma_mutex)) {
