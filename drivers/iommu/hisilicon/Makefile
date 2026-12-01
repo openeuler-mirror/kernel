@@ -33,6 +33,7 @@ ummu-$(CONFIG_UB_DTU) += dtu/dtu_logic.o \
 			 dtu/dtu_domain.o \
 			 dtu/dtu_cmd.o \
 			 dtu/dtu_addr_window.o
+ummu-$(CONFIG_HISI_CCA_UB) += ummu_realm.o
 
 obj-$(CONFIG_UB_UBMEM_VMMU) += ubmem-mmu/
 

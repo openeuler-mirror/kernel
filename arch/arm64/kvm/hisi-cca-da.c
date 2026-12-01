@@ -1036,6 +1036,35 @@ err_detach:
 	return ret;
 }
 
+#ifdef CONFIG_HISI_CCA_UB
+static LIST_HEAD(g_ub_tect_pages);
+static DEFINE_MUTEX(g_ub_tect_pages_lock);
+
+/*
+ * Release the shared Realm TECT L2 pages.  The pages outlive the devices and
+ * Realms that used them, so they are tracked here instead of in the individual
+ * attach paths; a page stays in the list until every reference is gone and RMM
+ * has returned it.
+ */
+void rme_ub_release_tect_pages(void)
+{
+	struct ub_tect_page *page, *next;
+
+	guard(mutex)(&g_ub_tect_pages_lock);
+	list_for_each_entry_safe(page, next, &g_ub_tect_pages, node) {
+		if (granule_undelegate_range(virt_to_phys(page->addr), RMI_UB_TECT_L2_BYTES)) {
+			pr_warn("Realm TECT L2 page still delegated: %pa\n",
+					&(phys_addr_t){virt_to_phys(page->addr)});
+			continue;
+		}
+		free_pages((unsigned long)page->addr, get_order(RMI_UB_TECT_L2_BYTES));
+		list_del(&page->node);
+		kfree(page);
+	}
+}
+EXPORT_SYMBOL_GPL(rme_ub_release_tect_pages);
+#endif
+
 void kvm_complete_dev_op(struct kvm_vcpu *vcpu)
 {
 	struct kvm_run *run = vcpu->run;
