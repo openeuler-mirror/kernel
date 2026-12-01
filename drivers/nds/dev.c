@@ -2110,7 +2110,7 @@ static void p2p_fill_io_event(struct p2p_io_context *io_ctx, struct p2p_io_event
 	int err = p2p_io_ctx_errno(io_ctx);
 
 	out->user_data = io_ctx->user_data;
-	out->res = err ? err : 0;
+	out->res = err ? err : (s64)io_ctx->data_size;
 	out->reserved[0] = 0;
 	out->reserved[1] = 0;
 	out->reserved[2] = 0;

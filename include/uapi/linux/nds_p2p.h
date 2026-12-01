@@ -28,7 +28,8 @@ struct p2p_iov {
 /*
  * Fixed-size request; iov and extents are userspace pointers.
  * One batch item is one logical I/O covering all iov/extents and completing
- * as one event carrying user_data.
+ * as one event carrying user_data. A successful event reports the total
+ * iov byte count. A failed event reports a negative errno.
  */
 struct p2p_io_param {
 	unsigned int op;
@@ -61,7 +62,7 @@ struct p2p_io_batch_param {
 
 struct p2p_io_event {
 	__u64 user_data;
-	__s64 res;                /* 0 on success or -errno */
+	__s64 res;                /* transferred bytes on success or -errno */
 	__u64 reserved[4];
 };
 

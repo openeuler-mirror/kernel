@@ -163,7 +163,8 @@ struct nds_io_cb {
 };
 
 /* One completion. Layout matches kernel struct p2p_io_event (48B).
- * res is success(==0) or -errno; reserved must be zero. */
+ * res is the transferred byte count or -errno; reserved must be zero.
+ */
 struct nds_io_event {
 	uint64_t user_data;
 	int64_t res;
