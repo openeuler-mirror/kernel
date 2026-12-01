@@ -12,7 +12,7 @@
 
 int rmi_cca_hisi_delegate_range_get(unsigned long start_addr, unsigned long size, void *realm_p);
 
-int realm_get_start_level(struct realm *realm);
+int get_start_level(struct realm *realm);
 
 static inline int rmi_cca_hisi_undelegate_range(unsigned long start_addr,
 						unsigned long size)

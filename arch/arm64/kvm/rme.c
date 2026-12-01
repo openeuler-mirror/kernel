@@ -179,7 +179,7 @@ u64 kvm_realm_reset_id_aa64dfr0_el1(const struct kvm_vcpu *vcpu, u64 val)
 	return val;
 }
 
-static int get_start_level(struct realm *realm)
+int get_start_level(struct realm *realm)
 {
 	return 4 - ((realm->ia_bits - 8) / (RMM_PAGE_SHIFT - 3));
 }
@@ -841,7 +841,7 @@ static int realm_tear_down_rtt_level(struct realm *realm, int level,
 	return 0;
 }
 
-static int realm_tear_down_rtt_range(struct realm *realm,
+int realm_tear_down_rtt_range(struct realm *realm,
 				     unsigned long start, unsigned long end)
 {
 	return realm_tear_down_rtt_level(realm, get_start_level(realm) + 1,
@@ -1651,6 +1651,19 @@ static int kvm_rme_config_realm(struct kvm *kvm, struct kvm_enable_cap *cap)
 		realm->params->flags |= RMI_REALM_PARAM_FLAG_CCAL;
 		break;
 #endif
+#ifdef CONFIG_HISI_CCA_UB
+	case ARM_RME_CONFIG_UMMU_IRQS:
+		realm->ummu_event_spi = cfg.ummu_irqs.event_spi;
+		realm->ummu_gerror_spi = cfg.ummu_irqs.gerror_spi;
+		break;
+	/*
+	 * QEMU sends this whenever a vSMMU/IOMMU is configured, but this tree
+	 * has no vSMMU IRQ consumer: the realm SMMU is driven entirely by RMM.
+	 * Accept and ignore it so realm creation does not fail with -EINVAL.
+	 */
+	case ARM_RME_CONFIG_VSMMU_IRQS:
+		break;
+#endif
 	default:
 		r = -EINVAL;
 	}
@@ -1822,6 +1835,10 @@ void _kvm_destroy_realm(struct kvm *kvm)
 {
 	struct realm *realm = &kvm->arch.realm;
 	size_t pgd_size = kvm_pgtable_stage2_pgd_size(kvm->arch.vtcr);
+#ifdef CONFIG_HISI_CCADA_HOST
+	phys_addr_t rd;
+	phys_addr_t vummu_pa;
+#endif
 	int i;
 
 	if (realm->params) {
@@ -1833,12 +1850,27 @@ void _kvm_destroy_realm(struct kvm *kvm)
 		return;
 
 #ifdef CONFIG_HISI_CCADA_HOST
-	write_lock(&kvm->mmu_lock);
-	unmap_stage2_range(&kvm->arch.mmu, 0, BIT(realm->ia_bits - 1), true);
-	write_unlock(&kvm->mmu_lock);
-	kvm_realm_destroy_rtts(kvm, kvm->arch.mmu.pgt->ia_bits);
+	if (kvm->arch.mmu.pgt) {
+		write_lock(&kvm->mmu_lock);
+		unmap_stage2_range(&kvm->arch.mmu, 0, BIT(realm->ia_bits - 1), true);
+		write_unlock(&kvm->mmu_lock);
+		kvm_realm_destroy_rtts(kvm, kvm->arch.mmu.pgt->ia_bits);
+	}
 	/* undelegate and detach dev from realm */
 	realm_destroy_dev_list(realm);
+
+#ifdef CONFIG_HISI_CCA_UB
+	vummu_pa = realm->vummu_pa;
+	if (vummu_pa) {
+		rd = virt_to_phys(realm->rd);
+		if (WARN_ON(rmi_vummu_destroy(rd, vummu_pa)))
+			return;
+		if (WARN_ON(rmi_granule_undelegate(vummu_pa)))
+			return;
+		free_page((unsigned long)phys_to_virt(vummu_pa));
+		realm->vummu_pa = 0;
+	}
+#endif
 #endif
 	realm_put_folios(realm);
 
@@ -1855,11 +1887,13 @@ void _kvm_destroy_realm(struct kvm *kvm)
 
 	rme_vmid_release(realm->vmid);
 
-	for (i = 0; i < pgd_size; i += RMM_PAGE_SIZE) {
-		phys_addr_t pgd_phys = kvm->arch.mmu.pgd_phys + i;
+	if (kvm->arch.mmu.pgd_phys) {
+		for (i = 0; i < pgd_size; i += RMM_PAGE_SIZE) {
+			phys_addr_t pgd_phys = kvm->arch.mmu.pgd_phys + i;
 
-		if (WARN_ON(rmi_granule_undelegate(pgd_phys)))
-			return;
+			if (WARN_ON(rmi_granule_undelegate(pgd_phys)))
+				return;
+		}
 	}
 
 	WRITE_ONCE(realm->state, REALM_STATE_DEAD);

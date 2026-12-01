@@ -10,6 +10,7 @@
 #include <asm/rmi_cmds.h>
 #include <asm/kvm_emulate.h>
 #include <asm/hisi_cca_da.h>
+#include <asm/kvm_rme_hisi_cca.h>
 
 #include "../../../../drivers/iommu/arm/arm-smmu-v3/arm-smmu-v3.h"
 #include "../../../../drivers/iommu/arm/arm-smmu-v3/arm-r-smmu-v3.h"
@@ -1557,3 +1558,108 @@ int ccada_pci_generic_config_write(void __iomem *addr, unsigned char bus_num,
 
 	return rmi_dev_mmio_write(rme_mmio_va_to_pa(addr), bits, val, dev_bdf);
 }
+
+#ifdef CONFIG_HISI_CCA_UB
+int realm_init_vummu(struct realm *realm, u64 base_ipa, u64 top_ipa)
+{
+	phys_addr_t rd_pa = 0;
+	int ret = 0;
+	void *vummu = NULL;
+	struct rmi_vummu_create_params *vummu_create_params = NULL;
+	phys_addr_t vummu_pa = 0;
+	phys_addr_t vummu_create_params_pa;
+	u64 ipa, rtt_end = base_ipa;
+
+	if (!is_support_rme())
+		return -EOPNOTSUPP;
+	if (!realm || !realm->rd)
+		return -EINVAL;
+	if (realm->ummu_event_spi == 0 || realm->ummu_gerror_spi == 0)
+		return 0;
+	if (top_ipa <= base_ipa)
+		return -EINVAL;
+	if ((base_ipa & ~PAGE_MASK) || (top_ipa & ~PAGE_MASK))
+		return -EINVAL;
+
+	rd_pa = virt_to_phys(realm->rd);
+
+	vummu = (void *)__get_free_page(GFP_KERNEL);
+	if (!vummu)
+		return -ENOMEM;
+
+	vummu_pa = virt_to_phys(vummu);
+	ret = rmi_granule_delegate(vummu_pa);
+	if (ret) {
+		pr_warn("%s: rmi_granule_delegate(vummu_pa=%pa) failed: %d\n",
+			__func__, &vummu_pa, ret);
+		rmi_granule_undelegate(vummu_pa);
+		__free_page(vummu);
+		return ret;
+	}
+	/* vummu_pa is now delegated to the realm; every failure below must
+	 * undelegate it (err_undelegate), and once the RMM vUMMU object and its
+	 * RTTs exist they must be torn down too (err_destroy) -- otherwise those
+	 * granules stay realm-owned and leak until RMM is reloaded, and a stale
+	 * vUMMU object makes rmi_realm_destroy() fail (see _kvm_destroy_realm).
+	 */
+
+	vummu_create_params = (struct rmi_vummu_create_params *)__get_free_page(GFP_KERNEL);
+	if (!vummu_create_params) {
+		ret = -ENOMEM;
+		goto err_undelegate;
+	}
+	vummu_create_params_pa = virt_to_phys(vummu_create_params);
+	vummu_create_params->flags = 0;
+	vummu_create_params->reg_base = base_ipa;
+	vummu_create_params->reg_top = top_ipa;
+
+	ret = rmi_vummu_create(rd_pa, vummu_pa, vummu_create_params_pa);
+	if (ret) {
+		pr_warn("%s: rmi_vummu_create(rd=%pa, vummu_pa=%pa) failed: %d\n",
+			__func__, &rd_pa, &vummu_pa, ret);
+		goto err_undelegate;
+	}
+	/* Record the handle as soon as the RMM vUMMU object exists -- not only on
+	 * full success -- so _kvm_destroy_realm() can always reclaim it as a
+	 * backstop if the caller tears the realm down before we finish.
+	 */
+	realm->vummu_pa = vummu_pa;
+
+	for (ipa = base_ipa; ipa < top_ipa; ipa += PAGE_SIZE) {
+		rtt_end = ipa + PAGE_SIZE;
+		ret = realm_create_rtt_levels(realm, ipa, get_start_level(realm),
+						  RMM_RTT_MAX_LEVEL, NULL);
+		if (ret) {
+			pr_warn("%s: realm_create_rtt_levels failed at ipa=%#llx: %d\n",
+				__func__, ipa, ret);
+			goto err_destroy;
+		}
+		cond_resched();
+	}
+	ret = rmi_rtt_arch_dev_map(rd_pa, vummu_pa, base_ipa, top_ipa);
+	if (ret) {
+		pr_warn("%s: rmi_rtt_arch_dev_map(rd=%pa, [%#llx, %#llx)) failed: %d\n",
+			__func__, &rd_pa, base_ipa, top_ipa, ret);
+		goto err_destroy;
+	}
+	free_page((unsigned long)vummu_create_params);
+	return 0;
+
+err_destroy:
+	/* Undo the partially-initialised vUMMU. Tear down the RTT levels we
+	 * built for [base_ipa, rtt_end) (safe on a partial tree -- missing RTTs
+	 * are skipped), then destroy the RMM vUMMU object before undelegating.
+	 */
+	if (rtt_end > base_ipa)
+		WARN_ON(realm_tear_down_rtt_range(realm, base_ipa, rtt_end));
+	realm->vummu_pa = 0;
+	WARN_ON(rmi_vummu_destroy(rd_pa, vummu_pa));
+err_undelegate:
+	WARN_ON(rmi_granule_undelegate(vummu_pa));
+	__free_page(vummu);
+	if (vummu_create_params)
+		free_page((unsigned long)vummu_create_params);
+	return ret;
+}
+#endif
+

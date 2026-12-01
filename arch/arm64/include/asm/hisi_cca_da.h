@@ -79,6 +79,7 @@ int rme_writeq_hook(u64 val, void __iomem *addr, struct pci_dev *pdev);
 void rme_write32be_hook(u32 val, void __iomem *addr, struct pci_dev *pdev);
 void rme_lo_hi_writeq_hook(__u64 val, void __iomem *addr, struct pci_dev *pdev);
 void rme_hi_lo_writeq_hook(__u64 val, void __iomem *addr, struct pci_dev *pdev);
+
 u64 rme_lo_hi_readq_hook(void __iomem *addr, struct pci_dev *pdev);
 void __rme_raw_writel_hook(u32 val, void __iomem *addr, struct pci_dev *pdev);
 int __rme_iowrite64_copy_hook(void __iomem *to, const void *from,
