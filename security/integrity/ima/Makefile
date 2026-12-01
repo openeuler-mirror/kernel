@@ -22,3 +22,4 @@ ima-$(CONFIG_IMA_SECURE_AND_OR_TRUSTED_BOOT) += ima_efi.o
 endif
 
 ima-$(CONFIG_HISI_VIRTCCA_GUEST) += ima_virtcca.o
+ima-$(CONFIG_HISI_CCA) += ima_cca.o

@@ -97,6 +97,26 @@ struct rsi_attestation_token_init_args {
 };
 
 #ifdef CONFIG_HISI_CCA
+/* Read RIM (index 0) or a REM (indices 1-4) through RSI. */
+static inline unsigned long rsi_measurement_read(unsigned long index,
+						 u8 *measurement,
+						 unsigned long size)
+{
+	struct arm_smccc_1_2_regs regs = { 0 };
+
+	if (!measurement || !size || size > 64 || index > 4)
+		return RSI_ERROR_INPUT;
+
+	regs.a0 = SMC_RSI_MEASUREMENT_READ;
+	regs.a1 = index;
+	arm_smccc_1_2_smc(&regs, &regs);
+	if (regs.a0 == RSI_SUCCESS)
+		memcpy(measurement, (u8 *)&regs +
+		       offsetof(struct arm_smccc_1_2_regs, a1), size);
+
+	return regs.a0;
+}
+
 static inline unsigned long rsi_measurement_extend(unsigned long index,
 						    const u8 *measurement,
 						    unsigned long size)
