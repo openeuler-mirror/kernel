@@ -950,6 +950,19 @@ copy_present_page(struct vm_area_struct *dst_vma, struct vm_area_struct *src_vma
 	return 0;
 }
 
+static inline unsigned int special_pte_batch(struct vm_area_struct *src_vma,
+					     pte_t *src_pte, pte_t pte,
+					     unsigned int max_nr)
+{
+	if (!pte_special(pte))
+		return 1;
+
+	if (!(src_vma->vm_flags & VM_PFNMAP))
+		return 1;
+
+	return min(pte_batch_hint(src_pte, pte), max_nr);
+}
+
 static __always_inline void __copy_present_ptes(struct vm_area_struct *dst_vma,
 		struct vm_area_struct *src_vma, pte_t *dst_pte, pte_t *src_pte,
 		pte_t pte, unsigned long addr, int nr)
@@ -991,8 +1004,12 @@ copy_present_ptes(struct vm_area_struct *dst_vma, struct vm_area_struct *src_vma
 	int err, nr;
 
 	page = vm_normal_page(src_vma, addr, pte);
-	if (unlikely(!page))
-		goto copy_pte;
+	if (unlikely(!page)) {
+		nr = special_pte_batch(src_vma, src_pte, pte, max_nr);
+		__copy_present_ptes(dst_vma, src_vma, dst_pte, src_pte, pte,
+				    addr, nr);
+		return nr;
+	}
 
 	folio = page_folio(page);
 
@@ -1048,7 +1065,6 @@ copy_present_ptes(struct vm_area_struct *dst_vma, struct vm_area_struct *src_vma
 		rss[mm_counter_file(folio)]++;
 	}
 
-copy_pte:
 	__copy_present_ptes(dst_vma, src_vma, dst_pte, src_pte, pte, addr, 1);
 	return 1;
 }
@@ -2560,14 +2576,22 @@ static int remap_pte_range(struct mm_struct *mm, pmd_t *pmd,
 		return -ENOMEM;
 	arch_enter_lazy_mmu_mode();
 	do {
-		BUG_ON(!pte_none(ptep_get(pte)));
-		if (!pfn_modify_allowed(pfn, prot)) {
-			err = -EACCES;
-			break;
+		unsigned long size = arch_remap_pte_range_map_size(addr, end, pfn);
+		unsigned int nr = PFN_DOWN(size), i;
+
+		for (i = 0; i < nr; i++) {
+			BUG_ON(!pte_none(ptep_get(pte + i)));
+			if (!pfn_modify_allowed(pfn + i, prot)) {
+				err = -EACCES;
+				goto out;
+			}
 		}
-		set_pte_at(mm, addr, pte, pte_mkspecial(pfn_pte(pfn, prot)));
-		pfn++;
-	} while (pte++, addr += PAGE_SIZE, addr != end);
+		set_ptes(mm, addr, pte, pte_mkspecial(pfn_pte(pfn, prot)), nr);
+		pfn += nr;
+		pte += nr;
+		addr += size;
+	} while (addr != end);
+out:
 	arch_leave_lazy_mmu_mode();
 	pte_unmap_unlock(mapped_pte, ptl);
 	return err;

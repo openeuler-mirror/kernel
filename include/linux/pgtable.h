@@ -276,6 +276,14 @@ static inline void set_ptes(struct mm_struct *mm, unsigned long addr,
 #endif
 #define set_pte_at(mm, addr, ptep, pte) set_ptes(mm, addr, ptep, pte, 1)
 
+#ifndef arch_remap_pte_range_map_size
+static inline unsigned long arch_remap_pte_range_map_size(unsigned long addr,
+					unsigned long end, unsigned long pfn)
+{
+	return PAGE_SIZE;
+}
+#endif
+
 #ifndef __HAVE_ARCH_PTEP_SET_ACCESS_FLAGS
 extern int ptep_set_access_flags(struct vm_area_struct *vma,
 				 unsigned long address, pte_t *ptep,
