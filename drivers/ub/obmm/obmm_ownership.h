@@ -85,7 +85,7 @@ static inline unsigned long vm_flags_to_mem_state(vm_flags_t vm_flags, bool cach
 	return access;
 }
 
-/* Convert access bits to vm_flags (R/W only, preserves existing EXEC) */
+/* Convert access bits to vm_flags, including executable permission. */
 vm_flags_t access_to_vm_flags(uint8_t access);
 uint8_t merge_cache_ops(uint8_t ops1, uint8_t ops2);
 /*

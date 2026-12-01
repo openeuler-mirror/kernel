@@ -81,6 +81,7 @@ int update_vma_perm_count(struct obmm_region *reg,
 	struct obmm_ownership_info *ownership = reg->ownership_info;
 	uint8_t combined_ops = OBMM_SHM_CACHE_NONE, op;
 	unsigned long start_idx, nentries, i;
+	bool has_none = false;
 	int ret;
 
 	if (cache_ops)
@@ -101,8 +102,18 @@ int update_vma_perm_count(struct obmm_region *reg,
 				*done_npages = ownership_nentries_to_npages(reg, i);
 			return ret;
 		}
+		if (op == OBMM_SHM_CACHE_NONE)
+			has_none = true;
 		combined_ops = merge_cache_ops(combined_ops, op);
 	}
+
+	/* merge_cache_ops() absorbs NONE, so an INVAL chosen by one page would
+	 * also be applied to a page whose own transition asked for nothing --
+	 * and that page may still have an active writer's dirty lines in cache.
+	 * Escalate to a clean+invalidate, which is always safe.
+	 */
+	if (combined_ops == OBMM_SHM_CACHE_INVAL && has_none)
+		combined_ops = OBMM_SHM_CACHE_WB_INVAL;
 
 	if (cache_ops)
 		*cache_ops = combined_ops;
@@ -110,14 +121,14 @@ int update_vma_perm_count(struct obmm_region *reg,
 	return 0;
 }
 
-/* Convert access bits to vm_flags (R/W only, preserves existing EXEC) */
+/* Convert access bits to vm_flags, including executable permission. */
 vm_flags_t access_to_vm_flags(uint8_t access)
 {
 	switch (access & OBMM_SHM_MEM_ACCESS_MASK) {
 	case OBMM_SHM_MEM_READWRITE:
 		return VM_READ | VM_WRITE | VM_MAYREAD | VM_MAYWRITE;
 	case OBMM_SHM_MEM_READEXEC:
-		return VM_READ | VM_MAYREAD;
+		return VM_READ | VM_MAYREAD | VM_EXEC;
 	case OBMM_SHM_MEM_READONLY:
 		return VM_READ | VM_MAYREAD;
 	default:

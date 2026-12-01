@@ -31,9 +31,55 @@ static struct device *obmm_shm_rootdev;
 static void obmm_vma_open(struct vm_area_struct *vma)
 {
 	struct obmm_region *reg = vma->vm_file->private_data;
+	struct vm_area_struct *other;
+	uint8_t access;
+	int ret;
 
 	/* atomic to avoid deadlock: update_range holds state_mutex when calling split_vma */
 	atomic_inc(&reg->mmap_count);
+
+	/*
+	 * ->open() is only called for a VMA the kernel derived from an
+	 * existing one, while ->close() releases the ownership counters of
+	 * the VMA's *current* range.  The two derivations need opposite
+	 * treatment:
+	 *
+	 *  - split_vma(): the new VMA is carved out of a VMA that is still in
+	 *    the tree.  The parent's range shrinks when the split completes,
+	 *    so its later ->close() releases only the remaining range and the
+	 *    two closes together partition the range charged at mmap().
+	 *    Charging here as well would over-count the carved-out range for
+	 *    the rest of the region's life.
+	 *
+	 *  - copy_vma() (mremap move): the VMA is duplicated at an address
+	 *    range copy_vma() verified to be empty, and the source keeps its
+	 *    own range.  Until one of them dies the same region pages are
+	 *    covered twice, so the copy must own a counter reference;
+	 *    otherwise the ->close() that mremap's rollback (or a failed
+	 *    vma_link()) runs on the copy would drop the reference the source
+	 *    still holds.
+	 *
+	 * Split and copy are told apart by the address range: at split time
+	 * the new VMA is still inside the parent, whereas a copy never
+	 * intersects an existing VMA.  (fork() also calls ->open(), after
+	 * linking the VMA, but OBMM VMAs are VM_DONTCOPY.)
+	 */
+	other = find_vma_intersection(vma->vm_mm, vma->vm_start, vma->vm_end);
+	if (other && other != vma)
+		return;
+
+	if (vma->vm_file->f_flags & O_SYNC)
+		return;
+
+	access = vm_flags_to_access(vma->vm_flags);
+	mutex_lock(&reg->state_mutex);
+	ret = update_vma_perm_count(reg, vma->vm_pgoff,
+				    (vma->vm_end - vma->vm_start) >> PAGE_SHIFT,
+				    OBMM_SHM_MEM_NO_ACCESS, access, NULL, NULL);
+	mutex_unlock(&reg->state_mutex);
+	if (ret)
+		pr_err("vma open: failed to take ownership counters: vma=[%#lx, %#lx) ret=%pe\n",
+		       vma->vm_start, vma->vm_end, ERR_PTR(ret));
 }
 
 static void obmm_vma_close(struct vm_area_struct *vma)
@@ -42,25 +88,31 @@ static void obmm_vma_close(struct vm_area_struct *vma)
 	uint8_t access = vm_flags_to_access(vma->vm_flags);
 	unsigned long region_pgoff = vma->vm_pgoff;
 	unsigned long npages = (vma->vm_end - vma->vm_start) >> PAGE_SHIFT;
-	uint8_t cache_ops;
+	uint8_t cache_ops = OBMM_SHM_CACHE_NONE;
 	int ret;
 
 	mutex_lock(&reg->state_mutex);
 
-	/* NO_ACCESS target only decrements counters, which cannot overflow */
-	(void)update_vma_perm_count(reg, region_pgoff, npages, access, OBMM_SHM_MEM_NO_ACCESS,
-				    &cache_ops, NULL);
-
-	/* Skip the flush while a switch is transitional: the backend is
-	 * mid-swap and gap-scoped mappings may own the dirty lines (the
-	 * decrement above still runs; STRANDED has no backend).
+	/* Only cacheable mappings take ownership counters at mmap time.  Use
+	 * the VMA's own O_SYNC flag, exactly like the mmap side, so an O_SYNC
+	 * VMA on a region that once had a cacheable one cannot decrement the
+	 * counters (uint16 wrap to 65535).
 	 */
-	if (cache_ops != OBMM_SHM_CACHE_NONE && reg->mmap_mode == OBMM_MMAP_NORMAL &&
-	    !obmm_switch_state_transitional(READ_ONCE(reg->switch_state))) {
-		ret = obmm_region_flush_range(reg, region_pgoff << PAGE_SHIFT,
-					      npages << PAGE_SHIFT, cache_ops);
-		if (ret)
-			pr_err("vma close: cache flush failed: %d\n", ret);
+	if (!(vma->vm_file->f_flags & O_SYNC)) {
+		(void)update_vma_perm_count(reg, region_pgoff, npages, access,
+					    OBMM_SHM_MEM_NO_ACCESS, &cache_ops, NULL);
+
+		/* Skip the flush while a switch is transitional: the backend is
+		 * mid-swap and gap-scoped mappings may own the dirty lines (the
+		 * decrement above still runs; STRANDED has no backend).
+		 */
+		if (cache_ops != OBMM_SHM_CACHE_NONE &&
+		    !obmm_switch_state_transitional(READ_ONCE(reg->switch_state))) {
+			ret = obmm_region_flush_range(reg, region_pgoff << PAGE_SHIFT,
+						      npages << PAGE_SHIFT, cache_ops);
+			if (ret)
+				pr_err("vma close: cache flush failed: %d\n", ret);
+		}
 	}
 
 	if (atomic_dec_and_test(&reg->mmap_count)) {
@@ -94,7 +146,7 @@ static bool validate_update_info(const struct obmm_region *region,
 				 bool cacheable)
 {
 	if (!cacheable) {
-		pr_err("Ownership operation is not applicable to o-sync mmap %d.\n",
+		pr_err("Ownership update is not supported on an O_SYNC fd (region %d).\n",
 		       region->regionid);
 		return false;
 	}
@@ -572,11 +624,13 @@ static pgprot_t mem_state_to_pgprot(unsigned long mem_state)
 		pgprot = PAGE_NONE;
 	}
 
-	/* modify cacheability attribute if necessary */
+	/* mmap can pass NORMAL, NORMAL_NC, or CACHE_RESV for PROT_NONE
+	 * (PAGE_NONE); DEVICE never reaches here because mmap does not
+	 * produce it and validate_state() rejects it. Only NORMAL_NC needs
+	 * write-combine.
+	 */
 	if ((mem_state & OBMM_SHM_MEM_CACHE_MASK) == OBMM_SHM_MEM_NORMAL_NC)
 		pgprot = pgprot_writecombine(pgprot);
-	else if ((mem_state & OBMM_SHM_MEM_CACHE_MASK) == OBMM_SHM_MEM_DEVICE)
-		pgprot = pgprot_noncached(pgprot);
 
 	return pgprot;
 }
@@ -737,9 +791,14 @@ static int obmm_shm_fops_mmap(struct file *file, struct vm_area_struct *vma)
 		return -EINVAL;
 	}
 
-	/* VM_IO | VM_DONTDUMP mirror remap_pfn_range(); PTEs arrive on fault */
+	/* VM_IO | VM_DONTDUMP mirror remap_pfn_range(); PTEs arrive on fault.
+	 * Only MAP_SHARED is supported: keep VM_SHARED even though the kernel
+	 * clears it for a shared mapping of a read-only file, otherwise a
+	 * later UPDATE_RANGE write grant would turn this PFNMAP VMA into a
+	 * COW mapping and trip vmf_insert_pfn's BUG_ON.
+	 */
 	set_flags = VM_DONTCOPY | VM_DONTEXPAND | VM_LOCKED | VM_PFNMAP |
-		    VM_IO | VM_DONTDUMP;
+		    VM_IO | VM_DONTDUMP | VM_SHARED;
 	vm_flags_set(vma, set_flags);
 	cacheable = !o_sync;
 	mem_state = vm_flags_to_mem_state(vma->vm_flags, cacheable);
@@ -850,25 +909,32 @@ err_mutex_unlock:
 
 static bool validate_state(uint8_t mem_state)
 {
+	uint8_t cache_bits, access;
+
 	if (mem_state & ~(OBMM_SHM_MEM_CACHE_MASK | OBMM_SHM_MEM_ACCESS_MASK)) {
-		pr_err("Invalid mem_state: %#x", mem_state);
+		pr_err("Invalid mem_state: %#x\n", mem_state);
 		return false;
 	}
 
-	if ((mem_state & OBMM_SHM_MEM_CACHE_MASK) == OBMM_SHM_MEM_CACHE_RESV) {
-		pr_err("Invalid mem_state: %#x -- reserved cacheability", mem_state);
+	cache_bits = mem_state & OBMM_SHM_MEM_CACHE_MASK;
+	access = mem_state & OBMM_SHM_MEM_ACCESS_MASK;
+
+	/* UPDATE_RANGE only supports cacheable mappings: NORMAL, plus
+	 * NORMAL_NC for the PROT_NONE encoding libobmm uses. DEVICE was
+	 * never produced by mmap and must not be accepted from the raw
+	 * ioctl.
+	 */
+	if (cache_bits == OBMM_SHM_MEM_CACHE_RESV ||
+	    cache_bits == OBMM_SHM_MEM_DEVICE) {
+		pr_err("Invalid mem_state: %#x -- unsupported cacheability\n", mem_state);
 		return false;
 	}
 
-	if (((mem_state & OBMM_SHM_MEM_ACCESS_MASK) == OBMM_SHM_MEM_READEXEC) &&
-	    ((mem_state & OBMM_SHM_MEM_CACHE_MASK) == OBMM_SHM_MEM_DEVICE ||
-	     (mem_state & OBMM_SHM_MEM_CACHE_MASK) == OBMM_SHM_MEM_NORMAL_NC)) {
-		pr_err("NC memory cannot be executable\n");
-		return false;
-	}
-
-	if ((mem_state & OBMM_SHM_MEM_CACHE_MASK) == OBMM_SHM_MEM_NORMAL_NC &&
-	    (mem_state & OBMM_SHM_MEM_ACCESS_MASK) != OBMM_SHM_MEM_NO_ACCESS) {
+	/* Non-cacheable is only valid as PROT_NONE (no access). This also
+	 * rejects READEXEC, so NC memory can never be executable.
+	 */
+	if (cache_bits == OBMM_SHM_MEM_NORMAL_NC &&
+	    access != OBMM_SHM_MEM_NO_ACCESS) {
 		pr_err("Cannot set cacheable region to accessible but non-cacheable state\n");
 		return false;
 	}
@@ -966,19 +1032,16 @@ static bool validate_ownership_perm(struct file *file,
 				    const struct obmm_cmd_update_range *update_info)
 {
 	uint8_t access_param = update_info->mem_state & OBMM_SHM_MEM_ACCESS_MASK;
-	vm_flags_t tmp_vmflags = VM_NONE;
 
-	if (access_param == OBMM_SHM_MEM_READONLY)
-		tmp_vmflags |= VM_READ;
-	if (access_param == OBMM_SHM_MEM_READWRITE)
-		tmp_vmflags |= (VM_READ | VM_WRITE);
-	if (access_param == OBMM_SHM_MEM_READEXEC)
-		tmp_vmflags |= (VM_READ | VM_EXEC);
-	return validate_perm(file, tmp_vmflags);
+	return validate_perm(file, access_to_vm_flags(access_param));
 }
 
-/* Mask of vm_flags that ownership update is allowed to modify */
-#define OBMM_UPDATE_VM_FLAGS_MASK (VM_READ | VM_WRITE | VM_MAYREAD | VM_MAYWRITE)
+/* Mask of vm_flags that ownership update is allowed to modify. VM_EXEC is
+ * included so an access downgrade drops executable permission exactly like
+ * mprotect() would; READEXEC is the only request that sets it again.
+ */
+#define OBMM_UPDATE_VM_FLAGS_MASK \
+	(VM_READ | VM_WRITE | VM_MAYREAD | VM_MAYWRITE | VM_EXEC)
 
 static long obmm_shm_update_range(struct file *file,
 				  const struct obmm_cmd_update_range *update_info)
@@ -990,7 +1053,7 @@ static long obmm_shm_update_range(struct file *file,
 	vm_flags_t new_vm_flags, old_vm_flags;
 	unsigned long cursor, region_pgoff, npages, modified_end;
 	unsigned long region_offset, length, done_npages;
-	uint8_t cache_ops, flush_op, old_mem_state, cache_bits;
+	uint8_t cache_ops, flush_op, old_mem_state;
 	bool cacheable;
 	int ret;
 
@@ -1010,9 +1073,12 @@ static long obmm_shm_update_range(struct file *file,
 	    !obmm_is_valid_cache_ops(update_info->cache_ops))
 		return -EINVAL;
 
+	/* validate_state() has pinned mem_state down to one of: NORMAL with
+	 * any access, or NORMAL_NC | NO_ACCESS (libobmm's PROT_NONE). So the
+	 * access bits below are the only part this update can change.
+	 */
 	new_access = update_info->mem_state & OBMM_SHM_MEM_ACCESS_MASK;
 	new_vm_flags = access_to_vm_flags(new_access);
-	cache_bits = update_info->mem_state & OBMM_SHM_MEM_CACHE_MASK;
 
 	mmap_write_lock(mm);
 	mutex_lock(&reg->state_mutex);
@@ -1024,6 +1090,20 @@ static long obmm_shm_update_range(struct file *file,
 	if (ret)
 		goto err_state_gate;
 
+	/* UPDATE_RANGE only handles cacheable mappings. The ioctl fd's
+	 * O_SYNC need not be the fd the target VMAs were mapped with, so
+	 * check the region's mode as well: an O_SYNC-mapped region is
+	 * refused here. INIT passes so that an unmapped range ends up as
+	 * -EFAULT in the traversal below.
+	 */
+	if (reg->mmap_mode != OBMM_MMAP_INIT &&
+	    reg->mmap_mode != OBMM_MMAP_NORMAL) {
+		pr_err("update range: fd cacheability does not match mapped mode %d\n",
+		       reg->mmap_mode);
+		ret = -EPERM;
+		goto err_state_gate;
+	}
+
 	/*
 	 * Phase 1: Single traversal - split, update, and flush per VMA
 	 *
@@ -1031,7 +1111,7 @@ static long obmm_shm_update_range(struct file *file,
 	 * 1. Validate continuity and ownership
 	 * 2. Split VMA at range boundaries if needed
 	 * 3. Update ownership counters and vm_flags
-	 * 4. Execute cache flush for this VMA
+	 * 4. Revoke the PTE/TLB permissions, then run the cache flush
 	 *
 	 * Rollback tracks modified_end to know which VMAs need restoration.
 	 */
@@ -1073,6 +1153,17 @@ static long obmm_shm_update_range(struct file *file,
 				       update_info->end, ret);
 				goto rollback;
 			}
+		}
+
+		/* Executable access needs the VMA to be allowed to become
+		 * executable, exactly like mprotect(PROT_EXEC); the PTE rewrite
+		 * below installs exec protection from mem_state.
+		 */
+		if (new_access == OBMM_SHM_MEM_READEXEC &&
+		    !(vma->vm_flags & VM_MAYEXEC)) {
+			pr_err("update range: VMA is not allowed to be executable\n");
+			ret = -EPERM;
+			goto rollback;
 		}
 
 		/*
@@ -1122,28 +1213,35 @@ static long obmm_shm_update_range(struct file *file,
 		vm_flags_set(vma, new_vm_flags & OBMM_UPDATE_VM_FLAGS_MASK);
 		vma->vm_page_prot = mem_state_to_pgprot(update_info->mem_state);
 
-		/* Determine flush operation for this VMA */
+		/* Determine flush operation for this VMA. The mapping mode is
+		 * always NORMAL here: validate_update_info() rejects an O_SYNC
+		 * fd, the mode check rejects an OSYNC region, and an INIT region
+		 * has no VMA to walk.
+		 */
 		if (update_info->cache_ops != OBMM_SHM_CACHE_INFER)
 			flush_op = update_info->cache_ops;  /* User-specified */
-		else if (cache_ops != OBMM_SHM_CACHE_NONE &&
-			 reg->mmap_mode == OBMM_MMAP_NORMAL)
+		else if (cache_ops != OBMM_SHM_CACHE_NONE)
 			flush_op = cache_ops;  /* INFER: per-VMA precise result */
 		else
 			flush_op = OBMM_SHM_CACHE_NONE;
+
+		/* Revoke first: rewrite the PTE/PMD and invalidate the TLB
+		 * before the cache maintenance below, so a writer using a stale
+		 * TLB entry cannot dirty a line after its range was flushed.
+		 */
+		ret = update_vma_page_range(vma, update_info->mem_state);
+		if (ret) {
+			pr_err("Failed to update page tables: vma=[%#lx, %#lx) mem_state=%#x ret=%d\n",
+			       vma->vm_start, vma->vm_end, update_info->mem_state, ret);
+			goto rollback;
+		}
+		obmm_flush_tlb(mm);
 
 		/* Execute cache flush immediately for this VMA */
 		if (flush_op != OBMM_SHM_CACHE_NONE) {
 			ret = obmm_region_flush_range(reg, region_offset, length, flush_op);
 			if (ret)
 				goto rollback;
-		}
-
-		/* Update page tables for this VMA */
-		ret = update_vma_page_range(vma, update_info->mem_state);
-		if (ret) {
-			pr_err("Failed to update page tables: vma=[%#lx, %#lx) mem_state=%#x ret=%d\n",
-			       vma->vm_start, vma->vm_end, update_info->mem_state, ret);
-			goto rollback;
 		}
 
 		cursor = vma->vm_end;
@@ -1156,8 +1254,6 @@ static long obmm_shm_update_range(struct file *file,
 		ret = -EFAULT;
 		goto rollback;
 	}
-
-	obmm_flush_tlb(mm);
 
 	mutex_unlock(&reg->state_mutex);
 	mmap_write_unlock(mm);
@@ -1193,15 +1289,19 @@ rollback:
 		vm_flags_clear(vma, OBMM_UPDATE_VM_FLAGS_MASK);
 		vm_flags_set(vma, old_vm_flags & OBMM_UPDATE_VM_FLAGS_MASK);
 
-		/* Restore vm_page_prot */
-		old_mem_state = old_access | cache_bits;
+		/* Restore vm_page_prot with the region's mapped cacheability,
+		 * not this request's: only a cacheable mapping can reach here,
+		 * and PROT_NONE arrives as NORMAL_NC | NO_ACCESS -- reusing
+		 * cache_bits would install a non-cacheable protection for a
+		 * writable VMA during the rollback.
+		 */
+		old_mem_state = old_access | OBMM_SHM_MEM_NORMAL;
 		vma->vm_page_prot = mem_state_to_pgprot(old_mem_state);
 
 		/*
-		 * Restore page tables.
-		 * Note: If failure occurred before page table update (e.g., cache flush
-		 * failed), this operation is redundant but harmless - it simply sets
-		 * the page tables to their original values.
+		 * Restore page tables.  If this VMA was not updated yet (failure
+		 * before update_vma_page_range()), the rewrite is a no-op;
+		 * otherwise it installs the old protection again.
 		 */
 		update_vma_page_range(vma, old_mem_state);
 
