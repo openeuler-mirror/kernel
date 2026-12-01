@@ -7,6 +7,7 @@
 #include <linux/dma-mapping.h>
 #include <linux/dma-map-ops.h>
 #include <linux/iommu.h>
+#include <asm/realm_guest.h>
 #include <ub/ubus/ubus.h>
 
 static const struct iommu_ops *ub_bus_type_iommu_ops;
@@ -123,6 +124,8 @@ static int ub_hybrid_dma_configure(struct device *dev, enum dev_dma_attr attr)
 		return -EPROBE_DEFER;
 
 	arch_setup_dma_ops(dev, 0, U64_MAX, attr == DEV_DMA_COHERENT);
+
+	enable_swiotlb_for_realm_dev(dev, false);
 
 	return 0;
 }

@@ -152,10 +152,10 @@ int ccada_ub_share_queue(struct device *dev, void **addr, size_t size,
 	if (ret) {
 		dev_err(dev, "failed to share UB controller queue, size=%zu ret=%d\n",
 			size, ret);
-		/* Restore any partially converted range before freeing it. */
-		if (!set_memory_encrypted((unsigned long)entry, PFN_UP(size)))
-			dma_free_coherent(dev, size, entry, *dma_addr);
-		*addr = NULL;
+		/* Restore any partially converted range; caller releases it. */
+		if (set_memory_encrypted((unsigned long)entry, PFN_UP(size)))
+			dev_warn(dev, "failed to re-encrypt UB queue, size=%zu\n",
+				 size);
 		return ret;
 	}
 
@@ -165,7 +165,8 @@ int ccada_ub_share_queue(struct device *dev, void **addr, size_t size,
 }
 EXPORT_SYMBOL_GPL(ccada_ub_share_queue);
 
-int ccada_ub_unshare_queue(void *addr, size_t size, dma_addr_t *dma_addr)
+int ccada_ub_unshare_queue(struct device *dev, void *addr, size_t size,
+			   dma_addr_t *dma_addr)
 {
 	int ret;
 
@@ -173,11 +174,16 @@ int ccada_ub_unshare_queue(void *addr, size_t size, dma_addr_t *dma_addr)
 		return 0;
 
 	ret = set_memory_encrypted((unsigned long)addr, PFN_UP(size));
-	if (ret)
-		return ret;
-
+	/*
+	 * Keep the DMA address canonical in every outcome so the caller can
+	 * always release the buffer with it, even when re-encryption failed.
+	 */
 	*dma_addr = dma_addr_canonical(*dma_addr);
-	return 0;
+	if (ret)
+		dev_err(dev, "failed to unshare UB queue, size=%zu ret=%d\n",
+			size, ret);
+
+	return ret;
 }
 EXPORT_SYMBOL_GPL(ccada_ub_unshare_queue);
 #endif

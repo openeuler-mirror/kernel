@@ -6,6 +6,9 @@
 #define pr_fmt(fmt) "ubus hisi msg: " fmt
 
 #include <linux/delay.h>
+#ifdef CONFIG_HISI_CCADA_GUEST
+#include <asm/realm_ub.h>
+#endif
 
 #include "../../ubus.h"
 #include "../../msg.h"
@@ -827,6 +830,10 @@ int hi_msg_device_probe(struct ub_bus_controller *ubc)
 	hmc->irq_handler = hi_bus_drv_msg_irq_handler;
 	snprintf(hmc->queue_name, HI_MSG_INT_NAME_LEN, "hi_msgq%u-%d",
 		 ubc->ctl_no, MSGQ_USER_BUS_DRV);
+
+#ifdef CONFIG_HISI_CCADA_GUEST
+	ccada_ub_setup_controller(dev);
+#endif
 
 	ret = hi_msg_queue_init(hmd);
 	if (ret) {
