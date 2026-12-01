@@ -30,6 +30,7 @@
 
 #include <linux/i2c.h>
 #include <linux/i2c-algo-bit.h>
+#include <linux/iosys-map.h>
 #include <linux/io.h>
 #include <linux/types.h>
 
@@ -53,6 +54,8 @@
 #define PCI_CHIP_AST2100 0x2010
 
 #define __AST_CHIP(__gen, __index)	((__gen) << 16 | (__index))
+
+extern int ast_shmem;
 
 enum ast_chip {
 	/* 1st gen */
@@ -130,7 +133,8 @@ enum ast_tx_chip {
 struct ast_plane {
 	struct drm_plane base;
 
-	void __iomem *vaddr;
+	struct drm_gem_vram_object *gbo;
+	struct iosys_map map;
 	u64 offset;
 	unsigned long size;
 };
