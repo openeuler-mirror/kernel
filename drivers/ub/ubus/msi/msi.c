@@ -9,6 +9,8 @@
 #include <linux/irqdomain.h>
 #include <linux/interrupt.h>
 
+#include <asm/realm_ub.h>
+
 unsigned int ub_irq_calc_affinity_vectors(unsigned int minvec,
 					  unsigned int maxvec,
 					  const struct irq_affinity *affd)
@@ -276,6 +278,8 @@ static void ub_int_type2_set_msg(struct msi_desc *entry, struct msi_msg *msg)
 		WARN_ON(1);
 		return;
 	}
+
+	rme_ub_dev_fix_msi_address(entry, msg);
 
 	addr_base = ub_intr_find_one_addr(msg, entry, &is_new);
 	if (addr_base) {

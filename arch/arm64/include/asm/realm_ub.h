@@ -13,7 +13,8 @@ struct msi_msg;
 void ccada_ub_setup_controller(struct device *dev);
 int ccada_ub_share_queue(struct device *dev, void **addr, size_t size,
 			 dma_addr_t *dma_addr);
-int ccada_ub_unshare_queue(void *addr, size_t size, dma_addr_t *dma_addr);
+int ccada_ub_unshare_queue(struct device *dev, void *addr, size_t size,
+			   dma_addr_t *dma_addr);
 #else
 static inline void ccada_ub_setup_controller(struct device *dev) {}
 static inline int ccada_ub_share_queue(struct device *dev, void **addr,
@@ -21,8 +22,8 @@ static inline int ccada_ub_share_queue(struct device *dev, void **addr,
 {
 	return 0;
 }
-static inline int ccada_ub_unshare_queue(void *addr, size_t size,
-				       dma_addr_t *dma_addr)
+static inline int ccada_ub_unshare_queue(struct device *dev, void *addr,
+				       size_t size, dma_addr_t *dma_addr)
 {
 	return 0;
 }
