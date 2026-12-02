@@ -76,6 +76,8 @@ int ubcore_h2d_write_sync_send(struct ubcore_h2d_context *ctx,
 /* ubcore_h2d_query.c */
 int ubcore_h2d_set_log_level_register_opt(void);
 void ubcore_h2d_set_log_level_unregister_opt(void);
+int ubcore_h2d_set_ratelimit_burst_register_opt(void);
+void ubcore_h2d_set_ratelimit_burst_unregister_opt(void);
 int ubcore_h2d_query_res_register_opt(void);
 void ubcore_h2d_query_res_unregister_opt(void);
 int ubcore_h2d_tpid_list_register_opt(void);

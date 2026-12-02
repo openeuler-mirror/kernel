@@ -43,6 +43,7 @@ ubcore_h2d_query_key_from_cmd(struct ubcore_h2d_query_key *key,
 
 /* Host-Side Interfaces */
 int ubcore_h2d_set_log_level(uint32_t npu_id, uint32_t level);
+int ubcore_h2d_set_ratelimit_burst(uint32_t npu_id, uint32_t burst);
 
 /*
  * Query resource info of the npu-side device addressed by npu_id: same

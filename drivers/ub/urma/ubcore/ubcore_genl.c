@@ -63,6 +63,7 @@ static const struct nla_policy ubcore_policy[NUM_UBCORE_ATTR] = {
 	[UBCORE_ATTR_TPID]            = { .type = NLA_U64 },
 	[UBCORE_ATTR_NPU_ID]          = { .type = NLA_U32 },
 	[UBCORE_ATTR_LOG_LEVEL]       = { .type = NLA_U32 },
+	[UBCORE_ATTR_RATELIMIT_BURST] = { .type = NLA_U32 },
 };
 
 static const struct genl_ops ubcore_genl_ops[] = {
@@ -257,6 +258,13 @@ static const struct genl_ops ubcore_genl_ops[] = {
 		.maxattr = ARRAY_SIZE(ubcore_policy) - 1,
 		.flags = GENL_ADMIN_PERM,
 		.doit = ubcore_h2d_set_log_level_ops,
+	},
+	{
+		.cmd = UBCORE_CMD_H2D_SET_RATELIMIT_BURST,
+		.policy = ubcore_policy,
+		.maxattr = ARRAY_SIZE(ubcore_policy) - 1,
+		.flags = GENL_ADMIN_PERM,
+		.doit = ubcore_h2d_set_ratelimit_burst_ops,
 	},
 };
 
