@@ -89,7 +89,7 @@ static int __init ubcore_init(void)
 
 	ret = ubcore_genl_init();
 	if (ret != 0) {
-		(void)pr_err("Failed to ubcore genl init\n");
+		ubcore_log_err_rl("Failed to ubcore genl init\n");
 		goto genl_init;
 	}
 
@@ -110,7 +110,7 @@ static int __init ubcore_init(void)
 
 	ret = ubcm_init();
 	if (ret != 0) {
-		pr_err("Failed to init ubcm, ret: %d.\n", ret);
+		ubcore_log_err_rl("Failed to init ubcm, ret: %d.\n", ret);
 		goto ubcm;
 	}
 
@@ -124,7 +124,7 @@ static int __init ubcore_init(void)
 
 	ret = ubmgr_init();
 	if (ret != 0) {
-		pr_err("Failed to init ubmgr, ret: %d.\n", ret);
+		ubcore_log_err_rl("Failed to init ubmgr, ret: %d.\n", ret);
 		goto ubmgr;
 	}
 
