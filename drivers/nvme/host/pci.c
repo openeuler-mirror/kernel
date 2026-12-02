@@ -1938,6 +1938,7 @@ static void nvme_map_cmb(struct nvme_dev *dev)
 	unit_size = nvme_cmb_size_unit(dev);
 	if (!unit_size)
 		return;
+	size = unit_size * nvme_cmb_size(dev);
 	offset = unit_size * NVME_CMB_OFST(dev->cmbloc);
 	bar = NVME_CMB_BIR(dev->cmbloc);
 	bar_size = pci_resource_len(pdev, bar);
