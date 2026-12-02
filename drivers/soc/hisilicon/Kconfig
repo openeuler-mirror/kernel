@@ -66,17 +66,6 @@ config HISI_SOC_L3C
 	  This driver can be built as a module. If so, the module will be
 	  called hisi_soc_l3c.
 
-config HISI_SOC_HHA
-	tristate "HiSilicon Hydra Home Agent (HHA) device driver"
-	depends on ARM64 && ACPI || COMPILE_TEST
-	depends on HISI_SOC_CACHE
-	help
-	  The Hydra Home Agent (HHA) is responsible of cache coherency
-	  on SoC. This drivers provides cache maintenance functions of HHA.
-
-	  This driver can be built as a module. If so, the module will be
-	  called hisi_soc_hha.
-
 config HISI_MEM_RAS
        tristate "Add RAS support for Hisilicon memory device"
        depends on ACPI
