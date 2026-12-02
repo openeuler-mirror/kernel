@@ -197,33 +197,34 @@ static void udma_dfx_delete_seg(struct udma_dev *udma_dev, uint32_t token_id,
 	write_unlock(&udma_dev->dfx_info->seg.rwlock);
 }
 
-static struct page *va_to_page(struct udma_dev *dev, uint64_t va)
+static struct page *va_to_page(struct udma_context *ctx, uint64_t va)
 {
 	struct page *page = NULL;
 	uint64_t pfn;
 
-	if (!remap_va_to_pfn(dev, va, &pfn))
+	if (!remap_va_to_pfn(ctx, va, &pfn))
 		return NULL;
 
 	if (!pfn_valid(pfn)) {
-		udma_err_rl(dev->dev, "invalid PFN=0x%llx.\n", pfn);
+		udma_err_rl(ctx->dev->dev, "invalid PFN=0x%llx.\n", pfn);
 		return NULL;
 	}
 
 	page = pfn_to_page(pfn);
 	if (!page || PageReserved(page)) {
-		udma_err_rl(dev->dev, "invalid page structure for PFN=0x%llx.\n", pfn);
+		udma_err_rl(ctx->dev->dev, "invalid page structure for PFN=0x%llx.\n", pfn);
 		return NULL;
 	}
 
 	return page;
 }
 
-static int udma_get_user_page(struct udma_dev *dev, struct udma_segment *seg,
+static int udma_get_user_page(struct udma_context *ctx, struct udma_segment *seg,
 			      struct vm_area_struct *vma)
 {
 	uint64_t page_left = udma_cal_npages(seg->addr, seg->length);
 	uint64_t arr_num = PAGE_SIZE / sizeof(struct page *);
+	struct udma_dev *dev = ctx->dev;
 	uint64_t va = seg->addr;
 	struct page **pages;
 	int ret = -ENOMEM;
@@ -234,13 +235,13 @@ static int udma_get_user_page(struct udma_dev *dev, struct udma_segment *seg,
 		return -EINVAL;
 	}
 
-	seg->first_page = va_to_page(dev, seg->addr);
+	seg->first_page = va_to_page(ctx, seg->addr);
 	if (!seg->first_page) {
 		udma_err_rl(dev->dev, "failed to get first physical page.\n");
 		return -EINVAL;
 	}
 	if (!PageCompound(seg->first_page)) {
-		seg->first_page = va_to_page(dev, vma->vm_start);
+		seg->first_page = va_to_page(ctx, vma->vm_start);
 		if (!seg->first_page)
 			udma_warn_rl(dev->dev,
 				     "failed to get first physical page of normal page.\n");
@@ -256,7 +257,7 @@ static int udma_get_user_page(struct udma_dev *dev, struct udma_segment *seg,
 
 	while (page_left != 0) {
 		for (i = 0; i < min_t(uint64_t, page_left, arr_num); i++) {
-			pages[i] = va_to_page(dev, va);
+			pages[i] = va_to_page(ctx, va);
 			if (!pages[i]) {
 				udma_err_rl(dev->dev, "failed to get physical page.\n");
 				ret = -EINVAL;
@@ -314,10 +315,10 @@ static int udma_pin_seg_pages(struct ubcore_device *ub_dev,
 	struct udma_pin_flag flag;
 	int ret;
 
-	mmap_read_lock(current->mm);
-	vma = vma_lookup(current->mm, seg->addr);
+	mmap_read_lock(ctx->mm);
+	vma = vma_lookup(ctx->mm, seg->addr);
 	if (!vma) {
-		mmap_read_unlock(current->mm);
+		mmap_read_unlock(ctx->mm);
 		udma_err_rl(ctx->dev->dev, "failed to vma_lookup.\n");
 		return -EINVAL;
 	}
@@ -326,10 +327,10 @@ static int udma_pin_seg_pages(struct ubcore_device *ub_dev,
 	seg->vm_end = vma->vm_end;
 
 	if (vma->vm_flags & VM_PFNMAP) {
-		ret = udma_get_user_page(ctx->dev, seg, vma);
-		mmap_read_unlock(current->mm);
+		ret = udma_get_user_page(ctx, seg, vma);
+		mmap_read_unlock(ctx->mm);
 	} else {
-		mmap_read_unlock(current->mm);
+		mmap_read_unlock(ctx->mm);
 
 		ret = udma_align_segment(seg);
 		if (unlikely(ret)) {
@@ -365,12 +366,6 @@ static void udma_unpin_seg_pages(struct udma_segment *seg, bool dirty)
 		udma_put_user_page(seg);
 }
 
-static int udma_ioummu_remote_map(uint32_t tid, struct udma_segment *seg, int prot)
-{
-	return udma_ioummu_map(UMMU_INVALID_TID, tid, prot,
-			       seg->addr, &(seg->umem->append.sgt));
-}
-
 static int udma_iommu_partial_overlap_seg(struct ubcore_device *ub_dev,
 					  struct udma_context *ctx,
 					  struct udma_segment *seg,
@@ -398,7 +393,7 @@ static int udma_iommu_partial_overlap_seg(struct ubcore_device *ub_dev,
 			goto err_local_page_ping_segment;
 		}
 
-		ret = udma_ioummu_map(ctx->tid, UMMU_INVALID_TID, prot,
+		ret = udma_ioummu_map(ctx->mm, ctx->tid, UMMU_INVALID_TID, prot,
 				      none_overlap_seg.addr,
 				      &(none_overlap_seg.umem->append.sgt));
 		if (unlikely(ret)) {
@@ -427,7 +422,7 @@ err_local_page_ioummu_map:
 err_local_page_ping_segment:
 	none_overlap_node = mappedList.head;
 	while (none_overlap_node != NULL) {
-		udma_ioummu_unmap(ctx->tid, UMMU_INVALID_TID,
+		udma_ioummu_unmap(ctx->mm, ctx->tid, UMMU_INVALID_TID,
 				  none_overlap_node->start,
 				  PAGE_SIZE * udma_cal_npages(none_overlap_node->start,
 				  none_overlap_node->length));
@@ -459,7 +454,7 @@ static int udma_iommu_local_map(struct ubcore_device *ub_dev,
 	}
 
 	if (pageList.head->length == PAGE_ALIGN(seg->length)) {
-		ret = udma_ioummu_map(ctx->tid, UMMU_INVALID_TID, prot,
+		ret = udma_ioummu_map(ctx->mm, ctx->tid, UMMU_INVALID_TID, prot,
 				      seg->addr, &(seg->umem->append.sgt));
 		if (unlikely(ret))
 			udma_err_rl(ctx->dev->dev, "IOMMU segment failed, ret = %d.\n", ret);
@@ -495,7 +490,8 @@ static int udma_pin_pages_and_ioummu_map(struct ubcore_device *ub_dev, struct ud
 		return ret;
 
 	if (!local_only) {
-		ret = udma_ioummu_remote_map(tid, seg, prot);
+		ret = udma_ioummu_map(ctx->mm, UMMU_INVALID_TID, tid, prot,
+				      seg->addr, &(seg->umem->append.sgt));
 		if (unlikely(ret)) {
 			udma_err_rl(ctx->dev->dev, "IOMMU remote map failed, ret = %d.\n", ret);
 			goto err_ioummu_remote_map;
@@ -513,7 +509,7 @@ static int udma_pin_pages_and_ioummu_map(struct ubcore_device *ub_dev, struct ud
 
 err_ioummu_local_map:
 	if (!local_only)
-		udma_ioummu_unmap(UMMU_INVALID_TID, tid, seg->addr,
+		udma_ioummu_unmap(ctx->mm, UMMU_INVALID_TID, tid, seg->addr,
 				  PAGE_SIZE * udma_cal_npages(seg->addr, seg->length));
 err_ioummu_remote_map:
 	udma_unpin_seg_pages(seg, dirty);
@@ -530,14 +526,14 @@ static void udma_unpin_pages_and_unioummu_map(struct udma_context *ctx, struct u
 	struct udma_range_list pageList = {};
 
 	if (!local_only)
-		udma_ioummu_unmap(UMMU_INVALID_TID, tid, seg->addr,
+		udma_ioummu_unmap(ctx->mm, UMMU_INVALID_TID, tid, seg->addr,
 				  PAGE_SIZE * udma_cal_npages(seg->addr, seg->length));
 
 	mutex_lock(&ctx->seg_tree->lock);
 	udma_seg_range_release(ctx, seg, &pageList);
 	current_node = pageList.head;
 	while (current_node != NULL) {
-		udma_ioummu_unmap(ctx->tid, UMMU_INVALID_TID, current_node->start,
+		udma_ioummu_unmap(ctx->mm, ctx->tid, UMMU_INVALID_TID, current_node->start,
 				  PAGE_SIZE * udma_cal_npages(current_node->start,
 				  current_node->length));
 		current_node = current_node->next;

@@ -20,15 +20,15 @@
 #include "udma_jfc.h"
 #include "udma_jfs.h"
 
-static void udma_unremap_reserved_va(struct udma_hugepage_priv *priv)
+static void udma_unremap_reserved_va(struct udma_context *ctx, struct udma_hugepage_priv *priv)
 {
 	struct vm_area_struct *vma;
 
-	mmap_write_lock(current->mm);
-	vma = vma_lookup(current->mm, (uintptr_t)priv->va_base);
+	mmap_write_lock(ctx->mm);
+	vma = vma_lookup(ctx->mm, (uintptr_t)priv->va_base);
 	if (vma != NULL)
 		zap_vma_ptes(vma, (uintptr_t)priv->va_base, priv->va_len);
-	mmap_write_unlock(current->mm);
+	mmap_write_unlock(ctx->mm);
 }
 
 static void udma_free_reserved_sq(struct udma_dev *dev, struct udma_jetty_queue *sq)
@@ -42,8 +42,7 @@ static void udma_free_reserved_sq(struct udma_dev *dev, struct udma_jetty_queue 
 		b_del = true;
 		list_del(&priv->list);
 		udma_matt_unmap_by_priv(sq->udma_ctx, priv);
-		if (current->mm)
-			udma_unremap_reserved_va(priv);
+		udma_unremap_reserved_va(sq->udma_ctx, priv);
 	}
 	mutex_unlock(&sq->udma_ctx->reserved_lock);
 
@@ -72,7 +71,7 @@ void udma_free_sq_buf(struct udma_dev *dev, struct udma_jetty_queue *sq)
 		return;
 
 	if (sq->dtu_en) {
-		udma_dtu_uva_unremap(dev, &sq->buf, &sq->dtu_pg_info);
+		udma_dtu_uva_unremap(sq->udma_ctx, &sq->buf, &sq->dtu_pg_info);
 	} else if (dev->sq_reserved_info.sq_reserved) {
 		udma_free_reserved_sq(dev, sq);
 	} else if (sq->buf.is_hugepage) {
@@ -83,14 +82,15 @@ void udma_free_sq_buf(struct udma_dev *dev, struct udma_jetty_queue *sq)
 	}
 }
 
-static int udma_remap_reserved_va(struct udma_dev *dev, struct udma_hugepage_priv *priv)
+static int udma_remap_reserved_va(struct udma_context *ctx, struct udma_hugepage_priv *priv)
 {
+	struct udma_dev *dev = ctx->dev;
 	struct vm_area_struct *vma;
 	uint32_t remapped_num;
 	int ret = -EINVAL;
 
-	mmap_write_lock(current->mm);
-	vma = vma_lookup(current->mm, (uintptr_t)priv->va_base);
+	mmap_write_lock(ctx->mm);
+	vma = vma_lookup(ctx->mm, (uintptr_t)priv->va_base);
 	if (vma == NULL) {
 		dev_err(dev->dev, "failed to vma_lookup.\n");
 		goto err_unlock;
@@ -120,7 +120,7 @@ static int udma_remap_reserved_va(struct udma_dev *dev, struct udma_hugepage_pri
 			goto err_remap;
 		}
 	}
-	mmap_write_unlock(current->mm);
+	mmap_write_unlock(ctx->mm);
 
 	return 0;
 
@@ -128,7 +128,7 @@ err_remap:
 	if (remapped_num)
 		zap_vma_ptes(vma, (uintptr_t)priv->va_base, remapped_num * priv->page_size);
 err_unlock:
-	mmap_write_unlock(current->mm);
+	mmap_write_unlock(ctx->mm);
 
 	return ret;
 }
@@ -168,7 +168,7 @@ udma_alloc_reserved_priv(struct udma_dev *dev, struct udma_jetty_queue *sq)
 		}
 	}
 
-	if (udma_remap_reserved_va(dev, priv))
+	if (udma_remap_reserved_va(sq->udma_ctx, priv))
 		goto err_remap_reserved_va;
 
 	if (udma_matt_map_by_priv(sq->udma_ctx, priv))
@@ -182,7 +182,7 @@ udma_alloc_reserved_priv(struct udma_dev *dev, struct udma_jetty_queue *sq)
 	return priv;
 
 err_matt_map:
-	udma_unremap_reserved_va(priv);
+	udma_unremap_reserved_va(sq->udma_ctx, priv);
 err_remap_reserved_va:
 err_alloc_pages:
 	for (i = 0; i < priv->page_num; i++) {
@@ -270,7 +270,7 @@ int udma_alloc_u_sq_buf(struct udma_dev *dev, struct udma_jetty_queue *sq,
 	}
 
 	if (sq->dtu_en) {
-		ret = udma_dtu_uva_remap(dev, &sq->buf, &sq->dtu_pg_info);
+		ret = udma_dtu_uva_remap(sq->udma_ctx, &sq->buf, &sq->dtu_pg_info);
 		sq->buf.entry_size = UDMA_JFS_WQEBB_SIZE;
 	} else if (dev->sq_reserved_info.sq_reserved) {
 		ret = udma_alloc_reserved_sq(dev, sq, ucmd->buf_len);
