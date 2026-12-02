@@ -370,6 +370,7 @@ static struct ubcore_ops g_dev_ops = {
 	.get_ip_by_eid = udma_get_ip_by_eid,
 	.get_smac = udma_get_smac,
 	.get_dmac = NULL,
+	.invalidate_ucontext = udma_invalidate_ucontext,
 };
 
 static void udma_uninit_group_table(struct udma_dev *dev, struct udma_group_table *table)

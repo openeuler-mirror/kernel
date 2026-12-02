@@ -172,7 +172,7 @@ static int udma_alloc_u_cq(struct udma_dev *dev, struct udma_create_jfc_ucmd *uc
 	jfc->dtu_en = ucmd->dtu_en;
 	jfc->buf.entry_size = dev->caps.cqe_size;
 	if (jfc->dtu_en) {
-		ret = udma_dtu_uva_remap(dev, &jfc->buf, &jfc->dtu_pg_info);
+		ret = udma_dtu_uva_remap(jfc->ctx, &jfc->buf, &jfc->dtu_pg_info);
 		if (ret) {
 			udma_err_rl(dev->dev, "failed to remap CQ, ret = %d.\n", ret);
 			goto err_get_buf_page;
@@ -233,7 +233,7 @@ static void udma_free_cq(struct udma_dev *dev, struct udma_jfc *jfc)
 		udma_free_sw_db(dev, &jfc->db);
 	} else {
 		if (jfc->dtu_en) {
-			udma_dtu_uva_unremap(dev, &jfc->buf, &jfc->dtu_pg_info);
+			udma_dtu_uva_unremap(jfc->ctx, &jfc->buf, &jfc->dtu_pg_info);
 		} else if (jfc->buf.is_hugepage) {
 			udma_free_u_hugepage(jfc->ctx, jfc->buf.addr);
 			jfc->buf.is_hugepage = false;
@@ -834,24 +834,24 @@ static int udma_set_jfc_cqe_base_addr(
 		return 0;
 	}
 
-	mmap_read_lock(current->mm);
-	vma = vma_lookup(current->mm, base_addr);
+	mmap_read_lock(ujfc->ctx->mm);
+	vma = vma_lookup(ujfc->ctx->mm, base_addr);
 	if (!vma || ((vma->vm_flags & VM_PFNMAP) == 0)) {
 		dev_err(dev->dev, "get VMA fail or VMA is not a PFN mapping.\n");
 		goto err_get_page_dir;
 	}
 
-	if (!remap_va_to_pfn(dev, base_addr, &pfn))
+	if (!remap_va_to_pfn(ujfc->ctx, base_addr, &pfn))
 		goto err_get_page_dir;
 
 	ujfc->buf.addr = (dma_addr_t)PFN_PHYS(pfn);
-	mmap_read_unlock(current->mm);
+	mmap_read_unlock(ujfc->ctx->mm);
 	ujfc->buf_cstm = true;
 
 	return 0;
 
 err_get_page_dir:
-	mmap_read_unlock(current->mm);
+	mmap_read_unlock(ujfc->ctx->mm);
 
 	return -EINVAL;
 }

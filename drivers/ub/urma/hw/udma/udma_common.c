@@ -239,25 +239,26 @@ void udma_umem_release(struct udma_umem *umem, bool is_kernel, bool dirty)
 	kfree(umem);
 }
 
-int udma_ioummu_map(uint32_t l_tid, uint32_t r_tid, int prot, uint64_t addr,
-		    struct sg_table *sgt)
+int udma_ioummu_map(struct mm_struct *mm, uint32_t l_tid, uint32_t r_tid,
+		    int prot, uint64_t addr, struct sg_table *sgt)
 {
 	struct ummu_matt_domain domain = {};
 
 	domain.l_tid = l_tid;
 	domain.r_tid = r_tid;
-	domain.mm = current->mm;
+	domain.mm = mm;
 
 	return ummu_sva_matt_map(&domain, addr, sgt, prot);
 }
 
-void udma_ioummu_unmap(uint32_t l_tid, uint32_t r_tid, uint64_t addr, size_t size)
+void udma_ioummu_unmap(struct mm_struct *mm, uint32_t l_tid, uint32_t r_tid,
+		       uint64_t addr, size_t size)
 {
 	struct ummu_matt_domain domain = {};
 
 	domain.l_tid = l_tid;
 	domain.r_tid = r_tid;
-	domain.mm = current->mm;
+	domain.mm = mm;
 
 	ummu_sva_matt_unmap(&domain, addr, size);
 }
@@ -848,15 +849,16 @@ void udma_k_free_buf(struct udma_dev *dev, struct udma_buf *buf)
 	}
 }
 
-bool remap_va_to_pfn(struct udma_dev *dev, uint64_t va, uint64_t *pfn)
+bool remap_va_to_pfn(struct udma_context *ctx, uint64_t va, uint64_t *pfn)
 {
+	struct udma_dev *dev = ctx->dev;
 	pte_t *ptep;
 	pgd_t *pgd;
 	p4d_t *p4d;
 	pud_t *pud;
 	pmd_t *pmd;
 
-	pgd = pgd_offset(current->mm, va);
+	pgd = pgd_offset(ctx->mm, va);
 	if (pgd_none(*pgd) || pgd_bad(*pgd)) {
 		dev_err(dev->dev, "failed to get pgd.\n");
 		return false;
@@ -973,27 +975,25 @@ void udma_destroy_hugepage(struct udma_dev *dev)
 	mutex_destroy(&dev->hugepage_lock);
 }
 
-void udma_dtu_uva_unremap(struct udma_dev *dev, struct udma_buf *buf,
+void udma_dtu_uva_unremap(struct udma_context *ctx, struct udma_buf *buf,
 			  struct udma_dtu_pg_info *dtu_pg_info)
 {
 	struct vm_area_struct *vma;
 	uint32_t size;
 
-	if (current->mm) {
-		size = ALIGN(buf->len, PAGE_SIZE);
-		mmap_write_lock(current->mm);
-		vma = find_vma(current->mm, dev->dtu_info.va_base);
-		if (vma != NULL && vma->vm_start <= buf->addr &&
-		    vma->vm_end >= buf->addr + size)
-			zap_vma_ptes(vma, buf->addr, size);
-		mmap_write_unlock(current->mm);
-	}
+	size = ALIGN(buf->len, PAGE_SIZE);
+	mmap_write_lock(ctx->mm);
+	vma = find_vma(ctx->mm, ctx->dev->dtu_info.va_base);
+	if (vma != NULL && vma->vm_start <= buf->addr && vma->vm_end >= buf->addr + size)
+		zap_vma_ptes(vma, buf->addr, size);
+	mmap_write_unlock(ctx->mm);
 	__free_pages(dtu_pg_info->pg, dtu_pg_info->order);
 }
 
-int udma_dtu_uva_remap(struct udma_dev *dev, struct udma_buf *buf,
+int udma_dtu_uva_remap(struct udma_context *ctx, struct udma_buf *buf,
 		       struct udma_dtu_pg_info *dtu_pg_info)
 {
+	struct udma_dev *dev = ctx->dev;
 	struct vm_area_struct *vma;
 	uint32_t buf_len;
 	gfp_t flag;
@@ -1002,7 +1002,7 @@ int udma_dtu_uva_remap(struct udma_dev *dev, struct udma_buf *buf,
 	buf_len = ALIGN(buf->len, PAGE_SIZE);
 	dtu_pg_info->order = get_order(buf_len);
 
-	mmap_write_lock(current->mm);
+	mmap_write_lock(ctx->mm);
 	flag = dev->caps.non_mirror_en == true ? (GFP_HIGHUSER_MOVABLE | __GFP_ZERO) :
 					  (GFP_KERNEL | __GFP_ZERO);
 	dtu_pg_info->pg = alloc_pages_node(dev->dtu_info.dtu_mem_node_id,
@@ -1014,7 +1014,7 @@ int udma_dtu_uva_remap(struct udma_dev *dev, struct udma_buf *buf,
 	}
 
 	buf->addr = dev->dtu_info.va_base + page_to_phys(dtu_pg_info->pg) - dev->dtu_info.pa_base;
-	vma = find_vma(current->mm, buf->addr);
+	vma = find_vma(ctx->mm, buf->addr);
 	if (vma == NULL || vma->vm_start > buf->addr || vma->vm_end < buf->addr + buf_len) {
 		dev_err(dev->dev, "failed to find VMA.\n");
 		ret = -EINVAL;
@@ -1033,7 +1033,7 @@ int udma_dtu_uva_remap(struct udma_dev *dev, struct udma_buf *buf,
 		dev_err(dev->dev, "failed to remap PFN, ret = %d.\n", ret);
 		goto err_free_pages;
 	}
-	mmap_write_unlock(current->mm);
+	mmap_write_unlock(ctx->mm);
 
 	return ret;
 
@@ -1041,7 +1041,7 @@ err_free_pages:
 	__free_pages(dtu_pg_info->pg, dtu_pg_info->order);
 	buf->addr = 0;
 err_unlock:
-	mmap_write_unlock(current->mm);
+	mmap_write_unlock(ctx->mm);
 
 	return ret;
 }
