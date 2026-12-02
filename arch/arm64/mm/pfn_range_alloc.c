@@ -392,7 +392,12 @@ int pfn_range_free(struct folio *folio)
 	end_pfn = start_pfn + nr_pages;
 
 	if (start_pfn < mem_range->start_pfn || end_pfn > mem_range->end_pfn) {
-		ret = -EINVAL;
+		/* Not from the reserved pool, e.g. one allocated with
+		 * alloc_contig_pages(): a poisoned folio was handled by
+		 * prepare(), a clean one takes the plain compound release the
+		 * buddy allocator expects.
+		 */
+		folio_put(folio);
 		goto out;
 	}
 
