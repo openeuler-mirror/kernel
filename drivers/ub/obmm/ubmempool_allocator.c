@@ -370,6 +370,30 @@ out_free_node:
 	return NULL;
 }
 
+/*
+ * usp_cc memsegs only need physical contiguity: granularities the buddy
+ * allocator can serve are taken from it, since alloc_contig_range() has to
+ * migrate the target pageblocks and fails where a plain order-N allocation
+ * succeeds. Larger granularities fall back to alloc_contig_pages(); both
+ * paths keep the folio on the requested node and compound.
+ */
+static struct folio *buddy_alloc_contig_folio(unsigned int nr_pages, int nid)
+{
+	gfp_t gfp_mask = (GFP_KERNEL | __GFP_COMP | __GFP_THISNODE) & ~__GFP_RECLAIM;
+	struct folio *folio;
+	struct page *page;
+
+	if (nr_pages <= MAX_ORDER_NR_PAGES) {
+		gfp_mask |= __GFP_RECLAIM | __GFP_NOWARN | __GFP_NORETRY;
+		folio = __folio_alloc_node(gfp_mask, ilog2(nr_pages), nid);
+	} else {
+		page = alloc_contig_pages(nr_pages, gfp_mask, nid, NULL);
+		folio = page ? page_folio(page) : NULL;
+	}
+
+	return folio ? folio : ERR_PTR(-ENOMEM);
+}
+
 static void buddy_free_memseg(struct conti_mem_allocator *a __always_unused,
 			      struct memseg_node *node)
 {
@@ -397,6 +421,7 @@ static void buddy_free_memseg(struct conti_mem_allocator *a __always_unused,
 
 static struct memseg_node *buddy_alloc_memseg(struct conti_mem_allocator *a)
 {
+	unsigned int nr_pages = a->granu >> PAGE_SHIFT;
 	int ret;
 	struct folio *folio;
 	struct memseg_node *node = kzalloc(sizeof(*node), GFP_KERNEL);
@@ -404,9 +429,12 @@ static struct memseg_node *buddy_alloc_memseg(struct conti_mem_allocator *a)
 	if (unlikely(!node))
 		return NULL;
 
-	folio = pfn_range_alloc(a->granu >> PAGE_SHIFT, a->nid);
+	if (obmm_usp_cc_available())
+		folio = buddy_alloc_contig_folio(nr_pages, a->nid);
+	else
+		folio = pfn_range_alloc(nr_pages, a->nid);
 	if (IS_ERR(folio)) {
-		pr_debug("pfn_range_alloc(%#lx, %d) returned %ld.\n", a->granu >> PAGE_SHIFT,
+		pr_debug("buddy memseg alloc(%#x, %d) returned %ld.\n", nr_pages,
 			 a->nid, PTR_ERR(folio));
 		pool_delay_expand(a->nid);
 		goto out_free_node;
@@ -415,7 +443,7 @@ static struct memseg_node *buddy_alloc_memseg(struct conti_mem_allocator *a)
 	node->size = folio_size(folio);
 	node->addr = folio_pfn(folio) << PAGE_SHIFT;
 	if (unlikely(node->size != a->granu)) {
-		pr_err("pfn_range_alloc() returned folio smaller than expected, expect=%#zx, actual=%#zx\n",
+		pr_err("buddy allocator returned folio smaller than expected, expect=%#zx, actual=%#zx\n",
 		       a->granu, node->size);
 		goto out_free_seg;
 	}
@@ -513,7 +541,14 @@ static int select_mem_allocator(void)
 		return ALLOCATOR_MAX;
 	}
 #ifndef CONFIG_ARM64_64K_PAGES
-	if (contig_mem_pool_percent != 100 && i == ALLOCATOR_HUGETLB_PMD) {
+	/*
+	 * hugetlb_pmd pages sit outside the pmd_mapping reserved pool, so an
+	 * invalidating provider needs the whole linear mapping PMD-granular
+	 * (64K pages use rodata=full instead); a provider that keeps the mapping
+	 * never invalidates anything.
+	 */
+	if (!obmm_hw_clean_no_flush() && contig_mem_pool_percent != 100 &&
+	    i == ALLOCATOR_HUGETLB_PMD) {
 		pr_err("using allocator %s when pmd_mapping not 100%%\n", allocator_names[i]);
 		i = ALLOCATOR_MAX;
 	}
