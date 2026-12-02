@@ -317,6 +317,17 @@ static int mpol_set_nodemask(struct mempolicy *pol,
 }
 
 /*
+ * struct mempolicy is embedded into struct mempolicy_wrapper, which keeps
+ * home_node out of the KABI-visible structure.  Any copy of a policy has to
+ * move the whole wrapper, not just the embedded struct mempolicy.
+ */
+static void mpol_wrapper_copy(struct mempolicy *dst, struct mempolicy *src)
+{
+	*container_of(dst, struct mempolicy_wrapper, policy) =
+		*container_of(src, struct mempolicy_wrapper, policy);
+}
+
+/*
  * This function just creates a new policy, does some check and simple
  * initialization. You must invoke mpol_set_nodemask() to set nodes.
  */
@@ -2565,21 +2576,17 @@ int vma_dup_policy(struct vm_area_struct *src, struct vm_area_struct *dst)
 struct mempolicy *__mpol_dup(struct mempolicy *old)
 {
 	struct mempolicy *new = kmem_cache_alloc(policy_cache, GFP_KERNEL);
-	struct mempolicy_wrapper *old_wrapper, *new_wrapper;
 
 	if (!new)
 		return ERR_PTR(-ENOMEM);
 
-	old_wrapper = container_of(old, struct mempolicy_wrapper, policy);
-	new_wrapper = container_of(new, struct mempolicy_wrapper, policy);
-
 	/* task's mempolicy is protected by alloc_lock */
 	if (old == current->mempolicy) {
 		task_lock(current);
-		*new_wrapper = *old_wrapper;
+		mpol_wrapper_copy(new, old);
 		task_unlock(current);
 	} else {
-		*new_wrapper = *old_wrapper;
+		mpol_wrapper_copy(new, old);
 	}
 
 	if (current_cpuset_is_being_rebound()) {
@@ -2879,7 +2886,7 @@ restart:
 				if (!n_new)
 					goto alloc_new;
 
-				*mpol_new = *n->policy;
+				mpol_wrapper_copy(mpol_new, n->policy);
 				atomic_set(&mpol_new->refcnt, 1);
 				sp_node_init(n_new, end, n->end, mpol_new);
 				n->end = start;
