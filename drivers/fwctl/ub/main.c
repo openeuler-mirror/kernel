@@ -30,7 +30,8 @@ struct ubctl_data_len {
 
 static const u32 g_ubctl_env_type_a0_unsupported_cmds[] = {
 	UTOOL_CMD_QUERY_SCC_VERSION, UTOOL_CMD_QUERY_SCC_LOG, UTOOL_CMD_QUERY_CMDQ_STATS,
-	UTOOL_CMD_QUERY_TA_WQE_TIME, UTOOL_CMD_QUERY_UPA_PKT_STATS, UTOOL_CMD_QUERY_UE_INFO
+	UTOOL_CMD_QUERY_TA_WQE_TIME, UTOOL_CMD_QUERY_UPA_PKT_STATS, UTOOL_CMD_QUERY_UE_INFO,
+	UTOOL_CMD_CONF_TP_RRP_ERR, UTOOL_CMD_QUERY_TP_RRP_ERR
 };
 
 static const u32 g_ubctl_env_type_a1_unsupported_cmds[] = {
@@ -45,7 +46,8 @@ static const u32 g_ubctl_env_type_k0_unsupported_cmds[] = {
 	UTOOL_CMD_QUERY_PRBS_EN, UTOOL_CMD_CONF_PRBS_EN, UTOOL_CMD_QUERY_PRBS_RESULT,
 	UTOOL_CMD_QUERY_PORT_PKT_STATS, UTOOL_CMD_QUERY_UPA_PKT_STATS, UTOOL_CMD_QUERY_BA_ICRC,
 	UTOOL_CMD_QUERY_CONF_USER_COMM, UTOOL_CMD_QUERY_DSCP_INFO, UTOOL_CMD_QUERY_SL_VL_MAP_INFO,
-	UTOOL_CMD_QUERY_CAPS_INFO, UTOOL_CMD_QUERY_AEQC_INFO, UTOOL_CMD_QUERY_CEQC_INFO
+	UTOOL_CMD_QUERY_CAPS_INFO, UTOOL_CMD_QUERY_AEQC_INFO, UTOOL_CMD_QUERY_CEQC_INFO,
+	UTOOL_CMD_CONF_TP_RRP_ERR, UTOOL_CMD_QUERY_TP_RRP_ERR
 };
 
 static const u32 g_ubctl_env_type_k1_unsupported_cmds[] = {
@@ -190,7 +192,7 @@ static int ubctl_legitimacy_rpc(struct ubctl_dev *ucdev, struct ubctl_data_len d
 	}
 
 	if (in_data_size + sizeof(struct fwctl_rpc_ub_in) > data_len.in_len) {
-		ubctl_err(ucdev, "in data size = %u, in head =  %zu, inlen = %zu.\n",
+		ubctl_err(ucdev, "in data size = %u, in head = %zu, inlen = %zu.\n",
 			  in_data_size, sizeof(struct fwctl_rpc_ub_in), data_len.in_len);
 		return -EBADMSG;
 	}
