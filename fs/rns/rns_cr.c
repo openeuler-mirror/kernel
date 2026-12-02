@@ -192,6 +192,7 @@ struct rns_directory_rebind {
  * @written: confirmed old-image bytes restored, never advanced on an error
  * @stage: per-kind inverse step, UINT_MAX only after all steps complete
  * @uncertain: a native result did not identify the actual affected offset
+ * @recreate_done: native mkdir/link succeeded; its resulting inode is unresolved
  * @recreated: owned native identity produced by directory reconstruction
  * @rebind: preallocated mapping; transferred to area history after mkdir
  */
@@ -200,6 +201,7 @@ struct rns_replay_item {
 	u64 written;
 	unsigned int stage;
 	bool uncertain;
+	bool recreate_done;
 	struct rns_file_identity recreated;
 	struct rns_directory_rebind *rebind;
 };
@@ -5476,7 +5478,7 @@ static int rns_replay_recreate(struct rns_area *area, struct rns_replay_item *it
 	if (IS_ERR(child))
 		goto unlock;
 	path = (struct path) { .mnt = parent.path.mnt, .dentry = child };
-	if (item->stage == base) {
+	if (item->stage == base && !item->recreate_done) {
 		if (d_is_positive(child)) {
 			ret = -EEXIST;
 			goto put_child;
@@ -5487,12 +5489,32 @@ static int rns_replay_recreate(struct rns_area *area, struct rns_replay_item *it
 				 parent.inode, child, NULL);
 		if (ret)
 			goto put_child;
-		/* A successful native creation holds its positive inode under this lock. */
+		/* CONTINUE must resolve this effect, not issue mkdir/link again. */
+		item->recreate_done = true;
+	}
+	/* Some filesystems drop the target dentry after a successful operation. */
+	if (item->stage == base && !d_inode(child)) {
+		d_drop(child);
+		dput(child);
+		child = rns_replay_lookup(&parent, state->name);
+		ret = PTR_ERR_OR_ZERO(child);
+		if (IS_ERR(child))
+			goto unlock;
+		path = (struct path) { .mnt = parent.path.mnt, .dentry = child };
+	}
+	if (item->stage == base) {
+		struct inode *inode = d_inode(child);
+
+		if (!inode || (directory ? !S_ISDIR(inode->i_mode) :
+			       !rns_replay_matches(child, &object))) {
+			ret = -ESTALE;
+			goto put_child;
+		}
 		item->recreated = (struct rns_file_identity) {
 			.path = path,
-			.inode = d_inode(child),
-			.ino = d_inode(child)->i_ino,
-			.generation = d_inode(child)->i_generation,
+			.inode = inode,
+			.ino = inode->i_ino,
+			.generation = inode->i_generation,
 		};
 		path_get(&item->recreated.path);
 		ihold(item->recreated.inode);
@@ -5508,6 +5530,7 @@ static int rns_replay_recreate(struct rns_area *area, struct rns_replay_item *it
 			mutex_unlock(&rns_directory_lock);
 			item->rebind = NULL;
 		}
+		item->recreate_done = false;
 		item->stage = base + 1;
 	}
 	if (!rns_replay_matches(child, &item->recreated)) {
