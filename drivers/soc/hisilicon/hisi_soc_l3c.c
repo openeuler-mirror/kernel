@@ -229,8 +229,16 @@ static int hisi_soc_l3c_do_lock(struct hisi_soc_comp *l3c_comp,
 	int regset;
 	u32 ctrl;
 
-	if (soc_l3c->max_lock_num == 1 && addr % size != 0)
-		return -EINVAL;
+	/*
+	 * Quirk: L3C instance has only one available lock region requires lock
+	 * region address to be aligned to its size.
+	 *
+	 * This is already guranteed by alloc_contig_pages, since we allocate
+	 * minimum power-of-2 pages that fits the size. Make all allocated
+	 * memory get locked to fulfill hardware's requirement.
+	 */
+	if (soc_l3c->max_lock_num == 1)
+		size = (1 << get_order(size)) * PAGE_SIZE;
 
 	if (size < soc_l3c->min_lock_size)
 		return -EINVAL;
