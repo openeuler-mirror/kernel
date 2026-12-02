@@ -14,8 +14,6 @@
 #include <linux/bits.h>
 #include <linux/types.h>
 
-#include <uapi/misc/hisi_soc_cache/hisi_soc_cache.h>
-
 enum hisi_soc_comp_type {
 	HISI_SOC_L3C,
 	HISI_SOC_HHA,
@@ -56,12 +54,6 @@ struct hisi_soc_comp_ops {
 			      phys_addr_t addr);
 	int (*poll_unlock_done)(struct hisi_soc_comp *comp,
 			      phys_addr_t addr);
-	int (*do_maintain)(struct hisi_soc_comp *comp,
-			      phys_addr_t addr, size_t size,
-			      enum hisi_soc_cache_maint_type mnt_type);
-	int (*poll_maintain_done)(struct hisi_soc_comp *comp,
-			      phys_addr_t addr, size_t size,
-			      enum hisi_soc_cache_maint_type mnt_type);
 };
 
 /**
@@ -86,7 +78,5 @@ struct hisi_soc_comp {
 
 int hisi_soc_comp_inst_add(struct hisi_soc_comp *comp);
 int hisi_soc_comp_inst_del(struct hisi_soc_comp *comp);
-int hisi_soc_cache_maintain(phys_addr_t addr, size_t size,
-			    enum hisi_soc_cache_maint_type mnt_type);
 
 #endif
