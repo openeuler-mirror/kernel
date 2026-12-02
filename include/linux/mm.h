@@ -4573,8 +4573,6 @@ enum reclaim_reason {
 	RR_TYPES
 };
 
-#ifdef CONFIG_RECLAIM_NOTIFY
-
 struct reclaim_notify_data {
 	int nr_nid;		/* Number of nodes in nid[] */
 	int nid[MAX_NUMNODES];	/* Nodes who getting trouble in reclaiming */
@@ -4600,6 +4598,7 @@ struct reclaim_notify_data {
 	unsigned long nr_freed;
 };
 
+#ifdef CONFIG_RECLAIM_NOTIFY
 int register_reclaim_notifier(struct notifier_block *nb);
 int unregister_reclaim_notifier(struct notifier_block *nb);
 unsigned long do_reclaim_notify(enum reclaim_reason reason,
