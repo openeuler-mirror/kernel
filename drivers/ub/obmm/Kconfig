@@ -11,6 +11,7 @@ config OBMM
 	select NUMA_REMOTE
 	select PFN_RANGE_ALLOC
 	select RECLAIM_NOTIFY
+	select CONTIG_ALLOC
 	help
 	  OBMM (Ownership Based Memory Management) provides a framework for
 	  managing shared memory regions across multiple systems.
