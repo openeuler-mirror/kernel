@@ -143,8 +143,8 @@ static void ubmad_event_cb(struct ubcore_event *event,
 		ubcore_log_info_rl("No need to handle eid event.\n");
 		break;
 	default:
-		ubcore_log_err_rl("Invalid event_type: %d, dev_name: %s.\n",
-			     event->event_type, event->ub_dev->dev_name);
+		ubcore_log_warn_rl("Invalid event_type: %d, dev_name: %s.\n",
+				   event->event_type, event->ub_dev->dev_name);
 		break;
 	}
 }
