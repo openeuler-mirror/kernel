@@ -714,7 +714,7 @@ static void do_clean_uobj_batch(struct uburma_uobj **obj_arr, int arr_num,
 	ret = obj_arr[0]->type->type_class->remove_commit_ex(obj_arr, arr_num,
 							     &bad_index, why);
 	if (ret)
-		pr_warn("[batch]uburma: failed to remove uobject id %d order %u\n",
+		uburma_log_warn_rl("[batch]uburma: failed to remove uobject id %d order %u\n",
 			obj_arr[0]->id, cur_order);
 	for (i = 0; i < arr_num; ++i) {
 		obj = obj_arr[i];
@@ -1390,7 +1390,7 @@ void uburma_close_uobj_fd(struct file *f)
 		ret = uobj_remove_commit_internal(uobj, UBURMA_REMOVE_CLOSE);
 		up_read(&ufile->cleanup_rwsem);
 		if (ret)
-			pr_warn("uburma: unable to clean up uobj file.\n");
+			uburma_log_warn_rl("uburma: unable to clean up uobj file.\n");
 	}
 
 	/* Pairs with filp->private_data in alloc_begin_fd_uobject */

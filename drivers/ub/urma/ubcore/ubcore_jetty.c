@@ -742,7 +742,6 @@ int ubcore_get_jfc_opt_by_id(struct ubcore_device *dev, uint32_t jfc_id, uint64_
 
 	jfc = ubcore_find_get_jfc(dev, jfc_id);
 	if (IS_ERR_OR_NULL(jfc)) {
-		ubcore_log_err_rl("failed to find resource by id = %u.\n", jfc_id);
 		return -EINVAL;
 	}
 	ret = ubcore_get_jfc_opt(jfc, opt, buf, len, NULL);
@@ -1398,7 +1397,6 @@ int ubcore_get_jfs_opt_by_id(struct ubcore_device *dev, uint32_t jfs_id, uint64_
 
 	jfs = ubcore_find_get_jfs(dev, jfs_id);
 	if (IS_ERR_OR_NULL(jfs)) {
-		ubcore_log_err_rl("failed to find resource by id = %u.\n", jfs_id);
 		return -EINVAL;
 	}
 	ret = ubcore_get_jfs_opt(jfs, opt, buf, len, NULL);
@@ -2514,7 +2512,6 @@ int ubcore_get_jfr_opt_by_id(struct ubcore_device *dev, uint32_t jfr_id, uint64_
 
 	jfr = ubcore_find_get_jfr(dev, jfr_id);
 	if (IS_ERR_OR_NULL(jfr)) {
-		ubcore_log_err_rl("failed to find resource by id = %u.\n", jfr_id);
 		return -EINVAL;
 	}
 	ret = ubcore_get_jfr_opt(jfr, opt, buf, len, NULL);
@@ -4795,7 +4792,6 @@ int ubcore_get_jetty_opt_by_id(struct ubcore_device *dev, uint32_t jetty_id, uin
 
 	jetty = ubcore_find_get_jetty(dev, jetty_id);
 	if (IS_ERR_OR_NULL(jetty)) {
-		ubcore_log_err_rl("failed to find resource by id = %u.\n", jetty_id);
 		return -EINVAL;
 	}
 	ret = ubcore_get_jetty_opt(jetty, opt, buf, len, NULL);
