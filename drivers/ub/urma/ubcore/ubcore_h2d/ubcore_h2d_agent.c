@@ -253,6 +253,7 @@ static const struct ubmad_jetty_cfg g_ubcore_h2d_jetty_cfg[] = {
 		.reliable = false,
 		.tp_type = UBCORE_CTP,
 		.trans_mode = UBCORE_TP_RM,
+		.order_type = UBCORE_OI,
 	},
 };
 

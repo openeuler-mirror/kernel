@@ -45,6 +45,7 @@ static const struct ubmad_jetty_cfg g_ubcm_jetty_cfg[] = {
 		.reliable = true,
 		.tp_type = UBCORE_UTP,
 		.trans_mode = UBCORE_TP_UM,
+		.order_type = UBCORE_NO,
 	},
 	{
 		.jetty_id = UBMAD_CM_JETTY_ID_1,
@@ -56,6 +57,7 @@ static const struct ubmad_jetty_cfg g_ubcm_jetty_cfg[] = {
 		.reliable = true,
 		.tp_type = UBCORE_UTP,
 		.trans_mode = UBCORE_TP_UM,
+		.order_type = UBCORE_NO,
 	},
 };
 

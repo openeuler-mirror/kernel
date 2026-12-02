@@ -467,6 +467,7 @@ static struct ubcore_jfr *ubmad_create_jfr(struct ubmad_agent_priv *agent_priv,
 	jfr_cfg.id = 0U;
 	jfr_cfg.depth = cfg->recv_sge_num;
 	jfr_cfg.flag.bs.token_policy = UBCORE_TOKEN_NONE;
+	jfr_cfg.flag.bs.order_type = cfg->order_type;
 	jfr_cfg.trans_mode = cfg->trans_mode;
 	jfr_cfg.eid_index = agent_priv->eid_info.eid_index;
 	jfr_cfg.max_sge = UBMAD_JFR_MAX_SGE_NUM;
@@ -539,6 +540,7 @@ ubmad_create_jetty(struct ubmad_agent_priv *agent_priv, struct ubcore_jfc *jfc_s
 
 	jetty_cfg.id = cfg->jetty_id;
 	jetty_cfg.flag.bs.share_jfr = 1;
+	jetty_cfg.flag.bs.order_type = cfg->order_type;
 	jetty_cfg.trans_mode = cfg->trans_mode;
 	jetty_cfg.eid_index = agent_priv->eid_info.eid_index;
 	jetty_cfg.jfs_depth = cfg->send_sge_num;
@@ -629,7 +631,11 @@ static void ubmad_tjetty_release_work_handler(struct work_struct *work)
 	if (ret != 0)
 		ubcore_log_err_rl("Failed to unimport jetty, ret: %d.\n", ret);
 	ubcore_put_device(tjetty->ub_dev); // get in ubmad_import_jetty()
+#ifdef MIRROR_ENABLE
+	free_pages((unsigned long)tjetty, get_order(sizeof(struct ubmad_tjetty)));
+#else
 	vfree(tjetty);
+#endif
 }
 
 static void ubmad_release_tjetty(struct kref *kref)
@@ -662,6 +668,10 @@ struct ubmad_tjetty *ubmad_import_jetty(struct ubcore_device *device,
 	struct ubmad_tjetty *tjetty = NULL, *new_tjetty = NULL;
 	struct ubcore_tjetty *new_target = NULL;
 	struct ubcore_tjetty_cfg tjetty_cfg = { 0 };
+#ifdef MIRROR_ENABLE
+	struct page *pages;
+	uint32_t order;
+#endif
 
 	if (IS_ERR_OR_NULL(rsrc->jetty)) {
 		ubcore_log_err_rl("rsrc jetty not inited, jetty_id: %u.\n",
@@ -680,9 +690,28 @@ struct ubmad_tjetty *ubmad_import_jetty(struct ubcore_device *device,
 	}
 
 	/* not exist, import then */
+#ifdef MIRROR_ENABLE
+	ubcore_log_info_rl("enable mirror memory for tjetty.\n");
+	/* order is rounded up to power of two pages, may exceed the struct size */
+	order = get_order(sizeof(struct ubmad_tjetty));
+	pages = alloc_pages_node(dev_to_node(device->dev.parent),
+			GFP_HIGHUSER_MOVABLE | __GFP_ZERO | __GFP_COMP, order);
+	if (!pages) {
+		ubcore_log_err_rl("Failed to alloc %zu bytes (order=%u).\n",
+				sizeof(struct ubmad_tjetty), order);
+		return ERR_PTR(-ENOMEM);
+	}
+	new_tjetty = page_address(pages);
+	if (!new_tjetty) {
+		ubcore_log_err_rl("page_address return null.\n");
+		__free_pages(pages, order);
+		return ERR_PTR(-EFAULT);
+	}
+#else
 	new_tjetty = vzalloc(sizeof(struct ubmad_tjetty));
 	if (IS_ERR_OR_NULL(new_tjetty))
 		return ERR_PTR(-ENOMEM);
+#endif
 	kref_init(&new_tjetty->kref); // put in ubmad_unimport_jetty()
 	INIT_WORK(&new_tjetty->release_work, ubmad_tjetty_release_work_handler);
 	new_tjetty->ub_dev = device;
@@ -690,6 +719,7 @@ struct ubmad_tjetty *ubmad_import_jetty(struct ubcore_device *device,
 	tjetty_cfg.id.id = rsrc->cfg.jetty_id;
 	tjetty_cfg.id.eid = *dst_eid;
 	tjetty_cfg.flag.bs.token_policy = UBCORE_TOKEN_NONE;
+	tjetty_cfg.flag.bs.order_type = rsrc->cfg.order_type;
 	tjetty_cfg.trans_mode = rsrc->cfg.trans_mode;
 	tjetty_cfg.type = UBCORE_JETTY;
 	tjetty_cfg.eid_index = rsrc->jetty->jetty_cfg.eid_index;
@@ -752,7 +782,11 @@ uninit_msn_mgr:
 	ubmad_uninit_msn_mgr(&new_tjetty->msn_mgr);
 	ubcore_unimport_jetty(new_target);
 free:
+#ifdef MIRROR_ENABLE
+	__free_pages(pages, order);
+#else
 	vfree(new_tjetty);
+#endif
 	return tjetty;
 }
 
@@ -1544,6 +1578,12 @@ static int ubmad_check_agent_cfg(const struct ubmad_agent_cfg *cfg)
 			ubcore_log_err_rl(
 				"invalid jetty cfg, index: %u, tp_type: %u.\n",
 				i, jetty_cfg->tp_type);
+			return -EINVAL;
+		}
+		if ((uint32_t)jetty_cfg->order_type > (uint32_t)UBCORE_NO) {
+			ubcore_log_err_rl(
+				"invalid jetty cfg, index: %u, order_type: %u.\n",
+				i, jetty_cfg->order_type);
 			return -EINVAL;
 		}
 		/* check jetty id duplicate */
