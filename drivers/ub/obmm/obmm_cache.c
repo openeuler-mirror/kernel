@@ -9,9 +9,9 @@
 #include <linux/pagewalk.h>
 #include <linux/hugetlb.h>
 #include <linux/jiffies.h>
+#include <linux/memregion.h>
 
 #include <ub/ubus/ub-mem-decoder.h>
-
 #include "obmm_core.h"
 #include "obmm_backend.h"
 #include "obmm_cache.h"
@@ -55,18 +55,9 @@ int ub_write_queue_flush(uint32_t scna)
 int flush_cache_by_pa(phys_addr_t addr, size_t size, unsigned long cache_ops)
 {
 	static DEFINE_SEMAPHORE(sem, 1);
-	static const enum hisi_soc_cache_maint_type hisi_maint_type[] = {
-		/* OBMM_SHM_CACHE_NONE does not have a maintenance type */
-		[OBMM_SHM_CACHE_NONE] = HISI_CACHE_MAINT_MAX,
-		[OBMM_SHM_CACHE_INVAL] = HISI_CACHE_MAINT_MAKEINVALID,
-		[OBMM_SHM_CACHE_WB_INVAL] = HISI_CACHE_MAINT_CLEANINVALID,
-		[OBMM_SHM_CACHE_WB_ONLY] = HISI_CACHE_MAINT_CLEANSHARED,
-	};
-
 	phys_addr_t curr_addr = addr;
 	size_t remain_size = size;
 	int ret = 0, round_to_resched = MAX_RESCHED_ROUND;
-	enum hisi_soc_cache_maint_type maint_type;
 
 	if (skip_cache_maintain) {
 		pr_debug_ratelimited("cache maintenance request {cache_ops=%lu}.\n", cache_ops);
@@ -76,8 +67,10 @@ int flush_cache_by_pa(phys_addr_t addr, size_t size, unsigned long cache_ops)
 	if (!obmm_is_valid_cache_ops(cache_ops))
 		return -EINVAL;
 
-	maint_type = hisi_maint_type[cache_ops];
-
+	if (!cpu_cache_has_invalidate_memregion()) {
+		pr_err("cpu cache invalidate is not supported.\n");
+		return -EOPNOTSUPP;
+	}
 	down(&sem);
 	while (remain_size != 0) {
 		size_t flush_size;
@@ -86,10 +79,11 @@ int flush_cache_by_pa(phys_addr_t addr, size_t size, unsigned long cache_ops)
 
 		/* retry if there is contention over hardware */
 		while (true) {
-			pr_debug("call external: hisi_soc_cache_maintain(0x%llx, 0x%zx, %u)\n",
-				 curr_addr, flush_size, maint_type);
-			ret = hisi_soc_cache_maintain(curr_addr, flush_size, maint_type);
-			pr_debug("external called: hisi_soc_cache_maintain(), ret=%pe\n",
+			/* TOCTOU: cache opt instance is not protected */
+			pr_debug("call external: cpu_cache_invalidate_memregion(0x%llx, 0x%zx)\n",
+				 curr_addr, flush_size);
+			ret = cpu_cache_invalidate_memregion(curr_addr, flush_size);
+			pr_debug("external called: cpu_cache_invalidate_memregion(), ret=%pe\n",
 				 ERR_PTR(ret));
 
 			if (ret != -EBUSY)
@@ -224,3 +218,5 @@ int modify_pgtable_prot(struct mm_struct *mm, void *va, size_t size, bool cachea
 
 	return 0;
 }
+
+MODULE_IMPORT_NS(DEVMEM);

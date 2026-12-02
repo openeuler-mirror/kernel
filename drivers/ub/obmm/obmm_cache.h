@@ -5,7 +5,6 @@
 #ifndef OBMM_CACHE_H
 #define OBMM_CACHE_H
 
-#include <uapi/misc/hisi_soc_cache/hisi_soc_cache.h>
 #include "obmm_core.h"
 
 int ub_write_queue_flush(uint32_t scna);
@@ -28,9 +27,5 @@ static inline bool obmm_is_valid_cache_ops(unsigned long cache_ops)
 }
 /* Caller must guarantee that there is no concurrent modify requests made to the same va range. */
 int modify_pgtable_prot(struct mm_struct *mm, void *va, size_t size, bool cacheable);
-
-/* Defined in drivsers/soc/hisilicon, exported but not defined in their header file. */
-extern int hisi_soc_cache_maintain(phys_addr_t addr, size_t size,
-				   enum hisi_soc_cache_maint_type maint_type);
 
 #endif
