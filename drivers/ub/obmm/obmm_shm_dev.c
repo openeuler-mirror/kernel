@@ -38,6 +38,12 @@ static void obmm_vma_open(struct vm_area_struct *vma)
 	/* atomic to avoid deadlock: update_range holds state_mutex when calling split_vma */
 	atomic_inc(&reg->mmap_count);
 
+	/* userspace-coherence mode has no ownership counters; ->open() only
+	 * keeps mmap_count in step with ->close().
+	 */
+	if (obmm_usp_cc_available())
+		return;
+
 	/*
 	 * ->open() is only called for a VMA the kernel derived from an
 	 * existing one, while ->close() releases the ownership counters of
@@ -62,7 +68,7 @@ static void obmm_vma_open(struct vm_area_struct *vma)
 	 * Split and copy are told apart by the address range: at split time
 	 * the new VMA is still inside the parent, whereas a copy never
 	 * intersects an existing VMA.  (fork() also calls ->open(), after
-	 * linking the VMA, but OBMM VMAs are VM_DONTCOPY.)
+	 * linking the VMA, but kernel-managed VMAs are VM_DONTCOPY.)
 	 */
 	other = find_vma_intersection(vma->vm_mm, vma->vm_start, vma->vm_end);
 	if (other && other != vma)
@@ -82,16 +88,13 @@ static void obmm_vma_open(struct vm_area_struct *vma)
 		       vma->vm_start, vma->vm_end, ERR_PTR(ret));
 }
 
-static void obmm_vma_close(struct vm_area_struct *vma)
+static void vma_close_managed(struct obmm_region *reg, struct vm_area_struct *vma)
 {
-	struct obmm_region *reg = vma->vm_file->private_data;
 	uint8_t access = vm_flags_to_access(vma->vm_flags);
 	unsigned long region_pgoff = vma->vm_pgoff;
 	unsigned long npages = (vma->vm_end - vma->vm_start) >> PAGE_SHIFT;
 	uint8_t cache_ops = OBMM_SHM_CACHE_NONE;
 	int ret;
-
-	mutex_lock(&reg->state_mutex);
 
 	/* Only cacheable mappings take ownership counters at mmap time.  Use
 	 * the VMA's own O_SYNC flag, exactly like the mmap side, so an O_SYNC
@@ -113,6 +116,34 @@ static void obmm_vma_close(struct vm_area_struct *vma)
 			if (ret)
 				pr_err("vma close: cache flush failed: %d\n", ret);
 		}
+	}
+}
+
+static void obmm_vma_close(struct vm_area_struct *vma)
+{
+	struct obmm_region *reg = vma->vm_file->private_data;
+	unsigned long region_pgoff = vma->vm_pgoff;
+	unsigned long npages = (vma->vm_end - vma->vm_start) >> PAGE_SHIFT;
+	int ret;
+
+	mutex_lock(&reg->state_mutex);
+
+	if (obmm_usp_cc_available()) {
+		/* no ownership counters, but still publish at teardown: an
+		 * abnormal munmap (kill, crash) cannot rely on the app having
+		 * run its userspace maintenance, and dirty lines left behind
+		 * would be lost by the unimport INVAL. WB_INVAL is a superset
+		 * of every release-side op and near-idempotent on clean lines.
+		 */
+		if (reg->mmap_mode == OBMM_MMAP_NORMAL) {
+			ret = obmm_region_flush_range(reg, region_pgoff << PAGE_SHIFT,
+						      npages << PAGE_SHIFT,
+						      OBMM_SHM_CACHE_WB_INVAL);
+			if (ret)
+				pr_err("vma close: cache flush failed: %d\n", ret);
+		}
+	} else {
+		vma_close_managed(reg, vma);
 	}
 
 	if (atomic_dec_and_test(&reg->mmap_count)) {
@@ -172,10 +203,30 @@ static bool validate_update_info(const struct obmm_region *region,
 	return true;
 }
 
-static int obmm_vma_mprotect(struct vm_area_struct *vma __always_unused,
-			     unsigned long start __always_unused, unsigned long end __always_unused,
+static int obmm_vma_mprotect(struct vm_area_struct *vma,
+			     unsigned long start, unsigned long end,
 			     unsigned long newflags __always_unused)
 {
+	struct obmm_region *reg = vma->vm_file->private_data;
+
+	/* Kernel-managed mode pairs a permission change with cache maintenance
+	 * through OBMM_SHMDEV_UPDATE_RANGE; userspace-coherence mode has neither
+	 * counters nor kernel-side cache work to pair, so mprotect is a plain
+	 * protection change. Regions with mmap_granu == OBMM_MMAP_GRANU_PMD
+	 * require PMD-aligned ranges: a partial range would split the PMD leaf
+	 * into PTEs, giving up the PMD-granular mapping, and
+	 * obmm_vma_may_split() refuses an unaligned split anyway.
+	 */
+	if (obmm_usp_cc_available()) {
+		if (reg->mmap_granu == OBMM_MMAP_GRANU_PMD &&
+		    (!IS_ALIGNED(start, PMD_SIZE) || !IS_ALIGNED(end, PMD_SIZE))) {
+			pr_err("mprotect on PMD-granularity mapping must be PMD-aligned: start=%#lx end=%#lx\n",
+			       start, end);
+			return -EINVAL;
+		}
+		return 0;
+	}
+
 	pr_warn("mprotect not supported\n");
 	return -EOPNOTSUPP;
 }
@@ -797,8 +848,15 @@ static int obmm_shm_fops_mmap(struct file *file, struct vm_area_struct *vma)
 	 * later UPDATE_RANGE write grant would turn this PFNMAP VMA into a
 	 * COW mapping and trip vmf_insert_pfn's BUG_ON.
 	 */
-	set_flags = VM_DONTCOPY | VM_DONTEXPAND | VM_LOCKED | VM_PFNMAP |
+	set_flags = VM_DONTEXPAND | VM_LOCKED | VM_PFNMAP |
 		    VM_IO | VM_DONTDUMP | VM_SHARED;
+	/* VM_DONTCOPY protects the ownership counters, which are seeded in
+	 * mmap only: a forked child's vma_close would drop counters it never
+	 * added. userspace-coherence mode has no counters, and its static
+	 * cacheable PTEs are inherited verbatim by fork.
+	 */
+	if (!obmm_usp_cc_available())
+		set_flags |= VM_DONTCOPY;
 	vm_flags_set(vma, set_flags);
 	cacheable = !o_sync;
 	mem_state = vm_flags_to_mem_state(vma->vm_flags, cacheable);
@@ -860,21 +918,23 @@ static int obmm_shm_fops_mmap(struct file *file, struct vm_area_struct *vma)
 	}
 
 	if (reg->mmap_mode == OBMM_MMAP_NORMAL) {
-		ret = init_ownership_info(reg);
-		if (ret)
-			goto reset_cur_osync;
+		if (!obmm_usp_cc_available()) {
+			ret = init_ownership_info(reg);
+			if (ret)
+				goto reset_cur_osync;
 
-		access = vm_flags_to_access(vma->vm_flags);
-		ret = update_vma_perm_count(reg, vma->vm_pgoff, size >> PAGE_SHIFT,
-					    OBMM_SHM_MEM_NO_ACCESS, access, NULL,
-					    &done_npages);
-		if (ret) {
-			pr_err("mmap region %d: failed to update ownership counters. ret=%pe\n",
-			       reg->regionid, ERR_PTR(ret));
-			/* undo only the prefix of pages that was committed */
-			update_vma_perm_count(reg, vma->vm_pgoff, done_npages,
-					      access, OBMM_SHM_MEM_NO_ACCESS, NULL, NULL);
-			goto reset_cur_osync;
+			access = vm_flags_to_access(vma->vm_flags);
+			ret = update_vma_perm_count(reg, vma->vm_pgoff, size >> PAGE_SHIFT,
+						    OBMM_SHM_MEM_NO_ACCESS, access, NULL,
+						    &done_npages);
+			if (ret) {
+				pr_err("mmap region %d: failed to update ownership counters. ret=%pe\n",
+				       reg->regionid, ERR_PTR(ret));
+				/* undo only the prefix of pages that was committed */
+				update_vma_perm_count(reg, vma->vm_pgoff, done_npages,
+						      access, OBMM_SHM_MEM_NO_ACCESS, NULL, NULL);
+				goto reset_cur_osync;
+			}
 		}
 	}
 
@@ -1043,8 +1103,8 @@ static bool validate_ownership_perm(struct file *file,
 #define OBMM_UPDATE_VM_FLAGS_MASK \
 	(VM_READ | VM_WRITE | VM_MAYREAD | VM_MAYWRITE | VM_EXEC)
 
-static long obmm_shm_update_range(struct file *file,
-				  const struct obmm_cmd_update_range *update_info)
+static long update_range_managed(struct file *file,
+				 const struct obmm_cmd_update_range *update_info)
 {
 	struct obmm_region *reg = file->private_data;
 	struct mm_struct *mm = current->mm;
@@ -1313,6 +1373,21 @@ rollback:
 	mutex_unlock(&reg->state_mutex);
 	mmap_write_unlock(mm);
 	return ret;
+}
+
+static long obmm_shm_update_range(struct file *file,
+				  const struct obmm_cmd_update_range *update_info)
+{
+	/* in userspace-coherence mode caches are maintained in user space and
+	 * the ownership machinery was never initialized. Must precede
+	 * validate_update_info, whose ownership_info check would misreport
+	 * -EINVAL instead of the agreed -EOPNOTSUPP; callers on old libobmm
+	 * fail loudly here.
+	 */
+	if (obmm_usp_cc_available())
+		return -EOPNOTSUPP;
+
+	return update_range_managed(file, update_info);
 }
 
 static long obmm_shm_fops_ioctl(struct file *file, unsigned int cmd, unsigned long arg)

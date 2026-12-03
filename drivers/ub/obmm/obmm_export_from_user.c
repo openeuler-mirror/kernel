@@ -48,9 +48,11 @@ static void export_user_free_memory(struct obmm_export_user_backend *ub)
 	struct mm_struct *mm = NULL;
 	struct task_struct *tsk;
 	struct scatterlist *sg;
+	bool keep_linear_map;
 	unsigned int i;
 
 	WARN_ON(ub->pid == 0);
+	keep_linear_map = obmm_hw_clean_no_flush();
 	tsk = get_tsk_struct(ub->pid);
 	if (tsk && tsk->start_time != ub->start_time) {
 		/* if the process is still alive or its PID has not been reused */
@@ -64,14 +66,17 @@ static void export_user_free_memory(struct obmm_export_user_backend *ub)
 
 	if (mm) {
 		atomic64_sub(ub->pinned, &mm->pinned_vm);
-		WARN_ON(modify_pgtable_prot(mm, ub->user_va, ub->base.mem_size, true));
+		if (!keep_linear_map)
+			WARN_ON(modify_pgtable_prot(mm, ub->user_va, ub->base.mem_size, true));
 		mmput(mm);
 	}
 
 	if (tsk)
 		put_task_struct(tsk);
 
-	WARN_ON(kernel_pgtable_set_export_invalid(&ub->exp.sgt, 0, ub->base.mem_size, false));
+	if (!keep_linear_map)
+		WARN_ON(kernel_pgtable_set_export_invalid(&ub->exp.sgt, 0,
+							  ub->base.mem_size, false));
 
 	/* unpin all pages from sgt */
 	for_each_sgtable_sg(&ub->exp.sgt, sg, i)
@@ -135,6 +140,7 @@ static int export_user_alloc_memory(struct obmm_export_user_backend *ub)
 	struct task_struct *tsk;
 	struct mm_struct *mm;
 	bool remote_mm;
+	bool keep_linear_map = obmm_hw_clean_no_flush();
 	int pinned, ret = 0;
 
 	nrpages = ub->base.mem_size >> PAGE_SHIFT;
@@ -219,14 +225,17 @@ static int export_user_alloc_memory(struct obmm_export_user_backend *ub)
 		goto free_page_list;
 	}
 
-	ret = kernel_pgtable_set_export_invalid(&ub->exp.sgt, 0, ub->base.mem_size, true);
-	if (ret)
-		goto out_free_sg;
+	if (!keep_linear_map) {
+		ret = kernel_pgtable_set_export_invalid(&ub->exp.sgt, 0, ub->base.mem_size, true);
+		if (ret)
+			goto out_free_sg;
 
-	ret = modify_pgtable_prot(mm, ub->user_va, ub->base.mem_size, false);
-	if (ret)
-		goto out_set_kernel_cacheable;
+		ret = modify_pgtable_prot(mm, ub->user_va, ub->base.mem_size, false);
+		if (ret)
+			goto out_set_kernel_cacheable;
+	}
 
+	/* retained in both modes: the region starts its life DRAM-clean */
 	ret = export_flush_sgt(&ub->exp.sgt, 0, ub->base.mem_size, OBMM_SHM_CACHE_WB_INVAL);
 	if (ret)
 		goto out_reset_pgtable_prot;
@@ -240,9 +249,12 @@ static int export_user_alloc_memory(struct obmm_export_user_backend *ub)
 	return 0;
 
 out_reset_pgtable_prot:
-	WARN_ON(modify_pgtable_prot(mm, ub->user_va, ub->base.mem_size, true));
+	if (!keep_linear_map)
+		WARN_ON(modify_pgtable_prot(mm, ub->user_va, ub->base.mem_size, true));
 out_set_kernel_cacheable:
-	WARN_ON(kernel_pgtable_set_export_invalid(&ub->exp.sgt, 0, ub->base.mem_size, false));
+	if (!keep_linear_map)
+		WARN_ON(kernel_pgtable_set_export_invalid(&ub->exp.sgt, 0,
+							  ub->base.mem_size, false));
 out_free_sg:
 	sg_free_table(&ub->exp.sgt);
 free_page_list:

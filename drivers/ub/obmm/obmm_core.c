@@ -18,6 +18,8 @@
 #include <linux/rwlock.h>
 #include <linux/idr.h>
 
+#include <asm/cputype.h>
+
 #include <ub/ubus/ub-mem-decoder.h>
 #include <ub/ubus/ubus.h>
 
@@ -82,6 +84,63 @@ DEFINE_STATIC_KEY_FALSE(obmm_enabled);
 
 static struct obmm_ctx_info g_obmm_ctx_info;
 static DEFINE_IDA(g_obmm_region_ida);
+
+/* Hardware capabilities, probed once at load time and independent of the
+ * deployment mode:
+ *
+ * CLEAN_NO_FLUSH: a kernel clean by PA does not flush the data back to the
+ * remote node, so the provider may keep its linear mapping and publishing is
+ * left to the user-space maintenance primitive.
+ * WB_NEEDS_DRAIN: write-back maintenance needs an explicit UB write-queue
+ * drain. The drain is unconditional; the bit marks the platforms the
+ * userspace-coherence protocol is offered on.
+ */
+#define OBMM_HW_CAP_CLEAN_NO_FLUSH	BIT(0)
+#define OBMM_HW_CAP_WB_NEEDS_DRAIN	BIT(1)
+
+static unsigned long obmm_hw_caps __read_mostly;
+
+bool obmm_hw_clean_no_flush(void)
+{
+	return obmm_hw_caps & OBMM_HW_CAP_CLEAN_NO_FLUSH;
+}
+
+bool obmm_hw_wb_needs_drain(void)
+{
+	return obmm_hw_caps & OBMM_HW_CAP_WB_NEEDS_DRAIN;
+}
+
+static void __init obmm_hw_capability_init(void)
+{
+	static const struct midr_range clean_no_flush_cpus[] = {
+		MIDR_ALL_VERSIONS(MIDR_HISI_HIP13),
+		{ }
+	};
+	static const struct midr_range wb_needs_drain_cpus[] = {
+		MIDR_ALL_VERSIONS(MIDR_HISI_HIP13),
+		{ }
+	};
+
+	if (is_midr_in_range_list(clean_no_flush_cpus))
+		obmm_hw_caps |= OBMM_HW_CAP_CLEAN_NO_FLUSH;
+	if (is_midr_in_range_list(wb_needs_drain_cpus))
+		obmm_hw_caps |= OBMM_HW_CAP_WB_NEEDS_DRAIN;
+}
+
+/* Effective userspace-coherence mode: derived once at load time from the
+ * hardware capability probed above and never from a user-supplied value. The
+ * parameter is only a read-only mirror of that decision for libobmm; a value
+ * passed at load time is overwritten before any gate can read it.
+ */
+static bool userspace_coherence_mode;
+module_param(userspace_coherence_mode, bool, 0444);
+MODULE_PARM_DESC(userspace_coherence_mode,
+		 "effective user-space cache-coherence mode (read-only, derived from the hardware capability)");
+
+bool obmm_usp_cc_available(void)
+{
+	return userspace_coherence_mode;
+}
 
 /* Return the pointer to region only if the region is active: not in initialization or
  * destruction process.
@@ -722,7 +781,11 @@ static int __init obmm_init(void)
 	pr_info("obmm_module: init started\n");
 
 	ubmem_feature_probe();
-
+	/* must precede allocator init: the memseg gates read the hardware
+	 * capability (and the mode derived from it).
+	 */
+	obmm_hw_capability_init();
+	userspace_coherence_mode = obmm_hw_clean_no_flush() && obmm_hw_wb_needs_drain();
 	ret = ubmempool_allocator_init();
 	if (ret) {
 		pr_err("Failed to init allocator. ret=%pe\n", ERR_PTR(ret));
