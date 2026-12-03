@@ -522,8 +522,17 @@ void hygon_psp_exit(struct kref *ref)
 	free_page((unsigned long)misc_dev->data_pg_aligned);
 	psp_misc = NULL;
 	hygon_psp_hooks.psp_misc = NULL;
-	kmem_cache_destroy(vpsp_cmd_ctx_slab);
+	/*
+	 * Drain pending psp_work before destroying the vpsp command context
+	 * cache: the worker can still complete a ring command and free its
+	 * context through vpsp_cmd_ctx_slab.  Clearing the notify callback
+	 * afterwards makes a worker that still runs skip the completion
+	 * path, so it cannot free through a destroyed cache.
+	 */
 	flush_workqueue(psp_wq);
+	psp_worker_notify = NULL;
+	kmem_cache_destroy(vpsp_cmd_ctx_slab);
+	vpsp_cmd_ctx_slab = NULL;
 	destroy_workqueue(psp_wq);
 	kfree(psp_grb_cmdbuf);
 	psp_ringbuffer_queue_free(vpsp_ring_buffer);
