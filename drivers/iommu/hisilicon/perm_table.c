@@ -1049,13 +1049,9 @@ static int ummu_table_clear_head_node(struct ummu_data_info *data_info,
 				      struct ummu_mapt_table_node *cur_node, u64 node_base,
 				      u64 node_limit)
 {
-	uint32_t lvl_idx, lvl_offset;
 	uint64_t cur_base, cur_limit;
 	int ret;
 
-	lvl_idx = cur_node->next_lv_index;
-	lvl_offset = TABLE_LVL_OFFSET(cur_node->next_lv_offset_low,
-			cur_node->next_lv_offset_high);
 	cur_base = ADDR_FULL(cur_node->base_low, cur_node->base_high);
 	cur_limit = ADDR_FULL(cur_node->limit_low, cur_node->limit_high);
 	if (!IS_RTE_IN_USE(cur_base) && !IS_RTE_IN_USE(cur_limit)) {
@@ -1169,17 +1165,13 @@ static int ummu_table_clear_node_by_level(struct ummu_data_info *data_info,
 	u16 base_idx, limit_idx;
 	int ret;
 
-	if (level > MAPT_MAX_LVL_INDEX) {
-		pr_err("level overflow\n");
+	if (level > MAPT_MAX_LVL_INDEX)
 		return -EINVAL;
-	}
 
 	mapt_blk = xa_load(&data_info->mapt_info->block_base.table_ctx->xa,
 			   pre_node->next_lv_index);
-	if (mapt_blk == NULL) {
-		pr_err("invalid mapt_block\n");
+	if (mapt_blk == NULL)
 		return -EINVAL;
-	}
 	lvl_blk_base = (struct ummu_mapt_table_node *)mapt_blk->block_addr +
 			TABLE_LVL_OFFSET(pre_node->next_lv_offset_low,
 					 pre_node->next_lv_offset_high);
@@ -1448,10 +1440,8 @@ int ummu_perm_grant(struct iommu_domain *domain, void *va, size_t size,
 	data_info.domain = ummu_dom->domain;
 
 	mapt_info = &ummu_dom->cfgs.s1_cfg.io_pt_cfg;
-	if (mapt_info == NULL || mapt_info->valid == 0) {
-		pr_err("invalid mapt_info\n");
+	if (mapt_info == NULL || mapt_info->valid == 0)
 		return -EINVAL;
-	}
 
 	if (!ummu_perm_table_mode_is_valid(mapt_info->mode)) {
 		pr_err("tid %u get invalid perm table mode[%d].\n",

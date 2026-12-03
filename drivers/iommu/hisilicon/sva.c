@@ -170,11 +170,8 @@ int ummu_master_disable_sva(struct ummu_master *master,
 		if (!master->sva_enabled)
 			goto err_out;
 
-		if (refcount_read(&master->sva_ref) > 1) {
-			dev_err(master->dev,
-				"cannot disable SVA, device is shared\n");
+		if (refcount_read(&master->sva_ref) > 1)
 			return -EBUSY;
-		}
 
 		if (ummu_master_iopf_supported(master))
 			ummu_master_sva_disable_iopf(master);
@@ -184,11 +181,8 @@ int ummu_master_disable_sva(struct ummu_master *master,
 		if (!master->ksva_enabled)
 			goto err_out;
 
-		if (refcount_read(&master->ksva_ref) > 1) {
-			dev_err(master->dev,
-				"cannot disable KSVA, device is shared\n");
+		if (refcount_read(&master->ksva_ref) > 1)
 			return -EBUSY;
-		}
 		master->ksva_enabled = false;
 	}
 
@@ -267,7 +261,10 @@ static int ummu_sva_domain_collect_tct_info(struct ummu_device *ummu,
 
 	tct_desc->asid = asid;
 	tct_desc->mair = read_sysreg(mair_el1);
-	tct_desc->ttbr = virt_to_phys(domain->base_domain.domain.mm->pgd);
+	if (!virt_addr_valid(domain->base_domain.domain.mm->pgd))
+		tct_desc->ttbr = __pa_symbol(domain->base_domain.domain.mm->pgd);
+	else
+		tct_desc->ttbr = virt_to_phys(domain->base_domain.domain.mm->pgd);
 	return 0;
 }
 

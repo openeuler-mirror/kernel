@@ -16,6 +16,7 @@
 
 #include "logic_ummu/logic_ummu.h"
 #include "ummu_impl.h"
+#include "dtu/dtu.h"
 #include "interrupt.h"
 #include "perm_queue.h"
 #include "page_table.h"
@@ -142,7 +143,10 @@ static int ummu_init_structures(struct ummu_device *ummu)
 
 	if (ummu->cap.features & UMMU_FEAT_MAPT) {
 		/* ctrl page is private for every ummu hardware */
-		ummu_device_init_permq_ctrl_page(ummu);
+		ret = ummu_device_init_permq_ctrl_page(ummu);
+		if (ret)
+			goto resource_release;
+
 		/* ctx table is common for every ummu hardware */
 		ret = ummu_device_init_permqs(ummu);
 		if (ret)
@@ -153,6 +157,8 @@ static int ummu_init_structures(struct ummu_device *ummu)
 
 resource_release:
 	ummu_free_tect_tct(ummu);
+	ummu_device_free_mcmdq(ummu);
+	ummu_device_free_evtq(ummu);
 	ummu_iopf_queue_free(ummu);
 	return ret;
 }
@@ -354,8 +360,6 @@ static int ummu_device_hw_probe_cap2(struct ummu_device *ummu)
 
 	if (FIELD_GET(CAP2_BTLBI_BIT, reg))
 		ummu->cap.features |= UMMU_FEAT_BTM;
-	else
-		dev_warn(ummu->dev, "don't support BTM!\n");
 
 	if (FIELD_GET(CAP2_HW_BYPASS, reg))
 		hw_bypass = true;
@@ -636,13 +640,13 @@ static int ummu_device_reset(struct ummu_device *ummu)
 		ret = ummu_device_mapt_enable(ummu);
 		if (ret)
 			return ret;
+
+		ummu_device_flush_ioplb_all(ummu);
 	}
 
 	ummu_setup_irqs(ummu);
 	ummu_sync_tect_all(ummu);
 	ummu_init_flush_iotlb(ummu);
-	ummu_device_flush_ioplb_all(ummu);
-
 	return ummu_device_enable(ummu);
 }
 
@@ -689,6 +693,25 @@ static int ummu_device_ubrt_probe(struct ummu_device *ummu)
 	ummu->core_dev.iommu.max_pasids = node->max_tid;
 
 	return 0;
+}
+
+static void ummu_subdev_probe(struct device *dev)
+{
+#if IS_ENABLED(CONFIG_UB_DTU)
+	int ret = ub_dtu_probe(dev);
+
+	if (ret) {
+		dev_err(dev, "ub-dtu probe failed, ret = %d.\n", ret);
+		return;
+	}
+#endif
+}
+
+static void ummu_subdev_remove(struct device *dev)
+{
+#if IS_ENABLED(CONFIG_UB_DTU)
+	ub_dtu_remove(dev);
+#endif
 }
 
 static int ummu_device_probe(struct platform_device *pdev)
@@ -770,6 +793,8 @@ static int ummu_device_probe(struct platform_device *pdev)
 		}
 	}
 
+	ummu_subdev_probe(dev);
+
 	return 0;
 
 probe_res_release:
@@ -783,6 +808,8 @@ err_disable_ummu:
 static int ummu_device_remove(struct platform_device *pdev)
 {
 	struct ummu_device *ummu = platform_get_drvdata(pdev);
+
+	ummu_subdev_remove(&pdev->dev);
 
 	if (ummu->impl_ops && ummu->impl_ops->dev_remove)
 		ummu->impl_ops->dev_remove(ummu);
