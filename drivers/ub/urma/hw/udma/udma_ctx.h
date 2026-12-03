@@ -24,6 +24,8 @@ struct udma_context {
 	struct list_head reserved_list;
 	struct device *ummu_dev;
 	struct mm_struct *mm;
+	struct files_struct *files;
+	struct file *tid_file;
 	struct udma_seg_tree *seg_tree;
 	struct mutex local_seg_lock;
 	bool dtu_en;
@@ -49,6 +51,7 @@ struct ubcore_ucontext *udma_alloc_ucontext(struct ubcore_device *ub_dev,
 					    uint32_t eid_index,
 					    struct ubcore_udrv_priv *udrv_data);
 int udma_free_ucontext(struct ubcore_ucontext *ucontext);
+int udma_invalidate_ucontext(struct ubcore_ucontext *ucontext);
 int udma_mmap(struct ubcore_ucontext *uctx, struct vm_area_struct *vma);
 
 bool udma_alloc_u_hugepage(struct udma_context *ctx, uint64_t buf_addr, uint32_t buf_len);
