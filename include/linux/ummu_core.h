@@ -1,19 +1,18 @@
 /* SPDX-License-Identifier: GPL-2.0+ */
 /*
  * Copyright(c) 2025 HiSilicon Technologies CO., All rights reserved.
- * Description: UMMU-CORE defines and function prototypes.
+ * Description: UMMU-CORE modular defines and function prototypes.
  */
 
 #ifndef _UMMU_CORE_H_
 #define _UMMU_CORE_H_
 
-#include <uapi/linux/ummu_core.h>
-#include <linux/iommu.h>
-#include <linux/uuid.h>
+#include <linux/ummu_core_def.h>
 #include <linux/xarray.h>
 #include <linux/property.h>
 
-#define eid_t u128
+struct files_struct;
+struct file;
 
 #define UB_MAX_TID_BITS 20U
 #define UB_MAX_TID ((1 << UB_MAX_TID_BITS) - 1)
@@ -27,19 +26,6 @@
 
 #define UMMU_SVA_SHARE_MODE 0
 #define UMMU_SVA_SEPARATE_MODE 1
-
-/**
- * enum eid_type - the eid type
- *
- * @EID_NONE: nommal EID type
- * @EID_BYPASS: ummu address translations are bypassed
- * @EID_TYPE_MAX: max of eid type
- */
-enum eid_type {
-	EID_NONE = 0,
-	EID_BYPASS,
-	EID_TYPE_MAX,
-};
 
 /**
  * enum tid_alloc_mode - tid different allocated mode
@@ -98,11 +84,6 @@ enum ummu_register_type {
 	REGISTER_TYPE_NORMAL,
 	REGISTER_TYPE_MAX,
 };
-
-struct iova_slot;
-struct ummu_tid_manager;
-struct ummu_base_domain;
-struct ummu_core_device;
 
 /**
  * struct block_args - param related to mapt block
@@ -306,90 +287,6 @@ struct ummu_invalid_cfg_param {
 };
 
 /**
- * struct ummu_core_ops - ummu ops for normal use, expand from iommu_ops.
- * @get_resource: Get resource for SVA.
- * @put_resource: Put resource for SVA.
- * @add_eid: Add EID to the UMMU device.
- * @del_eid: Add EID to the UMMU device.
- * @invalidate_cfg: invalid configuration table by tid.
- * @cfg_syn_all: synchronize all configuration table.
- * @cfg_syn: synchronize configuration table by tid.
- * @tdev_support_attr: Check whether the UMMU device supports the tdev attribute.
- * @get_hw_cap: Get UMMU capability for device.
- * @dev_config: UMMU device config.
- * @tlb_inv_walk: Synchronously invalidate all intermediate TLB state
- *                (sometimes referred to as the "walk cache") for a virtual
- *                address range.
- */
-struct ummu_core_ops {
-	int (*get_resource)(struct ummu_base_domain *d, struct resource_args *arg);
-	void (*put_resource)(struct ummu_base_domain *d, struct resource_args *arg);
-	int (*add_eid)(struct ummu_core_device *dev, guid_t *guid, eid_t eid,
-		       enum eid_type type);
-	void (*del_eid)(struct ummu_core_device *dev, guid_t *guid, eid_t eid,
-			enum eid_type type);
-	int (*invalidate_cfg)(struct ummu_base_domain *d);
-	void (*cfg_sync_all)(struct ummu_base_domain *d);
-	void (*cfg_sync)(struct ummu_base_domain *d);
-	bool (*tdev_support_attr)(struct ummu_core_device *dev, struct tdev_attr *attr);
-	int (*get_hw_cap)(struct device *dev, u32 *hw_cap);
-	KABI_USE(1, int (*dev_config)(struct device *dev, int type, int command, void *data))
-	KABI_USE(2, void (*tlb_inv_walk)(struct iommu_domain *domain, unsigned long iova,
-					 size_t size, size_t granule))
-
-	KABI_RESERVE(3)
-	KABI_RESERVE(4)
-	KABI_RESERVE(5)
-	KABI_RESERVE(6)
-	KABI_RESERVE(7)
-};
-
-/**
- * struct ummu_core_device - ummu-core defined iommu device type
- * @list: used to link all ummu-core devices
- * @tid_manager: tid domain manager.
- * @iommu: iommu prototype
- * @ops: ummu-core defined iommu operations
- */
-struct ummu_core_device {
-	struct list_head list;
-	struct ummu_tid_manager *tid_manager;
-	struct iommu_device iommu;
-	const struct ummu_core_ops *ops;
-	struct device *ummu_core_root;
-
-	KABI_RESERVE(1)
-	KABI_RESERVE(2)
-	KABI_RESERVE(3)
-	KABI_RESERVE(4)
-	KABI_RESERVE(5)
-	KABI_RESERVE(6)
-	KABI_RESERVE(7)
-	KABI_RESERVE(8)
-};
-
-/**
- * struct ummu_base_domain - domain info
- * @domain: iommu domain
- * @core_dev: ummu device
- * @parent: point to father domain
- * @list: base address of domain list
- * @tid: token id
- */
-struct ummu_base_domain {
-	struct iommu_domain domain;
-	struct ummu_core_device *core_dev;
-	struct iommu_domain *parent;
-	struct list_head list;
-	u32 tid;
-
-	KABI_RESERVE(1)
-	KABI_RESERVE(2)
-	KABI_RESERVE(3)
-	KABI_RESERVE(4)
-};
-
-/**
  * struct tid_ops - ummu ops for normal use, expand from iommu_ops
  * @alloc_tid_manager: alloc manager for tid
  * @free_tid_manager: free all tid and manager for tid
@@ -500,17 +397,6 @@ extern const struct tid_ops *ummu_core_tid_ops[TID_OPS_MAX];
 static __maybe_unused const struct tid_ops *ummu_core_tid_ops[TID_OPS_MAX] = { NULL };
 #endif /* CONFIG_UB_UMMU_CORE_DRIVER */
 
-static inline struct ummu_core_device *to_ummu_core(struct iommu_device *iommu)
-{
-	return container_of(iommu, struct ummu_core_device, iommu);
-}
-
-static inline struct ummu_base_domain *
-to_ummu_base_domain(struct iommu_domain *dom)
-{
-	return container_of(dom, struct ummu_base_domain, domain);
-}
-
 static inline void tdev_attr_init(struct tdev_attr *attr)
 {
 	attr->dma_attr = DEV_DMA_COHERENT;
@@ -520,157 +406,6 @@ static inline void tdev_attr_init(struct tdev_attr *attr)
 	attr->mode = MAPT_MODE_END;
 	attr->usva = false;
 }
-
-#ifdef CONFIG_UB_UMMU_CORE
-/* EID API */
-/**
- * ummu_core_add_eid() - Add a new EID to the UMMU.
- * @guid: entity/device identity.
- * @eid: entity id to be added.
- * @type: eid type.
- *
- * Return: 0 on success, or an error.
- */
-int ummu_core_add_eid(guid_t *guid, eid_t eid, enum eid_type type);
-/**
- * ummu_core_del_eid() - Delete an EID from the UMMU.
- * @guid: entity/device identity.
- * @eid: entity id to be deleted.
- * @type: eid type.
- */
-void ummu_core_del_eid(guid_t *guid, eid_t eid, enum eid_type type);
-
-/* UMMU IOVA API */
-/**
- * dma_alloc_iova() - Allocate a range of IOVA. The input iova size might be aligned.
- * @dev: related device.
- * @size: iova size.
- * @attrs: dma attributes.
- * @iovap: iova address returned here.
- * @sizep: iova size returned here.
- *
- * Return: iova slot which managed the iova range, or an ERR_PTR.
- */
-struct iova_slot *dma_alloc_iova(struct device *dev, size_t size,
-				 unsigned long attrs, dma_addr_t *iovap,
-				 size_t *sizep);
-
-/**
- * dma_free_iova() - Free a range of IOVA.
- * The API is not thread-safe.
- * @slot: iova slot, generated from dma_alloc_iova.
- */
-void dma_free_iova(struct iova_slot *slot);
-
-/**
- * ummu_fill_pages() - Fill a range of IOVA. It allocates pages and maps pages to the iova.
- * The API is not thread-safe.
- * Deprecated: Use ummu_core_fill_pages() instead.
- * @slot: iova slot, generated from dma_alloc_iova.
- * @iova: iova start.
- * @nr_pages: fill pages count.
- *
- * Return: 0 on success, or an error number.
- */
-int ummu_fill_pages(struct iova_slot *slot, dma_addr_t iova, unsigned long nr_pages);
-
-/**
- * ummu_drain_pages() - Drain a range of IOVA. It unmaps iova and releases pages.
- * The API is not thread-safe.
- * Deprecated: Use ummu_core_drain_pages() instead.
- * @slot: iova slot, generated from dma_alloc_iova.
- * @iova: iova start.
- * @nr_pages: drain pages count.
- *
- * Return: 0 on success, or an error number.
- */
-int ummu_drain_pages(struct iova_slot *slot, dma_addr_t iova, unsigned long nr_pages);
-
-/**
- * ummu_core_fill_pages() - Fill a range of IOVA, It allocates pages and maps pages to the iova.
- * The API is not thread-safe.
- * @slot: iova slot, generated from dma_alloc_iova.
- * @iova: iova start.
- * @nr_pages: fill pages count.
- * @gfp: GFP flags for memory allocation(e.g., GFP_KERNEL, __GFP_ZERO).
- *
- * Return: 0 on success, or an error number.
- */
-int ummu_core_fill_pages(struct iova_slot *slot, dma_addr_t iova,
-			 unsigned long nr_pages, gfp_t gfp);
-
-/**
- * ummu_core_drain_pages() - Drain a range of IOVA, It unmaps iova and releases pages.
- * The API is not thread-safe.
- * @slot: iova slot, generated from dma_alloc_iova.
- * @iova: iova start.
- * @nr_pages: drain pages count.
- *
- * Return: 0 on success, or an error number.
- */
-int ummu_core_drain_pages(struct iova_slot *slot, dma_addr_t iova, unsigned long nr_pages);
-
-/**
- * ummu_core_get_domain_by_tid() - Get iommu_domain by tid and dev.
- * @dev: related device.
- * @tid: tid
- *
- * Return: iommu_domain or NULL if failed.
- */
-struct iommu_domain *ummu_core_get_domain_by_tid(struct device *dev,
-						 u32 tid);
-#else
-static inline int ummu_core_add_eid(guid_t *guid, eid_t eid, enum eid_type type)
-{
-	return -EOPNOTSUPP;
-}
-
-static inline void ummu_core_del_eid(guid_t *guid, eid_t eid,
-				     enum eid_type type)
-{
-}
-
-static inline struct iova_slot *dma_alloc_iova(struct device *dev, size_t size,
-					       unsigned long attrs,
-					       dma_addr_t *iovap, size_t *sizep)
-{
-	return ERR_PTR(-EOPNOTSUPP);
-}
-
-static inline void dma_free_iova(struct iova_slot *slot)
-{
-}
-static inline int ummu_fill_pages(struct iova_slot *slot, dma_addr_t iova,
-				  unsigned long nr_pages)
-{
-	return -EOPNOTSUPP;
-}
-
-static inline int ummu_drain_pages(struct iova_slot *slot, dma_addr_t iova,
-				   unsigned long nr_pages)
-{
-	return -EOPNOTSUPP;
-}
-
-static inline int ummu_core_fill_pages(struct iova_slot *slot, dma_addr_t iova,
-				       unsigned long nr_pages, gfp_t gfp)
-{
-	return -EOPNOTSUPP;
-}
-
-static inline int ummu_core_drain_pages(struct iova_slot *slot, dma_addr_t iova,
-					unsigned long nr_pages)
-{
-	return -EOPNOTSUPP;
-}
-
-static inline struct iommu_domain *
-ummu_core_get_domain_by_tid(struct device *dev, u32 tid)
-{
-	return NULL;
-}
-
-#endif /* CONFIG_UB_UMMU_CORE */
 
 #if IS_ENABLED(CONFIG_UB_UMMU_CORE_DRIVER)
 /* UMMU SVA API */
@@ -976,6 +711,29 @@ void ummu_core_tlb_inv_walk(struct iommu_domain *domain, unsigned long iova,
  * Return: Policy Interface on success, or an error NULL pointer.
  */
 const struct tid_ops *ummu_core_get_tid_ops(enum default_tid_ops_types type);
+
+/**
+ * ummu_core_get_tid_file - Find the file of the UMMU tid misc device in a task's
+ *                          file descriptor table.
+ * @files: target task's files_struct(typically current->files)
+ *
+ * Scans @files for the open file whose f_op matches the UMMU tid misc
+ * device's file_operations (@misc_fops) and returns the corresponding file.
+ *
+ * The API is not thread-safe: the returned fd may be closed or reused by
+ * another thread after the call returns. The caller must guarantee the
+ * target task does not concurrently mutate its fd table (e.g. the task is
+ * not yet running or is frozen).
+ *
+ * Context: Process context; acquire files->file_lock internally.
+ *
+ * Constraints: The caller must ensure that the reference count of the
+ * tid file is normal. After the file get operation is performed,the
+ * corresponding put file operation must be performed.
+ *
+ * Return: file on success or null error
+ */
+struct file *ummu_core_get_tid_file(struct files_struct *files);
 #else
 static inline int ummu_sva_grant_range(struct iommu_sva *sva, void *va,
 				       size_t size, int perm, void *cookie)
@@ -1122,6 +880,11 @@ static inline void ummu_core_tlb_inv_walk(struct iommu_domain *domain, unsigned 
 
 static inline
 const struct tid_ops *ummu_core_get_tid_ops(enum default_tid_ops_types type)
+{
+	return NULL;
+}
+
+static inline struct file *ummu_core_get_tid_file(struct files_struct *files)
 {
 	return NULL;
 }
