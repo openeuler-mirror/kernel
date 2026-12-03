@@ -499,8 +499,7 @@ struct ubagg_get_path_set_in {
 	bool iodie_level;
 };
 
-static int ubagg_get_path_set_user_ctl(struct ubcore_device *dev,
-	struct ubcore_user_ctl *user_ctl)
+static int ubagg_get_path_set_user_ctl(struct ubcore_user_ctl *user_ctl)
 {
 	struct ubagg_get_path_set_in *in;
 	struct ubcore_path_set *out;
@@ -515,10 +514,6 @@ static int ubagg_get_path_set_user_ctl(struct ubcore_device *dev,
 
 	in = (struct ubagg_get_path_set_in *)(uintptr_t)user_ctl->in.addr;
 	out = (struct ubcore_path_set *)(uintptr_t)user_ctl->out.addr;
-	if (memcmp(&in->src_bonding_eid, &to_ubagg_dev(dev)->bonding_eid,
-		   sizeof(in->src_bonding_eid)) != 0)
-		return -EINVAL;
-
 	ret = ubagg_get_path_set(&in->src_bonding_eid, &in->dst_bonding_eid,
 				in->tp_type, in->iodie_level, out);
 	if (ret == 0)
@@ -537,7 +532,7 @@ int ubagg_user_ctl(struct ubcore_device *dev, struct ubcore_user_ctl *user_ctl)
 
 	switch (user_ctl->in.opcode) {
 	case UBAGG_KERNEL_CTL_GET_PATH_SET:
-		ret = ubagg_get_path_set_user_ctl(dev, user_ctl);
+		ret = ubagg_get_path_set_user_ctl(user_ctl);
 		break;
 	case GET_PHYSICAL_DEVICE:
 		ret = ubagg_get_physical_device(dev, user_ctl);

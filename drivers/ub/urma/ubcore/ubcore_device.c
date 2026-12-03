@@ -2089,6 +2089,25 @@ struct ubagg_get_path_set_in {
 	bool iodie_level;
 };
 
+static struct ubcore_device *ubcore_find_path_set_device(void)
+{
+	struct ubcore_device *dev, *target = NULL;
+
+	/* Any local ubagg device can forward a global topology query. */
+	down_read(&g_device_rwsem);
+	list_for_each_entry(dev, &g_device_list, list_node) {
+		if (dev->transport_type != UBCORE_TRANSPORT_UB ||
+		    !ubcore_is_bonding_dev(dev) || dev->ops == NULL ||
+		    dev->ops->user_ctl == NULL)
+			continue;
+		target = dev;
+		ubcore_get_device(target);
+		break;
+	}
+	up_read(&g_device_rwsem);
+	return target;
+}
+
 int ubcore_get_path_set(union ubcore_eid *src_bonding_eid,
 	union ubcore_eid *dst_bonding_eid, enum ubcore_tp_type tp_type,
 	bool iodie_level, struct ubcore_path_set *path_set)
@@ -2107,7 +2126,7 @@ int ubcore_get_path_set(union ubcore_eid *src_bonding_eid,
 	    !memchr_inv(dst_bonding_eid->raw, 0, sizeof(dst_bonding_eid->raw)))
 		return -EINVAL;
 
-	dev = ubcore_find_device(src_bonding_eid, UBCORE_TRANSPORT_UB);
+	dev = ubcore_find_path_set_device();
 	if (dev == NULL)
 		return -ENODEV;
 
