@@ -1847,8 +1847,11 @@ void rns_cr_create_finish(struct rns_create_record *record,
 	entry->structure.state = state;
 	entry->structure.result_known = result_known;
 	invalid = entry->identity.path.dentry != dentry;
-	if (!invalid && state == RNS_CREATE_ABSENT && d_is_negative(dentry) &&
-	    !(result_known && !result)) {
+	/*
+	 * ABSENT means this operation did not create an object. The lookup may
+	 * still leave a positive dentry, as with O_CREAT opening an existing file.
+	 */
+	if (state == RNS_CREATE_ABSENT && !(result_known && !result)) {
 		rns_cr_queue_release(&entry->release);
 		return;
 	}
