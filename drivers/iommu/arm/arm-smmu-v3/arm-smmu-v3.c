@@ -982,7 +982,7 @@ int arm_smmu_cmdq_issue_cmdlist(struct arm_smmu_device *smmu,
 	int ret = 0;
 
 #ifdef CONFIG_HISI_CCADA_HOST
-	if (smmu->realm.forward_cmd) {
+	if (smmu->realm.legacy.forward_cmd) {
 		ret = realm_smmu_cmdq_issue_cmdlist(smmu, cmds, n, sync);
 		if (ret)
 			return ret;

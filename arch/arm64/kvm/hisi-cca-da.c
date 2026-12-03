@@ -11,6 +11,7 @@
 #include <asm/kvm_emulate.h>
 #include <asm/hisi_cca_da.h>
 #include <asm/kvm_rme_hisi_cca.h>
+#include <kvm/arm_vgic.h>
 
 #ifdef CONFIG_HISI_CCA_UB
 #include <asm/realm_ub.h>
@@ -69,11 +70,44 @@ static DEFINE_SPINLOCK(g_pcipc_ns_lock);
 static DECLARE_BITMAP(g_dev_protected, (PCI_BDF_MASK + 1));
 static DEFINE_SPINLOCK(g_dev_protected_lock);
 
+/*
+ * Global vSMMU capability flag, set once by the SMMU probe. There is a
+ * single RMM per system, so every SMMU instance sees the same answer. It
+ * selects the CCADA opcode set used by the shared io-pgtable wrappers
+ * (rmi_smmu_map etc.), which have no per-instance context available.
+ *
+ * Kept file-local; the (possibly modular) arm-smmu-v3 driver updates it via
+ * rmm_set_vsmmu_mode() and everyone else reads it via rmm_supports_vsmmu().
+ */
+static bool rmm_vsmmu_mode;
+
+void rmm_set_vsmmu_mode(bool mode)
+{
+	rmm_vsmmu_mode = mode;
+}
+EXPORT_SYMBOL_GPL(rmm_set_vsmmu_mode);
+
+bool rmm_supports_vsmmu(void)
+{
+	return rmm_vsmmu_mode;
+}
+EXPORT_SYMBOL_GPL(rmm_supports_vsmmu);
+
 bool is_support_rme(void)
 {
 	return static_branch_unlikely(&kvm_rme_is_available) && (kvm_get_cvm_type() == ARMCCA_CVM);
 }
 EXPORT_SYMBOL_GPL(is_support_rme);
+
+/*
+ * Inject an SPI into a realm's vGIC on behalf of the (possibly modular)
+ * SMMU driver, which cannot call kvm_vgic_inject_irq() directly.
+ */
+int rme_inject_realm_spi(struct kvm *kvm, unsigned int intid, bool level)
+{
+	return kvm_vgic_inject_irq(kvm, 0, intid, level, NULL);
+}
+EXPORT_SYMBOL_GPL(rme_inject_realm_spi);
 
 void hisi_pcipc_ns_remove(const struct pci_device_id *id_table)
 {
@@ -318,12 +352,23 @@ int realm_smmu_init_l2_strtab(struct arm_smmu_device *smmu, u32 sid)
 	int ret;
 	size_t size;
 	struct arm_smmu_ste *l2ptr;
-	struct realm_smmu_strtab_cfg *cfg = &smmu->realm.strtab_cfg;
-	struct arm_smmu_strtab_l1_desc *desc = &cfg->l1_desc[sid >> STRTAB_SPLIT];
+	struct realm_smmu_strtab_cfg *cfg;
+	struct arm_smmu_strtab_l1_desc *desc;
 
-	mutex_lock(&smmu->realm.strtab_l2_lock);
+	/*
+	 * In the vSMMU/PSMMU model the RMM owns the stream table: the host does
+	 * not allocate L2 STE pages, it only donates them through the PSMMU
+	 * commands.  strtab_cfg/strtab_l2_lock exist only in the legacy layout.
+	 */
+	if (rmm_supports_vsmmu())
+		return 0;
+
+	cfg = &smmu->realm.legacy.strtab_cfg;
+	desc = &cfg->l1_desc[sid >> STRTAB_SPLIT];
+
+	mutex_lock(&smmu->realm.legacy.strtab_l2_lock);
 	if (desc->l2ptr) {
-		mutex_unlock(&smmu->realm.strtab_l2_lock);
+		mutex_unlock(&smmu->realm.legacy.strtab_l2_lock);
 		return 0;
 	}
 
@@ -354,18 +399,18 @@ int realm_smmu_init_l2_strtab(struct arm_smmu_device *smmu, u32 sid)
 		goto out_undelegate;
 	}
 	desc->l2ptr = l2ptr;
-	mutex_unlock(&smmu->realm.strtab_l2_lock);
+	mutex_unlock(&smmu->realm.legacy.strtab_l2_lock);
 	return 0;
 
 out_undelegate:
 	if (WARN_ON(granule_undelegate_range(desc->l2ptr_dma, size))) {
-		mutex_unlock(&smmu->realm.strtab_l2_lock);
+		mutex_unlock(&smmu->realm.legacy.strtab_l2_lock);
 		return ret;
 	}
 out_free:
 	dma_free_coherent(smmu->dev, size, l2ptr, desc->l2ptr_dma);
 out_unlock:
-	mutex_unlock(&smmu->realm.strtab_l2_lock);
+	mutex_unlock(&smmu->realm.legacy.strtab_l2_lock);
 	return ret;
 }
 EXPORT_SYMBOL_GPL(realm_smmu_init_l2_strtab);
@@ -1028,22 +1073,38 @@ int realm_attach_devs(struct realm *realm)
 			goto err_detach;
 		}
 		smmu_domain = to_smmu_domain(domain);
+		if (!smmu_domain) {
+			ret = -EINVAL;
+			goto err_detach;
+		}
 
 		smmu = smmu_domain->smmu;
 		smmu_addr = smmu->realm.ioaddr;
 
-		lvl_strtab = !!(smmu->features & ARM_SMMU_FEAT_2_LVL_STRTAB);
-		if (lvl_strtab) {
-			ret = realm_smmu_init_l2_strtab(smmu, dev->dev_bdf);
+		s2_cfg = &smmu_domain->s2_cfg;
+		if (rmm_supports_vsmmu()) {
+			/* vSMMU model: RMM owns the stream table layout. */
+			ret = rmi_dev_attach_vsmmu(dev->dev_bdf, rd, smmu_addr,
+						   s2_cfg->vmid);
+			if (ret)
+				goto err_detach;
+		} else {
+			/* Legacy model: init the L2 stream table first, then
+			 * attach with the lvl_strtab flag (pre-vSMMU RMM).
+			 */
+			lvl_strtab = !!(smmu->features &
+					ARM_SMMU_FEAT_2_LVL_STRTAB);
+			if (lvl_strtab) {
+				ret = realm_smmu_init_l2_strtab(smmu,
+								dev->dev_bdf);
+				if (ret)
+					goto err_detach;
+			}
+			ret = rmi_dev_attach(dev->dev_bdf, rd, smmu_addr,
+					     s2_cfg->vmid, lvl_strtab);
 			if (ret)
 				goto err_detach;
 		}
-
-		s2_cfg = &smmu_domain->s2_cfg;
-		ret = rmi_dev_attach(dev->dev_bdf, rd, smmu_addr, s2_cfg->vmid,
-				     lvl_strtab);
-		if (ret)
-			goto err_detach;
 
 		dev->attached = true;
 		last_attached = dev;
@@ -2149,3 +2210,136 @@ void kvm_complete_ub_dev_op(struct kvm_vcpu *vcpu)
 	rec->run->enter.vfio_dev = run->ub_dev.vfio_dev;
 }
 #endif /* CONFIG_HISI_CCA_UB */
+
+/*
+ * Create the per-realm vSMMU object and map its register window into the
+ * realm's stage-2 tables. Only the vSMMU RMM model needs this; a legacy RMM
+ * runs plain device passthrough with no vSMMU IPA window.
+ */
+int realm_init_vsmmu(struct realm *realm)
+{
+	phys_addr_t rd_pa = 0;
+	phys_addr_t vsmmu_pa = 0;
+	phys_addr_t vsmmu_create_params_pa;
+	void *vsmmu = NULL;
+	struct VsmmuCreateParams *vsmmu_create_params = NULL;
+	const u64 base_ipa = 0x09050000;
+	const u64 top_ipa = base_ipa + 0x20000;
+	u64 ipa, rtt_end = base_ipa;
+	int ret = 0;
+
+	if (!realm || !realm->rd)
+		return -EINVAL;
+
+	if (!rmm_supports_vsmmu())
+		return 0;
+
+	/*
+	 * userspace only sends ARM_RME_CONFIG_VSMMU_IRQS when QEMU runs with
+	 * iommu=smmuv3. Without it both SPIs stay zero, which means "plain
+	 * passthrough", not "use the default SPIs": creating a vSMMU then gives
+	 * the realm a window its guest is not built to drive.
+	 */
+	if (realm->event_spi == 0 || realm->gerror_spi == 0)
+		return 0;
+
+	rd_pa = virt_to_phys(realm->rd);
+
+	vsmmu = (void *)__get_free_page(GFP_KERNEL);
+	if (!vsmmu)
+		return -ENOMEM;
+
+	vsmmu_pa = virt_to_phys(vsmmu);
+	ret = rmi_granule_delegate(vsmmu_pa);
+	if (ret) {
+		__free_page(vsmmu);
+		return ret;
+	}
+	/*
+	 * vsmmu_pa is now delegated to the realm; every failure below must
+	 * undelegate it (err_undelegate), and once the RMM vSMMU object and its
+	 * RTTs exist they must be torn down too (err_destroy) -- otherwise those
+	 * granules stay realm-owned and leak until RMM is reloaded, and a stale
+	 * vSMMU object makes rmi_realm_destroy() fail (see _kvm_destroy_realm).
+	 */
+
+	vsmmu_create_params = (struct VsmmuCreateParams *)__get_free_page(GFP_KERNEL);
+	if (!vsmmu_create_params) {
+		ret = -ENOMEM;
+		goto err_undelegate;
+	}
+	vsmmu_create_params_pa = virt_to_phys(vsmmu_create_params);
+	vsmmu_create_params->flags = 0;
+	vsmmu_create_params->reg_base = base_ipa;
+	vsmmu_create_params->reg_top = top_ipa;
+
+	ret = rmi_vsmmu_create(rd_pa, vsmmu_pa, vsmmu_create_params_pa);
+	if (ret)
+		goto err_undelegate;
+	/* Record the handle as soon as the RMM vSMMU object exists -- not only
+	 * on full success -- so _kvm_destroy_realm() can always reclaim it as a
+	 * backstop if the caller tears the realm down before we finish.
+	 */
+	realm->vsmmu_pa = vsmmu_pa;
+
+	for (ipa = base_ipa; ipa < top_ipa; ipa += PAGE_SIZE) {
+		rtt_end = ipa + PAGE_SIZE;
+		ret = realm_create_rtt_levels(realm, ipa,
+					      get_start_level(realm),
+					      RMM_RTT_MAX_LEVEL, NULL);
+		if (ret) {
+			pr_warn("%s: realm_create_rtt_levels failed at ipa=%#llx: %d\n",
+				__func__, ipa, ret);
+			goto err_destroy;
+		}
+		cond_resched();
+	}
+
+	ret = rmi_rtt_arch_dev_map(rd_pa, vsmmu_pa, base_ipa, top_ipa);
+	if (ret)
+		goto err_destroy;
+
+	free_page((unsigned long)vsmmu_create_params);
+	return 0;
+
+err_destroy:
+	/* Undo the partially-initialised vSMMU: tear down the RTT levels we
+	 * built for [base_ipa, rtt_end) (safe on a partial tree -- missing RTTs
+	 * are skipped), then destroy the RMM vSMMU object before undelegating.
+	 */
+	if (rtt_end > base_ipa)
+		WARN_ON(realm_tear_down_rtt_range(realm, base_ipa, rtt_end));
+	realm->vsmmu_pa = 0;
+	WARN_ON(rmi_vsmmu_destroy(rd_pa, vsmmu_pa));
+err_undelegate:
+	WARN_ON(rmi_granule_undelegate(vsmmu_pa));
+	__free_page(vsmmu);
+	if (vsmmu_create_params)
+		free_page((unsigned long)vsmmu_create_params);
+	return ret;
+}
+
+/*
+ * Translate a host device IOVA to the realm IPA through the PSMMU page
+ * tables owned by the RMM.
+ *
+ * Returns 0 and fills @args->ipa on success, -EAGAIN while the realm is not
+ * yet ACTIVE so userspace can retry, and a negative errno when the
+ * translation fails.  Keeping the IPA in the argument block instead of the
+ * return value leaves room for the full 64-bit IPA.
+ */
+int realm_hisi_ccada_iova_to_ipa(struct kvm *kvm, struct arm_rme_pte_iova_to_ipa *args)
+{
+	unsigned long ipa;
+	int ret;
+
+	if (kvm_realm_state(kvm) != REALM_STATE_ACTIVE)
+		return -EAGAIN;
+
+	ret = rmi_psmmu_pte_iova_to_ipa(args->host_dev_bdf, args->iova, &ipa);
+	if (ret)
+		return RMI_RETURN_STATUS(ret) == RMI_ERROR_REALM ? -EAGAIN : -EINVAL;
+
+	args->ipa = ipa;
+	return 0;
+}

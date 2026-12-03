@@ -181,7 +181,18 @@ int of_dma_configure_id(struct device *dev, struct device_node *np,
 	dev_dbg(dev, "device is%sdma coherent\n",
 		coherent ? " " : " not ");
 
+#ifdef CONFIG_HISI_CCADA_GUEST
+	if (is_realm_world() && dev->driver &&
+	    strstarts(dev->driver->name, "virtio-pci")) {
+		dev_dbg(dev, "virtio device: skip IOMMU binding\n");
+		iommu_ret = -ENODEV;
+		goto skip_iommu;
+	}
+#endif
 	iommu_ret = of_iommu_configure(dev, np, id);
+#ifdef CONFIG_HISI_CCADA_GUEST
+skip_iommu:
+#endif
 	if (iommu_ret == -EPROBE_DEFER) {
 		/* Don't touch range map if it wasn't set from a valid dma-ranges */
 		if (!ret)

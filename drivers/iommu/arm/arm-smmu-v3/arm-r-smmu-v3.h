@@ -62,25 +62,23 @@
 	__ret ? __ret : ((cond) ? 0 : -ETIMEDOUT); \
 })
 
-int realm_smmu_cmdq_issue_cmdlist(struct arm_smmu_device *smmu, u64 *cmds,
-				  int n, bool sync);
-bool arm_smmu_support_rme(struct arm_smmu_device *smmu);
 void arm_r_smmu_device_init(struct arm_smmu_device *smmu, resource_size_t ioaddr);
 void arm_r_smmu_device_remove(struct arm_smmu_device *smmu);
 
+/* Legacy (pre-vSMMU) model entry points */
+bool arm_smmu_support_rme(struct arm_smmu_device *smmu);
+void realm_smmu_domain_clear(struct arm_smmu_domain *smmu_domain);
+int realm_smmu_cmdq_issue_cmdlist(struct arm_smmu_device *smmu, u64 *cmds,
+				  int n, bool sync);
 void realm_smmu_attach_dev(struct arm_smmu_domain *smmu_domain,
 			   struct arm_smmu_master *master, struct device *dev);
-void realm_smmu_domain_clear(struct arm_smmu_domain *smmu_domain);
-
-int realm_smmu_init_l2_strtab(struct arm_smmu_device *smmu, u32 sid);
+void realm_smmu_write_ste(struct arm_smmu_master *master, u32 sid,
+			  const struct arm_smmu_ste *target);
 
 static inline void realm_smmu_set_stage(struct arm_smmu_domain *smmu_domain)
 {
 	if (smmu_domain->realm || smmu_domain->pcipc_ns)
 		smmu_domain->stage = ARM_SMMU_DOMAIN_S2;
 }
-
-void realm_smmu_write_ste(struct arm_smmu_master *master, u32 sid,
-			  const struct arm_smmu_ste *target);
 #endif /* CONFIG_HISI_CCADA_HOST */
 #endif /* _ARM_R_SMMU_V3_H */

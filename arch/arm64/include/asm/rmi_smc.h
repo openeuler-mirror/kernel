@@ -68,6 +68,21 @@ enum hisi_ext_cmd {
 	CCADA_DEV_MAP,
 	CCADA_DEV_UNMAP,
 	CCADA_DEV_MMIO_RW,
+
+	/* vSMMU / PSMMU: realm virtual SMMU and physical SMMU driver commands */
+	CCADA_VSMMU_CREATE,
+	CCADA_VSMMU_DESTROY,
+	CCADA_VSMMU_FEATURES,
+	CCADA_PSMMU_ACTIVATE,
+	CCADA_PSMMU_DEACTIVATE,
+	CCADA_PSMMU_READ_EVENT,
+	CCADA_PSMMU_PTE_IOVA_TO_IPA,
+	CCADA_PSMMU_MAP,
+	CCADA_PSMMU_PAGE_TABLE_CREATE,
+	CCADA_PSMMU_PAGE_TABLE_DESTROY,
+	CCADA_PSMMU_STE_WRITE,
+	CCADA_PSMMU_READ_PTE,
+	CCADA_PSMMU_READ_GERROR,
 #endif
 	CCA_HISI_DELEGATE_RANGE = 0x50,
 	CCA_HISI_UNDELEGATE_RANGE,
@@ -358,6 +373,45 @@ struct rec_exit {
 struct rec_run {
 	struct rec_enter enter;
 	struct rec_exit exit;
+};
+
+#define RMI_VSMMU_NUM_IDR	7
+
+struct RmiVsmmuFeatures {
+	u64 aidr;
+	u64 idr[RMI_VSMMU_NUM_IDR];
+};
+
+struct VsmmuCreateParams {
+	u64 flags;
+	u64 reg_base;
+	u64 reg_top;
+};
+
+#define RMI_PSMMU_EVENT_HITS_MAX 64
+
+struct rmi_psmmu_event_hits {
+	u32 count;
+	u32 _reserved;
+	u64 rd_pa[RMI_PSMMU_EVENT_HITS_MAX];
+};
+
+#define RMI_PSMMU_FLAG_MSI BIT(0)
+#define RMI_PSMMU_FLAG_ATS BIT(1)
+#define RMI_PSMMU_FLAG_PRI BIT(2)
+
+struct rmi_psmmu_params {
+	u64 flags;
+	u64 grr_addr;
+	u64 grr_data;
+	u64 eventq_addr;
+	u64 eventq_data;
+	u64 priq_addr;
+	u64 priq_data;
+	u64 strtab_dma;
+	u64 l2_ste_ptr;
+	u64 cdtab_dma;
+	u64 l2_cd_ptr;
 };
 
 struct rmi_vummu_create_params {

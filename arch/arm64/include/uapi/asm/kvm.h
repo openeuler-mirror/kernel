@@ -461,6 +461,7 @@ enum {
 #define KVM_CAP_ARM_RME_POPULATE_REALM		3
 #define KVM_CAP_ARM_RME_ACTIVATE_REALM		4
 #define KVM_CAP_ARM_RME_MAP_RAM_REALM		5
+#define KVM_CAP_ARM_RME_PTE_IOVA_TO_IPA		6
 #define KVM_CAP_ARM_RME_UB_IOVA_TO_IPA		7
 
 /* List of configuration items accepted for KVM_CAP_ARM_RME_CONFIG_REALM */
@@ -498,6 +499,12 @@ struct arm_rme_config {
 			__u8	hisi_cca_enable;
 		};
 
+		/* cfg == ARM_RME_CONFIG_VSMMU_IRQS */
+		struct {
+			__u32	event_spi;
+			__u32	gerror_spi;
+		} vsmmu_irqs;
+
 		/* cfg == ARM_RME_CONFIG_UMMU_IRQS */
 		struct {
 			__u32	event_spi;
@@ -527,6 +534,13 @@ struct arm_rme_map_ram_args {
 	__u64 ram_base;
 	__u64 ram_size;
 	__u64 reserved[2];
+};
+
+struct arm_rme_pte_iova_to_ipa {
+	__u64 host_dev_bdf;
+	__u64 iova;
+	__u64 ipa;
+	__u64 reserved;
 };
 
 struct arm_rme_ub_iova_to_ipa {
