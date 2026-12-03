@@ -2359,14 +2359,31 @@ int rns_persist_directory_resolve(struct rns_log_index *index,
 {
 	const struct rns_directory_entry *entry;
 	struct rns_saved_identity saved;
-	size_t depth = 0;
+	struct super_block *sb;
+	size_t depth = 0, i;
 	int ret;
 
 	memset(identity, 0, sizeof(*identity));
 	index = rns_directory_owner(index);
 	ret = rns_persist_prepare_directories(index);
-	if (!ret)
-		ret = rns_path_identity_encode(original, &saved);
+	if (ret)
+		return ret;
+	sb = original->path.mnt->mnt_sb;
+	/*
+	 * Directory mappings are keyed by filesystem-native handles. If this
+	 * filesystem has no saved directory mapping, there is nothing to resolve
+	 * and an otherwise live directory needs no handle encoding. In particular,
+	 * this lets a held 9P submount directory pass through unchanged while still
+	 * rejecting an unresolvable mapping on that same filesystem.
+	 */
+	for (i = 0; i < index->directory_count; i++)
+		if (index->directories[i].original.magic == sb->s_magic &&
+		    !memcmp(index->directories[i].original.uuid, &sb->s_uuid,
+			    sizeof(index->directories[i].original.uuid)))
+			break;
+	if (i == index->directory_count)
+		return 0;
+	ret = rns_path_identity_encode(original, &saved);
 	if (ret)
 		return ret;
 	while ((entry = rns_directory_find(index, &saved)) && entry->replacement.ino) {

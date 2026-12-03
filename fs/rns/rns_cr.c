@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0
 #include <linux/err.h>
 #include <linux/cred.h>
+#include <linux/dcache.h>
 #include <linux/falloc.h>
 #include <linux/fs.h>
 #include <linux/hashtable.h>
@@ -5561,15 +5562,47 @@ put:
 }
 
 /**
+ * rns_replay_path - hold a live path for the exact file identity
+ * @identity: original held object; its inode pins the expected incarnation
+ * @path: empty output receiving a held current alias
+ * Return: Zero or identity/alias error; never looks up a name or another inode.
+ */
+static int rns_replay_path(const struct rns_file_identity *identity, struct path *path)
+{
+	struct dentry *alias;
+	struct rns_file_identity resolved;
+
+	if (!rns_path_file_valid(identity) || !S_ISREG(identity->inode->i_mode))
+		return -ESTALE;
+	alias = d_find_alias(identity->inode);
+	if (!alias)
+		return -ENOENT;
+	*path = (struct path) {
+		.mnt = mntget(identity->path.mnt),
+		.dentry = alias,
+	};
+	resolved = *identity;
+	resolved.path = *path;
+	if (!rns_path_file_valid(&resolved)) {
+		path_put(path);
+		return -ESTALE;
+	}
+	return 0;
+}
+
+/**
  * rns_replay_times - restore captured access/modification times on the same inode
  * @identity: held exact file object
+ * @path: held current path to that object
  * @atime: original access time
  * @mtime: original modification time
  * Return: Actual mount/identity/native setattr error, or zero.
  */
 static int rns_replay_times(const struct rns_file_identity *identity,
+			    const struct path *path,
 			    struct timespec64 atime, struct timespec64 mtime)
 {
+	struct rns_file_identity resolved;
 	struct iattr attr = {
 		.ia_valid = ATTR_ATIME | ATTR_ATIME_SET | ATTR_MTIME | ATTR_MTIME_SET,
 		.ia_atime = atime,
@@ -5577,15 +5610,16 @@ static int rns_replay_times(const struct rns_file_identity *identity,
 	};
 	int ret;
 
-	ret = mnt_want_write(identity->path.mnt);
+	ret = mnt_want_write(path->mnt);
 	if (ret)
 		return ret;
 	inode_lock(identity->inode);
-	ret = rns_path_file_valid(identity) ?
-		notify_change(mnt_idmap(identity->path.mnt), identity->path.dentry,
-			      &attr, NULL) : -ESTALE;
+	resolved = *identity;
+	resolved.path = *path;
+	ret = rns_path_file_valid(&resolved) ?
+		notify_change(mnt_idmap(path->mnt), path->dentry, &attr, NULL) : -ESTALE;
 	inode_unlock(identity->inode);
-	mnt_drop_write(identity->path.mnt);
+	mnt_drop_write(path->mnt);
 	return ret;
 }
 
@@ -5605,7 +5639,8 @@ static int rns_replay_parent_times(struct rns_area *area,
 		return 0;
 	ret = rns_replay_parent(area, state, &parent);
 	if (!ret)
-		ret = rns_replay_times(&parent, state->parent_atime, state->parent_mtime);
+		ret = rns_replay_times(&parent, &parent.path,
+				       state->parent_atime, state->parent_mtime);
 	rns_path_file_put(&parent);
 	return ret;
 }
@@ -5717,7 +5752,8 @@ static int rns_replay_rename(struct rns_area *area, struct rns_replay_item *item
 	if (item->stage == 3) {
 		ret = rns_replay_identity(area, &record->identity, &identity);
 		if (!ret)
-			ret = rns_replay_times(&identity, state->source.atime, state->source.mtime);
+			ret = rns_replay_times(&identity, &identity.path,
+					       state->source.atime, state->source.mtime);
 		rns_path_file_put(&identity);
 		if (ret)
 			return ret;
@@ -5838,6 +5874,7 @@ static int rns_replay_bytes(struct rns_replay_item *item, u8 *buffer)
 	struct rns_record *record = item->record;
 	struct rns_preimage *image = rns_record_image(record);
 	struct rns_preimage_block *block;
+	struct path path;
 	struct file *file;
 	struct timespec64 atime, mtime;
 	u64 skipped;
@@ -5856,18 +5893,19 @@ static int rns_replay_bytes(struct rns_replay_item *item, u8 *buffer)
 	if ((!record->stored || image->allocated) &&
 	    !rns_image_valid(image, image->length))
 		return -EINVAL;
-	if (!rns_path_file_valid(&record->identity) ||
-	    !S_ISREG(record->identity.inode->i_mode))
-		return -ESTALE;
-	ret = inode_permission(mnt_idmap(record->identity.path.mnt),
-			       record->identity.inode, MAY_WRITE);
+	ret = rns_replay_path(&record->identity, &path);
 	if (ret)
 		return ret;
+	ret = inode_permission(mnt_idmap(path.mnt),
+			       record->identity.inode, MAY_WRITE);
+	if (ret)
+		goto put_path;
 	if (!item->stage) {
-		file = dentry_open(&record->identity.path, O_WRONLY | O_LARGEFILE,
-				   current_cred());
-		if (IS_ERR(file))
-			return PTR_ERR(file);
+		file = dentry_open(&path, O_WRONLY | O_LARGEFILE, current_cred());
+		if (IS_ERR(file)) {
+			ret = PTR_ERR(file);
+			goto put_path;
+		}
 		if (record->stored && !image->allocated) {
 			ret = rns_replay_stored(item, file, buffer);
 			goto close;
@@ -5888,14 +5926,14 @@ static int rns_replay_bytes(struct rns_replay_item *item, u8 *buffer)
 close:
 		fput(file);
 		if (ret)
-			return ret;
+			goto put_path;
 		item->stage = 1;
 	}
 	if (item->stage == 1) {
 		if (i_size_read(record->identity.inode) != image->old_size)
-			ret = vfs_truncate(&record->identity.path, image->old_size);
+			ret = vfs_truncate(&path, image->old_size);
 		if (ret)
-			return ret;
+			goto put_path;
 		item->stage = 2;
 	}
 	atime = record->kind == RNS_RECORD_TRUNCATE ?
@@ -5903,10 +5941,13 @@ close:
 	mtime = record->kind == RNS_RECORD_TRUNCATE ?
 		record->truncate.mtime : record->capture.mtime;
 	if (item->stage == 2) {
-		ret = rns_replay_times(&record->identity, atime, mtime);
+		ret = rns_replay_times(&record->identity, &path, atime, mtime);
 		if (!ret)
 			item->stage = UINT_MAX;
 	}
+
+put_path:
+	path_put(&path);
 	return ret;
 }
 
