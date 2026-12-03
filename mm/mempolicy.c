@@ -1615,7 +1615,7 @@ SYSCALL_DEFINE4(set_mempolicy_home_node, unsigned long, start, unsigned long, le
 		return 0;
 	mmap_write_lock(mm);
 	vma = find_vma(mm, start);
-	for (; vma && vma->vm_start < end;  vma = vma->vm_next) {
+	while (vma && vma->vm_start < end) {
 
 		vmstart = max(start, vma->vm_start);
 		vmend   = min(end, vma->vm_end);
@@ -1628,7 +1628,7 @@ SYSCALL_DEFINE4(set_mempolicy_home_node, unsigned long, start, unsigned long, le
 		 * Only update home node if there is an existing vma policy
 		 */
 		if (!new)
-			continue;
+			goto next_vma;
 
 		/*
 		 * If any vma in the range got policy other than MPOL_BIND
@@ -1647,6 +1647,16 @@ SYSCALL_DEFINE4(set_mempolicy_home_node, unsigned long, start, unsigned long, le
 		mpol_put(new);
 		if (err)
 			break;
+
+next_vma:
+		if (vmend >= end)
+			break;
+		/*
+		 * mbind_range() can split or merge the vma while holding
+		 * mmap_write_lock, so vma->vm_next may point to a freed
+		 * vma.  Look the next one up again.
+		 */
+		vma = find_vma(mm, vmend);
 	}
 	mmap_write_unlock(mm);
 	return err;
