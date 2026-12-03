@@ -4,6 +4,7 @@
  */
 
 #include <linux/kvm_host.h>
+#include <linux/xarray.h>
 
 #include <asm/kvm_emulate.h>
 #include <asm/kvm_mmu.h>
@@ -18,6 +19,32 @@
 #endif
 
 static unsigned long rmm_feat_reg0;
+
+static DEFINE_XARRAY(realm_by_rd_pa);
+
+void kvm_realm_register_rd(struct kvm *kvm)
+{
+	struct realm *realm = &kvm->arch.realm;
+
+	if (!realm->rd)
+		return;
+	xa_store(&realm_by_rd_pa, virt_to_phys(realm->rd), kvm, GFP_KERNEL);
+}
+
+void kvm_realm_unregister_rd(struct kvm *kvm)
+{
+	struct realm *realm = &kvm->arch.realm;
+
+	if (!realm->rd)
+		return;
+	xa_erase(&realm_by_rd_pa, virt_to_phys(realm->rd));
+}
+
+struct kvm *kvm_realm_lookup_by_rd_pa(phys_addr_t rd_pa)
+{
+	return xa_load(&realm_by_rd_pa, rd_pa);
+}
+EXPORT_SYMBOL_GPL(kvm_realm_lookup_by_rd_pa);
 
 #define RMM_PAGE_SHIFT		12
 #define RMM_PAGE_SIZE		BIT(RMM_PAGE_SHIFT)
@@ -687,6 +714,7 @@ static int realm_create_rd(struct kvm *kvm)
 	}
 
 	realm->rd = rd;
+	kvm_realm_register_rd(kvm);
 
 	return 0;
 
@@ -1594,6 +1622,13 @@ static int kvm_create_realm(struct kvm *kvm)
 	realm->params = NULL;
 
 #ifdef CONFIG_HISI_CCADA_HOST
+	ret = realm_init_vsmmu(realm);
+	if (ret) {
+		kvm_err("Fail to init vsmmu\n");
+		kvm_destroy_realm(kvm);
+		return ret;
+	}
+
 	ret = realm_attach_devs(realm);
 	if (ret) {
 		kvm_err("Fail to attach devs\n");
@@ -1666,14 +1701,11 @@ static int kvm_rme_config_realm(struct kvm *kvm, struct kvm_enable_cap *cap)
 		realm->ummu_event_spi = cfg.ummu_irqs.event_spi;
 		realm->ummu_gerror_spi = cfg.ummu_irqs.gerror_spi;
 		break;
-	/*
-	 * QEMU sends this whenever a vSMMU/IOMMU is configured, but this tree
-	 * has no vSMMU IRQ consumer: the realm SMMU is driven entirely by RMM.
-	 * Accept and ignore it so realm creation does not fail with -EINVAL.
-	 */
-	case ARM_RME_CONFIG_VSMMU_IRQS:
-		break;
 #endif
+	case ARM_RME_CONFIG_VSMMU_IRQS:
+		realm->event_spi = cfg.vsmmu_irqs.event_spi;
+		realm->gerror_spi = cfg.vsmmu_irqs.gerror_spi;
+		break;
 	default:
 		r = -EINVAL;
 	}
@@ -1754,6 +1786,21 @@ int _kvm_realm_enable_cap(struct kvm *kvm, struct kvm_enable_cap *cap)
 		break;
 	}
 #endif
+	case KVM_CAP_ARM_RME_PTE_IOVA_TO_IPA: {
+		struct arm_rme_pte_iova_to_ipa args;
+		void __user *argp = u64_to_user_ptr(cap->args[1]);
+
+		if (copy_from_user(&args, argp, sizeof(args))) {
+			r = -EFAULT;
+			break;
+		}
+		r = realm_hisi_ccada_iova_to_ipa(kvm, &args);
+		if (r)
+			break;
+		if (copy_to_user(argp, &args, sizeof(args)))
+			r = -EFAULT;
+		break;
+	}
 #endif
 	default:
 		r = -EINVAL;
@@ -1866,6 +1913,9 @@ void _kvm_destroy_realm(struct kvm *kvm)
 	size_t pgd_size = kvm_pgtable_stage2_pgd_size(kvm->arch.vtcr);
 #ifdef CONFIG_HISI_CCADA_HOST
 	phys_addr_t rd;
+	phys_addr_t vsmmu_pa;
+#endif
+#ifdef CONFIG_HISI_CCA_UB
 	phys_addr_t vummu_pa;
 #endif
 	int i;
@@ -1875,7 +1925,14 @@ void _kvm_destroy_realm(struct kvm *kvm)
 		realm->params = NULL;
 	}
 
-	if (!kvm_realm_is_created(kvm))
+	/*
+	 * A failed realm create already tears the realm down via
+	 * kvm_realm_destroy(), which leaves it DEAD and frees the stage-2 pgd.
+	 * userspace then closes the VM and this runs again; without the DEAD
+	 * check it would re-enter with kvm->arch.mmu.pgt already gone.
+	 */
+	if (!kvm_realm_is_created(kvm) ||
+	    kvm_realm_state(kvm) == REALM_STATE_DEAD)
 		return;
 
 #ifdef CONFIG_HISI_CCADA_HOST
@@ -1887,6 +1944,18 @@ void _kvm_destroy_realm(struct kvm *kvm)
 	}
 	/* undelegate and detach dev from realm */
 	realm_destroy_dev_list(realm);
+
+	rd = virt_to_phys(realm->rd);
+	vsmmu_pa = realm->vsmmu_pa;
+
+	if (vsmmu_pa) {
+		if (WARN_ON(rmi_vsmmu_destroy(rd, vsmmu_pa)))
+			return;
+		if (WARN_ON(rmi_granule_undelegate(vsmmu_pa)))
+			return;
+		free_page((unsigned long)phys_to_virt(vsmmu_pa));
+		realm->vsmmu_pa = 0;
+	}
 
 #ifdef CONFIG_HISI_CCA_UB
 	vummu_pa = realm->vummu_pa;
@@ -1908,6 +1977,7 @@ void _kvm_destroy_realm(struct kvm *kvm)
 	if (realm->rd) {
 		phys_addr_t rd_phys = virt_to_phys(realm->rd);
 
+		kvm_realm_unregister_rd(kvm);
 		if (WARN_ON(rmi_realm_destroy(rd_phys)))
 			return;
 		free_delegated_granule(rd_phys);

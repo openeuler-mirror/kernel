@@ -33,6 +33,7 @@ struct realm_dev_entry {
 };
 
 #define REALM_MSI_ORIG_IOVA		0x8000000
+#define REALM_MSI_IOVA_BASE		0xa004000
 #define MMIO_RW_8BITS			0x8
 #define MMIO_RW_16BITS			0x10
 #define MMIO_RW_32BITS			0x20
@@ -41,6 +42,7 @@ struct realm_dev_entry {
 
 int realm_attach_devs(struct realm *realm);
 void realm_destroy_dev_list(struct realm *realm);
+int rme_inject_realm_spi(struct kvm *kvm, unsigned int intid, bool level);
 int kvm_rme_assign_device(struct pci_dev *pdev, struct kvm *kvm);
 void kvm_rme_unassign_device(struct pci_dev *pdev, struct kvm *kvm);
 void kvm_complete_dev_op(struct kvm_vcpu *vcpu);
@@ -48,6 +50,8 @@ void kvm_complete_dev_op(struct kvm_vcpu *vcpu);
 void hisi_pcipc_ns_add(const struct pci_device_id *id_table);
 void hisi_pcipc_ns_remove(const struct pci_device_id *id_table);
 bool is_hisi_pcipc_ns(struct device *dev);
+void realm_smmu_write_ste(struct arm_smmu_master *master, u32 sid,
+			  const struct arm_smmu_ste *target);
 
 struct realm *rme_get_realm(u64 vttbr);
 void rme_put_realm(struct realm *realm);
@@ -84,6 +88,10 @@ u64 rme_lo_hi_readq_hook(void __iomem *addr, struct pci_dev *pdev);
 void __rme_raw_writel_hook(u32 val, void __iomem *addr, struct pci_dev *pdev);
 int __rme_iowrite64_copy_hook(void __iomem *to, const void *from,
 	size_t count, struct pci_dev *pdev);
+
+int realm_init_vsmmu(struct realm *realm);
+
+int realm_hisi_ccada_iova_to_ipa(struct kvm *kvm, struct arm_rme_pte_iova_to_ipa *args);
 
 #ifdef CONFIG_HISI_CCA_UB
 /* Shared TECT L2 pages outlive individual devices and Realms. */

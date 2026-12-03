@@ -26,6 +26,8 @@ bool folio_isolate_lru(struct folio *folio);
 bool rme_isolate_hugetlb(struct folio *folio);
 #endif
 
+#define ALIGN_UP(x, align) (((x) + (align) - 1) & ~((align) - 1))
+
 /**
  * rmi_data_create() - Create a data granule
  * @rd: PA of the RD
@@ -540,6 +542,63 @@ static inline int rmi_rtt_unmap_unprotected(unsigned long rd,
 }
 
 #ifdef CONFIG_HISI_CCADA_HOST
+static inline int rmi_psmmu_activate(unsigned long psmmu_phys, unsigned long params)
+{
+	struct arm_smccc_1_2_regs regs = {
+		SMC_RMI_HISI_EXT, CCADA_PSMMU_ACTIVATE,
+		psmmu_phys, params,
+	};
+
+	arm_smccc_1_2_smc(&regs, &regs);
+
+	return regs.a0;
+}
+
+static inline int rmi_psmmu_deactivate(unsigned long psmmu_phys)
+{
+	struct arm_smccc_1_2_regs regs = {
+		SMC_RMI_HISI_EXT, CCADA_PSMMU_DEACTIVATE,
+		psmmu_phys,
+	};
+
+	arm_smccc_1_2_smc(&regs, &regs);
+
+	return regs.a0;
+}
+
+static inline int rmi_psmmu_read_event(unsigned long psmmu_phys,
+				       phys_addr_t out_pa,
+				       struct rmi_psmmu_event_hits *out)
+{
+	struct arm_smccc_1_2_regs regs = {
+		SMC_RMI_HISI_EXT, CCADA_PSMMU_READ_EVENT,
+		psmmu_phys, (unsigned long)out_pa,
+	};
+
+	if (out)
+		out->count = 0;
+
+	arm_smccc_1_2_smc(&regs, &regs);
+
+	return regs.a0;
+}
+
+static inline int rmi_psmmu_pte_iova_to_ipa(unsigned long dev_bdf, unsigned long iova,
+					unsigned long *ipa)
+{
+	struct arm_smccc_1_2_regs regs = {
+		SMC_RMI_HISI_EXT, CCADA_PSMMU_PTE_IOVA_TO_IPA,
+		dev_bdf, iova
+	};
+
+	arm_smccc_1_2_smc(&regs, &regs);
+
+	if (regs.a0 == 0)
+		*ipa = regs.a1;
+
+	return regs.a0;
+}
+
 /**
  * rmi_dev_init() - Initialize the dev info
  * @dev_bdf: Bdf of the pci dev
@@ -618,6 +677,27 @@ static inline int rmi_dev_delegate(unsigned long dev_bdf, unsigned long root_bdf
  * Request the rmm to attach the device to realm and config ste for the device.
  *
  * Return: RMI return code
+ */
+/*
+ * vSMMU-model attach: the RMM owns the stream table layout, no lvl_strtab.
+ * Used when the RMM implements the vSMMU/PSMMU model (rmm_supports_vsmmu()).
+ */
+static inline int rmi_dev_attach_vsmmu(unsigned long dev_bdf, unsigned long rd,
+				 unsigned long smmu_addr, unsigned long s2_vmid)
+{
+	struct arm_smccc_1_2_regs regs = {
+		SMC_RMI_HISI_EXT, CCADA_DEV_ATTACH,
+		dev_bdf, rd, smmu_addr, s2_vmid
+	};
+
+	arm_smccc_1_2_smc(&regs, &regs);
+
+	return regs.a0;
+}
+
+/*
+ * Legacy-model attach (pre-vSMMU RMM): takes lvl_strtab so the RMM can
+ * place the STE in the 2-level/linear stream table the host set up.
  */
 static inline int rmi_dev_attach(unsigned long dev_bdf, unsigned long rd,
 				 unsigned long smmu_addr, unsigned long s2_vmid,
@@ -1080,6 +1160,46 @@ static inline int rmi_smmu_send_cmdlist(unsigned long ioaddr,
 	return regs.a0;
 }
 
+static inline int rmi_vsmmu_create(unsigned long rd, unsigned long vsmmu_pa,
+				     unsigned long params_pa)
+{
+	struct arm_smccc_1_2_regs regs = {
+		SMC_RMI_HISI_EXT, CCADA_VSMMU_CREATE,
+		rd,
+		vsmmu_pa,
+		params_pa,
+	};
+
+	arm_smccc_1_2_smc(&regs, &regs);
+
+	return regs.a0;
+}
+
+static inline int rmi_vsmmu_destroy(unsigned long rd, unsigned long vsmmu_pa)
+{
+	struct arm_smccc_1_2_regs regs = {
+		SMC_RMI_HISI_EXT, CCADA_VSMMU_DESTROY,
+		rd,
+		vsmmu_pa,
+	};
+
+	arm_smccc_1_2_smc(&regs, &regs);
+
+	return regs.a0;
+}
+
+static inline int rmi_vsmmu_features(unsigned long features_pa)
+{
+	struct arm_smccc_1_2_regs regs = {
+		SMC_RMI_HISI_EXT, CCADA_VSMMU_FEATURES,
+		features_pa,
+	};
+
+	arm_smccc_1_2_smc(&regs, &regs);
+
+	return regs.a0;
+}
+
 /**
  * rmi_smmu_map() - Create non-secure mapping from iova to pa for the realm smmu
  * @pgd: Realm page table dentry
@@ -1094,6 +1214,15 @@ static inline int rmi_smmu_send_cmdlist(unsigned long ioaddr,
  *
  * Return: RMI return code
  */
+/*
+ * Set by the SMMU probe after querying the RMM's vSMMU capability; shared
+ * by all SMMU instances since there is a single RMM per system.
+ */
+void rmm_set_vsmmu_mode(bool mode);
+
+/* True when the RMM implements the vSMMU/PSMMU model. */
+bool rmm_supports_vsmmu(void);
+
 static inline int rmi_smmu_map(unsigned long pgd, unsigned long iova,
 			       unsigned long pa, unsigned long prot,
 			       unsigned long page_attr, unsigned long *map_cnt)
@@ -1191,8 +1320,26 @@ static inline int rmi_smmu_read_pte(unsigned long pgd, unsigned long iova,
 	return regs.a0;
 }
 
+/*
+ * rmi_smmu_ste_write_psmmu() - PSMMU-model STE write (RMM owns the stream
+ * table layout; no lvl_strtab argument).
+ */
+static inline int rmi_smmu_ste_write_psmmu(unsigned long smmu_addr,
+				     unsigned long sid,
+				     unsigned long ste_pa)
+{
+	struct arm_smccc_1_2_regs regs = {
+		SMC_RMI_HISI_EXT, CCADA_PSMMU_STE_WRITE,
+		smmu_addr, sid, ste_pa
+	};
+
+	arm_smccc_1_2_smc(&regs, &regs);
+
+	return regs.a0;
+}
+
 /**
- * rmi_smmu_ste_write() - Write realm smmu stream table entry
+ * rmi_smmu_ste_write() - Write realm smmu stream table entry (legacy model)
  * @smmu_addr: PA of the realm smmu
  * @sid: Steam id
  * @ste_pa: PA of stream table entry
@@ -1426,6 +1573,23 @@ static inline int rmi_pummu_read_gerror(unsigned long pummu_phys)
 	};
 
 	arm_smccc_1_2_smc(&regs, &regs);
+	return regs.a0;
+}
+
+static inline int rmi_psmmu_read_gerror(unsigned long psmmu_phys,
+					phys_addr_t out_pa,
+					struct rmi_psmmu_event_hits *out)
+{
+	struct arm_smccc_1_2_regs regs = {
+		SMC_RMI_HISI_EXT, CCADA_PSMMU_READ_GERROR,
+		psmmu_phys, (unsigned long)out_pa,
+	};
+
+	if (out)
+		out->count = 0;
+
+	arm_smccc_1_2_smc(&regs, &regs);
+
 	return regs.a0;
 }
 
