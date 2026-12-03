@@ -4356,6 +4356,7 @@ static int rns_manifest_validate(struct rns_area *area, struct rns_disk_block *b
 	struct rns_round round;
 	struct file *file, *parent;
 	u64 at, event, generation, end, baseline, count = 0, expected[2];
+	u64 event_highwater = store->highwater.event_highwater;
 	u32 tasks = 0, type, bytes;
 	int ret = 0;
 
@@ -4395,6 +4396,7 @@ static int rns_manifest_validate(struct rns_area *area, struct rns_disk_block *b
 				ret = -ESTALE;
 				goto out;
 			}
+			event_highwater = max(event_highwater, event);
 			rns_round_digest(store, &round);
 			count++;
 			break;
@@ -4435,7 +4437,11 @@ static int rns_manifest_validate(struct rns_area *area, struct rns_disk_block *b
 out:
 	store->digest[0] = expected[0];
 	store->digest[1] = expected[1];
-	return ret ?: rns_inventory(store, NULL, NULL, NULL);
+	if (!ret)
+		ret = rns_inventory(store, NULL, NULL, NULL);
+	if (!ret)
+		store->highwater.event_highwater = event_highwater;
+	return ret;
 }
 
 int rns_log_stop_resolve(struct rns_area *area)
