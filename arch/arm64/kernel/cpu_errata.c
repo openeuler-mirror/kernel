@@ -478,6 +478,7 @@ static struct midr_range broken_aarch32_aes[] = {
 #define SOC_ID_PS24080	0x6
 #define SYS_AIDR_EL1    sys_reg(3, 1, 0, 0, 7)
 bool __read_mostly is_ps_socs;
+bool __read_mostly is_ps23064_socs;
 static bool
 should_enable_phytium_ft3386_pswiotlb(const struct arm64_cpu_capabilities *entry, int unused)
 {
@@ -486,6 +487,10 @@ should_enable_phytium_ft3386_pswiotlb(const struct arm64_cpu_capabilities *entry
 
 	soc_id = read_sysreg_s(SYS_AIDR_EL1);
 	model = read_cpuid_id();
+	if (soc_id == SOC_ID_PS23064
+				&& model == entry->midr_range.model)
+		is_ps23064_socs = true;
+
 	if ((soc_id == SOC_ID_PS23064 || soc_id == SOC_ID_PS24080)
 				&& model == entry->midr_range.model) {
 		is_ps_socs = true;

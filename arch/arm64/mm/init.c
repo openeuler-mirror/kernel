@@ -699,9 +699,10 @@ void __init mem_init(void)
 	set_max_mapnr(max_pfn - PHYS_PFN_OFFSET);
 
 #ifdef CONFIG_PSWIOTLB
-	/* enable pswiotlb default */
+	/* enable pswiotlb default, but skip in kdump kernel to save memory*/
 	if ((pswiotlb_force_disable != true) &&
-		is_phytium_ps_socs())
+		is_phytium_ps_socs() &&
+		!is_kdump_kernel())
 		pswiotlb_init(1, PSWIOTLB_VERBOSE);
 #endif
 

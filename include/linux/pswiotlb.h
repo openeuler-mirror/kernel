@@ -23,6 +23,7 @@ struct p_io_tlb_pool;
 #define PSWIOTLB_ANY	(1 << 2) /* allow any memory for the buffer */
 #define PSWIOTLB_FREE_THRESHOLD 30
 extern bool __read_mostly is_ps_socs;
+extern bool __read_mostly is_ps23064_socs;
 
 /*
  * Maximum allowable number of contiguous slabs to map,
@@ -82,12 +83,6 @@ struct pswiotlb_passthroughlist {
 	unsigned short vendor;
 	unsigned short device;
 	bool from_grub;
-};
-
-struct pswiotlb_bypass_rules {
-	unsigned short vendor_id;
-	bool dma_is_sg;
-	enum dma_data_direction dir;
 };
 
 /**
@@ -271,25 +266,6 @@ phys_addr_t default_pswiotlb_base(struct device *dev);
 phys_addr_t default_pswiotlb_limit(struct device *dev);
 bool pswiotlb_is_dev_in_passthroughlist(struct pci_dev *dev);
 
-extern const struct pswiotlb_bypass_rules bypass_rules_list[];
-static inline bool pswiotlb_bypass_is_needed(struct device *dev, int nelems,
-			enum dma_data_direction dir)
-{
-	struct pci_dev *pdev = to_pci_dev(dev);
-	bool dma_is_sg = nelems ? true : false;
-	const struct pswiotlb_bypass_rules *list = bypass_rules_list;
-
-	while (list->vendor_id) {
-		if ((pdev->vendor == list->vendor_id) &&
-					(dma_is_sg == list->dma_is_sg) &&
-					(dir == list->dir))
-			return true;
-		list++;
-	}
-
-	return false;
-}
-
 #else
 static inline void pswiotlb_init(bool addressing_limited, unsigned int flags)
 {
@@ -340,11 +316,6 @@ static inline bool pswiotlb_is_dev_in_passthroughlist(struct pci_dev *dev)
 	return false;
 }
 
-static inline bool pswiotlb_bypass_is_needed(struct device *dev, int nelems,
-			enum dma_data_direction dir)
-{
-	return true;
-}
 #endif /* CONFIG_PSWIOTLB */
 
 extern void pswiotlb_print_info(int);

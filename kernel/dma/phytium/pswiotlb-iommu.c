@@ -182,9 +182,15 @@ static ssize_t __iommu_map_sg_dma(struct device *dev, struct iommu_domain *domai
 				phys = pswiotlb_tbl_map_single(dev, nid,
 				phys, s->length, aligned_size, iova_mask(iovad), dir, attrs);
 				if (phys == DMA_MAPPING_ERROR) {
+					dev_warn_once(dev, "Failed to allocate memory from pswiotlb, %s\n",
+						is_ps23064_socs ?
+						"report DMA map error"
+						: "fall back to non-local dma");
+					if (is_ps23064_socs) {
+						ret = -ENOMEM;
+						goto out_err;
+					}
 					phys = page_to_phys(sg_page(s)) + s->offset;
-					dev_warn_once(dev,
-						"Failed to allocate memory from pswiotlb, fall back to non-local dma\n");
 				}
 			}
 		}
@@ -534,6 +540,7 @@ dma_addr_t pswiotlb_iommu_dma_map_page(struct device *dev, struct page *page,
 	dma_addr_t iova, dma_mask = dma_get_mask(dev);
 	int nid = dev->numa_node;
 	struct p_io_tlb_pool *pool;
+	phys_addr_t tmp_phys = page_to_phys(page) + offset;
 
 	/*
 	 * If both the physical buffer start address and size are
@@ -551,6 +558,7 @@ dma_addr_t pswiotlb_iommu_dma_map_page(struct device *dev, struct page *page,
 		if (phys == DMA_MAPPING_ERROR)
 			return DMA_MAPPING_ERROR;
 
+		tmp_phys = phys;
 		/* Cleanup the padding area. */
 		padding_start = phys_to_virt(phys);
 		padding_size = aligned_size;
@@ -565,19 +573,24 @@ dma_addr_t pswiotlb_iommu_dma_map_page(struct device *dev, struct page *page,
 	}
 
 	/* check whether dma addr is in local node */
-	if (is_pswiotlb_active(dev)) {
-		if (dir != DMA_TO_DEVICE) {
-			if (unlikely(!dma_is_in_local_node(dev, nid, phys, aligned_size))) {
-				aligned_size = iova_align(iovad, size);
-				phys = pswiotlb_tbl_map_single(dev, nid, phys, size,
-							aligned_size, iova_mask(iovad),
-							dir, attrs);
-				if (phys == DMA_MAPPING_ERROR) {
-					phys = page_to_phys(page) + offset;
-					dev_warn_once(dev,
-						"Failed to allocate memory from pswiotlb, fall back to non-local dma\n");
-				}
+	if (is_pswiotlb_active(dev) && dir != DMA_TO_DEVICE
+		&& unlikely(!dma_is_in_local_node(dev, nid, phys, aligned_size))) {
+		aligned_size = iova_align(iovad, size);
+		phys = pswiotlb_tbl_map_single(dev, nid, phys, size,
+					aligned_size, iova_mask(iovad),
+					dir, attrs);
+		if (phys == DMA_MAPPING_ERROR) {
+			dev_warn_once(dev, "Failed to allocate memory from pswiotlb, %s\n",
+				is_ps23064_socs ?
+				"report DMA map error"
+				: "fall back to non-local dma");
+			if (is_ps23064_socs) {
+				if (is_swiotlb_buffer(tmp_phys))
+					swiotlb_tbl_unmap_single(dev, tmp_phys,
+								size, size, dir, attrs);
+				return DMA_MAPPING_ERROR;
 			}
+			phys = tmp_phys;
 		}
 	}
 
@@ -763,7 +776,7 @@ static int iommu_dma_map_sg_pswiotlb_pagesize(struct device *dev, struct scatter
 
 out_unmap:
 	iommu_dma_unmap_sg_pswiotlb_pagesize(dev, sg, i, dir, attrs | DMA_ATTR_SKIP_CPU_SYNC);
-	return -EIO;
+	return 0;
 }
 
 /*
@@ -837,10 +850,8 @@ int pswiotlb_iommu_dma_map_sg(struct device *dev, struct scatterlist *sg,
 	}
 
 	iova = iommu_dma_alloc_iova(domain, iova_len, dma_get_mask(dev), dev);
-	if (!iova) {
-		ret = -ENOMEM;
+	if (!iova)
 		goto out_restore_sg;
-	}
 
 	/*
 	 * We'll leave any physical concatenation to the IOMMU driver's
@@ -852,7 +863,7 @@ int pswiotlb_iommu_dma_map_sg(struct device *dev, struct scatterlist *sg,
 	else
 		ret = iommu_map_sg_atomic(domain, iova, sg, nents, prot);
 
-	if (ret < iova_len)
+	if (ret < 0 || ret < iova_len)
 		goto out_free_iova;
 
 	return __finalise_sg(dev, sg, nents, iova);
@@ -861,7 +872,7 @@ out_free_iova:
 	iommu_dma_free_iova(cookie, iova, iova_len);
 out_restore_sg:
 	__invalidate_sg(sg, nents);
-	return ret;
+	return 0;
 }
 
 void pswiotlb_iommu_dma_unmap_sg(struct device *dev, struct scatterlist *sg,

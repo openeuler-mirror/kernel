@@ -124,15 +124,13 @@ int pswiotlb_dma_direct_map_sg(struct device *dev, struct scatterlist *sgl, int 
 		enum dma_data_direction dir, unsigned long attrs)
 {
 	struct scatterlist *sg;
-	int i, ret;
+	int i;
 
 	for_each_sg(sgl, sg, nents, i) {
 		sg->dma_address = pswiotlb_dma_direct_map_page(dev, sg_page(sg),
 				sg->offset, sg->length, dir, attrs);
-		if (sg->dma_address == DMA_MAPPING_ERROR) {
-			ret = -EIO;
+		if (sg->dma_address == DMA_MAPPING_ERROR)
 			goto out_unmap;
-		}
 		sg_dma_len(sg) = sg->length;
 	}
 
@@ -140,5 +138,5 @@ int pswiotlb_dma_direct_map_sg(struct device *dev, struct scatterlist *sgl, int 
 
 out_unmap:
 	pswiotlb_dma_direct_unmap_sg(dev, sgl, i, dir, attrs | DMA_ATTR_SKIP_CPU_SYNC);
-	return ret;
+	return 0;
 }
