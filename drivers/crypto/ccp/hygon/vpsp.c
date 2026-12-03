@@ -184,7 +184,17 @@ static void vpsp_hashtable_remove_cmd_ctx(struct vpsp_cmd_ctx *ctx)
  */
 static struct vpsp_cmd_ctx *vpsp_cmd_ctx_create(gpa_t key1, pid_t key2)
 {
-	struct vpsp_cmd_ctx *cmd_ctx = kmem_cache_zalloc(vpsp_cmd_ctx_slab, GFP_KERNEL);
+	struct vpsp_cmd_ctx *cmd_ctx;
+
+	/*
+	 * The slab is created only when the Hygon PSP device is set up.
+	 * Never reach kmem_cache_zalloc() with a NULL cache, which happens
+	 * on platforms where the virtual PSP is not available at all.
+	 */
+	if (unlikely(!vpsp_cmd_ctx_slab))
+		return NULL;
+
+	cmd_ctx = kmem_cache_zalloc(vpsp_cmd_ctx_slab, GFP_KERNEL);
 
 	if (cmd_ctx) {
 		/**
@@ -594,6 +604,12 @@ int kvm_pv_psp_forward_op(struct kvm_vpsp *vpsp, uint32_t cmd,
 	struct vpsp_cmd_ctx *cmd_ctx = NULL;
 	phys_addr_t data_addr;
 
+	/* Reject the request before touching any vpsp state. */
+	if (unlikely(!vpsp || !vpsp->kvm)) {
+		ret = -EINVAL;
+		goto end;
+	}
+
 	vpsp_get_dev_ctx(&vpsp_dev_ctx, vpsp->kvm->userspace_pid);
 
 	ret = check_cmd_forward_op_permission(vpsp, vpsp_dev_ctx, data_gpa, cmd);
@@ -704,6 +720,10 @@ int kvm_pv_psp_copy_forward_op(struct kvm_vpsp *vpsp, int cmd, gpa_t data_gpa, g
 	struct vpsp_dev_ctx *vpsp_dev_ctx = NULL;
 	phys_addr_t data_paddr = 0;
 	uint32_t vid = 0;
+
+	/* Reject the request before touching any vpsp state. */
+	if (unlikely(!vpsp || !vpsp->kvm))
+		return -EINVAL;
 
 	vpsp_get_dev_ctx(&vpsp_dev_ctx, vpsp->kvm->userspace_pid);
 
