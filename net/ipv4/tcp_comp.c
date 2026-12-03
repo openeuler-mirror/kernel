@@ -6,6 +6,7 @@
  */
 
 #include <linux/skmsg.h>
+#include <linux/workqueue.h>
 #include <linux/zstd.h>
 
 #define TCP_COMP_MAX_PADDING	64
@@ -47,7 +48,7 @@ struct tcp_comp_context_rx {
 };
 
 struct tcp_comp_context {
-	struct rcu_head rcu;
+	struct rcu_work rwork;
 
 	struct proto *sk_proto;
 	void (*sk_write_space)(struct sock *sk);
@@ -866,16 +867,17 @@ static void tcp_comp_context_rx_free(struct tcp_comp_context *ctx)
 	ctx->rx.plaintext_data = NULL;
 }
 
-static void tcp_comp_context_free(struct rcu_head *head)
+static void tcp_comp_context_free(struct work_struct *work)
 {
-	struct tcp_comp_context *ctx;
-
-	ctx = container_of(head, struct tcp_comp_context, rcu);
+	struct tcp_comp_context *ctx =
+		container_of(to_rcu_work(work), struct tcp_comp_context, rwork);
+	struct sock *sk = ctx->rx.strp.sk;
 
 	tcp_comp_context_tx_free(ctx);
 	tcp_comp_context_rx_free(ctx);
 	strp_done(&ctx->rx.strp);
 	kfree(ctx);
+	sock_put(sk);
 }
 
 void tcp_cleanup_compression(struct sock *sk)
@@ -898,7 +900,10 @@ void tcp_cleanup_compression(struct sock *sk)
 	strp_stop(&ctx->rx.strp);
 
 	rcu_assign_pointer(icsk->icsk_ulp_data, NULL);
-	call_rcu(&ctx->rcu, tcp_comp_context_free);
+
+	sock_hold(sk);
+	INIT_RCU_WORK(&ctx->rwork, tcp_comp_context_free);
+	queue_rcu_work(system_wq, &ctx->rwork);
 }
 
 int tcp_comp_init(void)
