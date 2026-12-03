@@ -2455,24 +2455,20 @@ struct page *alloc_pages_vma(gfp_t gfp, int order, struct vm_area_struct *vma,
 	}
 
 	if (unlikely(IS_ENABLED(CONFIG_TRANSPARENT_HUGEPAGE) && hugepage)) {
-		int hpage_node = node;
+		int hpage_node = policy_node(gfp, pol, node);
 
 		/*
 		 * For hugepage allocation and non-interleave policy which
-		 * allows the current node (or other explicitly preferred
-		 * node) we only try to allocate from the current/preferred
-		 * node and don't fall back to other nodes, as the cost of
-		 * remote accesses would likely offset THP benefits.
+		 * allows the current node, the explicitly preferred node or
+		 * the home node, we only try to allocate from that node and
+		 * don't fall back to other nodes, as the cost of remote
+		 * accesses would likely offset THP benefits.
 		 *
 		 * If the policy is interleave or does not allow the current
 		 * node in its nodemask, we allocate the standard way.
 		 */
-		if (pol->mode == MPOL_PREFERRED && !(pol->flags & MPOL_F_LOCAL))
-			hpage_node = pol->v.preferred_node;
-
 		nmask = policy_nodemask(gfp, pol);
 		if (!nmask || node_isset(hpage_node, *nmask)) {
-			mpol_cond_put(pol);
 			/*
 			 * First, try to allocate THP only on local node, but
 			 * don't reclaim unnecessarily, just compact.
@@ -2489,6 +2485,8 @@ struct page *alloc_pages_vma(gfp_t gfp, int order, struct vm_area_struct *vma,
 			if (!page && (gfp & __GFP_DIRECT_RECLAIM))
 				page = __alloc_pages(gfp, order, hpage_node, nmask);
 
+			mark_vma_cdm(nmask, page, vma);
+			mpol_cond_put(pol);
 			goto out;
 		}
 	}
