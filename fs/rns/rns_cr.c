@@ -1105,9 +1105,15 @@ int rns_trash_release(struct rns_trash_ref *reference)
 		if (!d_is_negative(child)) {
 			struct inode *inode = d_inode(child);
 
-			ret = inode != reference->inode || inode->i_ino != reference->ino ||
-				inode->i_generation != reference->generation ? -ESTALE :
-				vfs_unlink(mnt_idmap(reference->parent.mnt), dir, child, NULL);
+			/*
+			 * A missing or replaced name no longer owns this inode. The
+			 * final owner is retiring it, so leave replacements untouched
+			 * and drop this stale handle instead of blocking STOP forever.
+			 */
+			if (inode == reference->inode && inode->i_ino == reference->ino &&
+			    inode->i_generation == reference->generation)
+				ret = vfs_unlink(mnt_idmap(reference->parent.mnt), dir,
+						 child, NULL);
 		}
 		dput(child);
 	}
