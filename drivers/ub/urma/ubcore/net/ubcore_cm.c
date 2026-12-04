@@ -64,7 +64,7 @@ static int ubcore_call_cm_send_ops(struct ubcore_device *dev,
 				   struct ubcore_cm_send_buf *send_buf)
 {
 	if (!g_send) {
-		ubcore_log_err(
+		ubcore_log_err_rl(
 			"ubcore_cm_send_ops function not registered yet!");
 		return -EINVAL;
 	}
@@ -77,7 +77,7 @@ int ubcore_call_cm_eid_ops(struct ubcore_device *dev,
 			   enum ubcore_mgmt_event_type event_type)
 {
 	if (!g_eid_ops) {
-		ubcore_log_err(
+		ubcore_log_err_rl(
 			"ubcore_cm_eid_ops function not registered yet!");
 		return -EINVAL;
 	}
@@ -88,13 +88,13 @@ int ubcore_call_cm_eid_ops(struct ubcore_device *dev,
 void ubcore_register_cm_eid_ops(ubcore_cm_eid_ops eid_ops)
 {
 	g_eid_ops = eid_ops;
-	ubcore_log_info("ubcore_cm_eid_ops function registered!");
+	ubcore_log_info_rl("ubcore_cm_eid_ops function registered!");
 }
 
 void ubcore_register_cm_send_ops(ubcore_cm_send cm_send)
 {
 	g_send = cm_send;
-	ubcore_log_info("ubcore_cm_send_ops function registered!");
+	ubcore_log_info_rl("ubcore_cm_send_ops function registered!");
 }
 
 int ubcore_cm_recv(struct ubcore_device *dev, struct ubcore_cm_recv_cr *recv_cr)
@@ -102,7 +102,7 @@ int ubcore_cm_recv(struct ubcore_device *dev, struct ubcore_cm_recv_cr *recv_cr)
 	union ubcore_eid addr;
 
 	if (!dev || !recv_cr || !recv_cr->cr) {
-		ubcore_log_err("Invalid param: dev, recv_cr or cr is null");
+		ubcore_log_err_rl("Invalid param: dev, recv_cr or cr is null");
 		return -EINVAL;
 	}
 	addr = recv_cr->cr->remote_id.eid;
@@ -110,17 +110,17 @@ int ubcore_cm_recv(struct ubcore_device *dev, struct ubcore_cm_recv_cr *recv_cr)
 	struct ubcore_comm_endpoint *ep;
 
 	if (recv_cr->payload == 0 || recv_cr->payload_len < MSG_HDR_SIZE) {
-		ubcore_log_err("Invalid recv_cr payload");
+		ubcore_log_err_rl("Invalid recv_cr payload");
 		return -EINVAL;
 	}
 	(void)memcpy(&msg, (void *)(recv_cr->payload), MSG_HDR_SIZE);
 	if (msg.len > recv_cr->payload_len - MSG_HDR_SIZE) {
-		ubcore_log_err("Invalid recv_cr payload len");
+		ubcore_log_err_rl("Invalid recv_cr payload len");
 		return -EINVAL;
 	}
 	msg.data = (void *)(recv_cr->payload + MSG_HDR_SIZE);
 
-	ubcore_log_info("Handle cm message, " MSG_FMT, MSG_ARG(&msg));
+	ubcore_log_info_rl("Handle cm message, " MSG_FMT, MSG_ARG(&msg));
 
 	ep = ubcore_cm_lookup_ep(dev, &recv_cr->local_eid);
 	if (ep && ep->recv_cb)
@@ -137,7 +137,7 @@ void ubcore_cm_register_endpoint(struct ubcore_comm_endpoint *ep,
 	struct cm_ep_entry *entry;
 
 	if (!ep || !dev) {
-		ubcore_log_err("Invalid param: ep or dev is null");
+		ubcore_log_err_rl("Invalid param: ep or dev is null");
 		return;
 	}
 	entry = kzalloc(sizeof(*entry), GFP_KERNEL);
@@ -184,7 +184,7 @@ static int ubcore_ubcm_service_connect_send_to(struct ubcore_comm_msg *msg,
 			 msg->type == UBCORE_NET_DESTROY_RESP)
 		send_buf->msg_type = UBCORE_CM_SINGLE_REQ;
 	else {
-		ubcore_log_err("Connect service, Unrecognized msg type %u\n", msg->type);
+		ubcore_log_err_rl("Connect service, Unrecognized msg type %u\n", msg->type);
 		return -EINVAL;
 	}
 	return 0;
@@ -217,7 +217,7 @@ static int ubcore_ubcm_service_gen_send_to(struct ubcore_comm_msg *msg,
 		msg->type == ubagg_net_failback_resp)
 		send_buf->msg_type = UBCORE_CM_GEN_RESP;
 	else {
-		ubcore_log_err("Connect service, Unrecognized msg type %u\n", msg->type);
+		ubcore_log_err_rl("Connect service, Unrecognized msg type %u\n", msg->type);
 		return -EINVAL;
 	}
 	return 0;
@@ -231,11 +231,11 @@ int ubcore_ubcm_send_to(struct ubcore_device *dev, union ubcore_eid addr,
 	int ret;
 
 	if (!dev || !msg) {
-		ubcore_log_err("Invalid param: dev or msg is null");
+		ubcore_log_err_rl("Invalid param: dev or msg is null");
 		return -EINVAL;
 	}
 	if (msg->len > 0 && !msg->data) {
-		ubcore_log_err("Invalid param: msg->data is null when len > 0");
+		ubcore_log_err_rl("Invalid param: msg->data is null when len > 0");
 		return -EINVAL;
 	}
 
@@ -243,7 +243,7 @@ int ubcore_ubcm_send_to(struct ubcore_device *dev, union ubcore_eid addr,
 		sizeof(struct ubcore_cm_send_buf) + MSG_HDR_SIZE + msg->len;
 	send_buf = kcalloc(1, send_buf_len, GFP_KERNEL);
 	if (IS_ERR_OR_NULL(send_buf)) {
-		ubcore_log_err("Failed to alloc cm send buf memory.\n");
+		ubcore_log_err_rl("Failed to alloc cm send buf memory.\n");
 		return -ENOMEM;
 	}
 
@@ -284,7 +284,7 @@ int ubcore_ubcm_send(struct ubcore_device *dev, void *conn,
 		     struct ubcore_comm_msg *msg)
 {
 	if (!conn) {
-		ubcore_log_err("Invalid param: conn is null");
+		ubcore_log_err_rl("Invalid param: conn is null");
 		return -EINVAL;
 	}
 	return ubcore_ubcm_send_to(dev, *(union ubcore_eid *)conn, msg);

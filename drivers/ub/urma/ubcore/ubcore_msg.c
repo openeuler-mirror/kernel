@@ -121,13 +121,13 @@ int ubcore_send_req(struct ubcore_device *dev, struct ubcore_req *req)
 
 	if (dev == NULL || dev->ops == NULL || dev->ops->send_req == NULL ||
 	    req->len > UBCORE_MAX_MSG) {
-		ubcore_log_err("Invalid parameter!\n");
+		ubcore_log_err_rl("Invalid parameter!\n");
 		return -EINVAL;
 	}
 
 	ret = dev->ops->send_req(dev, req);
 	if (ret != 0) {
-		ubcore_log_err("Failed to send message! msg_id = %u!\n",
+		ubcore_log_err_rl("Failed to send message! msg_id = %u!\n",
 			       req->msg_id);
 		return ret;
 	}
@@ -141,13 +141,13 @@ int ubcore_send_resp(struct ubcore_device *dev,
 
 	if (dev == NULL || dev->ops == NULL || dev->ops->send_resp == NULL ||
 	    resp_host == NULL || resp_host->resp.len > UBCORE_MAX_MSG) {
-		ubcore_log_err("Invalid parameter!\n");
+		ubcore_log_err_rl("Invalid parameter!\n");
 		return -EINVAL;
 	}
 
 	ret = dev->ops->send_resp(dev, resp_host);
 	if (ret != 0) {
-		ubcore_log_err("Failed to send message! msg_id = %u!\n",
+		ubcore_log_err_rl("Failed to send message! msg_id = %u!\n",
 			       resp_host->resp.msg_id);
 		return ret;
 	}
@@ -162,7 +162,7 @@ ubcore_create_ue2mue_session(struct ubcore_req *req, struct ubcore_vtpn *vtpn)
 	req->msg_id = ubcore_get_msg_seq();
 	s = ubcore_create_msg_session(req);
 	if (s == NULL) {
-		ubcore_log_err("Failed to create req session!\n");
+		ubcore_log_err_rl("Failed to create req session!\n");
 		return NULL;
 	}
 	s->is_async = true;
@@ -179,14 +179,14 @@ static int ubcore_msg_discover_eid_cb(struct ubcore_device *dev,
 
 	if (dev == NULL || resp == NULL ||
 	    resp->len < sizeof(struct ubcore_msg_discover_eid_resp)) {
-		ubcore_log_err("Invalid parameter.\n");
+		ubcore_log_err_rl("Invalid parameter.\n");
 		return -EINVAL;
 	}
 	data = (struct ubcore_msg_discover_eid_resp *)(void *)resp->data;
 	if (data == NULL || data->ret != 0 ||
 	    (resp->opcode != UBCORE_MSG_ALLOC_EID &&
 	     resp->opcode != UBCORE_MSG_DEALLOC_EID)) {
-		ubcore_log_err(
+		ubcore_log_err_rl(
 			"Failed to query data from the UVS. Use the default value.\n");
 		return -EINVAL;
 	}
@@ -211,14 +211,14 @@ ubcore_asyn_send_ue2mue_msg(struct ubcore_device *dev, struct ubcore_req *req)
 	req->msg_id = ubcore_get_msg_seq();
 	s = ubcore_create_msg_session(req);
 	if (s == NULL) {
-		ubcore_log_err("Failed to create req session!\n");
+		ubcore_log_err_rl("Failed to create req session!\n");
 		return NULL;
 	}
 
 	ret = ubcore_send_req(dev, req);
 	(void)kref_put(&s->kref, ubcore_free_msg_session);
 	if (ret != 0) {
-		ubcore_log_err(
+		ubcore_log_err_rl(
 			"Failed to send req, msg_id = %u, opcode = %u.\n",
 			req->msg_id, (uint16_t)req->opcode);
 		ubcore_destroy_msg_session(s);
@@ -253,7 +253,7 @@ int ubcore_msg_discover_eid(struct ubcore_device *dev, uint32_t eid_index,
 
 	s = ubcore_asyn_send_ue2mue_msg(dev, req_msg);
 	if (s == NULL) {
-		ubcore_log_err("send ue2mue failed.\n");
+		ubcore_log_err_rl("send ue2mue failed.\n");
 		kfree(req_msg);
 		return -1;
 	}
@@ -280,14 +280,14 @@ int ubcore_update_uvs_eid_ret(struct ubcore_update_eid_ctx *ctx)
 		if (leave_time * MS_PER_SEC < UBCORE_TYPICAL_TIMEOUT)
 			return 1;
 
-		ubcore_log_err(
+		ubcore_log_err_rl(
 			"waiting req reply timeout, msg_id = %u, opcode = %u, leavetime =  %ld.\n",
 			ctx->req_msg->msg_id, (uint16_t)ctx->req_msg->opcode,
 			leave_time);
 		return -EAGAIN;
 	}
 
-	ubcore_log_info("waiting req reply success, msg_id = %u, opcode = %u\n",
+	ubcore_log_info_rl("waiting req reply success, msg_id = %u, opcode = %u\n",
 			ctx->req_msg->msg_id, (uint16_t)ctx->req_msg->opcode);
 
 	if (ctx->cb.callback(ctx->dev, ctx->s->resp, ctx->cb.user_arg) != 0)
