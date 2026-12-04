@@ -1218,6 +1218,7 @@ static void hisi_sas_dev_gone(struct domain_device *device)
 	struct hisi_sas_device *sas_dev = device->lldd_dev;
 	struct hisi_hba *hisi_hba = dev_to_hisi_hba(device);
 	struct device *dev = hisi_hba->dev;
+	unsigned long flags;
 	int ret = 0;
 
 	dev_info(dev, "dev[%d:%x] is gone\n",
@@ -1239,7 +1240,9 @@ static void hisi_sas_dev_gone(struct domain_device *device)
 	/* Don't mark it as SAS_PHY_UNUSED if failed to clear ITCT */
 	if (!ret)
 		sas_dev->dev_type = SAS_PHY_UNUSED;
+	spin_lock_irqsave(&sas_dev->lock, flags);
 	sas_dev->sas_device = NULL;
+	spin_unlock_irqrestore(&sas_dev->lock, flags);
 	up(&hisi_hba->sem);
 }
 
