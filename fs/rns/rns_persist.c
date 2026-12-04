@@ -2359,14 +2359,31 @@ int rns_persist_directory_resolve(struct rns_log_index *index,
 {
 	const struct rns_directory_entry *entry;
 	struct rns_saved_identity saved;
-	size_t depth = 0;
+	struct super_block *sb;
+	size_t depth = 0, i;
 	int ret;
 
 	memset(identity, 0, sizeof(*identity));
 	index = rns_directory_owner(index);
 	ret = rns_persist_prepare_directories(index);
-	if (!ret)
-		ret = rns_path_identity_encode(original, &saved);
+	if (ret)
+		return ret;
+	sb = original->path.mnt->mnt_sb;
+	/*
+	 * Directory mappings are keyed by filesystem-native handles. If this
+	 * filesystem has no saved directory mapping, there is nothing to resolve
+	 * and an otherwise live directory needs no handle encoding. In particular,
+	 * this lets a held 9P submount directory pass through unchanged while still
+	 * rejecting an unresolvable mapping on that same filesystem.
+	 */
+	for (i = 0; i < index->directory_count; i++)
+		if (index->directories[i].original.magic == sb->s_magic &&
+		    !memcmp(index->directories[i].original.uuid, &sb->s_uuid,
+			    sizeof(index->directories[i].original.uuid)))
+			break;
+	if (i == index->directory_count)
+		return 0;
+	ret = rns_path_identity_encode(original, &saved);
 	if (ret)
 		return ret;
 	while ((entry = rns_directory_find(index, &saved)) && entry->replacement.ino) {
@@ -4356,6 +4373,7 @@ static int rns_manifest_validate(struct rns_area *area, struct rns_disk_block *b
 	struct rns_round round;
 	struct file *file, *parent;
 	u64 at, event, generation, end, baseline, count = 0, expected[2];
+	u64 event_highwater = store->highwater.event_highwater;
 	u32 tasks = 0, type, bytes;
 	int ret = 0;
 
@@ -4395,6 +4413,7 @@ static int rns_manifest_validate(struct rns_area *area, struct rns_disk_block *b
 				ret = -ESTALE;
 				goto out;
 			}
+			event_highwater = max(event_highwater, event);
 			rns_round_digest(store, &round);
 			count++;
 			break;
@@ -4435,7 +4454,11 @@ static int rns_manifest_validate(struct rns_area *area, struct rns_disk_block *b
 out:
 	store->digest[0] = expected[0];
 	store->digest[1] = expected[1];
-	return ret ?: rns_inventory(store, NULL, NULL, NULL);
+	if (!ret)
+		ret = rns_inventory(store, NULL, NULL, NULL);
+	if (!ret)
+		store->highwater.event_highwater = event_highwater;
+	return ret;
 }
 
 int rns_log_stop_resolve(struct rns_area *area)
