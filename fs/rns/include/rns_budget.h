@@ -63,7 +63,7 @@ void rns_budget_allocator_failed(enum rns_budget_class kind);
 u64 rns_budget_epoch(void);
 int rns_budget_data_wait(u64 bytes, u64 epoch);
 /* Invalidate existing waits without permanently poisoning subsequent epochs. */
-void rns_budget_cancel_waiters(int error);
+void rns_budget_cancel_waiters(void);
 
 bool rns_budget_reclaim_needed(void);
 /* Publish a completed attempt; never fabricates a successful memory release. */

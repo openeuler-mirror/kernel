@@ -415,8 +415,6 @@ static void *rns_budget_meta_alloc(size_t bytes, gfp_t gfp)
 	void *pointer;
 	int ret;
 
-	if (!bytes)
-		return kmalloc(0, gfp);
 	if (reserved < bytes || rns_budget_meta_try_reserve(reserved, &ticket))
 		return NULL;
 	pointer = kmalloc(bytes, gfp);
@@ -624,14 +622,12 @@ int rns_budget_data_wait(u64 bytes, u64 epoch)
 	return ret;
 }
 
-void rns_budget_cancel_waiters(int error)
+void rns_budget_cancel_waiters(void)
 {
 	unsigned long flags;
 
-	if (error >= 0 || error < -MAX_ERRNO)
-		error = -EAGAIN;
 	spin_lock_irqsave(&rns_budget_lock, flags);
-	rns_budget_cancel_error = error;
+	rns_budget_cancel_error = -EAGAIN;
 	rns_budget_epoch_id++;
 	rns_budget_changed();
 	spin_unlock_irqrestore(&rns_budget_lock, flags);

@@ -399,15 +399,12 @@ static void rns_defer(struct rcu_work *work)
 	queue_rcu_work(rns_gc_wq, work);
 }
 
-int rns_tcc_gc_drain(void)
+void rns_tcc_gc_drain(void)
 {
-	if (!rns_gc_wq)
-		return -EAGAIN;
 	do {
 		rcu_barrier();
 		flush_workqueue(rns_gc_wq);
 	} while (atomic64_read(&rns_gc_pending));
-	return 0;
 }
 
 static void rns_main_put(struct rns_main *main)
@@ -1754,19 +1751,15 @@ static u64 rns_area_mapped_locked(u64 area_id, kuid_t uid)
 	return area_id;
 }
 
-int rns_area_resolve_id(u64 area_id, kuid_t uid, u64 *resolved)
+u64 rns_area_resolve_id(u64 area_id, kuid_t uid)
 {
 	unsigned long flags;
+	u64 resolved;
 
-	if (!resolved)
-		return -EINVAL;
-	*resolved = 0;
-	if (!uid_valid(uid))
-		return -EINVAL;
 	spin_lock_irqsave(&rns_tcc_lock, flags);
-	*resolved = rns_area_mapped_locked(area_id, uid);
+	resolved = rns_area_mapped_locked(area_id, uid);
 	spin_unlock_irqrestore(&rns_tcc_lock, flags);
-	return 0;
+	return resolved;
 }
 
 struct rns_area *rns_area_resolve(u64 area_id, kuid_t uid)
@@ -1922,14 +1915,6 @@ rns_chain_alloc_private(struct rns_area *area, u64 chain_id,
 	INIT_RCU_WORK(&chain->final_work, rns_chain_free);
 	init_waitqueue_head(&chain->gate.wait);
 	return chain;
-}
-
-struct rns_chain *rns_chain_alloc(struct rns_area *area, u64 chain_id,
-				  struct task_struct *main)
-{
-	if (!main)
-		return ERR_PTR(-EINVAL);
-	return rns_chain_alloc_private(area, chain_id, main);
 }
 
 /**
@@ -2093,7 +2078,7 @@ struct rns_chain *rns_chain_create_named(struct rns_area *area, u64 chain_id,
 		return ERR_PTR(-EINVAL);
 	chain = rns_tcc_chain_in_area(area, chain_id);
 	if (!chain) {
-		chain = rns_chain_alloc(area, chain_id, main);
+		chain = rns_chain_alloc_private(area, chain_id, main);
 		if (IS_ERR(chain))
 			return chain;
 		ret = rns_cr_chain_prepare(chain, policy, &event);
@@ -2605,7 +2590,7 @@ void rns_area_freeze(struct rns_area *area)
 	area->prewrite_stopping = false;
 	area->gate.frozen = true;
 	spin_unlock_irqrestore(&rns_tcc_lock, flags);
-	rns_budget_cancel_waiters(-EAGAIN);
+	rns_budget_cancel_waiters();
 }
 
 /* STOP-only freeze: pre-existing reservations may still be promoted. */
@@ -2620,7 +2605,7 @@ void rns_area_prewrite_stop_freeze(struct rns_area *area)
 	area->prewrite_stop_saved = false;
 	area->gate.frozen = true;
 	spin_unlock_irqrestore(&rns_tcc_lock, flags);
-	rns_budget_cancel_waiters(-EAGAIN);
+	rns_budget_cancel_waiters();
 }
 
 /* A completed STOP is terminal for forks held behind this freeze. */
@@ -2666,7 +2651,7 @@ void rns_chain_freeze(struct rns_chain *chain)
 	spin_lock_irqsave(&rns_tcc_lock, flags);
 	chain->gate.frozen = true;
 	spin_unlock_irqrestore(&rns_tcc_lock, flags);
-	rns_budget_cancel_waiters(-EAGAIN);
+	rns_budget_cancel_waiters();
 }
 
 void rns_chain_unfreeze(struct rns_chain *chain)
@@ -3116,16 +3101,15 @@ int rns_tcc_prewrite_finish(struct rns_prewrite *prewrite)
 }
 
 /* STOP must wait for this count and normal producers before sealing history. */
-int rns_tcc_prewrite_count(struct rns_area *area, u64 *count)
+u64 rns_tcc_prewrite_count(struct rns_area *area)
 {
 	unsigned long flags;
+	u64 count;
 
-	if (!area || !count)
-		return -EINVAL;
 	spin_lock_irqsave(&rns_tcc_lock, flags);
-	*count = area->prewrites;
+	count = area->prewrites;
 	spin_unlock_irqrestore(&rns_tcc_lock, flags);
-	return 0;
+	return count;
 }
 
 /**
@@ -4449,12 +4433,6 @@ int rns_tcc_kill_report_range(struct rns_kill_plan *plan, size_t offset,
 		(*total)++;
 	}
 	return 0;
-}
-
-int rns_tcc_kill_report(struct rns_kill_plan *plan, struct rns_task_entry *out,
-			size_t capacity, size_t *filled, size_t *total)
-{
-	return rns_tcc_kill_report_range(plan, 0, out, capacity, filled, total);
 }
 
 struct pid *rns_tcc_kill_report_pid(struct rns_kill_plan *plan, size_t offset)
