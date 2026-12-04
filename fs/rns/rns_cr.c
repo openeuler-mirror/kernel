@@ -1959,7 +1959,7 @@ void rns_cr_unlink_finish(struct rns_unlink_record *record,
 }
 
 void rns_cr_rename_finish(struct rns_rename_record *record,
-			  struct renamedata *rd, int result, struct inode *whiteout)
+			  struct renamedata *rd, int result)
 {
 	struct rns_record *entry = (struct rns_record *)record;
 	struct rns_rename_state *state;
@@ -1982,7 +1982,7 @@ void rns_cr_rename_finish(struct rns_rename_record *record,
 		rd->new_dir != state->target.parent_inode ||
 		!rns_path_file_valid(&entry->identity) ||
 		(target && !rns_path_file_valid(&state->identity));
-	if (result < 0 && !invalid && !whiteout &&
+	if (result < 0 && !invalid &&
 	    rns_namespace_matches(entry->identity.path.dentry, &state->source, source) &&
 	    rns_namespace_matches(state->identity.path.dentry, &state->target, target) &&
 	    source->i_nlink == state->source.links &&
@@ -1996,7 +1996,6 @@ void rns_cr_rename_finish(struct rns_rename_record *record,
 						&state->target, source);
 		if (target)
 			invalid |= S_ISDIR(target->i_mode) ? !IS_DEADDIR(target) : !entry->trash;
-		invalid |= !!whiteout;
 	}
 	entry->result = result;
 	state->source.result_known = true;
@@ -4026,25 +4025,6 @@ out:
 	return ret;
 }
 
-int rns_cr_stop_resume(struct rns_chain *chain, struct rns_policy *policy)
-{
-	struct rns_history *history;
-	struct rns_event *event;
-	u64 id;
-	bool blocked = false;
-
-	mutex_lock(&rns_cr_control);
-	history = rns_history_find(chain);
-	if (history)
-		list_for_each_entry(event, &history->events, node)
-			if (event->request) {
-				blocked = true;
-				break;
-			}
-	mutex_unlock(&rns_cr_control);
-	return blocked ? 0 : rns_cr_chain_prepare(chain, policy, &id);
-}
-
 /**
  * struct rns_event_load - private destination for one cold event
  * @area: independently held original parent
@@ -5458,10 +5438,6 @@ static int rns_replay_recreate(struct rns_area *area, struct rns_replay_item *it
 					 directory && item->stage == base);
 	if (ret)
 		goto put;
-	if (item->stage == base && directory && !rebind) {
-		ret = -EINVAL;
-		goto put;
-	}
 	if (!directory && (!trash || trash->inode != object.inode ||
 			   trash->ino != object.ino || trash->generation != object.generation ||
 			   trash->backup.mnt != parent.path.mnt ||
@@ -6674,21 +6650,7 @@ static int rns_cr_restore_point_serialized(struct rns_chain *chain,
 	size_t filled, total;
 	int ret = 0, report;
 
-	if (!result)
-		return -EINVAL;
 	*result = (struct rns_restore_result) {};
-	if (!chain || !input || (capacity && !killed) ||
-	    input->chain_id != rns_chain_id(chain) ||
-	    !(input->request_id[0] | input->request_id[1]) ||
-	    input->flags & ~RNS_RESTORE_SESSION_ONLY ||
-	    input->action < RNS_RESTORE_START || input->action > RNS_RESTORE_CONTINUE)
-		return -EINVAL;
-	if (input->action == RNS_RESTORE_START) {
-		if (input->target_kind == RNS_RESTORE_TURNS ?
-		    !input->turns_back || input->target_event_id :
-		    input->target_kind != RNS_RESTORE_EVENT || input->turns_back)
-			return -EINVAL;
-	}
 	area = rns_chain_area(chain);
 	/* Persist the resolved identity, rather than a workspace remapping key. */
 	resolved = *input;

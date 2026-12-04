@@ -120,21 +120,6 @@ int BPF_PROG(rns_rename_enter, struct renamedata *rd)
 	return 0;
 }
 
-SEC("fentry/security_inode_init_security")
-int BPF_PROG(rns_whiteout_candidate, struct inode *inode, struct inode *dir,
-	     const struct qstr *name, void *initxattrs, void *data)
-{
-	rns_kf_whiteout_candidate(inode, dir, name);
-	return 0;
-}
-
-SEC("fentry/unlock_new_inode")
-int BPF_PROG(rns_whiteout_ready, struct inode *inode)
-{
-	rns_kf_whiteout_ready(inode);
-	return 0;
-}
-
 SEC("lsm.s/inode_rename")
 int BPF_PROG(rns_inode_rename, struct inode *old_dir, struct dentry *old,
 	     struct inode *new_dir, struct dentry *new, int ret)

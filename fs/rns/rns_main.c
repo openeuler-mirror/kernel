@@ -1123,15 +1123,7 @@ static int rns_manager_ready(struct file *file, const struct rns_setup *request)
 	mutex_unlock(&rns_manager_lock);
 	if (ret)
 		return ret;
-	if (request->links_count && !request->links_ptr) {
-		ret = -EINVAL;
-		goto finish;
-	}
-	if (check_mul_overflow((size_t)request->links_count,
-			       sizeof(*links), &bytes)) {
-		ret = -EOVERFLOW;
-		goto finish;
-	}
+	bytes = (size_t)request->links_count * sizeof(*links);
 	if (bytes) {
 		links = rns_user_copy(u64_to_user_ptr(request->links_ptr), bytes, false);
 		if (IS_ERR(links)) {
@@ -1196,15 +1188,7 @@ static int rns_manager_adopt(struct file *file, const struct rns_setup *request)
 	mutex_unlock(&rns_manager_lock);
 	if (ret)
 		return ret;
-	if (request->links_count && !request->links_ptr) {
-		ret = -EINVAL;
-		goto finish;
-	}
-	if (check_mul_overflow((size_t)request->links_count,
-			       sizeof(*links), &bytes)) {
-		ret = -EOVERFLOW;
-		goto finish;
-	}
+	bytes = (size_t)request->links_count * sizeof(*links);
 	if (bytes) {
 		links = rns_user_copy(u64_to_user_ptr(request->links_ptr), bytes, false);
 		if (IS_ERR(links)) {
@@ -1589,9 +1573,7 @@ int rns_control_create(const struct rns_create *request)
 		ret = -EAGAIN;
 		goto out_tasks;
 	}
-	ret = rns_area_resolve_id(request->area_id, current_euid(), &id);
-	if (ret)
-		goto out_policy;
+	id = rns_area_resolve_id(request->area_id, current_euid());
 	area = rns_area_lookup(id);
 	if (IS_ERR(area)) {
 		ret = PTR_ERR(area);
@@ -1608,9 +1590,7 @@ int rns_control_create(const struct rns_create *request)
 	if (ret)
 		goto out_input;
 	mutex_lock(&rns_create_lock);
-	ret = rns_area_resolve_id(request->area_id, current_euid(), &resolved);
-	if (ret)
-		goto out_manager;
+	resolved = rns_area_resolve_id(request->area_id, current_euid());
 	if (resolved != id) {
 		ret = -EAGAIN;
 		goto out_manager;
@@ -1746,10 +1726,6 @@ int rns_control_ckpt(struct rns_ckpt *request, void __user *argument)
 		goto out_area;
 	}
 	chain = rns_tcc_chain_in_area(area, request->chain_id);
-	if (IS_ERR(chain)) {
-		ret = PTR_ERR(chain);
-		goto out_area;
-	}
 	if (!chain)
 		goto out_area;
 	if (label_len &&
@@ -1993,9 +1969,7 @@ static int rns_control_del_corrupt(u64 area_id)
 	if (ret)
 		return ret;
 	mutex_lock(&rns_create_lock);
-	ret = rns_area_resolve_id(area_id, current_euid(), &id);
-	if (ret)
-		goto unlock;
+	id = rns_area_resolve_id(area_id, current_euid());
 	area = rns_area_lookup(id);
 	if (IS_ERR(area)) {
 		ret = PTR_ERR(area);

@@ -374,18 +374,11 @@ int rns_capture_scope_enter(const struct rns_seed_value *tag,
 		ret = PTR_ERR(event);
 		goto exit;
 	}
-	if (!event || !event_id || (tag->event_id && tag->event_id != event_id)) {
-		ret = -EIO;
-		rns_cr_capture_unpin(event);
-		goto exit;
-	}
 	scope->chain = chain;
 	scope->event = event;
 	scope->event_id = event_id;
 	return 0;
 exit:
-	if (ret == -ENOMEM)
-		rns_cr_capture_alloc_failed(chain);
 	rns_gate_exit(chain);
 put:
 	rns_chain_put(chain);
@@ -413,16 +406,8 @@ int rns_capture_prewrite_enter(struct rns_prewrite *prewrite, struct file *file,
 		return ret;
 	chain = rns_tcc_prewrite_chain(prewrite);
 	event = rns_cr_capture_pin(chain, selector, &event_id);
-	if (IS_ERR(event)) {
-		ret = PTR_ERR(event);
-		if (ret == -ENOMEM)
-			rns_cr_capture_alloc_failed(chain);
-		return ret;
-	}
-	if (!event || !event_id || (selector && selector != event_id)) {
-		rns_cr_capture_unpin(event);
-		return -EIO;
-	}
+	if (IS_ERR(event))
+		return PTR_ERR(event);
 	*scope = (struct rns_capture_scope){
 		.chain = chain,
 		.event = event,
@@ -2249,13 +2234,6 @@ restore:
 	return ret;
 }
 
-int rns_capture_preimage(struct inode *source, loff_t position, u64 length,
-			 struct rns_preimage *image)
-{
-	return rns_preimage_capture(source, NULL, position, length, image, false,
-				    NULL, NULL);
-}
-
 /**
  * rns_capture_preimage_file - capture using the caller's borrowed file context
  * @source: held backing inode, serialized through the subsequent operation
@@ -2270,13 +2248,6 @@ int rns_capture_preimage_file(struct inode *source, struct file *file,
 			      struct rns_preimage *image)
 {
 	return rns_preimage_capture(source, file, position, length, image, false,
-				    NULL, NULL);
-}
-
-int rns_capture_preimage_nowait(struct inode *source, loff_t position, u64 length,
-				struct rns_preimage *image)
-{
-	return rns_preimage_capture(source, NULL, position, length, image, true,
 				    NULL, NULL);
 }
 
@@ -2326,9 +2297,6 @@ static int rns_wrapper_reuse(struct rns_file_wrapper *wrapper, struct file *file
 		return -EBUSY;
 	if (methods->fallocate && wrapper->original->fallocate &&
 	    wrapper->ops->fallocate != methods->fallocate)
-		return -EBUSY;
-	if (methods->splice_write && wrapper->original->splice_write &&
-	    wrapper->ops->splice_write != methods->splice_write)
 		return -EBUSY;
 	return 0;
 }
@@ -2442,11 +2410,6 @@ static struct rns_file_wrapper *rns_closing_current(void)
  * @rename_target_child: owned original destination child
  * @rename_view: both native paths were observed before vfs_rename
  * @rename_flags: exact flags from the original native path hook
- * @whiteout_candidate: ext4 initialization identity, compared without dereference
- * @whiteout: held initialized whiteout, released by deferred cleanup
- * @whiteout_ino: original initialization inode number
- * @whiteout_generation: original initialization generation
- * @whiteout_ambiguous: multiple live candidates must not identify one as final
  * @serial: owned serialization entry; unlock precedes deferred reference release
  * @unlink: owned non-directory removal reservation, NULL for other operations
  * @rmdir: owned directory removal reservation, NULL for other operations
@@ -2481,11 +2444,6 @@ struct rns_metadata_context {
 	struct dentry *rename_target_child;
 	bool rename_view;
 	unsigned int rename_flags;
-	struct inode *whiteout_candidate;
-	struct inode *whiteout;
-	unsigned long whiteout_ino;
-	u32 whiteout_generation;
-	bool whiteout_ambiguous;
 	struct rns_inode_serial *serial;
 	struct inode *victim;
 	umode_t type;
@@ -2592,7 +2550,6 @@ static void rns_metadata_cleanup(struct work_struct *work)
 	dput(context->view_child);
 	dput(context->rename_target_child);
 	iput(context->victim);
-	iput(context->whiteout);
 	if (context->super)
 		deactivate_super(context->super);
 	if (context->parent_view.mnt)
@@ -3472,57 +3429,6 @@ __bpf_kfunc int rns_kf_rename_prepare(struct dentry *old, struct dentry *new,
 	return 0;
 }
 
-__bpf_kfunc void rns_kf_whiteout_candidate(struct inode *inode, struct inode *dir,
-					   const struct qstr *name)
-{
-	struct rns_metadata_context *context;
-	struct renamedata *rd;
-	unsigned long flags;
-
-	spin_lock_irqsave(&rns_metadata_lock, flags);
-	context = rns_metadata_current();
-	if (!context || context->depth || !context->rename)
-		goto unlock;
-	rd = context->rename_data;
-	/* ext4 initializes this exact name before publishing its whiteout. */
-	if (!(rd->flags & RENAME_WHITEOUT) || dir != rd->old_dir || !name ||
-	    inode->i_sb != dir->i_sb || strcmp(inode->i_sb->s_type->name, "ext4") ||
-	    !S_ISCHR(inode->i_mode) || !(inode->i_state & I_NEW) ||
-	    name->len != rd->old_dentry->d_name.len ||
-	    memcmp(name->name, rd->old_dentry->d_name.name, name->len))
-		goto unlock;
-	context->whiteout_candidate = inode;
-	context->whiteout_ino = inode->i_ino;
-	context->whiteout_generation = inode->i_generation;
-unlock:
-	spin_unlock_irqrestore(&rns_metadata_lock, flags);
-}
-
-__bpf_kfunc void rns_kf_whiteout_ready(struct inode *inode)
-{
-	struct rns_metadata_context *context;
-	unsigned long flags;
-
-	spin_lock_irqsave(&rns_metadata_lock, flags);
-	context = rns_metadata_current();
-	if (!context || context->whiteout_candidate != inode)
-		goto unlock;
-	context->whiteout_candidate = NULL;
-	/* ext4 clears nlink before unlocking every abandoned new inode. */
-	if (!inode->i_nlink || inode->i_ino != context->whiteout_ino ||
-	    inode->i_generation != context->whiteout_generation ||
-	    !S_ISCHR(inode->i_mode) || inode->i_rdev != WHITEOUT_DEV)
-		goto unlock;
-	if (context->whiteout) {
-		context->whiteout_ambiguous = true;
-		goto unlock;
-	}
-	ihold(inode);
-	context->whiteout = inode;
-unlock:
-	spin_unlock_irqrestore(&rns_metadata_lock, flags);
-}
-
 __bpf_kfunc void rns_kf_rename_finish(struct renamedata *rd, int result)
 {
 	struct rns_metadata_context *context;
@@ -3537,8 +3443,7 @@ __bpf_kfunc void rns_kf_rename_finish(struct renamedata *rd, int result)
 	hash_del(&context->node);
 	spin_unlock_irqrestore(&rns_metadata_lock, flags);
 	if (context->rename)
-		rns_cr_rename_finish(context->rename, rd, result,
-				     context->whiteout_ambiguous ? NULL : context->whiteout);
+		rns_cr_rename_finish(context->rename, rd, result);
 	rns_capture_scope_leave(&context->scope);
 	queue_work(rns_completion_wq, &context->cleanup);
 	return;
@@ -4189,8 +4094,6 @@ BTF_ID_FLAGS(func, rns_kf_rename_path)
 BTF_ID_FLAGS(func, rns_kf_rename_enter)
 BTF_ID_FLAGS(func, rns_kf_rename_prepare, KF_SLEEPABLE | KF_TRUSTED_ARGS)
 BTF_ID_FLAGS(func, rns_kf_rename_finish)
-BTF_ID_FLAGS(func, rns_kf_whiteout_candidate)
-BTF_ID_FLAGS(func, rns_kf_whiteout_ready)
 BTF_ID_FLAGS(func, rns_kf_truncate_finish)
 BTF_ID_FLAGS(func, rns_kf_truncate_frame)
 BTF_ID_FLAGS(func, rns_kf_truncate_unframe)
@@ -4288,8 +4191,6 @@ BTF_ID_LIST(rns_rename_ids)
 BTF_ID(func, rns_kf_rename_frame)
 BTF_ID(func, rns_kf_rename_prepare)
 BTF_ID(func, rns_kf_rename_finish)
-BTF_ID(func, rns_kf_whiteout_candidate)
-BTF_ID(func, rns_kf_whiteout_ready)
 BTF_ID(func, rns_kf_rename_enter)
 
 BTF_ID_LIST(rns_unlink_ids)
@@ -4446,14 +4347,10 @@ static int rns_kfunc_filter(const struct bpf_prog *prog, u32 id)
 			return -EACCES;
 		return 0;
 	}
-	if (id == rns_rename_ids[3] || id == rns_rename_ids[4]) {
-		expected = BPF_TRACE_FENTRY;
-		function = id == rns_rename_ids[3] ? "security_inode_init_security" :
-			"unlock_new_inode";
-	} else if (id == rns_rename_ids[0] || id == rns_rename_ids[2]) {
+	if (id == rns_rename_ids[0] || id == rns_rename_ids[2]) {
 		expected = id == rns_rename_ids[0] ? BPF_TRACE_FENTRY : BPF_TRACE_FEXIT;
 		function = "vfs_rename";
-	} else if (id == rns_rename_ids[5]) {
+	} else if (id == rns_rename_ids[3]) {
 		expected = BPF_TRACE_FENTRY;
 		function = "vfs_rename";
 	} else if (id == rns_truncate_ids[1]) {

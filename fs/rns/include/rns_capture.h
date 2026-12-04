@@ -173,27 +173,6 @@ struct rns_preimage {
 };
 
 /**
- * rns_capture_preimage - prepare an independent copy of a stable source range
- * @source: held actual backing inode selected by the caller's path resolution
- * @position: nonnegative requested file offset
- * @length: requested byte count, checked before clipping at the original EOF
- * @image: new or previously released output; initialized on every return
- *
- * Context: Sleepable. Caller serializes the source's content and size through
- * capture and the subsequent modification; this helper alone does not make
- * that pair atomic. Takes the mapping invalidate lock, then individual folio
- * locks, in a NOFS scope. All payload allocations precede reading. Allocation
- * and read failures release the entire partial copy and preserve the errno.
- * These public helpers only try DATA quota; they never sleep for quota while
- * the caller holds source locks. Supported blocking entry points obtain their
- * complete ticket before formal capture admission and pass it internally.
- * No filesystem modification or history publication is performed here.
- * Return: Zero with a complete caller-owned preimage, otherwise negative errno.
- */
-int rns_capture_preimage(struct inode *source, loff_t position, u64 length,
-			 struct rns_preimage *image);
-
-/**
  * rns_capture_preimage_file - capture using the caller's native file context
  * @source: held backing inode, serialized through the subsequent operation
  * @file: held native file for filesystems requiring it to read a folio
@@ -205,21 +184,6 @@ int rns_capture_preimage(struct inode *source, loff_t position, u64 length,
 int rns_capture_preimage_file(struct inode *source, struct file *file,
 			      loff_t position, u64 length,
 			      struct rns_preimage *image);
-
-/**
- * rns_capture_preimage_nowait - copy only an immediately available cached range
- * @source: held backing inode, serialized through the subsequent write
- * @position: nonnegative native offset
- * @length: requested byte count, clipped at old EOF after validation
- * @image: new or released output, empty on failure
- *
- * Context: Process context, no caller-held mapping or folio lock. Uses
- * GFP_NOWAIT and trylocks; never invokes a filesystem read or populates holes.
- * Return: Zero with a complete copy, EAGAIN for required waiting/cache misses,
- * or the original allocation/validation error. No partial copy is published.
- */
-int rns_capture_preimage_nowait(struct inode *source, loff_t position, u64 length,
-				struct rns_preimage *image);
 
 /**
  * rns_capture_preimage_release - free the current owner's preimage and debit M4
