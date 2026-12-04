@@ -261,7 +261,7 @@ int __init swiotlb_init_with_tbl(char *tlb, unsigned long nslabs, int verbose)
 	return 0;
 }
 
-static void *swiotlb_memblock_alloc(unsigned long nslabs, phys_addr_t align)
+static void __init *swiotlb_memblock_alloc(unsigned long nslabs, phys_addr_t align)
 {
 	size_t bytes = PAGE_ALIGN(nslabs << IO_TLB_SHIFT);
 
