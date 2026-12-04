@@ -4,6 +4,7 @@
  */
 
 #include <linux/kvm_host.h>
+#include <linux/xarray.h>
 
 #include <asm/kvm_emulate.h>
 #include <asm/kvm_mmu.h>
@@ -19,11 +20,36 @@
 
 static unsigned long rmm_feat_reg0;
 
+static DEFINE_XARRAY(realm_by_rd_pa);
+
+void kvm_realm_register_rd(struct kvm *kvm)
+{
+	struct realm *realm = &kvm->arch.realm;
+
+	if (!realm->rd)
+		return;
+	xa_store(&realm_by_rd_pa, virt_to_phys(realm->rd), kvm, GFP_KERNEL);
+}
+
+void kvm_realm_unregister_rd(struct kvm *kvm)
+{
+	struct realm *realm = &kvm->arch.realm;
+
+	if (!realm->rd)
+		return;
+	xa_erase(&realm_by_rd_pa, virt_to_phys(realm->rd));
+}
+
+struct kvm *kvm_realm_lookup_by_rd_pa(phys_addr_t rd_pa)
+{
+	return xa_load(&realm_by_rd_pa, rd_pa);
+}
+EXPORT_SYMBOL_GPL(kvm_realm_lookup_by_rd_pa);
+
 #define RMM_PAGE_SHIFT		12
 #define RMM_PAGE_SIZE		BIT(RMM_PAGE_SHIFT)
 
 #define RMM_RTT_BLOCK_LEVEL	2
-#define RMM_RTT_MAX_LEVEL	3
 
 /* See ARM64_HW_PGTABLE_LEVEL_SHIFT() */
 #define RMM_RTT_LEVEL_SHIFT(l)	\
@@ -179,7 +205,7 @@ u64 kvm_realm_reset_id_aa64dfr0_el1(const struct kvm_vcpu *vcpu, u64 val)
 	return val;
 }
 
-static int get_start_level(struct realm *realm)
+int get_start_level(struct realm *realm)
 {
 	return 4 - ((realm->ia_bits - 8) / (RMM_PAGE_SHIFT - 3));
 }
@@ -495,6 +521,8 @@ static int realm_fold_rtt_level(struct realm *realm, int level,
 			else if (ret == 0)
 				/* Try again at this level */
 				next_addr = addr;
+			else
+				not_folded++;
 			break;
 		default:
 			WARN_ON(1);
@@ -686,6 +714,7 @@ static int realm_create_rd(struct kvm *kvm)
 	}
 
 	realm->rd = rd;
+	kvm_realm_register_rd(kvm);
 
 	return 0;
 
@@ -841,7 +870,7 @@ static int realm_tear_down_rtt_level(struct realm *realm, int level,
 	return 0;
 }
 
-static int realm_tear_down_rtt_range(struct realm *realm,
+int realm_tear_down_rtt_range(struct realm *realm,
 				     unsigned long start, unsigned long end)
 {
 	return realm_tear_down_rtt_level(realm, get_start_level(realm) + 1,
@@ -1593,6 +1622,13 @@ static int kvm_create_realm(struct kvm *kvm)
 	realm->params = NULL;
 
 #ifdef CONFIG_HISI_CCADA_HOST
+	ret = realm_init_vsmmu(realm);
+	if (ret) {
+		kvm_err("Fail to init vsmmu\n");
+		kvm_destroy_realm(kvm);
+		return ret;
+	}
+
 	ret = realm_attach_devs(realm);
 	if (ret) {
 		kvm_err("Fail to attach devs\n");
@@ -1602,6 +1638,15 @@ static int kvm_create_realm(struct kvm *kvm)
 		 */
 		return ret;
 	}
+
+#ifdef CONFIG_HISI_CCA_UB
+	ret = realm_attach_ub_devs(realm);
+	if (ret) {
+		kvm_err("Fail to attach UB devs to realm: %d\n", ret);
+		kvm_destroy_realm(kvm);
+		return ret;
+	}
+#endif
 #endif
 
 	return 0;
@@ -1651,6 +1696,16 @@ static int kvm_rme_config_realm(struct kvm *kvm, struct kvm_enable_cap *cap)
 		realm->params->flags |= RMI_REALM_PARAM_FLAG_CCAL;
 		break;
 #endif
+#ifdef CONFIG_HISI_CCA_UB
+	case ARM_RME_CONFIG_UMMU_IRQS:
+		realm->ummu_event_spi = cfg.ummu_irqs.event_spi;
+		realm->ummu_gerror_spi = cfg.ummu_irqs.gerror_spi;
+		break;
+#endif
+	case ARM_RME_CONFIG_VSMMU_IRQS:
+		realm->event_spi = cfg.vsmmu_irqs.event_spi;
+		realm->gerror_spi = cfg.vsmmu_irqs.gerror_spi;
+		break;
 	default:
 		r = -EINVAL;
 	}
@@ -1710,6 +1765,40 @@ int _kvm_realm_enable_cap(struct kvm *kvm, struct kvm_enable_cap *cap)
 		}
 		if (kvm_realm_supports_hisi_cca(&kvm->arch.realm))
 			r = realm_hisi_cca_map_ram(kvm, &args);
+		break;
+	}
+#endif
+#ifdef CONFIG_HISI_CCADA_HOST
+#ifdef CONFIG_HISI_CCA_UB
+	case KVM_CAP_ARM_RME_UB_IOVA_TO_IPA: {
+		struct arm_rme_ub_iova_to_ipa args;
+		void __user *argp = u64_to_user_ptr(cap->args[1]);
+
+		if (copy_from_user(&args, argp, sizeof(args))) {
+			r = -EFAULT;
+			break;
+		}
+		r = realm_hisi_ccada_ub_iova_to_ipa(kvm, &args);
+		if (r)
+			break;
+		if (copy_to_user(argp, &args, sizeof(args)))
+			r = -EFAULT;
+		break;
+	}
+#endif
+	case KVM_CAP_ARM_RME_PTE_IOVA_TO_IPA: {
+		struct arm_rme_pte_iova_to_ipa args;
+		void __user *argp = u64_to_user_ptr(cap->args[1]);
+
+		if (copy_from_user(&args, argp, sizeof(args))) {
+			r = -EFAULT;
+			break;
+		}
+		r = realm_hisi_ccada_iova_to_ipa(kvm, &args);
+		if (r)
+			break;
+		if (copy_to_user(argp, &args, sizeof(args)))
+			r = -EFAULT;
 		break;
 	}
 #endif
@@ -1822,6 +1911,13 @@ void _kvm_destroy_realm(struct kvm *kvm)
 {
 	struct realm *realm = &kvm->arch.realm;
 	size_t pgd_size = kvm_pgtable_stage2_pgd_size(kvm->arch.vtcr);
+#ifdef CONFIG_HISI_CCADA_HOST
+	phys_addr_t rd;
+	phys_addr_t vsmmu_pa;
+#endif
+#ifdef CONFIG_HISI_CCA_UB
+	phys_addr_t vummu_pa;
+#endif
 	int i;
 
 	if (realm->params) {
@@ -1829,16 +1925,50 @@ void _kvm_destroy_realm(struct kvm *kvm)
 		realm->params = NULL;
 	}
 
-	if (!kvm_realm_is_created(kvm))
+	/*
+	 * A failed realm create already tears the realm down via
+	 * kvm_realm_destroy(), which leaves it DEAD and frees the stage-2 pgd.
+	 * userspace then closes the VM and this runs again; without the DEAD
+	 * check it would re-enter with kvm->arch.mmu.pgt already gone.
+	 */
+	if (!kvm_realm_is_created(kvm) ||
+	    kvm_realm_state(kvm) == REALM_STATE_DEAD)
 		return;
 
 #ifdef CONFIG_HISI_CCADA_HOST
-	write_lock(&kvm->mmu_lock);
-	unmap_stage2_range(&kvm->arch.mmu, 0, BIT(realm->ia_bits - 1), true);
-	write_unlock(&kvm->mmu_lock);
-	kvm_realm_destroy_rtts(kvm, kvm->arch.mmu.pgt->ia_bits);
+	if (kvm->arch.mmu.pgt) {
+		write_lock(&kvm->mmu_lock);
+		unmap_stage2_range(&kvm->arch.mmu, 0, BIT(realm->ia_bits - 1), true);
+		write_unlock(&kvm->mmu_lock);
+		kvm_realm_destroy_rtts(kvm, kvm->arch.mmu.pgt->ia_bits);
+	}
 	/* undelegate and detach dev from realm */
 	realm_destroy_dev_list(realm);
+
+	rd = virt_to_phys(realm->rd);
+	vsmmu_pa = realm->vsmmu_pa;
+
+	if (vsmmu_pa) {
+		if (WARN_ON(rmi_vsmmu_destroy(rd, vsmmu_pa)))
+			return;
+		if (WARN_ON(rmi_granule_undelegate(vsmmu_pa)))
+			return;
+		free_page((unsigned long)phys_to_virt(vsmmu_pa));
+		realm->vsmmu_pa = 0;
+	}
+
+#ifdef CONFIG_HISI_CCA_UB
+	vummu_pa = realm->vummu_pa;
+	if (vummu_pa) {
+		rd = virt_to_phys(realm->rd);
+		if (WARN_ON(rmi_vummu_destroy(rd, vummu_pa)))
+			return;
+		if (WARN_ON(rmi_granule_undelegate(vummu_pa)))
+			return;
+		free_page((unsigned long)phys_to_virt(vummu_pa));
+		realm->vummu_pa = 0;
+	}
+#endif
 #endif
 	realm_put_folios(realm);
 
@@ -1847,6 +1977,7 @@ void _kvm_destroy_realm(struct kvm *kvm)
 	if (realm->rd) {
 		phys_addr_t rd_phys = virt_to_phys(realm->rd);
 
+		kvm_realm_unregister_rd(kvm);
 		if (WARN_ON(rmi_realm_destroy(rd_phys)))
 			return;
 		free_delegated_granule(rd_phys);
@@ -1855,11 +1986,13 @@ void _kvm_destroy_realm(struct kvm *kvm)
 
 	rme_vmid_release(realm->vmid);
 
-	for (i = 0; i < pgd_size; i += RMM_PAGE_SIZE) {
-		phys_addr_t pgd_phys = kvm->arch.mmu.pgd_phys + i;
+	if (kvm->arch.mmu.pgd_phys) {
+		for (i = 0; i < pgd_size; i += RMM_PAGE_SIZE) {
+			phys_addr_t pgd_phys = kvm->arch.mmu.pgd_phys + i;
 
-		if (WARN_ON(rmi_granule_undelegate(pgd_phys)))
-			return;
+			if (WARN_ON(rmi_granule_undelegate(pgd_phys)))
+				return;
+		}
 	}
 
 	WRITE_ONCE(realm->state, REALM_STATE_DEAD);
@@ -1927,6 +2060,12 @@ int _kvm_rec_pre_enter(struct kvm_vcpu *vcpu)
 	case RMI_EXIT_DEV_VALIDATE:
 	case RMI_EXIT_DEV_START:
 		kvm_complete_dev_op(vcpu);
+		break;
+#ifdef CONFIG_HISI_CCA_UB
+	case RMI_EXIT_UB_DEV_RESOLVE:
+		kvm_complete_ub_dev_op(vcpu);
+		break;
+#endif
 #endif
 	}
 

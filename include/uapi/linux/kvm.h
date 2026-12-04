@@ -282,6 +282,7 @@ struct kvm_xen_exit {
 #define KVM_EXIT_MEMORY_FAULT     39
 #ifndef __GENKSYMS__
 #define KVM_EXIT_ARM_RME_DEV      50
+#define KVM_EXIT_ARM_UB_DEV       51
 #endif
 
 #define KVM_EXIT_CSV3_SECURE_CALL 200
@@ -582,6 +583,16 @@ struct kvm_run {
 			__u16 dev_bdf;
 			__u32 vfio_dev;
 		} rme_dev;
+		struct {
+			__u64 entity_eid_lo;
+			__u64 entity_eid_hi;
+			__u64 bi_eid_lo;
+			__u64 bi_eid_hi;
+			__u64 phys_eid_lo;
+			__u64 phys_eid_hi;
+			__u8  is_realm;
+			__u8  vfio_dev;
+		} ub_dev;
 #endif
 		/* Fix the size of the union. */
 		char padding[256];
@@ -2395,5 +2406,8 @@ struct kvm_arm_set_vdomain {
 };
 
 #define KVM_ARM_VCPU_SET_VDOMAIN	_IOW(KVMIO, 0xd8, struct kvm_arm_set_vdomain)
+
+/* Available with KVM_CAP_ARM_RME, only for VMs with KVM_VM_TYPE_ARM_REALM */
+#define KVM_ARM_VUMMU_INIT _IOW(KVMIO, 0xd9, struct kvm_arm_vummu_init)
 
 #endif /* __LINUX_KVM_H */

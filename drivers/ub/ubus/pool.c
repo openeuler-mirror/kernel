@@ -68,6 +68,15 @@ static int ub_pool_res_init(struct entity_reg_msg_pld *pld,
 	u8 sys_pg = 0;
 	int ret, i;
 
+	/*
+	 * Pooled devices initialise their zones here, so the later
+	 * ub_entity_setup_mmio() -> _ub_entity_setup_mmio() path short-circuits
+	 * once the zones are filled and would skip the Realm validate.  Run it
+	 * here as well so the Realm handshake matches non-pooled entities.
+	 */
+	if (uent->ubc && uent->ubc->ops && uent->ubc->ops->realm_validate)
+		uent->ubc->ops->realm_validate(uent);
+
 	if (!ers_valid)
 		return 0;
 

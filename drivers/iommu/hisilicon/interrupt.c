@@ -429,7 +429,7 @@ static void ummu_free_msis(void *data)
 	platform_msi_domain_free_irqs(dev);
 }
 
-static void ummu_write_msi_msg(struct msi_desc *desc, struct msi_msg *msg)
+void ummu_write_msi_msg(struct msi_desc *desc, struct msi_msg *msg)
 {
 	struct device *dev = msi_desc_to_dev(desc);
 	struct ummu_device *ummu = dev_get_drvdata(dev);
@@ -476,6 +476,8 @@ static int ummu_device_setup_msis(struct ummu_device *ummu)
 		dev_err(dev, "failed to allocate MSIs. ret = %d\n", ret);
 		return ret;
 	}
+
+	ummu_realm_set_msi_index(ummu, UMMU_MAX_MSIS);
 
 	/* Add callback to free MSIs on teardown */
 	ret = devm_add_action_or_reset(dev, ummu_free_msis, dev);
@@ -574,6 +576,9 @@ void ummu_setup_irqs(struct ummu_device *ummu)
 {
 	u32 evtq_irq, gerr_irq;
 	int ret;
+
+	if (ummu_realm_skip_irqs())
+		return;
 
 	ummu_disable_irqs(ummu);
 

@@ -10,10 +10,22 @@
 #include <asm/rmi_cmds.h>
 #include <asm/kvm_emulate.h>
 #include <asm/hisi_cca_da.h>
+#include <asm/kvm_rme_hisi_cca.h>
+#include <kvm/arm_vgic.h>
+
+#ifdef CONFIG_HISI_CCA_UB
+#include <asm/realm_ub.h>
+#include <ub/ubfi/ubfi.h>
+#include <ub/ubus/ubus.h>
+#endif
 
 #include "../../../../drivers/iommu/arm/arm-smmu-v3/arm-smmu-v3.h"
 #include "../../../../drivers/iommu/arm/arm-smmu-v3/arm-r-smmu-v3.h"
 #include "../../../../drivers/pci/pci.h"
+
+#ifdef CONFIG_HISI_CCA_UB
+#include "../../../../drivers/iommu/hisilicon/ummu.h"
+#endif
 
 #define MAX_REALM_DEV_NUM_ORDER		8
 #define PCI_DEVICE_ID_HUAWEI_ZIP_PF	0xa250
@@ -28,6 +40,24 @@ struct dev_hash_entry {
 	struct hlist_node node; /* hash table */
 };
 
+#ifdef CONFIG_HISI_CCA_UB
+enum da_state {
+	UB_DA_NONE = 0,
+	UB_DA_NORMAL,
+	UB_DA_REALM,
+};
+
+struct ub_dev_hentry {
+	struct device *dev;
+	struct kvm *kvm;
+	phys_addr_t pummu_pa;
+	enum da_state da_state;
+	int ref_cnt;
+	u32 eid;
+	struct hlist_node node;
+};
+#endif
+
 static DEFINE_HASHTABLE(g_root_dev_htable, MAX_REALM_DEV_NUM_ORDER);
 static DEFINE_SPINLOCK(g_dev_htable_lock);
 
@@ -40,11 +70,44 @@ static DEFINE_SPINLOCK(g_pcipc_ns_lock);
 static DECLARE_BITMAP(g_dev_protected, (PCI_BDF_MASK + 1));
 static DEFINE_SPINLOCK(g_dev_protected_lock);
 
+/*
+ * Global vSMMU capability flag, set once by the SMMU probe. There is a
+ * single RMM per system, so every SMMU instance sees the same answer. It
+ * selects the CCADA opcode set used by the shared io-pgtable wrappers
+ * (rmi_smmu_map etc.), which have no per-instance context available.
+ *
+ * Kept file-local; the (possibly modular) arm-smmu-v3 driver updates it via
+ * rmm_set_vsmmu_mode() and everyone else reads it via rmm_supports_vsmmu().
+ */
+static bool rmm_vsmmu_mode;
+
+void rmm_set_vsmmu_mode(bool mode)
+{
+	rmm_vsmmu_mode = mode;
+}
+EXPORT_SYMBOL_GPL(rmm_set_vsmmu_mode);
+
+bool rmm_supports_vsmmu(void)
+{
+	return rmm_vsmmu_mode;
+}
+EXPORT_SYMBOL_GPL(rmm_supports_vsmmu);
+
 bool is_support_rme(void)
 {
 	return static_branch_unlikely(&kvm_rme_is_available) && (kvm_get_cvm_type() == ARMCCA_CVM);
 }
 EXPORT_SYMBOL_GPL(is_support_rme);
+
+/*
+ * Inject an SPI into a realm's vGIC on behalf of the (possibly modular)
+ * SMMU driver, which cannot call kvm_vgic_inject_irq() directly.
+ */
+int rme_inject_realm_spi(struct kvm *kvm, unsigned int intid, bool level)
+{
+	return kvm_vgic_inject_irq(kvm, 0, intid, level, NULL);
+}
+EXPORT_SYMBOL_GPL(rme_inject_realm_spi);
 
 void hisi_pcipc_ns_remove(const struct pci_device_id *id_table)
 {
@@ -289,12 +352,23 @@ int realm_smmu_init_l2_strtab(struct arm_smmu_device *smmu, u32 sid)
 	int ret;
 	size_t size;
 	struct arm_smmu_ste *l2ptr;
-	struct realm_smmu_strtab_cfg *cfg = &smmu->realm.strtab_cfg;
-	struct arm_smmu_strtab_l1_desc *desc = &cfg->l1_desc[sid >> STRTAB_SPLIT];
+	struct realm_smmu_strtab_cfg *cfg;
+	struct arm_smmu_strtab_l1_desc *desc;
 
-	mutex_lock(&smmu->realm.strtab_l2_lock);
+	/*
+	 * In the vSMMU/PSMMU model the RMM owns the stream table: the host does
+	 * not allocate L2 STE pages, it only donates them through the PSMMU
+	 * commands.  strtab_cfg/strtab_l2_lock exist only in the legacy layout.
+	 */
+	if (rmm_supports_vsmmu())
+		return 0;
+
+	cfg = &smmu->realm.legacy.strtab_cfg;
+	desc = &cfg->l1_desc[sid >> STRTAB_SPLIT];
+
+	mutex_lock(&smmu->realm.legacy.strtab_l2_lock);
 	if (desc->l2ptr) {
-		mutex_unlock(&smmu->realm.strtab_l2_lock);
+		mutex_unlock(&smmu->realm.legacy.strtab_l2_lock);
 		return 0;
 	}
 
@@ -325,18 +399,18 @@ int realm_smmu_init_l2_strtab(struct arm_smmu_device *smmu, u32 sid)
 		goto out_undelegate;
 	}
 	desc->l2ptr = l2ptr;
-	mutex_unlock(&smmu->realm.strtab_l2_lock);
+	mutex_unlock(&smmu->realm.legacy.strtab_l2_lock);
 	return 0;
 
 out_undelegate:
 	if (WARN_ON(granule_undelegate_range(desc->l2ptr_dma, size))) {
-		mutex_unlock(&smmu->realm.strtab_l2_lock);
+		mutex_unlock(&smmu->realm.legacy.strtab_l2_lock);
 		return ret;
 	}
 out_free:
 	dma_free_coherent(smmu->dev, size, l2ptr, desc->l2ptr_dma);
 out_unlock:
-	mutex_unlock(&smmu->realm.strtab_l2_lock);
+	mutex_unlock(&smmu->realm.legacy.strtab_l2_lock);
 	return ret;
 }
 EXPORT_SYMBOL_GPL(realm_smmu_init_l2_strtab);
@@ -999,22 +1073,38 @@ int realm_attach_devs(struct realm *realm)
 			goto err_detach;
 		}
 		smmu_domain = to_smmu_domain(domain);
+		if (!smmu_domain) {
+			ret = -EINVAL;
+			goto err_detach;
+		}
 
 		smmu = smmu_domain->smmu;
 		smmu_addr = smmu->realm.ioaddr;
 
-		lvl_strtab = !!(smmu->features & ARM_SMMU_FEAT_2_LVL_STRTAB);
-		if (lvl_strtab) {
-			ret = realm_smmu_init_l2_strtab(smmu, dev->dev_bdf);
+		s2_cfg = &smmu_domain->s2_cfg;
+		if (rmm_supports_vsmmu()) {
+			/* vSMMU model: RMM owns the stream table layout. */
+			ret = rmi_dev_attach_vsmmu(dev->dev_bdf, rd, smmu_addr,
+						   s2_cfg->vmid);
+			if (ret)
+				goto err_detach;
+		} else {
+			/* Legacy model: init the L2 stream table first, then
+			 * attach with the lvl_strtab flag (pre-vSMMU RMM).
+			 */
+			lvl_strtab = !!(smmu->features &
+					ARM_SMMU_FEAT_2_LVL_STRTAB);
+			if (lvl_strtab) {
+				ret = realm_smmu_init_l2_strtab(smmu,
+								dev->dev_bdf);
+				if (ret)
+					goto err_detach;
+			}
+			ret = rmi_dev_attach(dev->dev_bdf, rd, smmu_addr,
+					     s2_cfg->vmid, lvl_strtab);
 			if (ret)
 				goto err_detach;
 		}
-
-		s2_cfg = &smmu_domain->s2_cfg;
-		ret = rmi_dev_attach(dev->dev_bdf, rd, smmu_addr, s2_cfg->vmid,
-				     lvl_strtab);
-		if (ret)
-			goto err_detach;
 
 		dev->attached = true;
 		last_attached = dev;
@@ -1035,6 +1125,38 @@ err_detach:
 
 	return ret;
 }
+
+#ifdef CONFIG_HISI_CCA_UB
+static DEFINE_HASHTABLE(g_ub_dev_htable, MAX_REALM_DEV_NUM_ORDER);
+static DEFINE_SPINLOCK(g_ub_dev_lock);
+
+static LIST_HEAD(g_ub_tect_pages);
+static DEFINE_MUTEX(g_ub_tect_pages_lock);
+
+/*
+ * Release the shared Realm TECT L2 pages.  The pages outlive the devices and
+ * Realms that used them, so they are tracked here instead of in the individual
+ * attach paths; a page stays in the list until every reference is gone and RMM
+ * has returned it.
+ */
+void rme_ub_release_tect_pages(void)
+{
+	struct ub_tect_page *page, *next;
+
+	guard(mutex)(&g_ub_tect_pages_lock);
+	list_for_each_entry_safe(page, next, &g_ub_tect_pages, node) {
+		if (granule_undelegate_range(virt_to_phys(page->addr), RMI_UB_TECT_L2_BYTES)) {
+			pr_warn("Realm TECT L2 page still delegated: %pa\n",
+					&(phys_addr_t){virt_to_phys(page->addr)});
+			continue;
+		}
+		free_pages((unsigned long)page->addr, get_order(RMI_UB_TECT_L2_BYTES));
+		list_del(&page->node);
+		kfree(page);
+	}
+}
+EXPORT_SYMBOL_GPL(rme_ub_release_tect_pages);
+#endif
 
 void kvm_complete_dev_op(struct kvm_vcpu *vcpu)
 {
@@ -1527,4 +1649,697 @@ int ccada_pci_generic_config_write(void __iomem *addr, unsigned char bus_num,
 		bits = MMIO_RW_8BITS * size;
 
 	return rmi_dev_mmio_write(rme_mmio_va_to_pa(addr), bits, val, dev_bdf);
+}
+
+#ifdef CONFIG_HISI_CCA_UB
+int realm_init_vummu(struct realm *realm, u64 base_ipa, u64 top_ipa)
+{
+	phys_addr_t rd_pa = 0;
+	int ret = 0;
+	void *vummu = NULL;
+	struct rmi_vummu_create_params *vummu_create_params = NULL;
+	phys_addr_t vummu_pa = 0;
+	phys_addr_t vummu_create_params_pa;
+	u64 ipa, rtt_end = base_ipa;
+
+	if (!is_support_rme())
+		return -EOPNOTSUPP;
+	if (!realm || !realm->rd)
+		return -EINVAL;
+	if (realm->ummu_event_spi == 0 || realm->ummu_gerror_spi == 0)
+		return 0;
+	if (top_ipa <= base_ipa)
+		return -EINVAL;
+	if ((base_ipa & ~PAGE_MASK) || (top_ipa & ~PAGE_MASK))
+		return -EINVAL;
+
+	rd_pa = virt_to_phys(realm->rd);
+
+	vummu = (void *)__get_free_page(GFP_KERNEL);
+	if (!vummu)
+		return -ENOMEM;
+
+	vummu_pa = virt_to_phys(vummu);
+	ret = rmi_granule_delegate(vummu_pa);
+	if (ret) {
+		pr_warn("%s: rmi_granule_delegate(vummu_pa=%pa) failed: %d\n",
+			__func__, &vummu_pa, ret);
+		rmi_granule_undelegate(vummu_pa);
+		__free_page(vummu);
+		return ret;
+	}
+	/* vummu_pa is now delegated to the realm; every failure below must
+	 * undelegate it (err_undelegate), and once the RMM vUMMU object and its
+	 * RTTs exist they must be torn down too (err_destroy) -- otherwise those
+	 * granules stay realm-owned and leak until RMM is reloaded, and a stale
+	 * vUMMU object makes rmi_realm_destroy() fail (see _kvm_destroy_realm).
+	 */
+
+	vummu_create_params = (struct rmi_vummu_create_params *)__get_free_page(GFP_KERNEL);
+	if (!vummu_create_params) {
+		ret = -ENOMEM;
+		goto err_undelegate;
+	}
+	vummu_create_params_pa = virt_to_phys(vummu_create_params);
+	vummu_create_params->flags = 0;
+	vummu_create_params->reg_base = base_ipa;
+	vummu_create_params->reg_top = top_ipa;
+
+	ret = rmi_vummu_create(rd_pa, vummu_pa, vummu_create_params_pa);
+	if (ret) {
+		pr_warn("%s: rmi_vummu_create(rd=%pa, vummu_pa=%pa) failed: %d\n",
+			__func__, &rd_pa, &vummu_pa, ret);
+		goto err_undelegate;
+	}
+	/* Record the handle as soon as the RMM vUMMU object exists -- not only on
+	 * full success -- so _kvm_destroy_realm() can always reclaim it as a
+	 * backstop if the caller tears the realm down before we finish.
+	 */
+	realm->vummu_pa = vummu_pa;
+
+	for (ipa = base_ipa; ipa < top_ipa; ipa += PAGE_SIZE) {
+		rtt_end = ipa + PAGE_SIZE;
+		ret = realm_create_rtt_levels(realm, ipa, get_start_level(realm),
+						  RMM_RTT_MAX_LEVEL, NULL);
+		if (ret) {
+			pr_warn("%s: realm_create_rtt_levels failed at ipa=%#llx: %d\n",
+				__func__, ipa, ret);
+			goto err_destroy;
+		}
+		cond_resched();
+	}
+	ret = rmi_rtt_arch_dev_map(rd_pa, vummu_pa, base_ipa, top_ipa);
+	if (ret) {
+		pr_warn("%s: rmi_rtt_arch_dev_map(rd=%pa, [%#llx, %#llx)) failed: %d\n",
+			__func__, &rd_pa, base_ipa, top_ipa, ret);
+		goto err_destroy;
+	}
+	free_page((unsigned long)vummu_create_params);
+	return 0;
+
+err_destroy:
+	/* Undo the partially-initialised vUMMU. Tear down the RTT levels we
+	 * built for [base_ipa, rtt_end) (safe on a partial tree -- missing RTTs
+	 * are skipped), then destroy the RMM vUMMU object before undelegating.
+	 */
+	if (rtt_end > base_ipa)
+		WARN_ON(realm_tear_down_rtt_range(realm, base_ipa, rtt_end));
+	realm->vummu_pa = 0;
+	WARN_ON(rmi_vummu_destroy(rd_pa, vummu_pa));
+err_undelegate:
+	WARN_ON(rmi_granule_undelegate(vummu_pa));
+	__free_page(vummu);
+	if (vummu_create_params)
+		free_page((unsigned long)vummu_create_params);
+	return ret;
+}
+#endif
+
+#ifdef CONFIG_HISI_CCA_UB
+static int realm_attach_one_ub_dev(u32 eid, u32 bi_eid, phys_addr_t rd_pa, phys_addr_t pummu_pa)
+{
+	struct rmi_ub_dev_attach_params *params;
+	struct ub_tect_page *page;
+	phys_addr_t params_pa;
+	size_t table_bytes;
+	size_t offset;
+	phys_addr_t pa;
+	int ret;
+
+	/* The request block must be a non-secure granule; only its PA is passed. */
+	params = (struct rmi_ub_dev_attach_params *)get_zeroed_page(GFP_KERNEL);
+	if (!params)
+		return -ENOMEM;
+	params_pa = virt_to_phys(params);
+	params->eid = eid;
+	params->rd = rd_pa;
+	params->pummu = pummu_pa;
+	params->bi_eid = bi_eid;
+
+	guard(mutex)(&g_ub_tect_pages_lock);
+	ret = rmi_ub_dev_attach(params_pa);
+	if (ret != RMI_UB_ATTACH_NEED_TABLE || params->required != RMI_UB_TECT_L2_BYTES)
+		goto out;
+
+	/* The second call rewrites @required, so keep the size we allocated. */
+	table_bytes = params->required;
+	page = kzalloc(sizeof(*page), GFP_KERNEL);
+	if (!page) {
+		ret = -ENOMEM;
+		goto out;
+	}
+	page->addr = (void *)__get_free_pages(GFP_KERNEL | __GFP_ZERO,
+					      get_order(table_bytes));
+	if (!page->addr) {
+		kfree(page);
+		ret = -ENOMEM;
+		goto out;
+	}
+	pa = virt_to_phys(page->addr);
+	for (offset = 0; offset < table_bytes; offset += GRANULE_DELEGATE_SIZE) {
+		ret = rmi_granule_delegate(pa + offset);
+		if (ret)
+			goto rollback;
+	}
+	params->table_pa = pa;
+	params->table_bytes = table_bytes;
+	ret = rmi_ub_dev_attach(params_pa);
+	if (params->accepted == RMI_UB_TECT_L2_BYTES) {
+		/* RMM owns the page even if a later binding step failed. */
+		list_add_tail(&page->node, &g_ub_tect_pages);
+		goto out;
+	}
+rollback:
+	/* Only undo the granules actually delegated by this attempt. */
+	while (offset) {
+		offset -= GRANULE_DELEGATE_SIZE;
+		if (rmi_granule_undelegate(pa + offset)) {
+			pr_err("Cannot reclaim unused Realm TECT allocation at %pa\n", &pa);
+			kfree(page); /* Preserve the allocation if ownership is uncertain. */
+			if (!ret)
+				ret = -EIO;
+			goto out;
+		}
+	}
+	free_pages((unsigned long)page->addr, get_order(table_bytes));
+	kfree(page);
+out:
+	free_page((unsigned long)params);
+	return ret;
+}
+
+int realm_attach_ub_devs(struct realm *realm)
+{
+	struct ub_dev_hentry *entry;
+	struct ub_attach_request *request, *next;
+	LIST_HEAD(requests);
+	phys_addr_t rd_pa;
+	int bkt, ret = 0;
+
+	if (!realm || !realm->rd)
+		return -EINVAL;
+	rd_pa = virt_to_phys(realm->rd);
+
+	/* Snapshot device references; allocation/delegation/SMCs must run outside the spinlock. */
+	scoped_guard(spinlock, &g_ub_dev_lock) {
+		hash_for_each(g_ub_dev_htable, bkt, entry, node) {
+			if (entry->da_state != UB_DA_REALM || !entry->kvm ||
+				&entry->kvm->arch.realm != realm || !entry->pummu_pa)
+				continue;
+			request = kzalloc(sizeof(*request), GFP_ATOMIC);
+			if (!request) {
+				ret = -ENOMEM;
+				break;
+			}
+			request->dev = get_device(entry->dev);
+			request->eid = entry->eid;
+			request->pummu_pa = entry->pummu_pa;
+			list_add_tail(&request->node, &requests);
+		}
+	}
+	list_for_each_entry(request, &requests, node) {
+		struct ub_entity *udev = to_ub_entity(request->dev);
+
+		if (ret)
+			break;
+
+		/* Keep the physical BI stable across allocation and the retry. */
+		guard(mutex)(&udev->instance_lock);
+		ret = udev->bi ? realm_attach_one_ub_dev(request->eid, udev->bi->info.eid,
+							 rd_pa, request->pummu_pa) : -ENODEV;
+		if (ret) {
+			pr_err("Realm UB attach failed eid=%u: %d\n", request->eid, ret);
+			break;
+		}
+		request->attached = true;
+	}
+
+	/*
+	 * Roll back the devices this attempt already attached, mirroring
+	 * realm_attach_devs().  This has to happen before kvm_destroy_realm():
+	 * once the RD is undelegated RMM's ummu_dev_unbind() can no longer find
+	 * it, and the vfio close_device path runs too late to reclaim the
+	 * realm-bank TECTE and TECT L2 granules.
+	 */
+	if (ret) {
+		list_for_each_entry(request, &requests, node) {
+			if (!request->attached)
+				continue;
+			if (rmi_ub_dev_detach(request->eid))
+				pr_err("Realm UB detach rollback failed eid=%u\n",
+				       request->eid);
+		}
+	}
+
+	list_for_each_entry_safe(request, next, &requests, node) {
+		put_device(request->dev);
+		list_del(&request->node);
+		kfree(request);
+	}
+	return ret;
+}
+EXPORT_SYMBOL_GPL(realm_attach_ub_devs);
+#endif /* CONFIG_HISI_CCA_UB */
+
+#ifdef CONFIG_HISI_CCA_UB
+int realm_hisi_ccada_ub_iova_to_ipa(struct kvm *kvm, struct arm_rme_ub_iova_to_ipa *args)
+{
+	unsigned long ipa = 0;
+	int ret;
+
+	if (kvm_realm_state(kvm) != REALM_STATE_ACTIVE)
+		return -EAGAIN;
+
+	ret = rmi_vummu_pte_iova_to_ipa(args->eid, args->tid, args->iova, &ipa);
+	if (ret)
+		return RMI_RETURN_STATUS(ret) == RMI_ERROR_REALM ? -EAGAIN : -EINVAL;
+
+	args->ipa = ipa;
+	return 0;
+}
+#endif
+
+#ifdef CONFIG_HISI_CCA_UB
+static struct ub_dev_hentry *ub_dev_hentry_get(struct device *dev)
+{
+	struct ub_dev_hentry *entry;
+
+	lockdep_assert_held(&g_ub_dev_lock);
+
+	hash_for_each_possible(g_ub_dev_htable, entry, node, (u64)dev) {
+		if (entry->dev == dev)
+			return entry;
+	}
+	return NULL;
+}
+
+bool is_ub_dev_realm(struct device *dev)
+{
+	struct ub_dev_hentry *entry;
+
+	if (!dev || !is_support_rme())
+		return false;
+	guard(spinlock)(&g_ub_dev_lock);
+
+	entry = ub_dev_hentry_get(dev);
+	return entry != NULL && entry->da_state == UB_DA_REALM;
+}
+EXPORT_SYMBOL_GPL(is_ub_dev_realm);
+
+static int rme_ub_dev_mode_init_normal(struct ub_dev_hentry *entry)
+{
+	int ret = 0;
+
+	switch (entry->da_state) {
+	case UB_DA_NONE:
+		entry->da_state = UB_DA_NORMAL;
+		fallthrough;
+	case UB_DA_NORMAL:
+		entry->ref_cnt++;
+		break;
+	case UB_DA_REALM:
+		pr_warn_ratelimited("Failed to assign device, state is %u\n",
+			entry->da_state);
+		ret = -EBUSY;
+		break;
+	default:
+		pr_warn_ratelimited("Invalid assigned state %u\n", entry->da_state);
+		ret = -EINVAL;
+		break;
+	}
+
+	return ret;
+}
+
+/*
+ * Advance the per-device state machine for a realm assignment.  Caller must
+ * hold g_ub_dev_lock.  On the 0->1 reference edge *need_delegate is set so the
+ * caller issues the delegate SMC *after* dropping the lock (the EL3/RMM call is
+ * long and must not run under a spinlock).
+ */
+static int rme_ub_dev_mode_init_realm(struct ub_dev_hentry *entry, bool *need_delegate)
+{
+	int ret = 0;
+
+	switch (entry->da_state) {
+	case UB_DA_NONE:
+		entry->da_state = UB_DA_REALM;
+		fallthrough;
+	case UB_DA_REALM:
+		entry->ref_cnt++;
+		break;
+	case UB_DA_NORMAL:
+		pr_warn_ratelimited("Failed to assign device, state is %u\n",
+			entry->da_state);
+		ret = -EBUSY;
+		break;
+	default:
+		pr_warn_ratelimited("Invalid assigned state %u\n", entry->da_state);
+		ret = -EINVAL;
+		break;
+	}
+
+	if (!ret && entry->ref_cnt == 1)
+		*need_delegate = true;
+
+	return ret;
+}
+
+int rme_ub_dev_mode_init(struct ub_entity *udev, struct kvm *kvm)
+{
+	struct ub_dev_hentry *udev_entry;
+	struct ub_dev_hentry *spare;
+	struct ubrt_fwnode *fw;
+	phys_addr_t pummu_pa;
+	bool need_delegate = false;
+	bool is_realm;
+	int ret;
+
+	if (!is_support_rme())
+		return -EOPNOTSUPP;
+	if (!udev || !kvm)
+		return -EINVAL;
+
+	if (!udev->ubc)
+		return -ENODEV;
+
+	/* Resolve the physical UMMU from the controller's UBRT mapping. */
+	fw = ubrt_fwnode_get_by_idx(udev->ubc->attr.ummu_map, UBRT_UMMU);
+	if (!fw || !fw->ubrt_node)
+		return -ENODEV;
+
+	pummu_pa = ((struct ummu_node *)fw->ubrt_node)->base_addr;
+	if (!pummu_pa)
+		return -ENODEV;
+
+	if (!dev_is_ub(&udev->dev)) {
+		pr_err("%s: dev(%pK) is not a ub device\n", __func__, &udev->dev);
+		return -ENODEV;
+	}
+
+	is_realm = kvm_is_realm(kvm);
+
+	/*
+	 * kzalloc(GFP_KERNEL) may sleep, so the spare entry is allocated before
+	 * taking g_ub_dev_lock.  It is published under the lock only when no
+	 * entry exists yet, and freed again if a concurrent caller won the race.
+	 */
+	spare = kzalloc(sizeof(*spare), GFP_KERNEL);
+	if (!spare)
+		return -ENOMEM;
+	spare->dev = &udev->dev;
+	spare->ref_cnt = 0;
+	spare->da_state = UB_DA_NONE;
+
+	/* Mutate the refcount/state under the lock; keep the SMC outside it. */
+	scoped_guard(spinlock, &g_ub_dev_lock) {
+		udev_entry = ub_dev_hentry_get(&udev->dev);
+		if (!udev_entry) {
+			udev_entry = spare;
+			spare = NULL;
+			hash_add(g_ub_dev_htable, &udev_entry->node, (u64)&udev->dev);
+		}
+		udev_entry->dev = &udev->dev;
+		udev_entry->kvm = kvm;
+		udev_entry->eid = udev->eid;
+		udev_entry->pummu_pa = pummu_pa;
+
+		if (is_realm)
+			ret = rme_ub_dev_mode_init_realm(udev_entry, &need_delegate);
+		else
+			ret = rme_ub_dev_mode_init_normal(udev_entry);
+	}
+	kfree(spare);
+
+	if (ret || !need_delegate)
+		return ret;
+
+	ret = rmi_ub_dev_delegate(udev->eid);
+	if (ret) {
+		/* roll back the state we took the 0->1 edge on */
+		scoped_guard(spinlock, &g_ub_dev_lock) {
+			udev_entry->ref_cnt = 0;
+			udev_entry->da_state = UB_DA_NONE;
+		}
+		return -ENXIO;
+	}
+
+	return 0;
+}
+EXPORT_SYMBOL_GPL(rme_ub_dev_mode_init);
+
+/*
+ * Drop one realm reference.  Caller must hold g_ub_dev_lock.  On the 1->0 edge
+ * the state is cleared and *need_undelegate is set so the caller issues the
+ * undelegate SMC after dropping the lock (the EL3/RMM call must not run under a
+ * spinlock).
+ */
+static int rme_ub_dev_mode_exit_realm(struct ub_dev_hentry *entry, bool *need_undelegate)
+{
+	if (entry->da_state != UB_DA_REALM)
+		return -ENXIO;
+
+	if (--entry->ref_cnt == 0) {
+		entry->da_state = UB_DA_NONE;
+		*need_undelegate = true;
+	}
+
+	return 0;
+}
+
+static int rme_ub_dev_mode_exit_normal(struct ub_dev_hentry *entry)
+{
+	if (entry->da_state != UB_DA_NORMAL)
+		return -ENXIO;
+
+	if (--entry->ref_cnt == 0)
+		entry->da_state = UB_DA_NONE;
+
+	return 0;
+}
+
+int rme_ub_dev_mode_exit(struct ub_entity *udev, struct kvm *kvm)
+{
+	struct ub_dev_hentry *udev_entry;
+	bool need_undelegate = false;
+	int ret;
+
+	if (!udev || !kvm)
+		return -EINVAL;
+
+	/* Mutate the refcount/state under the lock; keep the SMC outside it. */
+	scoped_guard(spinlock, &g_ub_dev_lock) {
+		udev_entry = ub_dev_hentry_get(&udev->dev);
+		if (!udev_entry || !udev_entry->ref_cnt || udev_entry->kvm != kvm)
+			return -ENXIO;
+
+		if (kvm_is_realm(kvm))
+			ret = rme_ub_dev_mode_exit_realm(udev_entry, &need_undelegate);
+		else
+			ret = rme_ub_dev_mode_exit_normal(udev_entry);
+	}
+
+	/*
+	 * Undelegate the entity back to the host on the 1->0 edge.  The RMM
+	 * return is best-effort here: the device is already marked released and
+	 * host reclaim is also enforced by the vUMMU/TECTE teardown, so a buggy
+	 * EL3 EE switch-back must not wedge teardown.
+	 */
+	if (!ret && need_undelegate) {
+		ret = rmi_ub_dev_detach(udev->eid);
+		if (ret) {
+			/* Keep the FE in Realm EE if cache teardown has not completed. */
+			scoped_guard(spinlock, &g_ub_dev_lock) {
+				udev_entry->ref_cnt = 1;
+				udev_entry->da_state = UB_DA_REALM;
+			}
+			return ret;
+		}
+		rmi_ub_dev_undelegate(udev->eid);
+	}
+
+	return ret;
+}
+EXPORT_SYMBOL_GPL(rme_ub_dev_mode_exit);
+
+int kvm_rme_assign_ub_device(struct ub_entity *uent, struct kvm *kvm)
+{
+	if (!is_support_rme() || !uent || !kvm)
+		return -EINVAL;
+
+	if (!kvm_is_realm(kvm))
+		return 0;
+
+	return rme_ub_dev_mode_init(uent, kvm);
+}
+EXPORT_SYMBOL_GPL(kvm_rme_assign_ub_device);
+
+int kvm_rme_unassign_ub_device(struct ub_entity *uent, struct kvm *kvm)
+{
+	if (!is_support_rme() || !uent || !kvm)
+		return -EINVAL;
+
+	if (!kvm_is_realm(kvm))
+		return 0;
+
+	return rme_ub_dev_mode_exit(uent, kvm);
+}
+EXPORT_SYMBOL_GPL(kvm_rme_unassign_ub_device);
+
+void rme_ub_dev_fix_msi_address(struct msi_desc *desc, struct msi_msg *msg)
+{
+	u64 msi_addr;
+
+	if (!is_support_rme() || !is_ub_dev_realm(desc->dev))
+		return;
+
+	msi_addr = rme_get_msi_addr(desc, msg);
+	msg->address_lo = lower_32_bits(msi_addr);
+	msg->address_hi = upper_32_bits(msi_addr);
+}
+EXPORT_SYMBOL_GPL(rme_ub_dev_fix_msi_address);
+
+void kvm_complete_ub_dev_op(struct kvm_vcpu *vcpu)
+{
+	struct kvm_run *run = vcpu->run;
+	struct realm_rec *rec = vcpu->arch.rec;
+
+	rec->run->enter.ub_phys_eid_lo = run->ub_dev.phys_eid_lo;
+	rec->run->enter.ub_phys_eid_hi = run->ub_dev.phys_eid_hi;
+	rec->run->enter.ub_is_realm = run->ub_dev.is_realm;
+	rec->run->enter.vfio_dev = run->ub_dev.vfio_dev;
+}
+#endif /* CONFIG_HISI_CCA_UB */
+
+/*
+ * Create the per-realm vSMMU object and map its register window into the
+ * realm's stage-2 tables. Only the vSMMU RMM model needs this; a legacy RMM
+ * runs plain device passthrough with no vSMMU IPA window.
+ */
+int realm_init_vsmmu(struct realm *realm)
+{
+	phys_addr_t rd_pa = 0;
+	phys_addr_t vsmmu_pa = 0;
+	phys_addr_t vsmmu_create_params_pa;
+	void *vsmmu = NULL;
+	struct VsmmuCreateParams *vsmmu_create_params = NULL;
+	const u64 base_ipa = 0x09050000;
+	const u64 top_ipa = base_ipa + 0x20000;
+	u64 ipa, rtt_end = base_ipa;
+	int ret = 0;
+
+	if (!realm || !realm->rd)
+		return -EINVAL;
+
+	if (!rmm_supports_vsmmu())
+		return 0;
+
+	/*
+	 * userspace only sends ARM_RME_CONFIG_VSMMU_IRQS when QEMU runs with
+	 * iommu=smmuv3. Without it both SPIs stay zero, which means "plain
+	 * passthrough", not "use the default SPIs": creating a vSMMU then gives
+	 * the realm a window its guest is not built to drive.
+	 */
+	if (realm->event_spi == 0 || realm->gerror_spi == 0)
+		return 0;
+
+	rd_pa = virt_to_phys(realm->rd);
+
+	vsmmu = (void *)__get_free_page(GFP_KERNEL);
+	if (!vsmmu)
+		return -ENOMEM;
+
+	vsmmu_pa = virt_to_phys(vsmmu);
+	ret = rmi_granule_delegate(vsmmu_pa);
+	if (ret) {
+		__free_page(vsmmu);
+		return ret;
+	}
+	/*
+	 * vsmmu_pa is now delegated to the realm; every failure below must
+	 * undelegate it (err_undelegate), and once the RMM vSMMU object and its
+	 * RTTs exist they must be torn down too (err_destroy) -- otherwise those
+	 * granules stay realm-owned and leak until RMM is reloaded, and a stale
+	 * vSMMU object makes rmi_realm_destroy() fail (see _kvm_destroy_realm).
+	 */
+
+	vsmmu_create_params = (struct VsmmuCreateParams *)__get_free_page(GFP_KERNEL);
+	if (!vsmmu_create_params) {
+		ret = -ENOMEM;
+		goto err_undelegate;
+	}
+	vsmmu_create_params_pa = virt_to_phys(vsmmu_create_params);
+	vsmmu_create_params->flags = 0;
+	vsmmu_create_params->reg_base = base_ipa;
+	vsmmu_create_params->reg_top = top_ipa;
+
+	ret = rmi_vsmmu_create(rd_pa, vsmmu_pa, vsmmu_create_params_pa);
+	if (ret)
+		goto err_undelegate;
+	/* Record the handle as soon as the RMM vSMMU object exists -- not only
+	 * on full success -- so _kvm_destroy_realm() can always reclaim it as a
+	 * backstop if the caller tears the realm down before we finish.
+	 */
+	realm->vsmmu_pa = vsmmu_pa;
+
+	for (ipa = base_ipa; ipa < top_ipa; ipa += PAGE_SIZE) {
+		rtt_end = ipa + PAGE_SIZE;
+		ret = realm_create_rtt_levels(realm, ipa,
+					      get_start_level(realm),
+					      RMM_RTT_MAX_LEVEL, NULL);
+		if (ret) {
+			pr_warn("%s: realm_create_rtt_levels failed at ipa=%#llx: %d\n",
+				__func__, ipa, ret);
+			goto err_destroy;
+		}
+		cond_resched();
+	}
+
+	ret = rmi_rtt_arch_dev_map(rd_pa, vsmmu_pa, base_ipa, top_ipa);
+	if (ret)
+		goto err_destroy;
+
+	free_page((unsigned long)vsmmu_create_params);
+	return 0;
+
+err_destroy:
+	/* Undo the partially-initialised vSMMU: tear down the RTT levels we
+	 * built for [base_ipa, rtt_end) (safe on a partial tree -- missing RTTs
+	 * are skipped), then destroy the RMM vSMMU object before undelegating.
+	 */
+	if (rtt_end > base_ipa)
+		WARN_ON(realm_tear_down_rtt_range(realm, base_ipa, rtt_end));
+	realm->vsmmu_pa = 0;
+	WARN_ON(rmi_vsmmu_destroy(rd_pa, vsmmu_pa));
+err_undelegate:
+	WARN_ON(rmi_granule_undelegate(vsmmu_pa));
+	__free_page(vsmmu);
+	if (vsmmu_create_params)
+		free_page((unsigned long)vsmmu_create_params);
+	return ret;
+}
+
+/*
+ * Translate a host device IOVA to the realm IPA through the PSMMU page
+ * tables owned by the RMM.
+ *
+ * Returns 0 and fills @args->ipa on success, -EAGAIN while the realm is not
+ * yet ACTIVE so userspace can retry, and a negative errno when the
+ * translation fails.  Keeping the IPA in the argument block instead of the
+ * return value leaves room for the full 64-bit IPA.
+ */
+int realm_hisi_ccada_iova_to_ipa(struct kvm *kvm, struct arm_rme_pte_iova_to_ipa *args)
+{
+	unsigned long ipa;
+	int ret;
+
+	if (kvm_realm_state(kvm) != REALM_STATE_ACTIVE)
+		return -EAGAIN;
+
+	ret = rmi_psmmu_pte_iova_to_ipa(args->host_dev_bdf, args->iova, &ipa);
+	if (ret)
+		return RMI_RETURN_STATUS(ret) == RMI_ERROR_REALM ? -EAGAIN : -EINVAL;
+
+	args->ipa = ipa;
+	return 0;
 }

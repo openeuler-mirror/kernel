@@ -20,6 +20,11 @@
 #include <linux/types.h>
 #include <linux/eventfd.h>
 
+#ifdef CONFIG_HISI_CCA_UB
+#include <asm/hisi_cca_da.h>
+#include <asm/kvm_emulate.h>
+#endif
+
 #include "vfio_ub_private.h"
 
 static bool is_ub_entity_support_used(struct ub_entity *uent)
@@ -130,18 +135,46 @@ static void vfio_ub_disable(struct vfio_ub_core_device *vdev)
 		ub_reset_entity(vdev->uent);
 }
 
+#ifdef CONFIG_HISI_CCA_UB
+static int vfio_ub_core_dev_mode_init(struct vfio_ub_core_device *vdev)
+{
+	struct ub_entity *uent = vdev->uent;
+	struct kvm *kvm = vdev->vdev.kvm;
+
+	if (!kvm_is_realm(kvm))
+		return 0;
+
+	return kvm_rme_assign_ub_device(uent, kvm);
+}
+#endif
+
 int vfio_ub_core_open_device(struct vfio_device *core_vdev)
 {
 	struct vfio_ub_core_device *vdev = container_of(core_vdev,
 					   struct vfio_ub_core_device, vdev);
+	int ret;
 
-	return vfio_ub_enable(vdev);
+	ret = vfio_ub_enable(vdev);
+	if (ret)
+		return ret;
+
+#ifdef CONFIG_HISI_CCA_UB
+	ret = vfio_ub_core_dev_mode_init(vdev);
+	if (ret)
+		vfio_ub_disable(vdev);
+#endif
+	return ret;
 }
 
 void vfio_ub_core_close_device(struct vfio_device *core_vdev)
 {
 	struct vfio_ub_core_device *vdev = container_of(core_vdev,
 					   struct vfio_ub_core_device, vdev);
+
+#ifdef CONFIG_HISI_CCA_UB
+	if (is_support_rme() && vdev->vdev.kvm)
+		(void)kvm_rme_unassign_ub_device(vdev->uent, vdev->vdev.kvm);
+#endif
 
 	vfio_ub_disable(vdev);
 	vfio_ub_unset_resmap(vdev);
@@ -175,6 +208,11 @@ static int vfio_ub_get_device_info(struct vfio_ub_core_device *vdev, unsigned lo
 
 	if (vdev->reset_works)
 		info.flags |= VFIO_DEVICE_FLAGS_RESET;
+
+#ifdef CONFIG_HISI_CCA_UB
+	if (is_ub_dev_realm(&vdev->uent->dev))
+		info.flags |= VFIO_DEVICE_FLAGS_SECURE;
+#endif
 
 	info.num_regions = VFIO_UB_NUM_REGIONS + vdev->num_regions +
 			   vdev->num_vendor_regions;

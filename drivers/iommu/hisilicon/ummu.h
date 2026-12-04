@@ -15,6 +15,8 @@
 #include <linux/list.h>
 #include <linux/xarray.h>
 
+#include "ummu_realm.h"
+
 #include "perm_table.h"
 
 #define LOCAL_TECT_TAG 0
@@ -39,6 +41,15 @@ struct ummu_vendor_info {
 	u8		version;
 	u8		type;
 };
+
+/*
+ * Realm MSI window reserved by io-pgtable-realm.c: 64 slots of 4K starting at
+ * 0xa004000 (see REALM_MSI_IOVA_BASE/MSI_IOVA() there).  Only the reserved
+ * region needs to be published; the slot allocator stays private to the
+ * io-pgtable code.
+ */
+#define UMMU_REALM_MSI_IOVA_BASE 0xa004000
+#define UMMU_REALM_MSI_IOVA_SIZE 0x40000
 
 #define EID_HIGH_SZ_SHIFT 64
 #define UMMU_CTRL_PAGE_SIZE ((PAGE_SIZE == SZ_4K) ? SZ_4K : SZ_64K)
@@ -207,6 +218,7 @@ struct ummu_capability {
 #define UMMU_FEAT_NESTING		BIT(26)
 #define UMMU_FEAT_FREE_BIT		BIT(27)
 #define UMMU_FEAT_PPLBI			BIT(28)
+#define UMMU_FEAT_REALM			BIT(29)
 	u32 features;
 	u32 deid_bits;
 	u32 tid_bits;
@@ -275,6 +287,14 @@ struct ummu_hash_table_cfg {
 	void *cam_tbl_vaddr;
 	u64 cam_tbl_reg_addr;
 	u32 cam_tbl_reg_cfg;
+#ifdef CONFIG_HISI_CCA_UB
+	void *rme_kv_tbl_vaddr;
+	u64 rme_kv_tbl_reg_addr;
+	u32 rme_kv_tbl_reg_cfg;
+	void *rme_cam_tbl_vaddr;
+	u64 rme_cam_tbl_reg_addr;
+	u32 rme_cam_tbl_reg_cfg;
+#endif
 };
 
 /* ummu device inner helper functions */
@@ -321,6 +341,9 @@ struct ummu_device {
 	struct ummu_evtq evtq;
 
 	struct ummu_tect_cfg tect_cfg;
+#ifdef CONFIG_HISI_CCA_UB
+	struct ummu_realm_tect_cfg *realm_tect_cfg;
+#endif
 	struct ummu_hash_table_cfg hash_tbl_cfg;
 	struct ummu_tct_desc_cfg local_tct_cfg;
 	struct ummu_permq_context_cfg permq_ctx_cfg;
@@ -329,6 +352,9 @@ struct ummu_device {
 	struct ummu_dev_impl_ops *impl_ops;
 	const struct ummu_device_helper *helper_ops;
 	struct list_head list;
+#ifdef CONFIG_HISI_CCA_UB
+	struct realm_ummu_device realm;
+#endif
 };
 
 struct ummu_dev_impl_ops {
@@ -367,6 +393,7 @@ struct ummu_domain {
 	struct ummu_domain_cfgs cfgs;
 	u16 vmid;
 	bool tlbi_asid;
+	bool realm;
 };
 
 /* UMMU private data for each master */

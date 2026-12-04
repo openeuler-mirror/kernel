@@ -752,6 +752,8 @@ struct arm_smmu_strtab_cfg {
 };
 
 #ifdef CONFIG_HISI_CCADA_HOST
+struct rmi_psmmu_event_hits;
+
 struct realm_smmu_queue {
 	__le64				*base;
 	dma_addr_t			base_dma;
@@ -783,20 +785,47 @@ struct realm_smmu_strtab_cfg {
 /* An SMMUv3 realm instance */
 struct realm_smmu_device {
 	resource_size_t ioaddr;
-	struct realm_smmu_queue	rcmdq;
-	struct realm_smmu_queue	revtq;
-	struct realm_smmu_strtab_cfg strtab_cfg;
-	int rgerr_irq;
 
-	unsigned long *sid_bitmap;
-	unsigned long *vmid_bitmap;
-	rwlock_t fwd_lock;
-
-	struct mutex strtab_l2_lock;
-
-	bool				support_msi;
-	bool				forward_cmd;
 	bool				enabled;
+
+	/*
+	 * The fields below are exclusive to one model, selected by
+	 * rmm_supports_vsmmu() (the RMM vSMMU/PSMMU model vs. the legacy
+	 * host-driven realm SMMU shadow).
+	 */
+	union {
+		/* vSMMU/PSMMU model: the RMM owns the stream/context tables. */
+		struct {
+			dma_addr_t      strtab_dma;
+			dma_addr_t      l2_ste_ptr;
+			dma_addr_t      cdtab_dma;
+			dma_addr_t      l2_cd_ptr;
+			struct rmi_psmmu_event_hits *event_hits;
+			phys_addr_t                  event_hits_pa;
+			struct rmi_psmmu_event_hits *gerror_hits;
+			phys_addr_t                  gerror_hits_pa;
+			int             realm_evtq_irq;
+			int             realm_gerr_irq;
+			int             realm_pri_irq;
+		} psmmu;
+
+		/* Legacy model: the host drives the realm SMMU shadow. */
+		struct {
+			struct realm_smmu_queue	rcmdq;
+			struct realm_smmu_queue	revtq;
+			struct realm_smmu_strtab_cfg strtab_cfg;
+			int rgerr_irq;
+
+			unsigned long *sid_bitmap;
+			unsigned long *vmid_bitmap;
+			rwlock_t fwd_lock;
+
+			struct mutex strtab_l2_lock;
+
+			bool				support_msi;
+			bool				forward_cmd;
+		} legacy;
+	};
 };
 #endif
 

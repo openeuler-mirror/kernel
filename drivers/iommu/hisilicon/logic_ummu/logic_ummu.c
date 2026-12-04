@@ -104,6 +104,44 @@ struct iommu_domain *iommu_to_agent_domain(struct iommu_domain *dom)
 	return &agent_domain->domain;
 }
 
+#ifdef CONFIG_HISI_CCA_UB
+/*
+ * A Realm domain maps and unmaps only through its agent UMMU instance: the
+ * agent is the software root whose pgtable vttbr is registered with the RMM
+ * (rme_add_dev_entry), so only its vttbr can be resolved for Realm MSI /
+ * MMIO mapping.  Non-Realm domains must still program every physical
+ * instance, so they must NOT use this helper.  The check is read-only and
+ * reuses the same predicate the rest of the driver keys Realm behaviour on.
+ */
+bool logic_ummu_domain_is_realm(struct iommu_domain *domain)
+{
+	struct logic_ummu_domain *logic_domain = iommu_to_logic_domain(domain);
+	struct ummu_domain *u_domain;
+
+	if (!logic_domain->agent_domain)
+		return false;
+
+	u_domain = to_ummu_domain(&logic_domain->agent_domain->domain);
+	return ummu_domain_is_realm(u_domain);
+}
+
+/*
+ * True only for the agent UMMU instance of the logic domain.  Used to make
+ * sure Realm state (the MSI vttbr entry) is recorded exactly once, for the
+ * instance whose mapping vttbr the RMM resolves.
+ */
+bool ummu_domain_is_agent_instance(struct iommu_domain *dom)
+{
+	struct ummu_base_domain *base_domain;
+
+	if (!logic_ummu.agent_device)
+		return false;
+
+	base_domain = container_of(dom, struct ummu_base_domain, domain);
+	return base_domain->core_dev == &logic_ummu.agent_device->core_dev;
+}
+#endif
+
 static inline const struct iommu_ops *get_agent_iommu_ops(void)
 {
 	if (!logic_ummu.agent_device)
@@ -425,6 +463,18 @@ static int logic_ummu_map_pages(struct iommu_domain *domain, unsigned long iova,
 
 	ops = logic_domain->agent_domain->domain.ops;
 
+#ifdef CONFIG_HISI_CCA_UB
+	/*
+	 * Realm devices are mapped through the agent instance only; mapping the
+	 * other physical instances would use a vttbr that the RMM cannot resolve
+	 * (Realm MSI/MMIO lookups are keyed by the agent's vttbr).  Keep the
+	 * all-instance walk unchanged for every non-Realm domain.
+	 */
+	if (logic_ummu_domain_is_realm(domain))
+		return ops->map_pages(&logic_domain->agent_domain->domain, iova,
+				      paddr, pgsize, pgcount, prot, gfp, mapped);
+#endif
+
 	list_for_each_entry(base_domain, &logic_domain->base_domain.list, list) {
 		instance_mapped = 0;
 		ret = ops->map_pages(&base_domain->domain, iova, paddr, pgsize,
@@ -453,6 +503,13 @@ static size_t logic_ummu_unmap_pages(struct iommu_domain *domain,
 	size_t instance_size = 0;
 
 	ops = logic_domain->agent_domain->domain.ops;
+
+#ifdef CONFIG_HISI_CCA_UB
+	/* Mirror logic_ummu_map_pages(): Realm unmaps only via the agent. */
+	if (logic_ummu_domain_is_realm(domain))
+		return ops->unmap_pages(&logic_domain->agent_domain->domain, iova,
+					pgsize, pgcount, gather);
+#endif
 
 	list_for_each_entry(base_domain, &logic_domain->base_domain.list, list)
 		instance_size = ops->unmap_pages(&base_domain->domain, iova,
@@ -512,6 +569,47 @@ static phys_addr_t logic_ummu_iova_to_phys(struct iommu_domain *domain, dma_addr
 
 	return ops->iova_to_phys(&agent_domain->domain, iova);
 }
+
+#ifdef CONFIG_HISI_CCA_UB
+static int logic_ummu_enable_rme(struct iommu_domain *domain)
+{
+	struct logic_ummu_domain *logic_domain = iommu_to_logic_domain(domain);
+	struct ummu_base_domain *agent_domain, *base_domain;
+	const struct iommu_domain_ops *ops;
+	int ret;
+
+	agent_domain = logic_domain->agent_domain;
+	if (!agent_domain) {
+		pr_err("failed to find ummu agent domain.\n");
+		return -ENODEV;
+	}
+	ops = agent_domain->domain.ops;
+	if (!ops || !ops->enable_rme) {
+		pr_err("unsupported ops.\n");
+		return -EOPNOTSUPP;
+	}
+
+	if (list_empty(&logic_domain->base_domain.list))
+		return -ENODEV;
+	/* Validate every physical member before changing any Realm state. */
+	list_for_each_entry(base_domain, &logic_domain->base_domain.list, list) {
+		const struct iommu_domain_ops *member_ops = base_domain->domain.ops;
+
+		if (!member_ops || !member_ops->enable_rme)
+			return -EOPNOTSUPP;
+		ret = ummu_realm_validate_domain(&base_domain->domain);
+		if (ret)
+			return ret;
+	}
+
+	list_for_each_entry(base_domain, &logic_domain->base_domain.list, list) {
+		ret = base_domain->domain.ops->enable_rme(&base_domain->domain);
+		if (ret)
+			return ret;
+	}
+	return 0;
+}
+#endif
 
 static bool logic_ummu_enforce_cache_coherency(struct iommu_domain *domain)
 {
@@ -1880,6 +1978,9 @@ static void gen_iommu_domain_ops(const struct iommu_domain_ops *src, struct iomm
 	__GEN_OPS(flush_iotlb_all, src, dst);
 	__GEN_OPS(iotlb_sync, src, dst);
 	__GEN_OPS(iova_to_phys, src, dst);
+#ifdef CONFIG_HISI_CCA_UB
+	__GEN_OPS(enable_rme, src, dst);
+#endif
 	__GEN_OPS(enforce_cache_coherency, src, dst);
 	__GEN_OPS(free, src, dst);
 	__GEN_OPS(get_msi_mapping_domain, src, dst);

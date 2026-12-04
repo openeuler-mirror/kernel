@@ -93,6 +93,12 @@ struct realm {
 	/* SPIs the realm UMMU uses for its event queue and global error IRQs */
 	KABI_EXTEND(unsigned int ummu_event_spi)
 	KABI_EXTEND(unsigned int ummu_gerror_spi)
+
+	/* PA of the RMM vSMMU object backing the realm SMMU register window */
+	KABI_EXTEND(phys_addr_t vsmmu_pa)
+	/* SPIs the realm vSMMU uses for its event and global error IRQs */
+	KABI_EXTEND(unsigned int event_spi)
+	KABI_EXTEND(unsigned int gerror_spi)
 };
 
 /**
@@ -132,6 +138,9 @@ bool kvm_rme_supports_sve(void);
 int _kvm_realm_enable_cap(struct kvm *kvm, struct kvm_enable_cap *cap);
 int _kvm_init_realm_vm(struct kvm *kvm);
 void _kvm_destroy_realm(struct kvm *kvm);
+void kvm_realm_register_rd(struct kvm *kvm);
+void kvm_realm_unregister_rd(struct kvm *kvm);
+struct kvm *kvm_realm_lookup_by_rd_pa(phys_addr_t rd_pa);
 void kvm_realm_destroy_rtts(struct kvm *kvm, u32 ia_bits);
 int _kvm_create_rec(struct kvm_vcpu *vcpu);
 void _kvm_destroy_rec(struct kvm_vcpu *vcpu);
@@ -171,6 +180,8 @@ int realm_create_protected_data_page(struct realm *realm,
 				     unsigned long flags);
 int realm_create_rtt_levels(struct realm *realm, unsigned long ipa, int level,
 			    int max_level, struct kvm_mmu_memory_cache *mc);
+int realm_tear_down_rtt_range(struct realm *realm,
+			      unsigned long start, unsigned long end);
 int fold_rtt(struct realm *realm, unsigned long addr, int level);
 
 static inline bool kvm_realm_is_private_address(struct realm *realm,
