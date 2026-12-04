@@ -3,10 +3,10 @@
 menu "NDS Support"
 
 config NDS
-	tristate "NDS NVMe peer-to-peer I/O"
+	tristate "NDS PCI P2PDMA I/O"
 	depends on m
 	depends on PCI_P2PDMA
-	depends on BLOCK && BLK_DEV_NVME
+	depends on BLOCK
 	default m
 	help
 	  NDS provides a character device and UAPI for PCI P2PDMA I/O
