@@ -67,6 +67,9 @@ struct ubcore_h2d_context {
 	struct ubcore_device *ub_dev;
 	struct ubmad_agent *agent;
 
+	/* per npu_id: the one query allowed on this device already failed */
+	bool eid_pair_query_failed[UBCORE_H2D_MAX_NPU_CNT];
+
 	struct ubcore_h2d_write_gate write_gate;
 };
 

@@ -86,6 +86,7 @@ struct ubmad_jetty_cfg {
 	bool reliable; /* reliable communication (ack & retransmit) or not */
 	enum ubcore_tp_type tp_type; /* tp type used by the jetty */
 	enum ubcore_transport_mode trans_mode; /* transport mode used by the jetty */
+	enum ubcore_order_type order_type; /* order type used by the jetty */
 };
 
 /* agent cfg, describes the jetty resources owned by the agent */

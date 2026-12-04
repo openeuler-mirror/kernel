@@ -12,6 +12,7 @@
 #include <linux/errno.h>
 #include <linux/kernel.h>
 #include <linux/list.h>
+#include <linux/mutex.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
 #include <linux/types.h>
@@ -373,6 +374,16 @@ struct ubcore_h2d_eid_pair {
 	int dev_id;
 };
 
+/* cached query result of one npu_id, replayed by later queries */
+struct ubcore_h2d_eid_pair_cache {
+	bool valid;
+	struct ubcore_h2d_eid_pair pair;
+};
+
+static DEFINE_MUTEX(g_ubcore_h2d_eid_pair_lock);
+static struct ubcore_h2d_eid_pair_cache
+	g_ubcore_h2d_eid_pair_cache[UBCORE_H2D_MAX_NPU_CNT];
+
 struct mami_res_ration_resp {
 	uint32_t bus_inst_eid[EID_DWORD_NUM];
 	uint32_t phy_devid;
@@ -397,23 +408,55 @@ static void ubcore_h2d_uint32_to_bytes(uint32_t value, uint8_t *bytes)
 		bytes[i] = (uint8_t)(value >> ((EID_DWORD_NUM - i - 1) * UBCORE_H2D_BYTE2BITS));
 }
 
-static int ubcore_h2d_query_eid_pair(struct ubcore_device *dev,
+static int ubcore_h2d_query_eid_pair(struct ubcore_h2d_context *ctx,
 				int npu_id, struct ubcore_h2d_eid_pair *eid_pair)
 {
+	struct ubcore_device *dev;
+	struct ubcore_h2d_eid_pair_cache *cache;
 	int index = npu_id;
 	struct mami_res_ration_resp *res_resp = NULL;
 	struct ubcore_user_ctl uctl_data = {0};
 	uint32_t i;
 	int ret;
 
-	if (dev == NULL || dev->ops == NULL || dev->ops->user_ctl == NULL) {
+	if (IS_ERR_OR_NULL(ctx) || IS_ERR_OR_NULL(ctx->ub_dev)) {
+		ubcore_log_err_rl("invalid parameter with ctx nullptr.\n");
+		return -1;
+	}
+
+	dev = ctx->ub_dev;
+	if (dev->ops == NULL || dev->ops->user_ctl == NULL) {
 		ubcore_log_err_rl("invalid parameter with dev nullptr.\n");
 		return -1;
 	}
 
+	if (eid_pair == NULL || npu_id < 0 ||
+	    npu_id >= (int)UBCORE_H2D_MAX_NPU_CNT) {
+		ubcore_log_err_rl("invalid parameter, npu_id: %d.\n", npu_id);
+		return -EINVAL;
+	}
+
+	mutex_lock(&g_ubcore_h2d_eid_pair_lock);
+	cache = &g_ubcore_h2d_eid_pair_cache[npu_id];
+
+	/* a npu_id is queried only once: replay the cached result */
+	if (cache->valid) {
+		*eid_pair = cache->pair;
+		mutex_unlock(&g_ubcore_h2d_eid_pair_lock);
+		return 0;
+	}
+
+	/* each device is allowed to query a npu_id only once */
+	if (ctx->eid_pair_query_failed[npu_id]) {
+		mutex_unlock(&g_ubcore_h2d_eid_pair_lock);
+		return -EFAULT;
+	}
+
 	res_resp = kzalloc(sizeof(*res_resp), GFP_KERNEL);
-	if (res_resp == NULL)
+	if (res_resp == NULL) {
+		mutex_unlock(&g_ubcore_h2d_eid_pair_lock);
 		return -ENOMEM;
+	}
 
 	uctl_data.uctx = NULL;
 	uctl_data.in.addr = (uint64_t)&index;
@@ -425,15 +468,14 @@ static int ubcore_h2d_query_eid_pair(struct ubcore_device *dev,
 	ret = dev->ops->user_ctl(dev, &uctl_data);
 	if (ret != 0) {
 		ubcore_log_err_rl("Failed to query eid pair.\n");
-		kfree(res_resp);
-		return ret;
+		goto err;
 	}
 
 	if (res_resp->pair_num > EID_PAIR_MAX_NUM || res_resp->pair_num == 0) {
 		ubcore_log_err_rl("Get mami res ration failed, eid pair num: %u, max: %u\n",
 			res_resp->pair_num, EID_PAIR_MAX_NUM);
-		kfree(res_resp);
-		return -EFAULT;
+		ret = -EFAULT;
+		goto err;
 	}
 
 	for (i = 0; i < EID_DWORD_NUM; i++) {
@@ -445,8 +487,21 @@ static int ubcore_h2d_query_eid_pair(struct ubcore_device *dev,
 			&eid_pair->remote_eid.raw[i * EID_DWORD_NUM]);
 	}
 	eid_pair->dev_id = npu_id;
+
+	cache->pair = *eid_pair;
+	cache->valid = true;
 	kfree(res_resp);
+	mutex_unlock(&g_ubcore_h2d_eid_pair_lock);
 	return 0;
+
+err:
+	kfree(res_resp);
+	ctx->eid_pair_query_failed[npu_id] = true;
+	ubcore_log_err_rl(
+		"eid pair query failed, npu_id: %d, dev: %s never retried.\n",
+		npu_id, dev->dev_name);
+	mutex_unlock(&g_ubcore_h2d_eid_pair_lock);
+	return ret;
 }
 
 static bool ubcore_h2d_eid_in_dev(struct ubcore_device *dev,
@@ -476,6 +531,7 @@ static bool ubcore_h2d_eid_in_dev(struct ubcore_device *dev,
 void ubcore_h2d_eid_ops(struct ubcore_device *dev)
 {
 	struct ubcore_h2d_eid_pair eid_pair = {0};
+	struct ubcore_h2d_context *ctx;
 	struct ubcore_h2d_route *route;
 	int i;
 
@@ -484,8 +540,15 @@ void ubcore_h2d_eid_ops(struct ubcore_device *dev)
 		return;
 	}
 
+	ctx = ubcore_h2d_lookup_context_by_dev(dev);
+	if (ctx == NULL) {
+		ubcore_log_err_rl("h2d ctx not found, dev_name: %s.\n",
+				  dev->dev_name);
+		return;
+	}
+
 	for (i = 0; i < UBCORE_H2D_MAX_EID_PAIR_CNT; i++) {
-		if (ubcore_h2d_query_eid_pair(dev, i, &eid_pair) != 0)
+		if (ubcore_h2d_query_eid_pair(ctx, i, &eid_pair) != 0)
 			continue;
 
 		/*	query dev of local eid from eid_pair */
@@ -523,4 +586,5 @@ void ubcore_h2d_eid_ops(struct ubcore_device *dev)
 			ubcore_log_err_rl("Failed to insert h2d remote eid, idx: %d.\n", i);
 
 	}
+	ubcore_h2d_put_context(ctx);
 }
