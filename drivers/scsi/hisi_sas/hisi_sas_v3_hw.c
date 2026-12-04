@@ -2543,7 +2543,8 @@ static int complete_v3_hw(struct hisi_sas_cq *cq)
 				&hisi_hba->itct[device_id];
 			struct hisi_sas_device *sas_dev =
 				&hisi_hba->devices[device_id];
-			struct domain_device *device = sas_dev->sas_device;
+			struct domain_device *device;
+			unsigned long flags;
 
 			dev_err(dev, "erroneous completion disk err dev id=%d sas_addr=0x%llx CQ hdr: 0x%x 0x%x 0x%x 0x%x\n",
 				device_id, itct->sas_addr, dw0, dw1,
@@ -2552,7 +2553,11 @@ static int complete_v3_hw(struct hisi_sas_cq *cq)
 			if (is_ncq_err_v3_hw(complete_hdr))
 				sas_dev->dev_status = HISI_SAS_DEV_NCQ_ERR;
 
-			sas_ata_device_link_abort(device, true);
+			spin_lock_irqsave(&sas_dev->lock, flags);
+			device = sas_dev->sas_device;
+			if (device)
+				sas_ata_device_link_abort(device, true);
+			spin_unlock_irqrestore(&sas_dev->lock, flags);
 		} else if (likely(iptt < HISI_SAS_COMMAND_ENTRIES_V3_HW)) {
 			slot = &hisi_hba->slot_info[iptt];
 			slot->cmplt_queue_slot = rd_point;
