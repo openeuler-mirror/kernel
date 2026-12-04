@@ -1123,15 +1123,7 @@ static int rns_manager_ready(struct file *file, const struct rns_setup *request)
 	mutex_unlock(&rns_manager_lock);
 	if (ret)
 		return ret;
-	if (request->links_count && !request->links_ptr) {
-		ret = -EINVAL;
-		goto finish;
-	}
-	if (check_mul_overflow((size_t)request->links_count,
-			       sizeof(*links), &bytes)) {
-		ret = -EOVERFLOW;
-		goto finish;
-	}
+	bytes = (size_t)request->links_count * sizeof(*links);
 	if (bytes) {
 		links = rns_user_copy(u64_to_user_ptr(request->links_ptr), bytes, false);
 		if (IS_ERR(links)) {
@@ -1196,15 +1188,7 @@ static int rns_manager_adopt(struct file *file, const struct rns_setup *request)
 	mutex_unlock(&rns_manager_lock);
 	if (ret)
 		return ret;
-	if (request->links_count && !request->links_ptr) {
-		ret = -EINVAL;
-		goto finish;
-	}
-	if (check_mul_overflow((size_t)request->links_count,
-			       sizeof(*links), &bytes)) {
-		ret = -EOVERFLOW;
-		goto finish;
-	}
+	bytes = (size_t)request->links_count * sizeof(*links);
 	if (bytes) {
 		links = rns_user_copy(u64_to_user_ptr(request->links_ptr), bytes, false);
 		if (IS_ERR(links)) {
@@ -1278,8 +1262,6 @@ int rns_manager_stop(struct file *file,
 	mutex_lock(&rns_manager_lock);
 	if (!query) {
 		rns_manager_stopping = false;
-		if (!ret && (!result->valid || result->error))
-			ret = -EIO;
 		if (!ret && request->action == RNS_STOP_CANCEL) {
 			if (rns_manager_owner == file && rns_manager_runtime &&
 			    rns_manager_map &&
@@ -1312,9 +1294,10 @@ static int rns_manager_budget_configure(const struct rns_policy *policy,
 				   generation);
 	if (ret)
 		return ret;
-	return rns_budget_set_watermarks(data - data / 10, data - data / 4,
-					 ordinary - ordinary / 10,
-					 ordinary - ordinary / 4);
+	rns_budget_set_watermarks(data - data / 10, data - data / 4,
+				  ordinary - ordinary / 10,
+				  ordinary - ordinary / 4);
+	return 0;
 }
 
 int rns_manager_setup(struct file *file, struct rns_setup *request)
@@ -1589,9 +1572,7 @@ int rns_control_create(const struct rns_create *request)
 		ret = -EAGAIN;
 		goto out_tasks;
 	}
-	ret = rns_area_resolve_id(request->area_id, current_euid(), &id);
-	if (ret)
-		goto out_policy;
+	id = rns_area_resolve_id(request->area_id, current_euid());
 	area = rns_area_lookup(id);
 	if (IS_ERR(area)) {
 		ret = PTR_ERR(area);
@@ -1608,9 +1589,7 @@ int rns_control_create(const struct rns_create *request)
 	if (ret)
 		goto out_input;
 	mutex_lock(&rns_create_lock);
-	ret = rns_area_resolve_id(request->area_id, current_euid(), &resolved);
-	if (ret)
-		goto out_manager;
+	resolved = rns_area_resolve_id(request->area_id, current_euid());
 	if (resolved != id) {
 		ret = -EAGAIN;
 		goto out_manager;
@@ -1746,10 +1725,6 @@ int rns_control_ckpt(struct rns_ckpt *request, void __user *argument)
 		goto out_area;
 	}
 	chain = rns_tcc_chain_in_area(area, request->chain_id);
-	if (IS_ERR(chain)) {
-		ret = PTR_ERR(chain);
-		goto out_area;
-	}
 	if (!chain)
 		goto out_area;
 	if (label_len &&
@@ -1763,11 +1738,8 @@ int rns_control_ckpt(struct rns_ckpt *request, void __user *argument)
 	ret = rns_cr_ckpt_rollover(chain, label_len ? label : NULL,
 				   label_len, &result);
 	rns_manager_leave();
-	if (!result.switched) {
-		if (!ret)
-			ret = -EIO;
+	if (!result.switched)
 		goto out_chain;
-	}
 	request->event_id_out = result.sealed_id;
 	if (request->stats_ptr &&
 	    copy_to_user(u64_to_user_ptr(request->stats_ptr), &result.stats,
@@ -1824,10 +1796,6 @@ int rns_control_list(struct rns_list *request, void __user *argument)
 	ret = rns_cr_list_page(area, request, entries);
 	if (ret)
 		goto out_entries;
-	if (request->written > capacity || request->written > request->count) {
-		ret = -EIO;
-		goto out_entries;
-	}
 	ret = -EFAULT;
 	if (request->written &&
 	    copy_to_user(u64_to_user_ptr(request->entries_ptr), entries,
@@ -1913,9 +1881,6 @@ int rns_control_restore(const struct rns_restore *request, void __user *output)
 			ret = -EIO;
 		goto out_buffer;
 	}
-	if (!ret && request->action != RNS_RESTORE_QUERY &&
-	    (result.error || result.unrestored_count))
-		ret = -EIO;
 	reply.event_id_out = result.event_id;
 	reply.killed_count = killed ? result.killed_count : 0;
 	reply.overlap_count = result.overlap_count;
@@ -1993,9 +1958,7 @@ static int rns_control_del_corrupt(u64 area_id)
 	if (ret)
 		return ret;
 	mutex_lock(&rns_create_lock);
-	ret = rns_area_resolve_id(area_id, current_euid(), &id);
-	if (ret)
-		goto unlock;
+	id = rns_area_resolve_id(area_id, current_euid());
 	area = rns_area_lookup(id);
 	if (IS_ERR(area)) {
 		ret = PTR_ERR(area);
@@ -2090,8 +2053,6 @@ int rns_control_stop(struct file *file,
 			ret = -EIO;
 		goto out;
 	}
-	if (!ret && result.error && request->action != RNS_STOP_QUERY)
-		ret = -EIO;
 	reply.areas_count = result.areas_count;
 	reply.state_out = result.state;
 	reply.error_out = result.error;

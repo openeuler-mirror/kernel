@@ -531,21 +531,18 @@ struct rns_rename_record *rns_cr_rename_prepare(struct rns_chain *chain,
  * @record: owned reservation, consumed for success and failure
  * @rd: original VFS arguments; dentries may have moved or exchanged names
  * @result: actual vfs_rename result, including later LSM or delegation failure
- * @whiteout: held native whiteout at the original name, or NULL if unobserved
  *
  * Context: Atomic fexit, original parents still locked, child locks released.
  * Use saved names/identities, never infer original paths from moved dentries.
- * Capture final identities while protected. For ext4, whiteout comes from the
- * matched native creation and initialization, not a later pathname lookup.
- * NULL is not proof of absence; use a protected positive dentry if available.
+ * Capture final identities while protected.
  * A cache miss cannot prove absence. Unknown identity or partial
  * failure must preserve recovery resources and report incomplete history,
  * never publish an ordinary successful rename. A retry is a separate attempt.
  * Cleanup needing sleep uses preallocated work; no new mandatory allocation.
- * Borrowed rd, whiteout, chain and event expire when this call returns.
+ * Borrowed rd, chain and event expire when this call returns.
  */
 void rns_cr_rename_finish(struct rns_rename_record *record,
-			  struct renamedata *rd, int result, struct inode *whiteout);
+			  struct renamedata *rd, int result);
 
 /**
  * struct rns_truncate_record - capture fields in an M4-owned size-change record
@@ -1123,14 +1120,6 @@ int rns_cr_restore_point(struct rns_chain *chain,
 int rns_cr_stop_seal(struct rns_area *area);
 
 /**
- * rns_cr_stop_resume - prepare a new OPEN while preserving restore-owned gates
- * @chain: held active chain, with area admission closed
- * @policy: original effective runtime policy for new capture
- * Return: Zero when prepared or independently restore-blocked, or errno.
- */
-int rns_cr_stop_resume(struct rns_chain *chain, struct rns_policy *policy);
-
-/**
  * struct rns_log_view - immutable completed-record view for storage encoding
  * @area: borrowed actual parent, retained by the batch's chain reference
  * @chain_id: original external chain identity
@@ -1441,12 +1430,11 @@ void rns_cr_catalog_close(struct rns_catalog *catalog);
  * Retires requests, histories and directory mappings, but leaves physical trash
  * links owned by the confirmed manifest. Storage puts release references only.
  * Context: Sleepable before M2 teardown; no new work or lifecycle admission.
- * Return: Zero with the pointer cleared and borrowed views invalidated, EINVAL
- * for invalid ownership, or ENODATA before any release if a nameless byte record
- * still needs preservation. Valid final handoff allocates nothing and performs no
- * first-time persistence or physical file deletion.
+ * Clears the caller's pointer and invalidates borrowed views. This handoff
+ * allocates nothing and performs no first-time persistence or physical file
+ * deletion.
  */
-int rns_cr_catalog_release_saved(struct rns_catalog **catalog);
+void rns_cr_catalog_release_saved(struct rns_catalog **catalog);
 
 struct path;
 struct rns_mount_input;

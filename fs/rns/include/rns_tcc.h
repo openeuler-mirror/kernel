@@ -251,10 +251,10 @@ void rns_tcc_put_registered(struct rns_registered_task *items, size_t count);
 
 /**
  * rns_tcc_gc_drain - finish nested deferred ownership releases
- * Context: Sleepable with new producers stopped and final puts submitted.
- * Return: Zero or -EAGAIN before the shared cleanup queue is initialized.
+ * Context: Sleepable, after queue initialization, with new producers stopped
+ * and final puts submitted.
  */
-int rns_tcc_gc_drain(void);
+void rns_tcc_gc_drain(void);
 
 /**
  * rns_tcc_resolve - resolve a coherent current-task tag to a held chain
@@ -338,12 +338,12 @@ struct rns_area *rns_area_lookup(u64 area_id);
 /**
  * rns_area_resolve_id - resolve the caller's named mapping without fallback
  * @area_id: requested identity
- * @uid: caller identity in the kernel UID domain
- * @resolved: required output, exact mapped target or original identity
+ * @uid: valid caller identity in the kernel UID domain
  *
- * Return: Zero or -EINVAL; a missing mapped target never causes fallback.
+ * Return: Exact mapped target or original identity. A missing mapped target
+ * never causes fallback.
  */
-int rns_area_resolve_id(u64 area_id, kuid_t uid, u64 *resolved);
+u64 rns_area_resolve_id(u64 area_id, kuid_t uid);
 
 /**
  * rns_area_resolve - hold the area selected by the caller's named mapping
@@ -443,14 +443,12 @@ rns_exclusions_rebuild(const struct rns_exclusion_view *views, u32 count);
 void rns_exclusions_put(struct rns_exclusions *rules);
 
 /**
- * rns_exclusions_match - compare native view identity and prefix boundaries
+ * rns_exclusions_match - compare path prefixes in the common rules view
  * @rules: held immutable rules, or NULL
- * @view: held actual operation view supplied by M4 path interpretation
- * @name: normalized absolute operation path in that same view, or NULL
- * Return: True for a matching view and exact prefix/descendant; false otherwise.
+ * @name: normalized absolute operation path in the rules view, or NULL
+ * Return: True if the path is an exact prefix match or descendant.
  */
-bool rns_exclusions_match(const struct rns_exclusions *rules,
-			  const struct path *view, const char *name);
+bool rns_exclusions_match(const struct rns_exclusions *rules, const char *name);
 
 /**
  * rns_area_remap_prepare - allocate a mapping before CREATE publishes objects
@@ -483,17 +481,6 @@ void rns_area_put(struct rns_area *area);
  * Return: The same area with one additional reference, or NULL for NULL input.
  */
 struct rns_area *rns_area_hold(struct rns_area *area);
-
-/**
- * rns_chain_alloc - prepare a private chain and hold its area and main task
- * @area: caller-held area
- * @chain_id: external identity within the area
- * @main: lifecycle task held by the caller; no task attribution is installed
- *
- * Return: Caller-owned chain or error pointer; release with rns_chain_put().
- */
-struct rns_chain *rns_chain_alloc(struct rns_area *area, u64 chain_id,
-				  struct task_struct *main);
 
 /**
  * rns_chain_recover - obtain saved history's child without live task state
@@ -662,14 +649,6 @@ u64 rns_area_id(const struct rns_area *area);
  * Return: Borrowed immutable policy, valid for the held area's lifetime.
  */
 struct rns_policy *rns_area_policy(const struct rns_area *area);
-
-/**
- * rns_area_load_pending - identify history owned by an unpublished load
- * @area: held area, including a retired load awaiting deferred release
- * Return: True until successful publication. Used only to preserve saved native
- * resources during memory teardown; it does not authorize new loader actions.
- */
-bool rns_area_load_pending(const struct rns_area *area);
 
 /**
  * rns_area_install_root - retain the original CREATE view for a private area
@@ -871,7 +850,7 @@ int rns_restore_gate_wait(struct rns_area *area, struct rns_chain *chain,
 void rns_area_prewrite_stop_freeze(struct rns_area *area);
 void rns_area_prewrite_stop_saved(struct rns_area *area);
 int rns_tcc_prewrite_stop_wait(struct rns_area *area, ktime_t deadline);
-int rns_tcc_prewrite_cancel_begin(struct rns_area *area);
+void rns_tcc_prewrite_cancel_begin(struct rns_area *area);
 void rns_tcc_prewrite_cancel_end(struct rns_area *area, bool success);
 int rns_tcc_prewrite_current_tag(struct rns_seed_value *tag);
 
@@ -895,7 +874,7 @@ struct rns_chain *rns_tcc_prewrite_chain(struct rns_prewrite *prewrite);
 int rns_tcc_prewrite_selector(struct rns_prewrite *prewrite, u64 *selector);
 int rns_tcc_prewrite_abandon(struct rns_prewrite *prewrite);
 int rns_tcc_prewrite_finish(struct rns_prewrite *prewrite);
-int rns_tcc_prewrite_count(struct rns_area *area, u64 *count);
+u64 rns_tcc_prewrite_count(struct rns_area *area);
 
 /**
  * rns_tcc_has_active_sessions - inspect published lifecycle associations
@@ -1008,19 +987,6 @@ int rns_tcc_kill_report_range(struct rns_kill_plan *plan, size_t offset,
  * Return: Owned PID reference, or NULL when no such observation exists.
  */
 struct pid *rns_tcc_kill_report_pid(struct rns_kill_plan *plan, size_t offset);
-
-/**
- * rns_tcc_kill_report - observe confirmed termination without sending signals
- * @plan: held plan, serialized with execution by its caller
- * @out: optional initialized output array, NULL only with capacity zero
- * @capacity: report capacity, never a processing limit
- * @filled: initialized to zero, actual copied entries
- * @total: initialized to zero, all confirmed terminated processes
- * Context: Sleepable. Project retained PID identities into the caller's namespace.
- * Return: Zero or invalid input; reporting does not acknowledge or consume state.
- */
-int rns_tcc_kill_report(struct rns_kill_plan *plan, struct rns_task_entry *out,
-			size_t capacity, size_t *filled, size_t *total);
 
 /**
  * rns_tcc_kill_put - release a plan after its owning request no longer needs it

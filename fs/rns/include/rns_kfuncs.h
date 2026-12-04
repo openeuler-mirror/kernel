@@ -25,7 +25,6 @@ struct file;
 struct dentry;
 struct renamedata;
 struct inode;
-struct qstr;
 struct rw_semaphore;
 struct rns_fork_reservation;
 struct rns_ipc_publication;
@@ -199,24 +198,6 @@ int rns_kf_rename_prepare(struct dentry *old, struct dentry *new,
  * Context: Atomic vfs_rename exit, before parent unlock.
  */
 void rns_kf_rename_finish(struct renamedata *rd, int result) RNS_KSYM;
-
-/**
- * rns_kf_whiteout_candidate - match ext4 initialization to the original name
- * @inode: native new inode, not retained while initialization can still fail
- * @dir: native parent
- * @name: native initialization name, optional outside rename
- * Context: Exact security_inode_init_security entry, no allocation or sleeping.
- */
-void rns_kf_whiteout_candidate(struct inode *inode, struct inode *dir,
-			       const struct qstr *name) RNS_KSYM;
-
-/**
- * rns_kf_whiteout_ready - retain a matched, initialized, still-linked inode
- * @inode: actual unlock_new_inode argument with a live native reference
- * Context: Exact unlock_new_inode entry. Failed ext4 creation has zero nlink.
- * The reference is retained through rename completion and released by work.
- */
-void rns_kf_whiteout_ready(struct inode *inode) RNS_KSYM;
 
 /**
  * rns_kf_truncate_prepare - reserve a size change and capture its old tail

@@ -30,11 +30,15 @@ struct rns_budget_status {
 	bool configured, admission;
 };
 
-/* All limits are bytes. workspace_limit is a reserved subset of meta_limit. */
+/*
+ * The manager supplies positive byte limits and a new nonzero generation.
+ * workspace_limit is a reserved subset strictly smaller than meta_limit.
+ */
 int rns_budget_configure(u64 data_limit, u64 meta_limit, u64 workspace_limit,
 			 u64 generation);
-int rns_budget_set_watermarks(u64 data_high, u64 data_low,
-			      u64 meta_high, u64 meta_low);
+/* The manager derives ordered watermarks from the configured limits. */
+void rns_budget_set_watermarks(u64 data_high, u64 data_low,
+			       u64 meta_high, u64 meta_low);
 void rns_budget_set_admission(bool open);
 void rns_budget_set_reclaimer(void (*kick)(void));
 void rns_budget_status(struct rns_budget_status *status);
@@ -63,7 +67,7 @@ void rns_budget_allocator_failed(enum rns_budget_class kind);
 u64 rns_budget_epoch(void);
 int rns_budget_data_wait(u64 bytes, u64 epoch);
 /* Invalidate existing waits without permanently poisoning subsequent epochs. */
-void rns_budget_cancel_waiters(int error);
+void rns_budget_cancel_waiters(void);
 
 bool rns_budget_reclaim_needed(void);
 /* Publish a completed attempt; never fabricates a successful memory release. */

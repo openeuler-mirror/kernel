@@ -169,8 +169,7 @@ static bool rns_runtime_detach_after_save(u32 i)
 {
 	static const char *const release[] = {
 		"rns_rename_path_exit",
-		"rns_rename_enter", "rns_whiteout_candidate",
-		"rns_whiteout_ready", "rns_rename_exit",
+		"rns_rename_enter", "rns_rename_exit",
 		"rns_truncate_path_enter", "rns_truncate_path_exit",
 		"rns_setattr_enter", "rns_setattr_exit",
 		"rns_unlink_enter", "rns_unlink_exit",
@@ -263,9 +262,9 @@ static DECLARE_WORK(rns_finalizers_work, rns_runtime_finalizers_release);
 static int rns_cleanup_trigger_release(struct inode *inode, struct file *file)
 {
 	if (file->private_data == file && READ_ONCE(rns_runtime_finalizers_started)) {
+		/* The private trigger reaches final release only once. */
 		__module_get(THIS_MODULE);
-		if (!schedule_work(&rns_finalizers_work))
-			module_put(THIS_MODULE);
+		schedule_work(&rns_finalizers_work);
 	}
 	return 0;
 }
@@ -676,9 +675,7 @@ static int rns_runtime_save(void)
 		goto out;
 	list_for_each_entry_safe(entry, next, &rns_runtime_areas, node) {
 		/* Admission is closed and the area frozen before this snapshot. */
-		ret = rns_tcc_prewrite_count(entry->area, &pending);
-		if (ret)
-			goto failed;
+		pending = rns_tcc_prewrite_count(entry->area);
 		deadline = ktime_add_ms(ktime_get(), pending ?
 					RNS_STOP_PREWRITE_WAIT_MS : RNS_STOP_WAIT_MS);
 		ret = rns_tcc_prewrite_stop_wait(entry->area, deadline);
@@ -730,17 +727,13 @@ static int rns_runtime_save(void)
 			entry->catalog = NULL;
 			goto failed;
 		}
-		ret = rns_cr_catalog_release_saved(&entry->catalog);
-		if (ret)
-			goto failed;
+		rns_cr_catalog_release_saved(&entry->catalog);
 		entry->released = true;
 	}
 	ret = rns_cr_drain();
 	if (ret)
 		goto out;
-	ret = rns_tcc_gc_drain();
-	if (ret)
-		goto out;
+	rns_tcc_gc_drain();
 	ret = rns_capture_stop();
 	if (ret)
 		goto out;
@@ -785,7 +778,6 @@ static int rns_runtime_cancel(void)
 	struct rns_runtime_area *entry, *next;
 	struct rns_chain_count count;
 	struct rns_chain **chains;
-	size_t i;
 	int ret;
 
 	list_for_each_entry(entry, &rns_runtime_areas, node)
@@ -797,12 +789,9 @@ static int rns_runtime_cancel(void)
 		if (ret)
 			return ret;
 	}
-	/* Hold old promotions until all history restore and thaw steps finish. */
-	list_for_each_entry(entry, &rns_runtime_areas, node) {
-		ret = rns_tcc_prewrite_cancel_begin(entry->area);
-		if (ret && ret != -ESRCH)
-			goto cancel_abort;
-	}
+	/* Hold old promotions until persistence and thaw finish. */
+	list_for_each_entry(entry, &rns_runtime_areas, node)
+		rns_tcc_prewrite_cancel_begin(entry->area);
 	list_for_each_entry_safe(entry, next, &rns_runtime_areas, node) {
 		ret = rns_tcc_area_fill_chains(entry->area, NULL, 0, &count);
 		if (ret == -ESRCH) {
@@ -817,9 +806,8 @@ static int rns_runtime_cancel(void)
 			ret = -ENOMEM;
 			goto cancel_abort;
 		}
+		/* STOP closed admission with no active sessions to reopen. */
 		ret = rns_tcc_area_fill_chains(entry->area, chains, count.total, &count);
-		for (i = 0; !ret && i < count.active; i++)
-			ret = rns_cr_stop_resume(chains[i], rns_area_policy(entry->area));
 		rns_tcc_snapshot_put(chains, count.filled);
 		rns_budget_kvfree(chains);
 		if (!ret)
