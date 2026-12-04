@@ -1356,19 +1356,41 @@ static int p2p_check_target(struct file *file, struct block_device **bdev_out,
 	return 0;
 }
 
+static u64 p2p_read_allowed(struct file *file, struct block_device *bdev,
+			    u64 offset)
+{
+	unsigned int lbs = bdev_logical_block_size(bdev);
+	struct inode *inode = file_inode(file);
+	u64 limit;
+
+	if (S_ISREG(inode->i_mode))
+		limit = round_up((u64)i_size_read(inode), lbs);
+	else if (S_ISBLK(inode->i_mode))
+		limit = bdev_nr_bytes(bdev);
+	else
+		return U64_MAX;
+
+	return offset < limit ? limit - offset : U64_MAX;
+}
+
 /* Validate payload bounds and file offset before translating buffers. */
 static int p2p_validate_io_range(struct file *file, struct block_device *bdev,
-				 const struct p2p_io_param *param, const struct p2p_iov *iov,
+				 struct p2p_io_param *param, struct p2p_iov *iov,
 				 u64 *data_size)
 {
 	unsigned int lbs_mask = bdev_logical_block_size(bdev) - 1;
 	u64 offset = param->offset;
+	u64 allowed = U64_MAX;
 	u64 size = 0;
 	unsigned int i;
 
 	/* An append kiocb ignores the offset. */
 	if (file->f_flags & O_APPEND || offset > S64_MAX || (offset & lbs_mask))
 		return -EINVAL;
+
+	if (param->op == P2P_IO_READ)
+		allowed = p2p_read_allowed(file, bdev, offset);
+
 	for (i = 0; i < param->iov_nr; i++) {
 		u64 end;
 
@@ -1376,6 +1398,12 @@ static int p2p_validate_io_range(struct file *file, struct block_device *bdev,
 		    check_add_overflow((u64)iov[i].addr, (u64)iov[i].size, &end) ||
 		    check_add_overflow(size, (u64)iov[i].size, &size))
 			return -EINVAL;
+		if (size >= allowed) {
+			iov[i].size -= (u32)(size - allowed);
+			param->iov_nr = i + 1;
+			size = allowed;
+			break;
+		}
 	}
 	if (size > P2P_MAX_IO_BYTES || size > S64_MAX - offset)
 		return -EINVAL;
@@ -1433,7 +1461,7 @@ static struct bio_vec *p2p_build_bvec(const struct p2p_pa_iov *pa_iov, unsigned 
 	return bvec;
 }
 
-static int p2p_submit_one(struct p2p_batch *batch, const struct p2p_io_param *param)
+static int p2p_submit_one(struct p2p_batch *batch, struct p2p_io_param *param)
 {
 	struct p2p_pinned_iov pinned_iov;
 	struct bio_vec *bvec;
