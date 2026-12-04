@@ -928,13 +928,12 @@ static void setup_itct_v3_hw(struct hisi_hba *hisi_hba,
 static int clear_itct_v3_hw(struct hisi_hba *hisi_hba,
 			    struct hisi_sas_device *sas_dev)
 {
-	DECLARE_COMPLETION_ONSTACK(completion);
 	u64 dev_id = sas_dev->device_id;
 	struct hisi_sas_itct *itct = &hisi_hba->itct[dev_id];
 	u32 reg_val = hisi_sas_read32(hisi_hba, ENT_INT_SRC3);
 	struct device *dev = hisi_hba->dev;
 
-	sas_dev->completion = &completion;
+	reinit_completion(&sas_dev->completion);
 
 	/* clear the itct interrupt state */
 	if (ENT_INT_SRC3_ITC_INT_MSK & reg_val)
@@ -945,7 +944,7 @@ static int clear_itct_v3_hw(struct hisi_hba *hisi_hba,
 	reg_val = ITCT_CLR_EN_MSK | (dev_id & ITCT_DEV_MSK);
 	hisi_sas_write32(hisi_hba, ITCT_CLR, reg_val);
 
-	if (!wait_for_completion_timeout(sas_dev->completion,
+	if (!wait_for_completion_timeout(&sas_dev->completion,
 					 HISI_SAS_CLEAR_ITCT_TIMEOUT)) {
 		dev_warn(dev, "failed to clear ITCT\n");
 		return -ETIMEDOUT;
@@ -2254,7 +2253,7 @@ static irqreturn_t fatal_axi_int_v3_hw(int irq_no, void *p)
 
 		hisi_sas_write32(hisi_hba, ITCT_CLR, 0);
 		dev_dbg(dev, "clear ITCT ok\n");
-		complete(sas_dev->completion);
+		complete(&sas_dev->completion);
 	}
 
 	hisi_sas_write32(hisi_hba, ENT_INT_SRC3, irq_value & 0x1df00);

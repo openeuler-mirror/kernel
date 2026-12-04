@@ -708,6 +708,7 @@ static struct hisi_sas_device *hisi_sas_alloc_dev(struct domain_device *device)
 			sas_dev->sas_device = device;
 			sas_dev->dq = dq;
 			spin_lock_init(&sas_dev->lock);
+			init_completion(&sas_dev->completion);
 			INIT_LIST_HEAD(&hisi_hba->devices[i].list);
 			break;
 		}
