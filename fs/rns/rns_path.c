@@ -616,7 +616,7 @@ static int rns_path_excluded_aliases(const struct rns_exclusions *rules,
 		};
 		ret = rns_path_locked_walk(&alternate, root, entry, name,
 					   capacity);
-		if (ret || !rns_exclusions_match(rules, root, name)) {
+		if (ret || !rns_exclusions_match(rules, name)) {
 			ret = 0;
 			continue;
 		}
@@ -629,7 +629,7 @@ static int rns_path_excluded_aliases(const struct rns_exclusions *rules,
 		}
 		if (ret)
 			break;
-		*excluded = rns_exclusions_match(rules, root, name);
+		*excluded = rns_exclusions_match(rules, name);
 		if (*excluded)
 			break;
 	}
@@ -720,7 +720,7 @@ int rns_path_excluded_capture(const struct rns_exclusions *rules,
 	ret = rns_path_capture_name(path, root, temporary->name, PATH_MAX,
 				    &temporary->stale);
 	if (!ret)
-		*excluded = rns_exclusions_match(rules, root, temporary->name);
+		*excluded = rns_exclusions_match(rules, temporary->name);
 	if (!ret && !*excluded)
 		ret = rns_path_excluded_aliases(rules, path, root,
 						temporary->name,
@@ -788,8 +788,6 @@ int rns_path_exclusion_prepare(const struct path *root, const char *prefix,
 	if (!root || !root->mnt || !root->dentry || !prefix || *prefix != '/')
 		return -EINVAL;
 	length = strnlen(prefix, PATH_MAX);
-	if (length == PATH_MAX)
-		return -ENAMETOOLONG;
 	/* Prefixes describe names, including names which do not exist yet. */
 	while (length > 1 && prefix[length - 1] == '/')
 		length--;
