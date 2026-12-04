@@ -1430,12 +1430,11 @@ void rns_cr_catalog_close(struct rns_catalog *catalog);
  * Retires requests, histories and directory mappings, but leaves physical trash
  * links owned by the confirmed manifest. Storage puts release references only.
  * Context: Sleepable before M2 teardown; no new work or lifecycle admission.
- * Return: Zero with the pointer cleared and borrowed views invalidated, EINVAL
- * for invalid ownership, or ENODATA before any release if a nameless byte record
- * still needs preservation. Valid final handoff allocates nothing and performs no
- * first-time persistence or physical file deletion.
+ * Clears the caller's pointer and invalidates borrowed views. This handoff
+ * allocates nothing and performs no first-time persistence or physical file
+ * deletion.
  */
-int rns_cr_catalog_release_saved(struct rns_catalog **catalog);
+void rns_cr_catalog_release_saved(struct rns_catalog **catalog);
 
 struct path;
 struct rns_mount_input;

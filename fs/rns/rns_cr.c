@@ -3073,8 +3073,7 @@ static int rns_reclaim_cold_events(u64 through)
 			refcount_inc(&cursor->refs);
 		}
 		spin_lock_irqsave(&rns_cr_lock, flags);
-		if (event->seal_order <= through && !rns_area_load_pending(event->area) &&
-		    !event->exports && !event->request &&
+		if (event->seal_order <= through && !event->exports && !event->request &&
 		    !event->discarding && list_empty(&event->records) &&
 		    refcount_read(&event->refs) == 2) {
 			event->exports++;
@@ -3311,10 +3310,6 @@ int rns_cr_ckpt_rollover(struct rns_chain *chain, const char *label, u32 length,
 		ret = -ENOENT;
 		goto out;
 	}
-	if (old->exports) {
-		ret = -EBUSY;
-		goto out;
-	}
 	refcount_inc(&old->refs);
 	held = old;
 	next = rns_event_alloc(chain, old->policy);
@@ -3410,14 +3405,6 @@ void rns_cr_chain_drop(struct rns_chain *chain)
 	spin_unlock_irqrestore(&rns_cr_lock, flags);
 	if (history) {
 		list_for_each_entry_safe(event, next, &history->events, node) {
-			if (rns_area_load_pending(rns_chain_area(chain))) {
-				struct rns_record *record;
-
-				list_for_each_entry(record, &event->records, node) {
-					rns_trash_forget(record->trash);
-					record->trash = NULL;
-				}
-			}
 			list_del_init(&event->sealed_node);
 			/* Capture lookups walk the shared hash under rns_cr_lock only. */
 			spin_lock_irqsave(&rns_cr_lock, flags);
@@ -7081,17 +7068,14 @@ void rns_cr_catalog_close(struct rns_catalog *catalog)
 	module_put(THIS_MODULE);
 }
 
-int rns_cr_catalog_release_saved(struct rns_catalog **owned)
+void rns_cr_catalog_release_saved(struct rns_catalog **owned)
 {
-	struct rns_catalog *catalog;
+	struct rns_catalog *catalog = *owned;
 	struct rns_history *history, *next;
 	struct rns_event *event, *later;
 	struct rns_chain *chain;
 	unsigned long flags;
 
-	if (!owned || !rns_catalog_owned(*owned))
-		return -EINVAL;
-	catalog = *owned;
 	mutex_lock(&rns_cr_control);
 	rns_log_item_put(&catalog->item);
 	list_for_each_entry_safe(history, next, &catalog->histories, catalog_node) {
@@ -7122,7 +7106,6 @@ int rns_cr_catalog_release_saved(struct rns_catalog **owned)
 	flush_workqueue(rns_cr_release_wq);
 	*owned = NULL;
 	rns_cr_catalog_close(catalog);
-	return 0;
 }
 
 struct rns_catalog *rns_cr_catalog_open(struct rns_area *area,

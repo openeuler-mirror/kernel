@@ -30,11 +30,15 @@ struct rns_budget_status {
 	bool configured, admission;
 };
 
-/* All limits are bytes. workspace_limit is a reserved subset of meta_limit. */
+/*
+ * The manager supplies positive byte limits and a new nonzero generation.
+ * workspace_limit is a reserved subset strictly smaller than meta_limit.
+ */
 int rns_budget_configure(u64 data_limit, u64 meta_limit, u64 workspace_limit,
 			 u64 generation);
-int rns_budget_set_watermarks(u64 data_high, u64 data_low,
-			      u64 meta_high, u64 meta_low);
+/* The manager derives ordered watermarks from the configured limits. */
+void rns_budget_set_watermarks(u64 data_high, u64 data_low,
+			       u64 meta_high, u64 meta_low);
 void rns_budget_set_admission(bool open);
 void rns_budget_set_reclaimer(void (*kick)(void));
 void rns_budget_status(struct rns_budget_status *status);

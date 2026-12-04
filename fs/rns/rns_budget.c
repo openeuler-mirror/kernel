@@ -103,15 +103,8 @@ int rns_budget_configure(u64 data_limit, u64 meta_limit, u64 workspace_limit,
 	unsigned long flags;
 	int ret = 0;
 
-	if (!data_limit || !meta_limit || !generation || workspace_limit >= meta_limit)
-		return -EINVAL;
 	spin_lock_irqsave(&rns_budget_lock, flags);
-	if (rns_budget_configured && rns_budget_manager_generation == generation &&
-	    rns_data_limit == data_limit && rns_meta_limit == meta_limit &&
-	    rns_workspace_limit == workspace_limit) {
-		/* An idempotent READY must not clear a pending storage error. */
-		ret = 0;
-	} else if (rns_budget_admission || rns_budget_data_waiters ||
+	if (rns_budget_admission || rns_budget_data_waiters ||
 	    rns_data_reserved || rns_meta_reserved) {
 		ret = -EBUSY;
 	} else if (rns_data_used > data_limit ||
@@ -144,31 +137,21 @@ int rns_budget_configure(u64 data_limit, u64 meta_limit, u64 workspace_limit,
 	return ret;
 }
 
-int rns_budget_set_watermarks(u64 data_high, u64 data_low,
-			      u64 meta_high, u64 meta_low)
+void rns_budget_set_watermarks(u64 data_high, u64 data_low,
+			       u64 meta_high, u64 meta_low)
 {
 	unsigned long flags;
-	int ret = 0;
 
 	spin_lock_irqsave(&rns_budget_lock, flags);
-	if (!rns_budget_configured || !data_high || !meta_high ||
-	    data_low > data_high || data_high > rns_data_limit ||
-	    meta_low > meta_high || meta_high > rns_meta_capacity()) {
-		ret = -EINVAL;
-	} else {
-		rns_data_high = data_high;
-		rns_data_low = data_low;
-		rns_meta_high = meta_high;
-		rns_meta_low = meta_low;
-		rns_budget_pressure();
-		rns_budget_changed();
-	}
+	rns_data_high = data_high;
+	rns_data_low = data_low;
+	rns_meta_high = meta_high;
+	rns_meta_low = meta_low;
+	rns_budget_pressure();
+	rns_budget_changed();
 	spin_unlock_irqrestore(&rns_budget_lock, flags);
-	if (!ret) {
-		wake_up_all(&rns_budget_waitq);
-		rns_budget_kick();
-	}
-	return ret;
+	wake_up_all(&rns_budget_waitq);
+	rns_budget_kick();
 }
 
 void rns_budget_set_admission(bool open)

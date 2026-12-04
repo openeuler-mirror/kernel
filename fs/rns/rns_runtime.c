@@ -262,9 +262,9 @@ static DECLARE_WORK(rns_finalizers_work, rns_runtime_finalizers_release);
 static int rns_cleanup_trigger_release(struct inode *inode, struct file *file)
 {
 	if (file->private_data == file && READ_ONCE(rns_runtime_finalizers_started)) {
+		/* The private trigger reaches final release only once. */
 		__module_get(THIS_MODULE);
-		if (!schedule_work(&rns_finalizers_work))
-			module_put(THIS_MODULE);
+		schedule_work(&rns_finalizers_work);
 	}
 	return 0;
 }
@@ -727,9 +727,7 @@ static int rns_runtime_save(void)
 			entry->catalog = NULL;
 			goto failed;
 		}
-		ret = rns_cr_catalog_release_saved(&entry->catalog);
-		if (ret)
-			goto failed;
+		rns_cr_catalog_release_saved(&entry->catalog);
 		entry->released = true;
 	}
 	ret = rns_cr_drain();
@@ -792,11 +790,8 @@ static int rns_runtime_cancel(void)
 			return ret;
 	}
 	/* Hold old promotions until persistence and thaw finish. */
-	list_for_each_entry(entry, &rns_runtime_areas, node) {
-		ret = rns_tcc_prewrite_cancel_begin(entry->area);
-		if (ret && ret != -ESRCH)
-			goto cancel_abort;
-	}
+	list_for_each_entry(entry, &rns_runtime_areas, node)
+		rns_tcc_prewrite_cancel_begin(entry->area);
 	list_for_each_entry_safe(entry, next, &rns_runtime_areas, node) {
 		ret = rns_tcc_area_fill_chains(entry->area, NULL, 0, &count);
 		if (ret == -ESRCH) {

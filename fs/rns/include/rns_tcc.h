@@ -443,14 +443,12 @@ rns_exclusions_rebuild(const struct rns_exclusion_view *views, u32 count);
 void rns_exclusions_put(struct rns_exclusions *rules);
 
 /**
- * rns_exclusions_match - compare native view identity and prefix boundaries
+ * rns_exclusions_match - compare path prefixes in the common rules view
  * @rules: held immutable rules, or NULL
- * @view: held actual operation view supplied by M4 path interpretation
- * @name: normalized absolute operation path in that same view, or NULL
- * Return: True for a matching view and exact prefix/descendant; false otherwise.
+ * @name: normalized absolute operation path in the rules view, or NULL
+ * Return: True if the path is an exact prefix match or descendant.
  */
-bool rns_exclusions_match(const struct rns_exclusions *rules,
-			  const struct path *view, const char *name);
+bool rns_exclusions_match(const struct rns_exclusions *rules, const char *name);
 
 /**
  * rns_area_remap_prepare - allocate a mapping before CREATE publishes objects
@@ -653,14 +651,6 @@ u64 rns_area_id(const struct rns_area *area);
 struct rns_policy *rns_area_policy(const struct rns_area *area);
 
 /**
- * rns_area_load_pending - identify history owned by an unpublished load
- * @area: held area, including a retired load awaiting deferred release
- * Return: True until successful publication. Used only to preserve saved native
- * resources during memory teardown; it does not authorize new loader actions.
- */
-bool rns_area_load_pending(const struct rns_area *area);
-
-/**
  * rns_area_install_root - retain the original CREATE view for a private area
  * @area: exclusively owned unpublished area
  * @root: held original CREATE root, including any chroot view
@@ -860,7 +850,7 @@ int rns_restore_gate_wait(struct rns_area *area, struct rns_chain *chain,
 void rns_area_prewrite_stop_freeze(struct rns_area *area);
 void rns_area_prewrite_stop_saved(struct rns_area *area);
 int rns_tcc_prewrite_stop_wait(struct rns_area *area, ktime_t deadline);
-int rns_tcc_prewrite_cancel_begin(struct rns_area *area);
+void rns_tcc_prewrite_cancel_begin(struct rns_area *area);
 void rns_tcc_prewrite_cancel_end(struct rns_area *area, bool success);
 int rns_tcc_prewrite_current_tag(struct rns_seed_value *tag);
 
