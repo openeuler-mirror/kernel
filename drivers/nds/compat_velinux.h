@@ -22,8 +22,6 @@
 
 #if P2P_VERSION_LT(5, 15, 0)
 
-#define P2P_LEGACY_KERNEL
-
 #define P2P_NVME_QID_ANY (-1)
 
 /*
