@@ -9,6 +9,7 @@
  * History: 2024-05-22: Create file
  */
 
+#include <net/addrconf.h>
 #include <net/arp.h>
 #include <net/neighbour.h>
 #include <net/route.h>
@@ -16,6 +17,7 @@
 #include <net/ip6_route.h>
 
 #include <linux/version.h>
+#include <linux/etherdevice.h>
 #include <net/ipv6_stubs.h>
 #include <linux/netdevice.h>
 #include <linux/inetdevice.h>
@@ -31,6 +33,107 @@ struct ubcore_dev_addr {
 	int bound_dev_if;
 	int hoplimit;
 };
+
+static int ubcore_init_dev_addr_rcu(struct ubcore_device *dev,
+				    struct ubcore_dev_addr *addr)
+{
+	struct net_device *ndev = READ_ONCE(dev->netdev);
+
+	if (!ndev)
+		return -ENODEV;
+
+	addr->net = dev_net(ndev);
+	addr->bound_dev_if = ndev->ifindex;
+
+	return 0;
+}
+
+static int ubcore_copy_src_l2_addr_checked(struct ubcore_dev_addr *addr,
+					   const struct net_device *ndev)
+{
+	if (!ndev->dev_addr || ndev->addr_len < UBCORE_MAC_BYTES)
+		return -EADDRNOTAVAIL;
+
+	if (!is_valid_ether_addr(ndev->dev_addr))
+		return -EADDRNOTAVAIL;
+
+	addr->dev_type = ndev->type;
+	ether_addr_copy(addr->src_mac_addr, ndev->dev_addr);
+	addr->bound_dev_if = ndev->ifindex;
+
+	return 0;
+}
+
+static int ubcore_translate_ip_by_dip(const struct ubcore_net_addr *dip,
+				      struct ubcore_dev_addr *addr)
+{
+	struct net_device *ndev = NULL;
+	struct net_device *src_ndev = NULL;
+	struct in6_addr daddr6;
+	int ret;
+
+	if (addr->bound_dev_if) {
+		ndev = dev_get_by_index(addr->net, addr->bound_dev_if);
+		if (!ndev)
+			return -ENODEV;
+
+		ret = ubcore_copy_src_l2_addr_checked(addr, ndev);
+		dev_put(ndev);
+		return ret;
+	}
+
+	if (dip->type == UBCORE_NET_ADDR_TYPE_IPV4) {
+		src_ndev = __ip_dev_find(addr->net,
+					 dip->net_addr.in4.addr, false);
+	} else if (dip->type == UBCORE_NET_ADDR_TYPE_IPV6) {
+		memcpy(&daddr6, dip->net_addr.raw, sizeof(daddr6));
+		for_each_netdev_rcu(addr->net, ndev) {
+			if (ipv6_chk_addr(addr->net, &daddr6, ndev, 1)) {
+				src_ndev = ndev;
+				break;
+			}
+		}
+	} else {
+		return -EAFNOSUPPORT;
+	}
+
+	if (!src_ndev)
+		return -ENODEV;
+
+	return ubcore_copy_src_l2_addr_checked(addr, src_ndev);
+}
+
+static bool ubcore_is_ip_loopback(const struct ubcore_net_addr *dip)
+{
+	struct in6_addr daddr6;
+
+	if (dip->type == UBCORE_NET_ADDR_TYPE_IPV4)
+		return ipv4_is_loopback(dip->net_addr.in4.addr);
+
+	if (dip->type == UBCORE_NET_ADDR_TYPE_IPV6) {
+		memcpy(&daddr6, dip->net_addr.raw, sizeof(daddr6));
+		return ipv6_addr_loopback(&daddr6);
+	}
+
+	return false;
+}
+
+static int ubcore_set_src_addr_by_dst_rcu(struct ubcore_dev_addr *addr,
+					  unsigned int *ndev_flags,
+					  const struct ubcore_net_addr *dip,
+					  const struct dst_entry *dst)
+{
+	struct net_device *ndev = READ_ONCE(dst->dev);
+
+	if (!ndev)
+		return -EINVAL;
+
+	*ndev_flags = ndev->flags;
+	if (ndev->flags & IFF_LOOPBACK)
+		return ubcore_translate_ip_by_dip(dip, addr);
+
+	return ubcore_copy_src_l2_addr_checked(addr, ndev);
+}
 
 static int ubcore_dst_fetch_ha(const struct dst_entry *dst_ety,
 	struct ubcore_dev_addr *dev_addr, const void *dst_addr)
@@ -81,12 +184,6 @@ static int ubcore_addr_resolve_neigh(const struct dst_entry *dst, const struct u
 	return ret;
 }
 
-static void set_addr_netns_by_mue_rcu(struct ubcore_dev_addr *addr, struct net_device *ndev)
-{
-	addr->net = dev_net(ndev);
-	addr->bound_dev_if = ndev->ifindex;
-}
-
 static int ubcore_addr6_resolve(struct ubcore_net_addr *sip, const struct ubcore_net_addr *dip,
 	struct ubcore_dev_addr *dev_addr, struct dst_entry **pdst)
 {
@@ -132,6 +229,7 @@ static int ubcore_addr4_resolve(struct ubcore_net_addr *sip, const struct ubcore
 	memset(&fl4, 0, sizeof(fl4));
 	fl4.daddr = dst_ip;
 	fl4.saddr = src_ip;
+	fl4.flowi4_oif = dev_addr->bound_dev_if;
 	rt = ip_route_output_key(dev_addr->net, &fl4);
 	ret = PTR_ERR_OR_ZERO(rt);
 	if (ret)
@@ -148,19 +246,31 @@ int ubcore_get_dmac_by_ip(struct ubcore_device *dev,
 {
 	struct ubcore_dev_addr dev_addr = {0};
 	struct ubcore_net_addr sip = {0};
-	struct net_device *ndev = NULL;
 	struct dst_entry *dst = NULL;
 	unsigned int ndev_flags = 0;
 	struct rtable *rt = NULL;
 	int ret;
 
+	eth_zero_addr(mac);
+	if (net_addr->type != UBCORE_NET_ADDR_TYPE_IPV4 &&
+	    net_addr->type != UBCORE_NET_ADDR_TYPE_IPV6)
+		return -EAFNOSUPPORT;
+
 	rcu_read_lock();
-	if (dev->netdev) {
-		set_addr_netns_by_mue_rcu(&dev_addr, dev->netdev);
-	} else {
+	ret = ubcore_init_dev_addr_rcu(dev, &dev_addr);
+	if (ret) {
 		rcu_read_unlock();
 		ubcore_log_err_rl("Failed to get dmac, no net_dev available!\n");
-		return -ENODEV;
+		return ret;
+	}
+
+	if (ubcore_is_ip_loopback(net_addr)) {
+		ret = ubcore_copy_src_l2_addr_checked(&dev_addr,
+						      READ_ONCE(dev->netdev));
+		if (!ret)
+			ether_addr_copy(mac, dev_addr.src_mac_addr);
+		rcu_read_unlock();
+		return ret;
 	}
 
 	if (net_addr->type == UBCORE_NET_ADDR_TYPE_IPV4) {
@@ -174,16 +284,20 @@ int ubcore_get_dmac_by_ip(struct ubcore_device *dev,
 		return ret;
 	}
 
-	ndev = READ_ONCE(dst->dev);
+	ret = ubcore_set_src_addr_by_dst_rcu(&dev_addr, &ndev_flags, net_addr,
+					     dst);
 	rcu_read_unlock();
-	if (ndev == NULL) {
-		ubcore_log_err_rl("ndev is NULL!\n");
-		ret = -EINVAL;
+	if (ret) {
+		ubcore_log_err_rl("Failed to resolve source L2 address, ret is %d\n",
+				  ret);
 		goto free_rt;
 	}
-	ndev_flags = ndev->flags;
 	ret = ubcore_addr_resolve_neigh(dst, net_addr, &dev_addr, ndev_flags);
-	memcpy(mac, dev_addr.dst_mac_addr, UBCORE_MAC_BYTES);
+	if (!ret && is_zero_ether_addr(dev_addr.dst_mac_addr))
+		ret = -EADDRNOTAVAIL;
+
+	if (!ret)
+		ether_addr_copy(mac, dev_addr.dst_mac_addr);
 
 free_rt:
 	if (net_addr->type == UBCORE_NET_ADDR_TYPE_IPV4)
