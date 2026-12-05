@@ -1364,6 +1364,40 @@ static inline int rmi_smmu_ste_write(unsigned long smmu_addr,
 	return regs.a0;
 }
 
+static inline int rmi_rtt_arch_dev_map(unsigned long rd, unsigned long dev_pa,
+					   unsigned long base_ipa,
+					   unsigned long top_ipa)
+{
+	struct arm_smccc_1_2_regs regs = {
+		SMC_RMI_HISI_EXT, CCADA_RTT_ARCH_DEV_MAP,
+		rd,
+		dev_pa,
+		base_ipa,
+		top_ipa,
+	};
+
+	arm_smccc_1_2_smc(&regs, &regs);
+
+	return regs.a0;
+}
+
+static inline int rmi_psmmu_read_gerror(unsigned long psmmu_phys,
+					phys_addr_t out_pa,
+					struct rmi_psmmu_event_hits *out)
+{
+	struct arm_smccc_1_2_regs regs = {
+		SMC_RMI_HISI_EXT, CCADA_PSMMU_READ_GERROR,
+		psmmu_phys, (unsigned long)out_pa,
+	};
+
+	if (out)
+		out->count = 0;
+
+	arm_smccc_1_2_smc(&regs, &regs);
+
+	return regs.a0;
+}
+
 #endif
 
 #ifdef CONFIG_HISI_CCA_UB
@@ -1549,23 +1583,6 @@ static inline int rmi_pummu_deactivate(unsigned long pummu_phys, bool *tables_re
 	return regs.a0;
 }
 
-static inline int rmi_rtt_arch_dev_map(unsigned long rd, unsigned long dev_pa,
-					   unsigned long base_ipa,
-					   unsigned long top_ipa)
-{
-	struct arm_smccc_1_2_regs regs = {
-		SMC_RMI_HISI_EXT, CCADA_RTT_ARCH_DEV_MAP,
-		rd,
-		dev_pa,
-		base_ipa,
-		top_ipa,
-	};
-
-	arm_smccc_1_2_smc(&regs, &regs);
-
-	return regs.a0;
-}
-
 static inline int rmi_pummu_read_gerror(unsigned long pummu_phys)
 {
 	struct arm_smccc_1_2_regs regs = {
@@ -1573,23 +1590,6 @@ static inline int rmi_pummu_read_gerror(unsigned long pummu_phys)
 	};
 
 	arm_smccc_1_2_smc(&regs, &regs);
-	return regs.a0;
-}
-
-static inline int rmi_psmmu_read_gerror(unsigned long psmmu_phys,
-					phys_addr_t out_pa,
-					struct rmi_psmmu_event_hits *out)
-{
-	struct arm_smccc_1_2_regs regs = {
-		SMC_RMI_HISI_EXT, CCADA_PSMMU_READ_GERROR,
-		psmmu_phys, (unsigned long)out_pa,
-	};
-
-	if (out)
-		out->count = 0;
-
-	arm_smccc_1_2_smc(&regs, &regs);
-
 	return regs.a0;
 }
 
