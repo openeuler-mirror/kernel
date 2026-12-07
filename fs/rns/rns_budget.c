@@ -394,7 +394,6 @@ static void *rns_budget_meta_alloc(size_t bytes, gfp_t gfp)
 	struct rns_budget_ticket ticket = {};
 	size_t reserved = kmalloc_size_roundup(bytes);
 	void *pointer;
-	int ret;
 
 	if (reserved < bytes || rns_budget_meta_try_reserve(reserved, &ticket))
 		return NULL;
@@ -404,12 +403,8 @@ static void *rns_budget_meta_alloc(size_t bytes, gfp_t gfp)
 		rns_budget_allocator_failed(RNS_BUDGET_META);
 		return NULL;
 	}
-	ret = rns_budget_ticket_consume(&ticket, ksize(pointer));
+	rns_budget_ticket_consume(&ticket, ksize(pointer));
 	rns_budget_ticket_cancel(&ticket);
-	if (ret) {
-		kfree(pointer);
-		return NULL;
-	}
 	return pointer;
 }
 
@@ -459,7 +454,6 @@ void *rns_budget_kvzalloc(size_t bytes, gfp_t gfp)
 	struct rns_budget_kv_header *header;
 	size_t total, reserved, charged;
 	void *pointer;
-	int ret;
 
 	if (!bytes)
 		return ZERO_SIZE_PTR;
@@ -474,12 +468,8 @@ void *rns_budget_kvzalloc(size_t bytes, gfp_t gfp)
 		return NULL;
 	}
 	charged = is_vmalloc_addr(pointer) ? PAGE_ALIGN(total) : ksize(pointer);
-	ret = rns_budget_ticket_consume(&ticket, charged);
+	rns_budget_ticket_consume(&ticket, charged);
 	rns_budget_ticket_cancel(&ticket);
-	if (ret) {
-		kvfree(pointer);
-		return NULL;
-	}
 	header = pointer;
 	header->charged = charged;
 	return (char *)pointer + RNS_BUDGET_KV_HEADER;
@@ -572,10 +562,6 @@ int rns_budget_data_wait(u64 bytes, u64 epoch)
 	if (ret) {
 		spin_unlock_irqrestore(&rns_budget_lock, flags);
 		return ret < 0 ? ret : 0;
-	}
-	if (rns_budget_data_waiters == U64_MAX) {
-		spin_unlock_irqrestore(&rns_budget_lock, flags);
-		return -EOVERFLOW;
 	}
 	rns_budget_data_waiters++;
 	rns_data_pressure = true;

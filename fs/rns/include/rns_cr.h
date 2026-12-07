@@ -1187,9 +1187,8 @@ struct rns_log_view {
  * rns_cr_log_view - copy a held record's immutable encoding descriptor
  * @item: synchronous export owned by M4
  * @view: required output, borrowing the export's native fields
- * Return: Zero or -EINVAL.
  */
-int rns_cr_log_view(struct rns_log_item *item, struct rns_log_view *view);
+void rns_cr_log_view(struct rns_log_item *item, struct rns_log_view *view);
 
 /**
  * rns_cr_log_unrestorable - mark a held record's event as not restorable

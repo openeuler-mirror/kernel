@@ -152,7 +152,7 @@ int rns_tcc_fork_commit(struct rns_fork_reservation *reservation,
 
 /**
  * rns_tcc_fork_release - complete publication or cancel a failed native fork
- * @reservation: exclusively owned reservation, consumed exactly once; NULL safe
+ * @reservation: exclusively owned reservation, consumed exactly once
  *
  * Context: Atomic except NMI. Before commit this cancels the reserved index and
  * resources without dereferencing the child. After commit it retains the normal
@@ -199,7 +199,7 @@ rns_tcc_ipc_begin(struct task_struct *peer, const struct rns_seed_value *source,
 
 /**
  * rns_tcc_ipc_end - finish protection after the complete tag has been published
- * @publication: exclusively owned publication, consumed exactly once; NULL safe
+ * @publication: exclusively owned publication, consumed exactly once
  *
  * Context: Atomic except NMI. Keeps the effective binding and historical roles;
  * releases counts/references and wakes waiters, including after native exit.
@@ -312,7 +312,7 @@ void rns_seed_map_detach(void);
  *
  * Context: Sleepable; caller ensures READY, authorization and serialization.
  * No TCC lock during map access; submission is not application, prefix retained.
- * Return: Zero; -EAGAIN channel, -ESRCH binding/task, -EINVAL input/event,
+ * Return: Zero; -EAGAIN channel, -ESRCH binding/task, -EINVAL event,
  * -EOVERFLOW identities, or native map errno (frozen: -EPERM).
  */
 int rns_seed_submit(const struct rns_task_set *tasks, struct rns_chain *chain,
@@ -360,7 +360,7 @@ struct rns_area *rns_area_resolve(u64 area_id, kuid_t uid);
  * @policy: held immutable first-install policy
  * @workspace: held directory, or NULL
  *
- * Return: Zero or -EINVAL/-EALREADY; caller retains its input references.
+ * Return: Zero; caller retains its input references.
  */
 int rns_area_install_inputs(struct rns_area *area, struct rns_policy *policy,
 			    struct file *workspace);
@@ -417,9 +417,9 @@ struct rns_exclusion_view {
  * rns_exclusions_export - borrow one immutable original rule for persistence
  * @rules: held complete immutable snapshot, or NULL for no rules
  * @index: zero-based rule number
- * @view: required output, cleared on error and end
+ * @view: required output, cleared at end
  * Context: Atomic except NMI; caller retains rules throughout borrowed use.
- * Return: One for a rule, zero for end, or errno. No current rule is changed.
+ * Return: One for a rule or zero for end. No current rule is changed.
  */
 int rns_exclusions_export(const struct rns_exclusions *rules, u32 index,
 			  struct rns_exclusion_view *view);
@@ -444,8 +444,8 @@ void rns_exclusions_put(struct rns_exclusions *rules);
 
 /**
  * rns_exclusions_match - compare path prefixes in the common rules view
- * @rules: held immutable rules, or NULL
- * @name: normalized absolute operation path in the rules view, or NULL
+ * @rules: held immutable rules
+ * @name: normalized absolute operation path in the rules view
  * Return: True if the path is an exact prefix match or descendant.
  */
 bool rns_exclusions_match(const struct rns_exclusions *rules, const char *name);
@@ -591,7 +591,7 @@ enum rns_chain_end {
  * @chain: caller-held chain, authorized by its control/history caller
  * @mode: lifetime-only inactivation, explicit EXIT, or prepared removal
  * Return: Zero (EXIT idempotent), -ESRCH inactive retired, -EALREADY removal,
- * -EBUSY pending removal, or -EINVAL mode. EXIT retains pending/history.
+ * or -EBUSY pending removal. EXIT retains pending/history.
  */
 int rns_chain_exit(struct rns_chain *chain, enum rns_chain_end mode);
 
@@ -672,7 +672,7 @@ const struct path *rns_area_root(const struct rns_area *area);
  * rns_area_prepare_storage - prepare private-area persistence ownership
  * @area: exclusively held unpublished area with immutable inputs installed
  * Context: Sleepable. Prepares references only, not history loading or READY.
- * Return: Zero, -EALREADY if already prepared/published, or preparation errno.
+ * Return: Zero or preparation errno.
  */
 int rns_area_prepare_storage(struct rns_area *area);
 
@@ -742,13 +742,13 @@ int rns_area_reclaim(struct rns_area *area);
 /**
  * rns_tcc_init - initialize M2 facilities before task hooks start
  *
- * Return: Zero or negative errno; unsupported facilities remain deferred.
+ * Return: Zero or -ENOMEM if the cleanup workqueue cannot be allocated.
  */
 int rns_tcc_init(void);
 
 /**
  * rns_area_freeze - close area admission without waiting for existing work
- * @area: caller-held area; NULL is ignored
+ * @area: caller-held area
  */
 void rns_area_freeze(struct rns_area *area);
 
@@ -760,7 +760,7 @@ void rns_area_unfreeze(struct rns_area *area);
 
 /**
  * rns_chain_freeze - close only the selected chain's admission without waiting
- * @chain: caller-held chain; NULL is ignored
+ * @chain: caller-held chain
  */
 void rns_chain_freeze(struct rns_chain *chain);
 
@@ -833,12 +833,12 @@ ktime_t rns_gate_deadline(void);
 /**
  * rns_gate_wait - wait for selected in-flight counters within the shared budget
  * @area: caller-held scope parent
- * @chain: held selected chain, or NULL to wait for the complete area
+ * @chain: held selected child of @area, or NULL to wait for the complete area
  * @deadline: original monotonic deadline, never restarted after wakeups
  *
  * Context: Sleepable, outside completion locks and admitted operations.
  * Waits at most five seconds even for an incorrectly distant input deadline.
- * Return: Zero for complete counters, -ETIMEDOUT, or an invalid/retired scope.
+ * Return: Zero for complete counters, -ETIMEDOUT, or -ESRCH for a retired scope.
  * Task termination is a separate prerequisite; this never thaws or resets work.
  */
 int rns_gate_wait(struct rns_area *area, struct rns_chain *chain,
@@ -905,7 +905,7 @@ struct rns_chain_count {
  * @count: required output, cleared even on failure
  *
  * Context: Atomic or sleepable, excluding NMI; no allocations or waits.
- * Return: Zero, -EINVAL input, -ESRCH retired, or -ENOSPC truncated output.
+ * Return: Zero, -ESRCH retired, or -ENOSPC truncated output.
  * On -ENOSPC the filled entries remain caller-owned. Only filled entries
  * must be released; total and active are counts, never array lengths.
  */

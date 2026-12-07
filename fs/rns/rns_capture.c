@@ -318,11 +318,7 @@ int rns_capture_task_tag(struct task_struct *task, struct rns_seed_value *value)
 	struct rns_tag_query query = { .error = -EOPNOTSUPP, .owner = task };
 	int ret;
 
-	if (!value)
-		return -EINVAL;
 	*value = (struct rns_seed_value) {};
-	if (!task)
-		return -EINVAL;
 	ret = rns_capture_tag_query(task, &query);
 	barrier();
 	if (!ret)
@@ -1460,8 +1456,6 @@ ssize_t rns_capture_write(struct file *file, const char __user *buffer,
 	struct kiocb sync, *iocb = &sync;
 	ssize_t result;
 
-	if (!original || !original->write)
-		return -EOPNOTSUPP;
 	if (current->flags & PF_IO_WORKER || rns_write_nested() || rns_task_is_replayer())
 		return original->write(file, buffer, count, position);
 	init_sync_kiocb(&sync, file);
@@ -1489,8 +1483,6 @@ ssize_t rns_capture_write_iter(struct kiocb *iocb, struct iov_iter *iter)
 	ssize_t result;
 
 	original = rns_capture_original(iocb->ki_filp);
-	if (!original || !original->write_iter)
-		return -EOPNOTSUPP;
 	/* Asynchronous writes keep their native callbacks and are not recorded. */
 	if (!is_sync_kiocb(iocb) || current->flags & PF_IO_WORKER ||
 	    rns_write_nested() || rns_task_is_replayer())
@@ -1558,8 +1550,6 @@ ssize_t rns_capture_splice_write(struct pipe_inode_info *pipe, struct file *file
 	unsigned long irqflags;
 	ssize_t result;
 
-	if (!original || !original->splice_write)
-		return -EOPNOTSUPP;
 	if (current->flags & PF_IO_WORKER || rns_write_nested() || rns_task_is_replayer())
 		return original->splice_write(pipe, file, position, length, flags);
 	result = rns_capture_task_tag(current, &tag);
@@ -1603,8 +1593,6 @@ long rns_capture_fallocate(struct file *file, int mode, loff_t offset,
 	bool executed = false;
 	long result;
 
-	if (!original || !original->fallocate)
-		return -EOPNOTSUPP;
 	if (current->flags & PF_IO_WORKER || rns_write_nested() || rns_task_is_replayer())
 		return original->fallocate(file, mode, offset, length);
 	result = rns_capture_task_tag(current, &tag);
@@ -4453,8 +4441,6 @@ int rns_lifecycle_init(void)
 	struct rns_task_tracepoints tracepoints = {};
 	int ret;
 
-	if (rns_exit_tracepoint)
-		return -EALREADY;
 	for_each_kernel_tracepoint(rns_find_task_tracepoints, &tracepoints);
 	if (!tracepoints.exit || !tracepoints.exec)
 		return -EOPNOTSUPP;
@@ -4535,8 +4521,6 @@ int rns_tracing_scope_barrier(struct rns_area *area, struct rns_chain *scope)
 	struct rns_seed_value value;
 	int ret;
 
-	if (!area)
-		return -EINVAL;
 	if (scope && rns_chain_retired(scope))
 		return -ESRCH;
 	if (!READ_ONCE(rns_exit_tracepoint) || !READ_ONCE(rns_signal_ready))

@@ -2,14 +2,8 @@
 #ifndef RNS_TRASH_NAME_H
 #define RNS_TRASH_NAME_H
 
-#ifdef __KERNEL__
 #include <linux/string.h>
 #include <linux/types.h>
-#else
-#include <stdbool.h>
-#include <stddef.h>
-#include <string.h>
-#endif
 
 #define RNS_TRASH_NAME_CAPACITY 64
 
@@ -18,8 +12,6 @@ static inline bool rns_trash_name_validate(const char *name, size_t *name_len)
 {
 	size_t len, i;
 
-	if (!name || !name_len)
-		return false;
 	len = strnlen(name, RNS_TRASH_NAME_CAPACITY);
 	if (!len || len == RNS_TRASH_NAME_CAPACITY)
 		return false;
