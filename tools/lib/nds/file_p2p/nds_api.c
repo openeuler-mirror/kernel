@@ -24,8 +24,11 @@
 #include <linux/fiemap.h>
 
 #include "nds_api_internal.h"
+#include "nds_write_fb.h"
 #include <linux/nds_p2p.h>
 #include "p2p_common.h"
+
+#define NS_PER_SEC UINT64_C(1000000000)
 
 _Static_assert(sizeof(struct nds_io_vec) == sizeof(struct p2p_iov),
 	       "nds_io_vec must match p2p_iov for zero-copy submission");
@@ -63,6 +66,8 @@ _Static_assert(NDS_MEM_MAX_RANGES <= P2P_MEM_MAX_RANGES,
 struct nds_state {
 	int book_fd;   /* per-fd VA table for nds_register_mem / nds_unregister_mem */
 	int topo_fd;   /* filesystem topology ownership */
+	uint32_t version;
+	struct nds_wfb_config wfb_config;
 };
 
 static struct nds_state g_state = {
@@ -127,6 +132,12 @@ int nds_init(struct nds_init_param *param)
 		goto close_topo;
 	}
 
+	if (version == NDS_WRITE_FB_UAPI_VERSION) {
+		ret = nds_wfb_configure(&g_state.wfb_config);
+		if (ret)
+			goto close_topo;
+	}
+	g_state.version = version;
 	param->version = version;
 	return 0;
 
@@ -204,6 +215,7 @@ int nds_exit(void)
 	g_state.topo_fd = -1;
 	close(g_state.book_fd);
 	g_state.book_fd = -1;
+	g_state.version = 0;
 	return 0;
 }
 
@@ -263,13 +275,12 @@ int nds_unregister_mem(const struct nds_mem_desc *desc)
 int nds_io_new_ctx(const struct nds_io_ctx_param *param, struct nds_io_ctx **ctx)
 {
 	struct nds_io_ctx *c;
-	int fd;
+	int fd, err;
 
 	if (!param || !ctx)
 		return -EINVAL;
 	if (!param->max_io_cnt || param->max_io_cnt > NDS_IO_MAX_IO_CNT ||
-	    param->flags ||
-	    param->reserved)
+	    param->flags || param->reserved)
 		return -EINVAL;
 
 	c = calloc(1, sizeof(*c));
@@ -281,15 +292,24 @@ int nds_io_new_ctx(const struct nds_io_ctx_param *param, struct nds_io_ctx **ctx
 		free(c);
 		return fd;
 	}
+	err = pthread_mutex_init(&c->wfb_init_lock, NULL);
+	if (err) {
+		close(fd);
+		free(c);
+		return -err;
+	}
+	atomic_init(&c->kern_inflight, 0);
+	atomic_init(&c->wfb, 0);
 	c->p2p_fd = fd;
+	c->config = &g_state.wfb_config;
 	*ctx = c;
 	return 0;
 }
 
 int nds_io_destroy_ctx(struct nds_io_ctx *ctx)
 {
-	int close_err = 0;
-	int drain_err = 0;
+	struct nds_wfb *wfb;
+	int err, last_err;
 
 	if (!ctx)
 		return -EINVAL;
@@ -300,20 +320,26 @@ int nds_io_destroy_ctx(struct nds_io_ctx *ctx)
 	if (ctx->p2p_fd < 0)
 		return -EINVAL;
 
+	wfb = (struct nds_wfb *)(uintptr_t)atomic_load(&ctx->wfb);
+	err = nds_wfb_stop(wfb);
+
 	/* Full-fd quiesce before close; not exposed as a public NDS API. */
 	if (ioctl(ctx->p2p_fd, IOCTL_DRAIN_IO) < 0) {
-		drain_err = -errno;
-		fprintf(stderr, "nds: destroy_ctx drain failed %d\n",
-			drain_err);
+		last_err = -errno;
+		if (!err)
+			err = last_err;
+		fprintf(stderr, "nds: destroy_ctx drain failed %d\n", last_err);
 	}
 	if (close(ctx->p2p_fd) < 0) {
-		close_err = -errno;
-		fprintf(stderr, "nds: destroy_ctx close failed %d\n", close_err);
+		last_err = -errno;
+		if (!err)
+			err = last_err;
+		fprintf(stderr, "nds: destroy_ctx close failed %d\n", last_err);
 	}
-	ctx->p2p_fd = -1;
+	last_err = nds_wfb_free(wfb);
+	pthread_mutex_destroy(&ctx->wfb_init_lock);
 	free(ctx);
-	/* Prefer the first failure; both are logged when both fail. */
-	return drain_err ? drain_err : close_err;
+	return err ? err : last_err;
 }
 
 static int validate_nds_iov(const struct nds_io_cb *cb, unsigned long *io_size)
@@ -326,46 +352,58 @@ static int validate_nds_iov(const struct nds_io_cb *cb, unsigned long *io_size)
 	for (i = 0; i < cb->iov_cnt; i++) {
 		if (!cb->iov[i].buf_len || cb->iov[i].reserved)
 			return -EINVAL;
-		/* NDS_IO_MAX_IOV uint32_t lengths fit in a 64-bit unsigned long. */
+		if (cb->iov[i].buf_len > ULONG_MAX - size)
+			return -EOVERFLOW;
 		size += cb->iov[i].buf_len;
 	}
 	*io_size = size;
 	return 0;
 }
 
-static int nds_iocb_to_io_param(const struct nds_io_cb *cb, int file_fd, struct p2p_io_param *io,
+static inline bool nds_use_write_fallback(const struct nds_io_cb *cb, const struct stat *st)
+{
+	return g_state.version == NDS_WRITE_FB_UAPI_VERSION &&
+	       cb->opcode == NDS_IO_OP_PWRITE && S_ISREG(st->st_mode);
+}
+
+/* Validate and classify each entry before submitting its run. */
+static int nds_classify_iocb(const struct nds_io_cb *cb, struct stat *st,
+			     unsigned long *io_size, bool *fallback)
+{
+	int err;
+
+	if (cb->reserved[0] || cb->reserved[1] || cb->obj.reserved || cb->obj.fd < 0)
+		return -EINVAL;
+	if (cb->opcode > NDS_IO_OP_PWRITE || (cb->rw_flags & ~NDS_IO_F_MASK))
+		return -EOPNOTSUPP;
+	err = validate_nds_iov(cb, io_size);
+	if (err)
+		return err;
+	if (cb->offset > ULONG_MAX || *io_size > ULONG_MAX - (unsigned long)cb->offset)
+		return -EOVERFLOW;
+	if (cb->host_pid < 0)
+		return -EINVAL;
+
+	if (fstat(cb->obj.fd, st) < 0)
+		return -errno;
+
+	*fallback = nds_use_write_fallback(cb, st);
+	if (!*fallback && (cb->rw_flags & NDS_IO_F_REGISTERED_MEM) && cb->host_pid)
+		return -EINVAL;
+	return 0;
+}
+
+static int nds_iocb_to_io_param(const struct nds_io_cb *cb, const struct stat *st,
+				unsigned long io_size, struct p2p_io_param *io,
 				struct fiemap **exts_out)
 {
 	struct fiemap *exts = NULL;
-	struct stat file_stat;
-	unsigned long io_size;
+	int file_fd = cb->obj.fd;
 	unsigned long long total_size = 0;
 	unsigned int ext_num = 0;
 	int err;
 
-	if (cb->opcode > NDS_IO_OP_PWRITE || (cb->rw_flags & ~NDS_IO_F_MASK))
-		return -EOPNOTSUPP;
-
-	err = validate_nds_iov(cb, &io_size);
-	if (err)
-		return err;
-	if (cb->offset > ULONG_MAX || io_size > ULONG_MAX - (unsigned long)cb->offset)
-		return -EOVERFLOW;
-
-	if (cb->rw_flags & NDS_IO_F_REGISTERED_MEM) {
-		if (cb->host_pid)
-			return -EINVAL;
-	} else if (cb->host_pid < 0) {
-		return -EINVAL;
-	}
-
-	if (fstat(file_fd, &file_stat) < 0) {
-		err = -errno;
-		fprintf(stderr, "nds: fstat fd %d failed, errno: %d\n", file_fd, err);
-		return err;
-	}
-
-	err = p2p_prepare_io_extents(file_fd, &file_stat,
+	err = p2p_prepare_io_extents(file_fd, st,
 				     cb->opcode == NDS_IO_OP_PWRITE ? P2P_IO_WRITE : P2P_IO_READ,
 				     cb->offset, io_size, &exts, &ext_num, &total_size);
 	if (err) {
@@ -400,127 +438,199 @@ static int nds_iocb_to_io_param(const struct nds_io_cb *cb, int file_fd, struct 
 	return 0;
 }
 
-static int nds_build_one_iocb(const struct nds_io_cb *cb,
-			      struct p2p_io_param *param,
-			      struct fiemap **exts_out)
+static int submit_p2p_run(struct nds_io_ctx *ctx, struct p2p_io_param *items,
+			  struct fiemap **exts, int nr)
 {
-	int file_fd = cb->obj.fd;
-	int ret;
+	struct p2p_io_batch_param batch = {
+		.nr = nr,
+		.items = (uintptr_t)items,
+	};
+	int i, ret;
 
-	if (cb->reserved[0] || cb->reserved[1] || cb->obj.reserved ||
-	    file_fd < 0)
-		return -EINVAL;
-
-	ret = nds_iocb_to_io_param(cb, file_fd, param, exts_out);
-	if (ret)
-		fprintf(stderr, "nds: translate iocb failed %d\n", ret);
+	ret = ioctl(ctx->p2p_fd, IOCTL_SUBMIT_IO, &batch);
+	if (ret > 0) {
+		atomic_fetch_add(&ctx->kern_inflight, ret);
+	} else {
+		ret = ret < 0 ? -errno : -EIO;
+		fprintf(stderr, "nds: submit ioctl failed %d\n", ret);
+	}
+	for (i = 0; i < nr; i++)
+		free(exts[i]);
 	return ret;
 }
 
-int nds_io_submit(struct nds_io_ctx *ctx, int nr,
-		  const struct nds_io_cb *iocb)
+int nds_io_submit(struct nds_io_ctx *ctx, int nr, const struct nds_io_cb *iocb)
 {
-	struct p2p_io_batch_param batch = { 0 };
-	struct p2p_io_param *items;
-	struct fiemap **exts;
-	unsigned int built = 0;
-	unsigned int i;
-	int build_err = 0;
-	int ret;
+	struct p2p_io_param *items = NULL;
+	struct fiemap **exts = NULL;
+	int accepted = 0, p2p_nr = 0, err = 0;
 
-	if (!ctx || !iocb)
-		return -EINVAL;
-	if (nr < 0)
-		return -EINVAL;
-	if (!nr)
-		return 0;
-	if ((unsigned int)nr > NDS_IO_MAX_IO_CNT)
+	if (!ctx || !iocb || nr < 0 || (unsigned int)nr > NDS_IO_MAX_IO_CNT)
 		return -EINVAL;
 
-	items = calloc((size_t)nr, sizeof(*items));
-	exts = calloc((size_t)nr, sizeof(*exts));
-	if (!items || !exts) {
-		free(exts);
-		free(items);
-		return -ENOMEM;
-	}
+	while (accepted + p2p_nr < nr) {
+		const struct nds_io_cb *cb = &iocb[accepted + p2p_nr];
+		unsigned long io_size;
+		struct stat st;
+		bool fallback = false;
 
-	/*
-	 * Build the valid prefix in iocb order, then submit its independent
-	 * requests through one ioctl. Translation and kernel acceptance are both
-	 * fail-stop: return the accepted prefix, or -errno if item zero fails.
-	 */
-	while (built < (unsigned int)nr) {
-		build_err = nds_build_one_iocb(&iocb[built], &items[built],
-					       &exts[built]);
-		if (build_err)
+		err = nds_classify_iocb(cb, &st, &io_size, &fallback);
+		if (err)
 			break;
-		built++;
-	}
-	if (!built) {
-		ret = build_err;
-		goto out;
-	}
+		if (fallback) {
+			if (p2p_nr) {
+				err = submit_p2p_run(ctx, items, exts, p2p_nr);
+				if (err > 0)
+					accepted += err;
+				if (err != p2p_nr)
+					goto out;
+				p2p_nr = 0;
+			}
+			err = nds_wfb_submit(ctx, cb, io_size);
+			if (err)
+				break;
+			accepted++;
+			continue;
+		}
 
-	batch.nr = built;
-	batch.items = (uint64_t)(uintptr_t)items;
-	ret = ioctl(ctx->p2p_fd, IOCTL_SUBMIT_IO, &batch);
-	if (ret < 0) {
-		ret = -errno;
-		fprintf(stderr, "nds: submit ioctl failed %d\n", ret);
-	} else if (!ret) {
-		ret = -EIO;
+		if (!items) {
+			items = calloc(nr, sizeof(*items));
+			exts = calloc(nr, sizeof(*exts));
+			if (!items || !exts) {
+				err = -ENOMEM;
+				break;
+			}
+		}
+		err = nds_iocb_to_io_param(cb, &st, io_size, &items[p2p_nr], &exts[p2p_nr]);
+		if (err)
+			break;
+		p2p_nr++;
+	}
+	if (p2p_nr) {
+		err = submit_p2p_run(ctx, items, exts, p2p_nr);
+		if (err > 0)
+			accepted += err;
 	}
 
 out:
-	for (i = 0; i < built; i++)
-		free(exts[i]);
 	free(exts);
 	free(items);
+	return accepted ? accepted : err;
+}
+
+static int get_p2p_events(struct nds_io_ctx *ctx, int min_nr, int nr,
+			  struct nds_io_event *events, int64_t timeout_ns)
+{
+	/* nds_io_event is binary-identical to p2p_io_event. */
+	struct p2p_getevents_param param = {
+		.min_nr = min_nr,
+		.max_nr = nr,
+		.timeout_ns = timeout_ns,
+		.events = (uintptr_t)events,
+	};
+	int ret = ioctl(ctx->p2p_fd, IOCTL_GET_IO_EVENTS, &param);
+
+	if (ret < 0) {
+		ret = -errno;
+		fprintf(stderr, "nds: getevents ioctl failed %d\n", ret);
+	} else if (ret) {
+		/* A reaper can return before submit publishes its count. */
+		atomic_fetch_sub(&ctx->kern_inflight, ret);
+	}
 	return ret;
 }
 
-int nds_io_getevents(struct nds_io_ctx *ctx, int min_nr,
-		     int nr, struct nds_io_event *events,
+static uint64_t monotonic_ns(void)
+{
+	struct timespec now;
+
+	clock_gettime(CLOCK_MONOTONIC, &now);
+	return (uint64_t)now.tv_sec * NS_PER_SEC + now.tv_nsec;
+}
+
+static int64_t remaining_ns(uint64_t deadline)
+{
+	uint64_t now;
+
+	if (!deadline)
+		return -1;
+	now = monotonic_ns();
+	return now < deadline ? (int64_t)(deadline - now) : 0;
+}
+
+int nds_io_getevents(struct nds_io_ctx *ctx, int min_nr, int nr, struct nds_io_event *events,
 		     struct timespec *timeout)
 {
-	struct p2p_getevents_param param = { 0 };
-	int ret;
+	int64_t timeout_ns = -1;
+	uint64_t deadline = 0;
+	struct timespec end, *end_ptr = NULL;
+	struct nds_wfb *wfb;
+	int got = 0, ret = 0;
 
-	if (!ctx)
-		return -EINVAL;
-	if (min_nr < 0 || nr < 0 || min_nr > nr)
+	if (!ctx || min_nr < 0 || nr < 0 || min_nr > nr)
 		return -EINVAL;
 	if (!nr)
 		return 0;
 	if (!events)
 		return -EINVAL;
-
-	/*
-	 * nds_io_event is binary-identical to p2p_io_event (48B); pass the
-	 * caller's buffer straight to the ioctl — no intermediate copy.
-	 */
-	param.min_nr = min_nr;
-	param.max_nr = nr;
 	if (timeout) {
 		if (timeout->tv_sec < 0 || timeout->tv_nsec < 0 ||
-		    timeout->tv_nsec >= 1000000000L ||
+		    (uint64_t)timeout->tv_nsec >= NS_PER_SEC ||
 		    (uint64_t)timeout->tv_sec >
-		    (uint64_t)(INT64_MAX - timeout->tv_nsec) /
-		    UINT64_C(1000000000))
+			    (INT64_MAX - (uint64_t)timeout->tv_nsec) / NS_PER_SEC)
 			return -EINVAL;
-		param.timeout_ns = (__s64)timeout->tv_sec * 1000000000LL +
-				   timeout->tv_nsec;
-	} else {
-		param.timeout_ns = -1;
+		timeout_ns = (uint64_t)timeout->tv_sec * NS_PER_SEC + timeout->tv_nsec;
 	}
-	param.events = (uint64_t)(uintptr_t)events;
 
-	ret = ioctl(ctx->p2p_fd, IOCTL_GET_IO_EVENTS, &param);
-	if (ret < 0) {
-		ret = -errno;
-		fprintf(stderr, "nds: getevents ioctl failed %d\n", ret);
-		return ret;
+	wfb = (struct nds_wfb *)(uintptr_t)atomic_load(&ctx->wfb);
+	if (!nds_wfb_busy(wfb))
+		return get_p2p_events(ctx, min_nr, nr, events, timeout_ns);
+
+	if (timeout) {
+		deadline = monotonic_ns() + timeout_ns;
+		end = (struct timespec) {
+			.tv_sec = deadline / NS_PER_SEC,
+			.tv_nsec = deadline % NS_PER_SEC,
+		};
+		end_ptr = &end;
 	}
-	return ret;
+
+	while (got < nr) {
+		int need = got < min_nr ? min_nr - got : 0;
+		int64_t slice = (int64_t)ctx->config->poll_us * 1000;
+		int64_t left;
+
+		if (atomic_load(&ctx->kern_inflight) <= 0) {
+			ret = nds_wfb_getevents(wfb, need, nr - got, events + got, end_ptr);
+			break;
+		}
+		if (!nds_wfb_busy(wfb)) {
+			ret = get_p2p_events(ctx, need, nr - got, events + got,
+					     remaining_ns(deadline));
+			break;
+		}
+
+		got += nds_wfb_getevents(wfb, 0, nr - got, events + got, NULL);
+		if (got == nr)
+			return got;
+		ret = get_p2p_events(ctx, 0, nr - got, events + got, 0);
+		if (ret < 0)
+			break;
+		got += ret;
+		left = remaining_ns(deadline);
+		if (got >= min_nr || !left)
+			return got;
+		if (!nds_wfb_busy(wfb) || atomic_load(&ctx->kern_inflight) <= 0)
+			continue;
+
+		if (left >= 0 && left < slice)
+			slice = left;
+		ret = get_p2p_events(ctx, 1, nr - got, events + got, slice);
+		if (ret < 0)
+			break;
+		got += ret;
+		if (got == nr)
+			return got;
+	}
+	return ret < 0 ? (got ? got : ret) : got + ret;
 }

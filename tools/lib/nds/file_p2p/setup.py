@@ -13,11 +13,12 @@ file_p2p_module = Extension(
 
 nds_module = Extension(
     "nds",
-    sources=["nds_api.c", "py_nds_api.c", "p2p_common.c"],
+    sources=["nds_api.c", "nds_write_fb.c", "nds_acl.c", "py_nds_api.c", "p2p_common.c"],
     include_dirs=[UAPI_DIR],
-    depends=["nds_api.h", "nds_api_internal.h", UAPI_HDR, "p2p_common.h"],
+    depends=["nds_api.h", "nds_api_internal.h", "nds_write_fb.h", "nds_acl.h",
+             UAPI_HDR, "p2p_common.h"],
     extra_compile_args=["-Wall", "-Wextra", "-pthread"],
-    extra_link_args=["-pthread"],
+    extra_link_args=["-pthread", "-ldl"],
 )
 
 setup(
