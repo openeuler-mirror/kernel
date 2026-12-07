@@ -15366,6 +15366,15 @@ L:	linux-input@vger.kernel.org
 S:	Maintained
 F:	drivers/input/touchscreen/novatek-nvt-ts.c
 
+NPU DIRECT STORAGE (NDS)
+M:	Hou Tao <houtao1@huawei.com>
+S:	Supported
+F:	Documentation/admin-guide/nds.rst
+F:	drivers/nds/
+F:	include/uapi/linux/p2p_dev_uapi.h
+F:	tools/include/uapi/linux/p2p_dev_uapi.h
+F:	tools/lib/nds/
+
 NSDEPS
 M:	Matthias Maennich <maennich@google.com>
 S:	Maintained
