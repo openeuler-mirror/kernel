@@ -1765,8 +1765,7 @@ int rns_log_save_event(struct rns_area *area, const struct rns_catalog_event *ev
 		       struct rns_log_index **index)
 {
 	struct rns_persist_reader reader = { .area = area,
-					     .chain_id = event->chain_id,
-					     .chain_bound = true };
+					     .chain_id = event->chain_id };
 	int ret;
 
 	*index = NULL;
@@ -1785,20 +1784,10 @@ static int rns_reader_round(const struct rns_persist_reader *reader, u64 event, 
 			    struct rns_round *round)
 {
 	struct rns_persist_area *store = rns_area_storage(reader->area);
-	struct rns_event_cursor cursor = {};
 	struct file *parent;
 	u64 chain = reader->chain_id;
 	int ret;
 
-	if (!reader->chain_bound) {
-		while (!(ret = rns_visible_next(store, NULL, &cursor, round)))
-			if (le64_to_cpu(round->disk.event) == event) {
-				chain = le64_to_cpu(round->disk.chain);
-				break;
-			}
-		if (ret)
-			return ret;
-	}
 	parent = rns_round_parent(store, chain, false);
 	if (IS_ERR(parent))
 		return PTR_ERR(parent);
@@ -1857,7 +1846,6 @@ struct rns_log_index *rns_persist_index_open(const struct rns_persist_reader *re
 		ret = rns_reader_round(&index->reader, event_id, &file, &round);
 		if (!ret) {
 			index->reader.chain_id = le64_to_cpu(round.disk.chain);
-			index->reader.chain_bound = true;
 			rns_store_put(file);
 		}
 	}
@@ -1892,8 +1880,7 @@ struct rns_log_index *rns_persist_index_area(struct rns_area *area)
 struct rns_log_index *rns_persist_index_current(struct rns_log_ref *ref)
 {
 	struct rns_persist_reader reader = { .area = ref->location.area,
-					     .chain_id = ref->location.chain_id,
-					     .chain_bound = true };
+					     .chain_id = ref->location.chain_id };
 
 	return rns_persist_index_open(&reader, reader.area, ref->location.event_id);
 }
@@ -1963,7 +1950,6 @@ int rns_persist_event_read(const struct rns_persist_reader *reader, u64 chain_id
 	int ret;
 
 	scope.chain_id = chain_id;
-	scope.chain_bound = true;
 	mutex_lock(&store->lock);
 	ret = rns_reader_round(&scope, event_id, &file, &round);
 	if (!ret) {
@@ -2102,8 +2088,7 @@ int rns_log_read(struct rns_log_ref *ref, u64 offset, void *buffer, size_t lengt
 	struct rns_disk_block *block = rns_store_alloc(sizeof(*block));
 	struct rns_disk_record *d;
 	struct rns_persist_reader reader = { .area = ref->location.area,
-					     .chain_id = ref->location.chain_id,
-					     .chain_bound = true };
+					     .chain_id = ref->location.chain_id };
 	struct rns_manifest_record row;
 	struct rns_round round;
 	struct file *file;
@@ -2240,7 +2225,6 @@ int rns_persist_prepare_directories(struct rns_log_index *index)
 	}
 	while (!(ret = rns_round_next(store, NULL, &cursor, &round, false))) {
 		reader = index->reader;
-		reader.chain_bound = true;
 		reader.chain_id = le64_to_cpu(round.disk.chain);
 		ret = rns_reader_round(&reader, le64_to_cpu(round.disk.event), &file, &round);
 		if (ret)
@@ -4337,7 +4321,7 @@ static int rns_manifest_aux(const struct rns_disk_block *block, u32 *tasks)
 static int rns_manifest_validate(struct rns_area *area, struct rns_disk_block *block)
 {
 	struct rns_persist_area *store = rns_area_storage(area);
-	struct rns_persist_reader reader = { .area = area, .chain_bound = true };
+	struct rns_persist_reader reader = { .area = area };
 	struct rns_round round;
 	struct file *file, *parent;
 	u64 at, event, generation, end, baseline, count = 0, expected[2];
