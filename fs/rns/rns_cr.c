@@ -4479,12 +4479,9 @@ rns_restore_refresh(struct rns_chain *chain,
 {
 	struct rns_restore_selection *selection;
 	struct rns_history *history;
-	int ret;
 
-	ret = rns_restore_gate_wait(original->area,
-				    original->session ? chain : NULL, ktime_get());
-	if (ret)
-		return ERR_PTR(ret);
+	rns_restore_gate_wait(original->area,
+			      original->session ? chain : NULL, ktime_get());
 
 	mutex_lock(&rns_cr_control);
 	history = rns_history_find(chain);
@@ -5024,10 +5021,8 @@ rns_replay_prepare(struct rns_chain *chain,
 	    !rns_task_is_replayer() || !rns_cr_release_wq)
 		return ERR_PTR(-EINVAL);
 	area = rns_chain_area(chain);
-	ret = rns_restore_gate_wait(area, selection->session ? chain : NULL,
-				    ktime_get());
-	if (ret)
-		return ERR_PTR(ret);
+	rns_restore_gate_wait(area, selection->session ? chain : NULL,
+			      ktime_get());
 	mutex_lock(&rns_cr_control);
 	if (selection->target && (rns_event_unsafe(selection->target) ||
 				  selection->target->discarding || selection->target->exports)) {

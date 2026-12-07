@@ -1756,8 +1756,6 @@ int rns_log_save(struct rns_log_item *item, struct rns_log_ref **stored)
 	};
 	memcpy(event.label, view.label, sizeof(event.label));
 	ret = rns_save_one(view.area, &event, &view, item, NULL, stored, NULL);
-	if (ret && IS_ERR(*stored))
-		*stored = NULL;
 	return ret;
 }
 
@@ -4173,11 +4171,7 @@ int rns_log_flush(struct rns_area *area, struct rns_catalog *catalog,
 	if (ret)
 		goto free;
 	for (at = 0; at < info->events; at++) {
-		ret = rns_cr_catalog_event(catalog, at, &event);
-		if (ret != 1) {
-			ret = ret < 0 ? ret : -ENODATA;
-			goto free;
-		}
+		rns_cr_catalog_event(catalog, at, &event);
 		if (event.closed)
 			continue;
 		ret = rns_save_one(area, &event, NULL, NULL, NULL, NULL, NULL);
