@@ -98,6 +98,8 @@ static void cpu_probe_common(struct cpuinfo_loongarch *c)
 	elf_hwcap = HWCAP_LOONGARCH_CPUCFG;
 
 	config = read_cpucfg(LOONGARCH_CPUCFG1);
+	if (config & CPUCFG1_IOCSR)
+		c->options |= LOONGARCH_CPU_IOCSR;
 	if (config & CPUCFG1_MSGINT)
 		c->options |= LOONGARCH_CPU_MSGINT;
 
