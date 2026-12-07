@@ -2863,6 +2863,8 @@ void mpam_reset_class(struct mpam_class *class)
 	struct mpam_msc_ris *ris;
 	struct mpam_component *comp;
 
+	lockdep_assert_cpus_held();
+
 	idx = srcu_read_lock(&mpam_srcu);
 	list_for_each_entry_rcu(comp, &class->components, class_list) {
 		memset(comp->cfg, 0, resctrl_arch_get_num_closid(NULL) * sizeof(*comp->cfg));
@@ -2870,8 +2872,8 @@ void mpam_reset_class(struct mpam_class *class)
 		list_for_each_entry_rcu(ris, &comp->ris, comp_list) {
 			mutex_lock(&ris->msc->lock);
 			mpam_touch_msc(ris->msc, mpam_reset_ris, ris);
-			mutex_unlock(&ris->msc->lock);
 			ris->in_reset_state = true;
+			mutex_unlock(&ris->msc->lock);
 		}
 	}
 	srcu_read_unlock(&mpam_srcu, idx);
@@ -2900,10 +2902,12 @@ static irqreturn_t mpam_disable_thread(int irq, void *dev_id)
 
 	mpam_unregister_irqs();
 
+	cpus_read_lock();
 	idx = srcu_read_lock(&mpam_srcu);
 	list_for_each_entry_rcu(class, &mpam_classes, classes_list)
 		mpam_reset_class(class);
 	srcu_read_unlock(&mpam_srcu, idx);
+	cpus_read_unlock();
 
 	return IRQ_HANDLED;
 }
