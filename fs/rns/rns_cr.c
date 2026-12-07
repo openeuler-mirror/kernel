@@ -6542,7 +6542,7 @@ static int rns_cr_restore_point_serialized(struct rns_chain *chain,
 	struct rns_area *area;
 	bool conflict = false, created = false;
 	size_t filled, total;
-	int ret = 0, report;
+	int ret = 0;
 
 	*result = (struct rns_restore_result) {};
 	area = rns_chain_area(chain);
@@ -6613,11 +6613,7 @@ static int rns_cr_restore_point_serialized(struct rns_chain *chain,
 	request->result.error = ret;
 	mutex_unlock(&rns_cr_control);
 report:
-	report = rns_restore_request_report(request, 0, killed, capacity, &filled, &total);
-	if (report) {
-		rns_restore_request_retire_done(request);
-		return report;
-	}
+	rns_restore_request_report(request, 0, killed, capacity, &filled, &total);
 	request->result.killed_count = total;
 	*result = request->result;
 	ret = input->action == RNS_RESTORE_QUERY ? 0 : result->error;
