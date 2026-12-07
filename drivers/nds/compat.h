@@ -24,6 +24,8 @@
 #include "compat_ubuntu.h"
 #elif defined(P2P_COMPAT_OPENEULER)
 #include "compat_openeuler.h"
+#elif defined(P2P_COMPAT_KYLIN)
+#include "compat_kylin.h"
 #else
 #include "compat_vanilla.h"
 #endif
