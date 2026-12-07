@@ -143,8 +143,6 @@ void rns_area_history_changed(struct rns_area *area)
 {
 	u64 previous, next;
 
-	if (!area)
-		return;
 	do {
 		previous = atomic64_read(&rns_list_serial);
 		if (previous == U64_MAX) {
@@ -462,8 +460,6 @@ static struct rns_main *rns_main_alloc_flags(struct task_struct *task, gfp_t gfp
 {
 	struct rns_main *main;
 
-	if (!rns_gc_wq)
-		return ERR_PTR(-EAGAIN);
 	main = rns_tcc_alloc(sizeof(*main), gfp);
 	if (!main)
 		return ERR_PTR(-ENOMEM);
@@ -543,14 +539,11 @@ static void rns_relation_publish(struct rns_main *main, struct rns_chain *chain,
 	list_add_tail(&relation->chain_node, &chain->relations);
 }
 
-static int rns_relation_link(struct rns_main *main, struct rns_chain *chain,
-			     struct rns_relation *relation)
+static void rns_relation_link(struct rns_main *main, struct rns_chain *chain,
+			      struct rns_relation *relation)
 {
-	if (chain->area->task_users == U64_MAX)
-		return -EOVERFLOW;
 	chain->area->task_users++;
 	rns_relation_publish(main, chain, relation);
-	return 0;
 }
 
 static int rns_main_index_prepare(struct rns_main *candidate,
@@ -588,17 +581,8 @@ static int rns_main_attach(struct rns_chain *chain, struct rns_main *candidate)
 		return ret;
 	relation = rns_relation_find(main, chain);
 	if (!relation) {
-		if (!candidate->prepared) {
-			candidate->prepared = rns_relation_alloc(GFP_NOWAIT);
-			if (!candidate->prepared) {
-				ret = -ENOMEM;
-				goto undo_index;
-			}
-		}
 		relation = candidate->prepared;
-		ret = rns_relation_link(main, chain, relation);
-		if (ret)
-			goto undo_index;
+		rns_relation_link(main, chain, relation);
 		candidate->prepared = NULL;
 	}
 	relation->roles |= RNS_TASK_MAIN;
@@ -617,12 +601,6 @@ static int rns_main_attach(struct rns_chain *chain, struct rns_main *candidate)
 	if (main != candidate)
 		rns_main_put(candidate);
 	return 0;
-undo_index:
-	if (inserted) {
-		xa_erase(&rns_main_index, (unsigned long)main->task);
-		main->indexed = false;
-	}
-	return ret;
 }
 
 static void rns_main_detach(struct rns_chain *chain)
@@ -703,8 +681,6 @@ int rns_seed_map_attach(int map_fd, u64 manager_generation)
 {
 	struct bpf_map *map;
 
-	if (!manager_generation)
-		return -EINVAL;
 	map = rns_attribution_map_get(map_fd);
 	if (IS_ERR(map))
 		return PTR_ERR(map);
@@ -996,9 +972,7 @@ static int rns_seed_prepare(struct task_struct *task, struct rns_chain *chain,
 		target = rns_relation_find(main, chain);
 		if (!target) {
 			target = candidate->prepared;
-			ret = rns_relation_link(main, chain, target);
-			if (ret)
-				goto undo;
+			rns_relation_link(main, chain, target);
 			candidate->prepared = NULL;
 		}
 	}
@@ -1152,14 +1126,6 @@ rns_tcc_pending_task(struct rns_area *area, struct rns_chain *scope)
 	if (!area || (scope && scope->area != area))
 		return ERR_PTR(-EINVAL);
 	spin_lock_irqsave(&rns_tcc_lock, flags);
-	if (area->retired || area->deleting || (scope && scope->retired)) {
-		task = ERR_PTR(-ESRCH);
-		goto out;
-	}
-	if (!area->gate.frozen && !(scope && scope->gate.frozen)) {
-		task = ERR_PTR(-EINVAL);
-		goto out;
-	}
 	list_for_each_entry(chain, &area->chains, siblings) {
 		if (scope && chain != scope)
 			continue;
@@ -1184,19 +1150,15 @@ int rns_tcc_fill_registered(struct rns_chain *const *chains, size_t count,
 	struct rns_registered_task *item;
 	struct rns_chain *chain;
 	unsigned long flags;
-	size_t i, j;
+	size_t i;
 	int ret = 0;
 
-	if (filled)
-		*filled = 0;
-	if (total)
-		*total = 0;
-	if (!filled || !total || (count && !chains) || (capacity && !out))
-		return -EINVAL;
+	*filled = 0;
+	*total = 0;
 	spin_lock_irqsave(&rns_tcc_lock, flags);
 	for (i = 0; i < count; i++) {
 		chain = chains[i];
-		if (!chain || !chain->handle || chain->retired || chain->area->retired) {
+		if (!chain->handle || chain->retired || chain->area->retired) {
 			ret = -ESRCH;
 			goto out;
 		}
@@ -1204,17 +1166,7 @@ int rns_tcc_fill_registered(struct rns_chain *const *chains, size_t count,
 			ret = -EAGAIN;
 			goto out;
 		}
-		for (j = 0; j < i; j++) {
-			if (chain == chains[j]) {
-				ret = -EINVAL;
-				goto out;
-			}
-		}
 		list_for_each_entry(relation, &chain->relations, chain_node) {
-			if (rns_relation_pending(relation)) {
-				ret = -EAGAIN;
-				goto out;
-			}
 			if (relation->roles & RNS_TASK_FIXED_KILL)
 				(*total)++;
 		}
@@ -1273,18 +1225,12 @@ int rns_seed_submit(const struct rns_task_set *tasks, struct rns_chain *chain,
 	u32 tid;
 	int ret;
 
-	if (!submitted)
-		return -EINVAL;
 	*submitted = 0;
-	if (!tasks || !tasks->count || !manager_generation)
-		return -EINVAL;
 	ret = rns_seed_binding(chain, &entry.request);
 	if (ret)
 		return ret;
 	for (i = 0; i < tasks->count; i++) {
 		task = tasks->tasks[i];
-		if (!task)
-			return -EINVAL;
 		if (READ_ONCE(task->flags) & PF_EXITING)
 			return -ESRCH;
 	}
@@ -1383,8 +1329,6 @@ struct rns_area *rns_area_alloc(u64 area_id, kuid_t owner)
 {
 	struct rns_area *area;
 
-	if (!uid_valid(owner))
-		return ERR_PTR(-EINVAL);
 	area = rns_tcc_alloc(sizeof(*area), GFP_KERNEL);
 	if (!area)
 		return ERR_PTR(-ENOMEM);
@@ -1476,10 +1420,6 @@ const struct path *rns_area_root(const struct rns_area *area)
 int rns_area_install_inputs(struct rns_area *area, struct rns_policy *policy,
 			    struct file *workspace)
 {
-	if (!area || !policy || !policy->config)
-		return -EINVAL;
-	if (area->aid || area->policy || area->workspace)
-		return -EALREADY;
 	refcount_inc(&policy->refs);
 	area->policy = policy;
 	area->exclusions_ready = !policy->config->excl_count &&
@@ -1610,18 +1550,9 @@ int rns_area_set_excl(struct rns_area *area, const struct path *root)
 			ret = -ENOMEM;
 			goto out;
 		}
-		ret = rns_path_exclusion_prepare(root, cursor, &entry->view,
-						 entry->name, PATH_MAX);
-		if (ret)
-			goto out;
-		entry->length = strnlen(entry->name, PATH_MAX);
-		if (!entry->view.mnt || !entry->view.dentry ||
-		    !entry->length || entry->length == PATH_MAX || *entry->name != '/') {
-			ret = -EIO;
-			goto out;
-		}
-		while (entry->length > 1 && entry->name[entry->length - 1] == '/')
-			entry->name[--entry->length] = '\0';
+		rns_path_exclusion_prepare(root, cursor, &entry->view,
+					   entry->name);
+		entry->length = strlen(entry->name);
 		cursor += strlen(cursor) + 1;
 	}
 	spin_lock_irqsave(&rns_tcc_lock, flags);
@@ -1648,15 +1579,10 @@ int rns_exclusions_export(const struct rns_exclusions *rules, u32 index,
 {
 	const struct rns_exclusion *entry;
 
-	if (!view)
-		return -EINVAL;
 	*view = (struct rns_exclusion_view) {};
 	if (!rules || index >= rules->count)
 		return 0;
 	entry = &rules->entries[index];
-	if (!entry->view.mnt || !entry->view.dentry || !entry->name ||
-	    !entry->length || entry->length >= PATH_MAX)
-		return -EIO;
 	view->view = &entry->view;
 	view->name = entry->name;
 	view->length = entry->length;
@@ -1669,10 +1595,7 @@ rns_exclusions_rebuild(const struct rns_exclusion_view *views, u32 count)
 	struct rns_exclusions *rules;
 	struct rns_exclusion *entry;
 	u32 i;
-	int ret = -EINVAL;
 
-	if (count > RNS_EXCL_MAX || (count && !views))
-		return ERR_PTR(-EINVAL);
 	if (!count)
 		return NULL;
 	rules = rns_tcc_alloc(struct_size(rules, entries, count), GFP_KERNEL);
@@ -1682,18 +1605,10 @@ rns_exclusions_rebuild(const struct rns_exclusion_view *views, u32 count)
 	rules->count = count;
 	INIT_RCU_WORK(&rules->release, rns_exclusions_release);
 	for (i = 0; i < count; i++) {
-		if (!views[i].view || !views[i].view->mnt || !views[i].view->dentry ||
-		    !views[i].name || !views[i].length || views[i].length >= PATH_MAX ||
-		    views[i].name[0] != '/' ||
-		    strnlen(views[i].name, views[i].length + 1) != views[i].length ||
-		    (views[i].length > 1 && views[i].name[views[i].length - 1] == '/'))
-			goto fail;
 		entry = &rules->entries[i];
 		entry->name = rns_tcc_alloc(views[i].length + 1, GFP_KERNEL);
-		if (!entry->name) {
-			ret = -ENOMEM;
+		if (!entry->name)
 			goto fail;
-		}
 		memcpy(entry->name, views[i].name, views[i].length + 1);
 		entry->length = views[i].length;
 		entry->view = *views[i].view;
@@ -1702,15 +1617,13 @@ rns_exclusions_rebuild(const struct rns_exclusion_view *views, u32 count)
 	return rules;
 fail:
 	rns_exclusions_put(rules);
-	return ERR_PTR(ret);
+	return ERR_PTR(-ENOMEM);
 }
 
 bool rns_exclusions_match(const struct rns_exclusions *rules, const char *name)
 {
 	u32 i;
 
-	if (!rules || !name || *name != '/')
-		return false;
 	for (i = 0; i < rules->count; i++) {
 		const struct rns_exclusion *entry = &rules->entries[i];
 
@@ -1875,8 +1788,6 @@ rns_chain_alloc_private(struct rns_area *area, u64 chain_id,
 {
 	struct rns_chain *chain;
 
-	if (!area)
-		return ERR_PTR(-EINVAL);
 	chain = rns_tcc_alloc(sizeof(*chain), GFP_KERNEL);
 	if (!chain)
 		return ERR_PTR(-ENOMEM);
@@ -1906,13 +1817,12 @@ rns_chain_alloc_private(struct rns_area *area, u64 chain_id,
 /**
  * rns_chain_publish_named - atomically commit a prepared child and alias
  * @chain: private prepared chain
- * @expected_event_id: actual OPEN identity, or zero for inactive reconstruction
  * @key: successful instance identity
  * @remap: preallocated candidate, consumed on success only
  *
  * Return: Zero/errno; every fallible step precedes visible publication.
  */
-static int rns_chain_publish_named(struct rns_chain *chain, u64 expected_event_id,
+static int rns_chain_publish_named(struct rns_chain *chain,
 				   struct rns_chain_key *key,
 				   struct rns_area_remap *remap)
 {
@@ -1920,17 +1830,11 @@ static int rns_chain_publish_named(struct rns_chain *chain, u64 expected_event_i
 	unsigned long flags;
 	int aid, handle, ret = 0;
 
-	if (!chain || !key)
-		return -EINVAL;
 	area = chain->area;
 	idr_preload(GFP_KERNEL);
 	spin_lock_irqsave(&rns_tcc_lock, flags);
 	if (chain->handle) {
 		ret = -EALREADY;
-		goto out;
-	}
-	if (!!chain->main != !!expected_event_id) {
-		ret = -EINVAL;
 		goto out;
 	}
 	if (chain->retired || area->retired || area->deleting) {
@@ -1946,10 +1850,6 @@ static int rns_chain_publish_named(struct rns_chain *chain, u64 expected_event_i
 		ret = rns_area_remap_check_locked(remap->from, remap->to, remap->owner);
 		if (ret)
 			goto out;
-	}
-	if (rns_cr_chain_current(chain) != expected_event_id) {
-		ret = -EAGAIN;
-		goto out;
 	}
 	existing = rns_area_find(area->area_id);
 	if ((existing && existing != area) ||
@@ -2008,7 +1908,7 @@ out:
 int rns_chain_publish_recovered(struct rns_chain *chain,
 				struct rns_chain_key *key)
 {
-	return rns_chain_publish_named(chain, 0, key, NULL);
+	return rns_chain_publish_named(chain, key, NULL);
 }
 
 struct rns_chain *rns_tcc_chain_in_area(struct rns_area *area, u64 chain_id)
@@ -2016,8 +1916,6 @@ struct rns_chain *rns_tcc_chain_in_area(struct rns_area *area, u64 chain_id)
 	struct rns_chain *chain;
 	unsigned long flags;
 
-	if (!area)
-		return NULL;
 	spin_lock_irqsave(&rns_tcc_lock, flags);
 	chain = rns_chain_find(area, chain_id);
 	if (chain)
@@ -2031,8 +1929,6 @@ struct rns_chain *rns_chain_recover(struct rns_area *area, u64 chain_id)
 	struct rns_chain *chain;
 	unsigned long flags;
 
-	if (!area)
-		return ERR_PTR(-EINVAL);
 	spin_lock_irqsave(&rns_tcc_lock, flags);
 	if (area->retired) {
 		chain = ERR_PTR(-ESRCH);
@@ -2059,8 +1955,6 @@ struct rns_chain *rns_chain_create_named(struct rns_area *area, u64 chain_id,
 	u64 event;
 	int ret;
 
-	if (!area || !main || !policy)
-		return ERR_PTR(-EINVAL);
 	chain = rns_tcc_chain_in_area(area, chain_id);
 	if (!chain) {
 		chain = rns_chain_alloc_private(area, chain_id, main);
@@ -2068,7 +1962,7 @@ struct rns_chain *rns_chain_create_named(struct rns_area *area, u64 chain_id,
 			return chain;
 		ret = rns_cr_chain_prepare(chain, policy, &event);
 		if (!ret)
-			ret = rns_chain_publish_named(chain, event, &key, remap);
+			ret = rns_chain_publish_named(chain, &key, remap);
 		if (!ret)
 			return chain;
 		rns_chain_put(chain);
@@ -2148,8 +2042,6 @@ bool rns_tcc_event_unload(struct rns_chain *chain, u64 event_id,
 	unsigned long flags, key;
 	bool removed = false;
 
-	if (!chain || !event_id || !unload)
-		return false;
 	spin_lock_irqsave(&rns_tcc_lock, flags);
 	if (!chain->handle || chain->retired || chain->area->deleting ||
 	    chain->pending_forks || chain->pending_ipc)
@@ -2203,8 +2095,6 @@ static int rns_chain_activate_named(struct rns_chain *chain,
 	unsigned long flags;
 	int ret;
 
-	if (!chain || !main || !expected_event_id)
-		return -EINVAL;
 	spin_lock_irqsave(&rns_tcc_lock, flags);
 	if (!chain->handle)
 		ret = -ESRCH;
@@ -2341,16 +2231,11 @@ static void rns_pending_target_remove(struct rns_relation *target)
 
 int rns_chain_exit(struct rns_chain *chain, enum rns_chain_end mode)
 {
-	struct rns_relation *relation, *next;
 	unsigned long flags;
 	bool removed = false;
 	int ret = mode == RNS_CHAIN_INACTIVE ? -ESRCH :
 		mode == RNS_CHAIN_EXIT ? 0 : -EALREADY;
 
-	if ((unsigned int)mode > RNS_CHAIN_REMOVE)
-		return -EINVAL;
-	if (!chain)
-		return ret;
 	spin_lock_irqsave(&rns_tcc_lock, flags);
 	if (chain->area->deleting) {
 		ret = -EBUSY;
@@ -2360,12 +2245,6 @@ int rns_chain_exit(struct rns_chain *chain, enum rns_chain_end mode)
 		ret = -EBUSY;
 	} else if (chain->handle) {
 		rns_main_detach(chain);
-		if (mode == RNS_CHAIN_REMOVE) {
-			list_for_each_entry_safe(relation, next, &chain->relations, chain_node) {
-				rns_pending_target_remove(relation);
-				rns_relation_clear(relation, ~0U);
-			}
-		}
 		removed = mode == RNS_CHAIN_REMOVE ||
 			  (mode == RNS_CHAIN_EXIT && !chain->gate.inflight &&
 			   list_empty(&chain->prewrite_list) &&
@@ -2424,8 +2303,6 @@ int rns_area_reclaim(struct rns_area *area)
 	bool changed = false, retry, frozen;
 	int ret;
 
-	if (!area)
-		return -EINVAL;
 	spin_lock_irqsave(&rns_tcc_lock, flags);
 	if (!area->aid || area->retired) {
 		ret = -EALREADY;
@@ -2568,8 +2445,6 @@ void rns_area_freeze(struct rns_area *area)
 {
 	unsigned long flags;
 
-	if (!area)
-		return;
 	spin_lock_irqsave(&rns_tcc_lock, flags);
 	area->prewrite_stopping = false;
 	area->gate.frozen = true;
@@ -2582,8 +2457,6 @@ void rns_area_prewrite_stop_freeze(struct rns_area *area)
 {
 	unsigned long flags;
 
-	if (!area)
-		return;
 	spin_lock_irqsave(&rns_tcc_lock, flags);
 	area->prewrite_stopping = true;
 	area->prewrite_stop_saved = false;
@@ -2598,8 +2471,6 @@ void rns_area_prewrite_stop_saved(struct rns_area *area)
 	unsigned long flags;
 	bool saved = false;
 
-	if (!area)
-		return;
 	spin_lock_irqsave(&rns_tcc_lock, flags);
 	if (!area->retired && area->gate.frozen && area->prewrite_stopping) {
 		area->prewrite_stop_saved = true;
@@ -2614,8 +2485,6 @@ void rns_area_unfreeze(struct rns_area *area)
 {
 	unsigned long flags;
 
-	if (!area)
-		return;
 	spin_lock_irqsave(&rns_tcc_lock, flags);
 	if (!area->deleting) {
 		area->gate.frozen = false;
@@ -2630,8 +2499,6 @@ void rns_chain_freeze(struct rns_chain *chain)
 {
 	unsigned long flags;
 
-	if (!chain)
-		return;
 	spin_lock_irqsave(&rns_tcc_lock, flags);
 	chain->gate.frozen = true;
 	spin_unlock_irqrestore(&rns_tcc_lock, flags);
@@ -2642,29 +2509,11 @@ void rns_chain_unfreeze(struct rns_chain *chain)
 {
 	unsigned long flags;
 
-	if (!chain)
-		return;
 	spin_lock_irqsave(&rns_tcc_lock, flags);
 	chain->gate.frozen = false;
 	spin_unlock_irqrestore(&rns_tcc_lock, flags);
 	wake_up_all(&chain->gate.wait);
 	wake_up_all(&chain->area->gate.wait);
-}
-
-/**
- * rns_replayer_matches_locked - check the executor's exact registered scope
- * @chain: held chain with the metadata lock held
- * Return: True for this area-wide executor or this single-chain executor.
- */
-static bool rns_replayer_matches_locked(struct rns_chain *chain)
-{
-	struct rns_replayer_context *context;
-
-	if (chain->area->replayer != current)
-		return false;
-	context = xa_load(&rns_replayers, (unsigned long)current);
-	return context && context->area == chain->area &&
-		(!context->chain || context->chain == chain);
 }
 
 /**
@@ -2676,8 +2525,7 @@ static int rns_gate_enter_locked(struct rns_chain *chain)
 {
 	if (!chain || !chain->handle || chain->retired || chain->area->retired)
 		return -ESRCH;
-	if ((chain->gate.frozen || chain->area->gate.frozen) &&
-	    !rns_replayer_matches_locked(chain))
+	if (chain->gate.frozen || chain->area->gate.frozen)
 		return -EAGAIN;
 	if (chain->gate.inflight == U64_MAX || chain->area->gate.inflight == U64_MAX)
 		return -EOVERFLOW;
@@ -2692,8 +2540,6 @@ static int rns_gate_enter_locked(struct rns_chain *chain)
  */
 static void rns_gate_exit_locked(struct rns_chain *chain)
 {
-	if (!chain || !chain->gate.inflight || !chain->area->gate.inflight)
-		return;
 	chain->gate.inflight--;
 	chain->area->gate.inflight--;
 }
@@ -2713,8 +2559,6 @@ void rns_gate_exit(struct rns_chain *chain)
 {
 	unsigned long flags;
 
-	if (!chain)
-		return;
 	spin_lock_irqsave(&rns_tcc_lock, flags);
 	rns_gate_exit_locked(chain);
 	spin_unlock_irqrestore(&rns_tcc_lock, flags);
@@ -2807,8 +2651,6 @@ int rns_tcc_prewrite_current_tag(struct rns_seed_value *tag)
 	unsigned long flags;
 	int ret = 0;
 
-	if (!tag)
-		return -EINVAL;
 	memset(tag, 0, sizeof(*tag));
 	spin_lock_irqsave(&rns_tcc_lock, flags);
 	main = xa_load(&rns_main_index, (unsigned long)current);
@@ -2826,11 +2668,7 @@ struct rns_prewrite *rns_tcc_prewrite_current_file(struct file *file,
 {
 	int present;
 
-	if (!file || !tag)
-		return ERR_PTR(-EINVAL);
 	present = rns_tcc_prewrite_current_tag(tag);
-	if (present < 0)
-		return ERR_PTR(present);
 	if (present) {
 		struct rns_chain *chain = rns_tcc_resolve(tag);
 		bool excluded = false;
@@ -2917,8 +2755,6 @@ void rns_tcc_prewrite_cancel_end(struct rns_area *area, bool success)
 {
 	unsigned long flags;
 
-	if (!area)
-		return;
 	spin_lock_irqsave(&rns_tcc_lock, flags);
 	if (area->prewrite_canceling) {
 		if (!success && area->gate.frozen && !area->retired)
@@ -3025,10 +2861,6 @@ static int rns_tcc_prewrite_release(struct rns_prewrite *prewrite, bool abandon)
 	unsigned long flags;
 	int result = 0, ret;
 
-	if (IS_ERR_OR_NULL(prewrite))
-		return -EINVAL;
-	if (abandon && prewrite->task != current)
-		return -EPERM;
 	chain = prewrite->chain;
 	area = chain->area;
 retry:
@@ -3040,10 +2872,6 @@ retry:
 		if (ret)
 			return ret;
 		goto retry;
-	}
-	if (!area->prewrites || list_empty(&prewrite->node)) {
-		spin_unlock_irqrestore(&rns_tcc_lock, flags);
-		return -EIO;
 	}
 	if (abandon && prewrite->revoked)
 		result = 1;
@@ -3184,12 +3012,6 @@ rns_tcc_fork_prepare(struct task_struct *child, const struct rns_seed_value *tag
 		goto unlock;
 	if (!snapshot.event_id)
 		snapshot.event_id = rns_cr_chain_current(chain);
-	ret = -ENOENT;
-	if (!snapshot.event_id)
-		goto unlock;
-	ret = -EOVERFLOW;
-	if (chain->pending_forks == U64_MAX || chain->area->task_users == U64_MAX)
-		goto unlock;
 	ret = rns_gate_enter_locked(chain);
 	if (ret)
 		goto unlock;
@@ -3222,7 +3044,6 @@ int rns_tcc_fork_commit(struct rns_fork_reservation *reservation,
 	struct rns_relation *relation;
 	struct rns_seed_value snapshot;
 	unsigned long flags;
-	void *previous;
 	int ret;
 
 	if (tag)
@@ -3243,14 +3064,7 @@ int rns_tcc_fork_commit(struct rns_fork_reservation *reservation,
 		goto unlock;
 	/* The reserved slot makes this replacement allocation-free. */
 	main->task = get_task_struct(child);
-	previous = xa_store(&rns_main_index, reservation->key, main, GFP_NOWAIT);
-	if (IS_ERR(previous)) {
-		main->task = NULL;
-		ret = PTR_ERR(previous);
-		spin_unlock_irqrestore(&rns_tcc_lock, flags);
-		put_task_struct(child);
-		return ret;
-	}
+	xa_store(&rns_main_index, reservation->key, main, GFP_NOWAIT);
 	main->indexed = true;
 	relation = main->prepared;
 	rns_relation_publish(main, reservation->chain, relation);
@@ -3273,8 +3087,6 @@ void rns_tcc_fork_release(struct rns_fork_reservation *reservation)
 	struct rns_chain *chain;
 	unsigned long flags;
 
-	if (!reservation)
-		return;
 	chain = reservation->chain;
 	spin_lock_irqsave(&rns_tcc_lock, flags);
 	if (reservation->candidate) {
@@ -3302,8 +3114,6 @@ static int rns_ipc_admit(struct rns_chain *chain)
 
 	if (chain->gate.frozen || chain->area->gate.frozen)
 		return -EAGAIN;
-	if (chain->pending_ipc == U64_MAX)
-		return -EOVERFLOW;
 	ret = rns_gate_enter_locked(chain);
 	if (!ret) {
 		chain->pending_ipc++;
@@ -3493,9 +3303,7 @@ rns_tcc_ipc_begin(struct task_struct *peer, const struct rns_seed_value *source,
 	target = rns_relation_find(main, chain);
 	if (!target) {
 		target = candidate->prepared;
-		ret = rns_relation_link(main, chain, target);
-		if (ret)
-			goto undo_index;
+		rns_relation_link(main, chain, target);
 		candidate->prepared = NULL;
 	}
 	value.task_start_time = peer->start_time;
@@ -3560,8 +3368,6 @@ void rns_tcc_ipc_end(struct rns_ipc_publication *publication)
 {
 	unsigned long flags;
 
-	if (!publication)
-		return;
 	if (publication->main) {
 		spin_lock_irqsave(&rns_tcc_lock, flags);
 		publication->main->ipc_busy = false;
@@ -3579,8 +3385,6 @@ int rns_replayer_enter(struct rns_area *area, struct rns_chain *chain)
 	unsigned long flags;
 	int ret;
 
-	if (!area || (chain && chain->area != area))
-		return -EINVAL;
 	context = rns_tcc_alloc(sizeof(*context), GFP_KERNEL);
 	if (!context)
 		return -ENOMEM;
@@ -3588,10 +3392,7 @@ int rns_replayer_enter(struct rns_area *area, struct rns_chain *chain)
 	ret = xa_reserve(&rns_replayers, (unsigned long)current, GFP_KERNEL);
 	if (ret)
 		goto out;
-	if (!try_module_get(THIS_MODULE)) {
-		ret = -ENODEV;
-		goto out_reservation;
-	}
+	__module_get(THIS_MODULE);
 	spin_lock_irqsave(&rns_tcc_lock, flags);
 	if (!area->aid || area->retired || area->deleting ||
 	    (chain && (!chain->handle || chain->retired)) ||
@@ -3606,22 +3407,17 @@ int rns_replayer_enter(struct rns_area *area, struct rns_chain *chain)
 		context->task = get_task_struct(current);
 		context->area = area;
 		context->chain = chain;
-		ret = xa_err(xa_store(&rns_replayers, (unsigned long)current,
-				      context, GFP_NOWAIT));
-		if (!ret) {
-			refcount_inc(&area->refs);
-			if (chain)
-				refcount_inc(&chain->refs);
-			WRITE_ONCE(area->replayer, current);
-		}
+		/* No allocation is needed to replace the reserved entry. */
+		xa_store(&rns_replayers, (unsigned long)current, context, GFP_NOWAIT);
+		refcount_inc(&area->refs);
+		if (chain)
+			refcount_inc(&chain->refs);
+		WRITE_ONCE(area->replayer, current);
 	}
 	spin_unlock_irqrestore(&rns_tcc_lock, flags);
 	if (!ret)
 		return 0;
-	if (context->task)
-		put_task_struct(context->task);
 	module_put(THIS_MODULE);
-out_reservation:
 	xa_release(&rns_replayers, (unsigned long)current);
 out:
 	rns_tcc_free(context);
@@ -3654,8 +3450,6 @@ int rns_replayer_leave(struct rns_area *area)
 	unsigned long flags;
 	int ret = 0;
 
-	if (!area)
-		return -EINVAL;
 	spin_lock_irqsave(&rns_tcc_lock, flags);
 	if (area->replayer && area->replayer != current)
 		ret = -EPERM;
@@ -3672,8 +3466,6 @@ void rns_replayer_task_exit(struct task_struct *task)
 	struct rns_replayer_context *context;
 	unsigned long flags;
 
-	if (!task)
-		return;
 	rcu_read_lock();
 	if (!xa_load(&rns_replayers, (unsigned long)task)) {
 		rcu_read_unlock();
@@ -3748,8 +3540,6 @@ int rns_tcc_prewrite_stop_wait(struct rns_area *area, ktime_t deadline)
 	ktime_t remaining;
 	int ret;
 
-	if (!area)
-		return -EINVAL;
 	for (;;) {
 		ret = rns_prewrite_stop_status(area);
 		if (ret != -EINPROGRESS)
@@ -3773,8 +3563,6 @@ static int rns_gate_wait_common(struct rns_area *area, struct rns_chain *chain,
 	wait_queue_head_t *queue;
 	int ret;
 
-	if (!area || (chain && chain->area != area))
-		return -EINVAL;
 	queue = chain ? &chain->gate.wait : &area->gate.wait;
 	deadline = min(deadline, rns_gate_deadline());
 	for (;;) {
@@ -3829,11 +3617,7 @@ int rns_tcc_area_fill_chains(struct rns_area *area, struct rns_chain **out,
 	unsigned long flags;
 	int pass, ret = 0;
 
-	if (!count)
-		return -EINVAL;
 	*count = (struct rns_chain_count){};
-	if (!area || (capacity && !out))
-		return -EINVAL;
 	spin_lock_irqsave(&rns_tcc_lock, flags);
 	if (area->retired) {
 		ret = -ESRCH;
@@ -3872,8 +3656,6 @@ void rns_tcc_snapshot_put(struct rns_chain **out, size_t filled)
 
 int rns_tcc_init(void)
 {
-	if (rns_gc_wq)
-		return -EALREADY;
 	rns_gc_wq = alloc_workqueue("rns_tcc", WQ_UNBOUND | WQ_MEM_RECLAIM, 0);
 	return rns_gc_wq ? 0 : -ENOMEM;
 }
@@ -3892,10 +3674,6 @@ int rns_area_prepare_storage(struct rns_area *area)
 {
 	struct rns_persist_area *store;
 
-	if (!area || !area->policy)
-		return -EINVAL;
-	if (area->aid || area->storage)
-		return -EALREADY;
 	store = rns_persist_area_alloc(area->policy->storage, area->area_id, area->owner);
 	if (IS_ERR(store))
 		return PTR_ERR(store);
@@ -3985,45 +3763,30 @@ struct rns_kill_plan {
  * rns_kill_scope - validate the complete selected set under metadata lock
  * @area: held parent
  * @scope: selected child or NULL
- * @chains: held selected set
+ * @chains: fixed, unique selected set of the frozen scope
  * @count: actual selected count
  * @retained: allow already retired empty chains in an existing fixed snapshot
  *
- * Return: Zero or the first malformed, retired, unfrozen or incomplete error.
+ * Context: The restore request pins the scope and holds area->management.
+ * Return: Zero or the first deleting, retired or incomplete error.
  */
 static int rns_kill_scope(struct rns_area *area, struct rns_chain *scope,
 			  struct rns_chain *const *chains, size_t count, bool retained)
 {
 	struct rns_chain *chain;
 	unsigned long flags;
-	size_t i, j, observed = 0;
+	size_t i;
 	int ret = 0;
 
-	if (!area || (count && !chains) || (scope && scope->area != area))
-		return -EINVAL;
 	spin_lock_irqsave(&rns_tcc_lock, flags);
 	if (area->deleting) {
 		ret = -EBUSY;
 		goto out;
 	}
-	if (!area->aid || area->retired || (scope && scope->retired)) {
-		ret = -ESRCH;
-		goto out;
-	}
-	if (!(scope ? scope->gate.frozen || area->gate.frozen : area->gate.frozen) ||
-	    (scope && (count != 1 || chains[0] != scope))) {
-		ret = -EINVAL;
-		goto out;
-	}
-	for (i = 0; i < count; i++) {
-		if (!chains[i] || chains[i]->area != area ||
-		    (!retained && (!chains[i]->handle || chains[i]->retired))) {
-			ret = -ESRCH;
-			goto out;
-		}
-		for (j = 0; j < i; j++) {
-			if (chains[j] == chains[i]) {
-				ret = -EINVAL;
+	if (!retained) {
+		for (i = 0; i < count; i++) {
+			if (!chains[i]->handle || chains[i]->retired) {
+				ret = -ESRCH;
 				goto out;
 			}
 		}
@@ -4036,10 +3799,7 @@ static int rns_kill_scope(struct rns_area *area, struct rns_chain *scope,
 				ret = -EAGAIN;
 				goto out;
 			}
-			observed++;
 		}
-		if (!retained && observed != count)
-			ret = -EAGAIN;
 	}
 out:
 	spin_unlock_irqrestore(&rns_tcc_lock, flags);
@@ -4256,8 +4016,6 @@ int rns_tcc_kill_select(struct rns_kill_plan *plan, const bool *selected, size_t
 	struct rns_kill_group *group;
 	size_t i, j, k;
 
-	if (!plan || !selected || count != plan->count)
-		return -EINVAL;
 	for (i = 0; i < plan->group_count; i++) {
 		plan->groups[i].wanted = false;
 		plan->groups[i].other = false;
@@ -4266,15 +4024,12 @@ int rns_tcc_kill_select(struct rns_kill_plan *plan, const bool *selected, size_t
 		item = &plan->items[i];
 		if (READ_ONCE(item->task->exit_state))
 			continue;
+		/* Preparation recorded a chain and group for every item. */
 		for (j = 0; j < count && plan->chains[j] != item->chain; j++)
 			;
-		if (j == count)
-			return -ESTALE;
 		for (k = 0; k < plan->group_count &&
 		     plan->groups[k].leader != item->leader; k++)
 			;
-		if (k == plan->group_count)
-			return -ESTALE;
 		group = &plan->groups[k];
 		if (selected[j])
 			group->wanted = true;
@@ -4304,8 +4059,6 @@ static int rns_tcc_kill_execute(struct rns_kill_plan *plan, ktime_t *deadline,
 	size_t i;
 	int ret;
 
-	if (!plan || !deadline)
-		return -EINVAL;
 	ret = rns_kill_scope(plan->area, plan->scope, plan->chains, plan->count, true);
 	if (ret)
 		return ret;
@@ -4333,7 +4086,7 @@ static int rns_tcc_kill_execute(struct rns_kill_plan *plan, ktime_t *deadline,
 		    rns_kill_group_done(group->leader))
 			continue;
 		ret = rns_tracing_kill_group(group->leader, plan->items, plan->members,
-					     plan->signal_members, plan->members);
+					     plan->signal_members);
 		if (ret) {
 			if (ret == -ESRCH && rns_kill_group_done(group->leader))
 				continue;
@@ -4377,7 +4130,7 @@ int rns_tcc_kill_run_until(struct rns_kill_plan *plan, ktime_t deadline)
 
 size_t rns_tcc_kill_capacity(const struct rns_kill_plan *plan)
 {
-	return plan ? plan->group_count : 0;
+	return plan->group_count;
 }
 
 int rns_tcc_kill_report_range(struct rns_kill_plan *plan, size_t offset,
@@ -4387,12 +4140,8 @@ int rns_tcc_kill_report_range(struct rns_kill_plan *plan, size_t offset,
 	struct rns_kill_group *group;
 	size_t i;
 
-	if (!filled || !total)
-		return -EINVAL;
 	*filled = 0;
 	*total = 0;
-	if (!plan || (capacity && !out))
-		return -EINVAL;
 	for (i = 0; i < plan->group_count; i++) {
 		group = &plan->groups[i];
 		if (!group->sent || !rns_kill_group_done(group->leader))
@@ -4412,8 +4161,6 @@ struct pid *rns_tcc_kill_report_pid(struct rns_kill_plan *plan, size_t offset)
 	struct rns_kill_group *group;
 	size_t i;
 
-	if (!plan)
-		return NULL;
 	for (i = 0; i < plan->group_count; i++) {
 		group = &plan->groups[i];
 		if (!group->sent || !rns_kill_group_done(group->leader))

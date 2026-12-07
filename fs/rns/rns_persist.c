@@ -160,7 +160,7 @@ struct rns_persist_area {
 	u64 id, incarnation, generation, count, digest[2], manifest_blocks;
 	struct rns_manifest_header highwater;
 	kuid_t owner;
-	bool admitted, fresh, discarded, deleting;
+	bool admitted, fresh, deleting;
 	struct rns_policy *policy;
 	struct rns_exclusions *rules;
 	/* At most one uncertain publication; retry syncs these exact bytes. */
@@ -628,8 +628,6 @@ int rns_persist_check_root(struct file *root)
 	bool first = true;
 	int ret = 0;
 
-	if (IS_ERR_OR_NULL(root))
-		return -EINVAL;
 	inode = file_inode(root);
 	if (sb_rdonly(inode->i_sb) || (root->f_path.mnt->mnt_flags & MNT_READONLY))
 		return -EROFS;
@@ -1396,12 +1394,9 @@ static struct rns_log_ref *rns_ref_new(struct rns_area *area, const struct rns_m
 	return ref;
 }
 
-int rns_log_describe(const struct rns_log_ref *ref, struct rns_log_location *location)
+void rns_log_describe(const struct rns_log_ref *ref, struct rns_log_location *location)
 {
-	if (IS_ERR_OR_NULL(ref) || !location)
-		return -EINVAL;
 	*location = ref->location;
-	return 0;
 }
 
 void rns_log_ref_discard(struct rns_log_ref *ref, bool reserved)
@@ -1559,10 +1554,6 @@ static int rns_save_one(struct rns_area *area, const struct rns_catalog_event *e
 	route = (void *)(record + 1);
 	mutex_lock(&store->lock);
 	if (batch && batch->file) {
-		if (view->order <= batch->last_order) {
-			ret = -ESTALE;
-			goto unlock;
-		}
 		parent = get_file(batch->parent);
 		file = get_file(batch->file);
 		round = batch->after;
@@ -1749,12 +1740,8 @@ int rns_log_save(struct rns_log_item *item, struct rns_log_ref **stored)
 	struct rns_log_view view;
 	int ret;
 
-	if (!stored)
-		return -EINVAL;
 	*stored = NULL;
-	ret = rns_cr_log_view(item, &view);
-	if (ret)
-		return ret;
+	rns_cr_log_view(item, &view);
 	event = (struct rns_catalog_event){
 		.chain_id = view.chain_id,
 		.event_id = view.event_id,
@@ -1778,8 +1765,7 @@ int rns_log_save_event(struct rns_area *area, const struct rns_catalog_event *ev
 		       struct rns_log_index **index)
 {
 	struct rns_persist_reader reader = { .area = area,
-					     .chain_id = event->chain_id,
-					     .chain_bound = true };
+					     .chain_id = event->chain_id };
 	int ret;
 
 	*index = NULL;
@@ -1798,20 +1784,10 @@ static int rns_reader_round(const struct rns_persist_reader *reader, u64 event, 
 			    struct rns_round *round)
 {
 	struct rns_persist_area *store = rns_area_storage(reader->area);
-	struct rns_event_cursor cursor = {};
 	struct file *parent;
 	u64 chain = reader->chain_id;
 	int ret;
 
-	if (!reader->chain_bound) {
-		while (!(ret = rns_visible_next(store, NULL, &cursor, round)))
-			if (le64_to_cpu(round->disk.event) == event) {
-				chain = le64_to_cpu(round->disk.chain);
-				break;
-			}
-		if (ret)
-			return ret;
-	}
 	parent = rns_round_parent(store, chain, false);
 	if (IS_ERR(parent))
 		return PTR_ERR(parent);
@@ -1870,7 +1846,6 @@ struct rns_log_index *rns_persist_index_open(const struct rns_persist_reader *re
 		ret = rns_reader_round(&index->reader, event_id, &file, &round);
 		if (!ret) {
 			index->reader.chain_id = le64_to_cpu(round.disk.chain);
-			index->reader.chain_bound = true;
 			rns_store_put(file);
 		}
 	}
@@ -1905,8 +1880,7 @@ struct rns_log_index *rns_persist_index_area(struct rns_area *area)
 struct rns_log_index *rns_persist_index_current(struct rns_log_ref *ref)
 {
 	struct rns_persist_reader reader = { .area = ref->location.area,
-					     .chain_id = ref->location.chain_id,
-					     .chain_bound = true };
+					     .chain_id = ref->location.chain_id };
 
 	return rns_persist_index_open(&reader, reader.area, ref->location.event_id);
 }
@@ -1976,7 +1950,6 @@ int rns_persist_event_read(const struct rns_persist_reader *reader, u64 chain_id
 	int ret;
 
 	scope.chain_id = chain_id;
-	scope.chain_bound = true;
 	mutex_lock(&store->lock);
 	ret = rns_reader_round(&scope, event_id, &file, &round);
 	if (!ret) {
@@ -2016,7 +1989,7 @@ int rns_persist_visit_event(const struct rns_persist_reader *reader, u64 event_i
 	return ret;
 }
 
-int rns_persist_record_next(const struct rns_persist_reader *reader, u64 event_id, bool reverse,
+int rns_persist_record_next(const struct rns_persist_reader *reader, u64 event_id,
 			    u64 *index, struct rns_manifest_record *record)
 {
 	struct rns_persist_area *store = rns_area_storage(reader->area);
@@ -2032,12 +2005,12 @@ int rns_persist_record_next(const struct rns_persist_reader *reader, u64 event_i
 	ret = rns_reader_round(reader, event_id, &file, &round);
 	if (ret)
 		goto out;
-	position = reverse ? le64_to_cpu(round.disk.tail) : 2;
+	position = le64_to_cpu(round.disk.tail);
 	if (*index) {
 		ret = rns_record_header(store, file, &round, *index, block, record);
 		if (ret)
 			goto put;
-		position = reverse ? record->previous : *index + record->length / RNS_DISK_BLOCK;
+		position = record->previous;
 	}
 	ret = !position || position >= le64_to_cpu(round.disk.end) ?
 		      -ENOENT :
@@ -2115,8 +2088,7 @@ int rns_log_read(struct rns_log_ref *ref, u64 offset, void *buffer, size_t lengt
 	struct rns_disk_block *block = rns_store_alloc(sizeof(*block));
 	struct rns_disk_record *d;
 	struct rns_persist_reader reader = { .area = ref->location.area,
-					     .chain_id = ref->location.chain_id,
-					     .chain_bound = true };
+					     .chain_id = ref->location.chain_id };
 	struct rns_manifest_record row;
 	struct rns_round round;
 	struct file *file;
@@ -2126,10 +2098,6 @@ int rns_log_read(struct rns_log_ref *ref, u64 offset, void *buffer, size_t lengt
 
 	if (!block)
 		return -ENOMEM;
-	ret = -EINVAL;
-	if (!length || length > PAGE_SIZE || offset > ref->location.payload_length ||
-	    length > ref->location.payload_length - offset)
-		goto free;
 	mutex_lock(&store->lock);
 	ret = rns_reader_round(&reader, ref->location.event_id, &file, &round);
 	if (ret)
@@ -2168,7 +2136,6 @@ put:
 	rns_store_put(file);
 unlock:
 	mutex_unlock(&store->lock);
-free:
 	rns_store_free(block, sizeof(*block));
 	return ret;
 }
@@ -2258,7 +2225,6 @@ int rns_persist_prepare_directories(struct rns_log_index *index)
 	}
 	while (!(ret = rns_round_next(store, NULL, &cursor, &round, false))) {
 		reader = index->reader;
-		reader.chain_bound = true;
 		reader.chain_id = le64_to_cpu(round.disk.chain);
 		ret = rns_reader_round(&reader, le64_to_cpu(round.disk.event), &file, &round);
 		if (ret)
@@ -2320,8 +2286,6 @@ rns_directory_find(struct rns_log_index *index, const struct rns_saved_identity 
 	int cmp;
 
 	index = rns_directory_owner(index);
-	if (!index || !index->directories_ready)
-		return NULL;
 	high = index->directory_count;
 	while (low < high) {
 		size_t middle = low + (high - low) / 2;
@@ -3081,11 +3045,7 @@ static int rns_config_matches(struct rns_persist_area *store, struct file *file,
 		goto out;
 	position += DIV_ROUND_UP(bytes, RNS_DISK_DATA);
 	for (i = 0; i < config->excl_count; i++) {
-		ret = rns_exclusions_export(rules, i, &rule);
-		if (ret != 1) {
-			ret = ret < 0 ? ret : -ENODATA;
-			goto out;
-		}
+		rns_exclusions_export(rules, i, &rule);
 		ret = rns_store_block(store, file, block, RNS_DISK_RULE, 0, position++, 1,
 				      0, false);
 		if (ret)
@@ -3356,6 +3316,7 @@ int rns_persist_init(void)
 
 	BUILD_BUG_ON(sizeof(struct rns_disk_block) != RNS_DISK_BLOCK);
 	BUILD_BUG_ON(sizeof(struct rns_disk_record) > RNS_DISK_DATA);
+	BUILD_BUG_ON(sizeof(struct rns_disk_cold_cleared) > RNS_DISK_DATA);
 	ret = rns_budget_workspace_charge(rns_persist_workspace_bytes());
 	if (ret)
 		return ret;
@@ -3612,13 +3573,8 @@ int rns_log_restore_commit(struct rns_area *area, const struct rns_restore *requ
 		done->tasks[i].pid = NULL;
 	}
 	done->saved = *completion->saved;
-	for (i = 0; i < selection->count; i++) {
-		ret = completion->member(completion->context, i, &members[i]);
-		if (ret != 1) {
-			ret = ret < 0 ? ret : -ESTALE;
-			return ret;
-		}
-	}
+	for (i = 0; i < selection->count; i++)
+		completion->member(completion->context, i, &members[i]);
 	for (i = 0; i < done->saved.result.killed_count; i++) {
 		ret = completion->killed(completion->context, i, &done->tasks[i].saved,
 					 &done->tasks[i].pid);
@@ -3635,11 +3591,7 @@ int rns_log_restore_commit(struct rns_area *area, const struct rns_restore *requ
 	if (ret)
 		goto unlock;
 	for (i = 0; i < completion->saved->chain_count; i++) {
-		ret = completion->chain(completion->context, i, &chain, &baseline);
-		if (ret != 1) {
-			ret = ret < 0 ? ret : -ESTALE;
-			goto unlock;
-		}
+		completion->chain(completion->context, i, &chain, &baseline);
 		ret = rns_chain_save(store, chain, baseline);
 		if (ret)
 			goto unlock;
@@ -4369,7 +4321,7 @@ static int rns_manifest_aux(const struct rns_disk_block *block, u32 *tasks)
 static int rns_manifest_validate(struct rns_area *area, struct rns_disk_block *block)
 {
 	struct rns_persist_area *store = rns_area_storage(area);
-	struct rns_persist_reader reader = { .area = area, .chain_bound = true };
+	struct rns_persist_reader reader = { .area = area };
 	struct rns_round round;
 	struct file *file, *parent;
 	u64 at, event, generation, end, baseline, count = 0, expected[2];
@@ -5077,10 +5029,9 @@ static struct file *rns_cold_commit(struct rns_persist_area *store, struct rns_d
 		ret = -EBADMSG;
 		goto out;
 	}
-	ret = rns_store_block(store, NULL, block, RNS_DISK_COLD_CLEARED, 0, 0,
-			      store->generation, sizeof(*disk), true);
-	if (ret)
-		goto out;
+	/* The stopped-state block supplied the validated nonzero generation. */
+	rns_store_block(store, NULL, block, RNS_DISK_COLD_CLEARED, 0, 0,
+			store->generation, sizeof(*disk), true);
 	disk = (void *)block->data;
 	*disk = (struct rns_disk_cold_cleared) {
 		.directory_ino = cpu_to_le64(inode->i_ino),
@@ -5207,10 +5158,6 @@ int rns_log_discard(struct rns_area *area, bool *changed)
 
 	*changed = false;
 	mutex_lock(&store->lock);
-	if (store->discarded) {
-		ret = 0;
-		goto out;
-	}
 	if (rns_round_held(store, 0, true)) {
 		ret = -EBUSY;
 		goto out;
@@ -5304,7 +5251,6 @@ remove_directory:
 	ret = rns_store_remove(store->root, store->directory);
 	if (!ret) {
 		store->admitted = false;
-		store->discarded = true;
 		store->gc_needed = false;
 	}
 out:

@@ -180,8 +180,6 @@ void rns_budget_status(struct rns_budget_status *status)
 {
 	unsigned long flags;
 
-	if (!status)
-		return;
 	spin_lock_irqsave(&rns_budget_lock, flags);
 	*status = (struct rns_budget_status) {
 		.data_limit = rns_data_limit, .data_used = rns_data_used,
@@ -239,7 +237,7 @@ static int rns_budget_try_reserve(u64 bytes, struct rns_budget_ticket *ticket,
 	bool kick = false, wake = false;
 	int ret = 0;
 
-	if (!ticket || ticket->remaining)
+	if (ticket->remaining)
 		return -EINVAL;
 	if (!bytes) {
 		ticket->kind = kind;
@@ -315,7 +313,7 @@ int rns_budget_ticket_consume(struct rns_budget_ticket *ticket, u64 bytes)
 	u64 *reserved, *used;
 	int ret = 0;
 
-	if (!ticket || (unsigned int)ticket->kind > RNS_BUDGET_META ||
+	if ((unsigned int)ticket->kind > RNS_BUDGET_META ||
 	    bytes > ticket->remaining)
 		return -EINVAL;
 	spin_lock_irqsave(&rns_budget_lock, flags);
@@ -340,7 +338,7 @@ void rns_budget_ticket_cancel(struct rns_budget_ticket *ticket)
 	u64 *reserved;
 	bool changed = false;
 
-	if (!ticket || !ticket->remaining)
+	if (!ticket->remaining)
 		return;
 	spin_lock_irqsave(&rns_budget_lock, flags);
 	if (WARN_ON_ONCE((unsigned int)ticket->kind > RNS_BUDGET_META))
@@ -396,7 +394,6 @@ static void *rns_budget_meta_alloc(size_t bytes, gfp_t gfp)
 	struct rns_budget_ticket ticket = {};
 	size_t reserved = kmalloc_size_roundup(bytes);
 	void *pointer;
-	int ret;
 
 	if (reserved < bytes || rns_budget_meta_try_reserve(reserved, &ticket))
 		return NULL;
@@ -406,12 +403,8 @@ static void *rns_budget_meta_alloc(size_t bytes, gfp_t gfp)
 		rns_budget_allocator_failed(RNS_BUDGET_META);
 		return NULL;
 	}
-	ret = rns_budget_ticket_consume(&ticket, ksize(pointer));
+	rns_budget_ticket_consume(&ticket, ksize(pointer));
 	rns_budget_ticket_cancel(&ticket);
-	if (ret) {
-		kfree(pointer);
-		return NULL;
-	}
 	return pointer;
 }
 
@@ -461,7 +454,6 @@ void *rns_budget_kvzalloc(size_t bytes, gfp_t gfp)
 	struct rns_budget_kv_header *header;
 	size_t total, reserved, charged;
 	void *pointer;
-	int ret;
 
 	if (!bytes)
 		return ZERO_SIZE_PTR;
@@ -476,12 +468,8 @@ void *rns_budget_kvzalloc(size_t bytes, gfp_t gfp)
 		return NULL;
 	}
 	charged = is_vmalloc_addr(pointer) ? PAGE_ALIGN(total) : ksize(pointer);
-	ret = rns_budget_ticket_consume(&ticket, charged);
+	rns_budget_ticket_consume(&ticket, charged);
 	rns_budget_ticket_cancel(&ticket);
-	if (ret) {
-		kvfree(pointer);
-		return NULL;
-	}
 	header = pointer;
 	header->charged = charged;
 	return (char *)pointer + RNS_BUDGET_KV_HEADER;
@@ -515,8 +503,6 @@ void rns_budget_allocator_failed(enum rns_budget_class kind)
 	unsigned long flags;
 	u64 *failures;
 
-	if ((unsigned int)kind > RNS_BUDGET_META)
-		return;
 	spin_lock_irqsave(&rns_budget_lock, flags);
 	failures = kind == RNS_BUDGET_DATA ?
 		&rns_data_allocator_failures : &rns_meta_allocator_failures;
@@ -576,10 +562,6 @@ int rns_budget_data_wait(u64 bytes, u64 epoch)
 	if (ret) {
 		spin_unlock_irqrestore(&rns_budget_lock, flags);
 		return ret < 0 ? ret : 0;
-	}
-	if (rns_budget_data_waiters == U64_MAX) {
-		spin_unlock_irqrestore(&rns_budget_lock, flags);
-		return -EOVERFLOW;
 	}
 	rns_budget_data_waiters++;
 	rns_data_pressure = true;
@@ -696,8 +678,7 @@ void rns_capture_preimage_release(struct rns_preimage *image)
 	INIT_LIST_HEAD(&image->blocks);
 }
 
-void rns_cr_capture_alloc_failed(struct rns_chain *chain)
+void rns_cr_capture_alloc_failed(void)
 {
-	if (chain)
-		rns_budget_kick();
+	rns_budget_kick();
 }

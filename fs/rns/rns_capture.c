@@ -251,7 +251,7 @@ static void rns_signal_unregister(void)
 
 int rns_tracing_kill_group(struct task_struct *leader,
 			   const struct rns_registered_task *items, size_t count,
-			   struct task_struct **members, size_t capacity)
+			   struct task_struct **members)
 {
 	struct rns_signal_guard guard = {
 		.sender = current, .leader = leader, .members = members,
@@ -261,8 +261,6 @@ int rns_tracing_kill_group(struct task_struct *leader,
 	size_t i;
 	int ret = -ESRCH;
 
-	if (!leader || !items || !count || !members || capacity < count)
-		return -EINVAL;
 	if (!READ_ONCE(rns_signal_ready))
 		return -EOPNOTSUPP;
 	for (i = 0; i < count; i++) {
@@ -320,11 +318,7 @@ int rns_capture_task_tag(struct task_struct *task, struct rns_seed_value *value)
 	struct rns_tag_query query = { .error = -EOPNOTSUPP, .owner = task };
 	int ret;
 
-	if (!value)
-		return -EINVAL;
 	*value = (struct rns_seed_value) {};
-	if (!task)
-		return -EINVAL;
 	ret = rns_capture_tag_query(task, &query);
 	barrier();
 	if (!ret)
@@ -350,8 +344,6 @@ int rns_capture_scope_enter(const struct rns_seed_value *tag,
 	u64 event_id = 0;
 	int ret;
 
-	if (!scope)
-		return -EINVAL;
 	*scope = (struct rns_capture_scope) {};
 	chain = rns_tcc_resolve(tag);
 	if (IS_ERR_OR_NULL(chain))
@@ -396,8 +388,6 @@ int rns_capture_prewrite_enter(struct rns_prewrite *prewrite, struct file *file,
 	u64 selector, event_id = 0;
 	int ret;
 
-	if (!scope || scope->chain || scope->event)
-		return -EINVAL;
 	ret = rns_tcc_prewrite_selector(prewrite, &selector);
 	if (ret)
 		return ret;
@@ -418,7 +408,7 @@ int rns_capture_prewrite_enter(struct rns_prewrite *prewrite, struct file *file,
 
 void rns_capture_prewrite_leave(struct rns_capture_scope *scope)
 {
-	if (!scope || !scope->chain)
+	if (!scope->chain)
 		return;
 	rns_cr_capture_unpin(scope->event);
 	*scope = (struct rns_capture_scope){};
@@ -426,7 +416,7 @@ void rns_capture_prewrite_leave(struct rns_capture_scope *scope)
 
 void rns_capture_scope_leave(struct rns_capture_scope *scope)
 {
-	if (!scope || !scope->chain)
+	if (!scope->chain)
 		return;
 	rns_cr_capture_unpin(scope->event);
 	rns_gate_exit(scope->chain);
@@ -529,11 +519,8 @@ static struct rns_inode_serial *rns_serial_get(struct inode *inode, bool try_onl
 	candidate = rns_budget_kzalloc(sizeof(*candidate), gfp);
 	if (!candidate)
 		return ERR_PTR(-ENOMEM);
-	candidate->inode = igrab(inode);
-	if (!candidate->inode) {
-		rns_budget_kfree(candidate);
-		return ERR_PTR(-ESTALE);
-	}
+	ihold(inode);
+	candidate->inode = inode;
 	sema_init(&candidate->semaphore, 1);
 	candidate->users = 1;
 	spin_lock_irqsave(&rns_serial_lock, flags);
@@ -709,9 +696,6 @@ static bool rns_pwrite_snapshot_misses(struct rns_pwrite_window *w)
 			return false;
 		w->misses[cpu] = rns_pwrite_read_misses(link->prog, cpu);
 	}
-	if (w->miss_capacity != READ_ONCE(nr_cpu_ids) ||
-	    !cpumask_equal(&w->possible_mask, cpu_possible_mask))
-		return false;
 	return true;
 }
 
@@ -722,9 +706,6 @@ static bool rns_pwrite_misses_unchanged(const struct rns_pwrite_window *w)
 	if (!w->miss_link || !w->miss_link->prog ||
 	    !w->miss_link->prog->stats || !w->misses)
 		return false;
-	if (w->miss_capacity != READ_ONCE(nr_cpu_ids) ||
-	    !cpumask_equal(&w->possible_mask, cpu_possible_mask))
-		return false;
 	for_each_cpu(cpu, &w->possible_mask) {
 		if (cpu >= w->miss_capacity ||
 		    w->misses[cpu] !=
@@ -732,9 +713,6 @@ static bool rns_pwrite_misses_unchanged(const struct rns_pwrite_window *w)
 			return false;
 		}
 	}
-	if (w->miss_capacity != READ_ONCE(nr_cpu_ids) ||
-	    !cpumask_equal(&w->possible_mask, cpu_possible_mask))
-		return false;
 	return true;
 }
 
@@ -945,14 +923,6 @@ static void rns_pwrite_sys_enter(void *unused, struct pt_regs *regs, long nr)
 	}
 	w = rns_budget_kzalloc(sizeof(*w), GFP_ATOMIC);
 	spin_lock_irqsave(&rns_pwrite_window_lock, flags);
-	if (test_bit(pid, rns_pwrite_active_bits)) {
-		set_bit(pid, rns_pwrite_failure_bits);
-		spin_unlock_irqrestore(&rns_pwrite_window_lock, flags);
-		rns_budget_kfree(w);
-		if (file)
-			fput(file);
-		return;
-	}
 	if (!try_module_get(THIS_MODULE)) {
 		spin_unlock_irqrestore(&rns_pwrite_window_lock, flags);
 		rns_budget_kfree(w);
@@ -1013,10 +983,6 @@ static void rns_pwrite_window_end(struct task_struct *task)
 	if (w) {
 		rns_pwrite_window_disarm(w, true);
 		rns_budget_ticket_cancel(&w->truncate_data);
-		if (w->truncate_serial) {
-			up(&w->truncate_serial->semaphore);
-			rns_serial_put(w->truncate_serial);
-		}
 		if (w->file)
 			fput(w->file);
 		put_task_struct(w->task);
@@ -1049,10 +1015,6 @@ static int rns_pwrite_trace_init(void)
 		goto free_bits;
 	}
 	for_each_kernel_tracepoint(rns_pwrite_find_tracepoint, NULL);
-	if (!rns_pwrite_sys_enter_tp || !rns_pwrite_sys_exit_tp) {
-		ret = -EOPNOTSUPP;
-		goto free_bits;
-	}
 	ret = tracepoint_probe_register(rns_pwrite_sys_exit_tp,
 					rns_pwrite_sys_exit, NULL);
 	if (ret)
@@ -1101,13 +1063,11 @@ static void rns_pwrite_bits_fini(void)
  * @scope: owned synchronous admission
  * @record: owned prepared M4 record until final consumption
  * @serial: locked backing inode entry, released after record consumption
- * @held: effective scope owned by this state or its synchronous frame
  * @range: record uses the original range-operation contract
  * @executed: set only immediately before invoking the original method
  */
 struct rns_write_state {
 	struct rns_capture_scope scope;
-	const struct rns_capture_scope *held;
 	struct rns_write_record *record;
 	struct rns_inode_serial *serial;
 	bool range;
@@ -1126,7 +1086,7 @@ static void rns_write_finish(void *data, struct kiocb *iocb, long result)
 	struct rns_write_record *record = state->record;
 
 	if (!state->executed && result == -ENOMEM)
-		rns_cr_capture_alloc_failed(state->held->chain);
+		rns_cr_capture_alloc_failed();
 	if (record) {
 		if (state->range)
 			rns_cr_range_finish(record, state->executed, result, iocb->ki_pos,
@@ -1168,15 +1128,12 @@ static ssize_t rns_write_invoke(struct rns_write_state *state,
 	return result;
 }
 
-static int rns_preimage_bytes(u64 length, u64 *bytes)
+static u64 rns_preimage_bytes(u64 length)
 {
-	u64 blocks, rounded;
 	u64 payload = PAGE_SIZE - sizeof(struct rns_preimage_block);
 
-	if (check_add_overflow(length, payload - 1, &rounded))
-		return -EOVERFLOW;
-	blocks = div64_u64(rounded, payload);
-	return check_mul_overflow(blocks, (u64)PAGE_SIZE, bytes) ? -EOVERFLOW : 0;
+	/* Callers bound length to S64_MAX, so the page charge fits in u64. */
+	return div64_u64(length + payload - 1, payload) * PAGE_SIZE;
 }
 
 static int rns_preimage_capture(struct inode *source, struct file *file,
@@ -1246,7 +1203,6 @@ rns_write_prepare_once(struct kiocb *iocb, loff_t position, size_t length,
 	state->scope = scope;
 	state->range = !!range;
 	held = borrowed ? borrowed : &state->scope;
-	state->held = held;
 	if (range)
 		record = rns_cr_range_prepare(held->chain, held->event, range, gfp);
 	else
@@ -1259,9 +1215,6 @@ rns_write_prepare_once(struct kiocb *iocb, loff_t position, size_t length,
 	}
 	state->record = record;
 	inode = record->source;
-	ret = -EIO;
-	if (!inode || !S_ISREG(inode->i_mode))
-		goto cancel;
 	state->serial = rns_serial_get(inode, nowait, gfp);
 	if (IS_ERR(state->serial)) {
 		ret = PTR_ERR(state->serial);
@@ -1288,7 +1241,7 @@ cancel:
 	return ERR_PTR(ret);
 leave:
 	if (ret == -ENOMEM)
-		rns_cr_capture_alloc_failed(borrowed ? borrowed->chain : scope.chain);
+		rns_cr_capture_alloc_failed();
 	rns_capture_scope_leave(&scope);
 	return ERR_PTR(ret);
 }
@@ -1388,16 +1341,10 @@ rns_write_prepare(struct kiocb *iocb, loff_t position, size_t length,
 		clipped = start < size ? min_t(u64, length, size - start) : 0;
 		if (range && range->method == RNS_RANGE_CLONE && !length)
 			clipped = start < size ? size - start : 0;
-		ret = rns_preimage_bytes(clipped, &required);
-		if (ret)
-			return ERR_PTR(ret);
-		metadata = rns_cr_capture_record_bytes();
-		if (check_add_overflow(metadata,
-				       rns_budget_kvcharge(sizeof(*state)), &metadata) ||
-		    check_add_overflow(metadata,
-				       rns_budget_kvcharge(sizeof(struct rns_inode_serial)),
-				       &metadata))
-			return ERR_PTR(-EOVERFLOW);
+		required = rns_preimage_bytes(clipped);
+		metadata = rns_cr_capture_record_bytes() +
+			rns_budget_kvcharge(sizeof(*state)) +
+			rns_budget_kvcharge(sizeof(struct rns_inode_serial));
 		ret = rns_budget_meta_try_reserve(metadata, &meta);
 		if (ret)
 			return ERR_PTR(ret);
@@ -1474,8 +1421,6 @@ ssize_t rns_capture_write(struct file *file, const char __user *buffer,
 	struct kiocb sync, *iocb = &sync;
 	ssize_t result;
 
-	if (!original || !original->write)
-		return -EOPNOTSUPP;
 	if (current->flags & PF_IO_WORKER || rns_write_nested() || rns_task_is_replayer())
 		return original->write(file, buffer, count, position);
 	init_sync_kiocb(&sync, file);
@@ -1503,8 +1448,6 @@ ssize_t rns_capture_write_iter(struct kiocb *iocb, struct iov_iter *iter)
 	ssize_t result;
 
 	original = rns_capture_original(iocb->ki_filp);
-	if (!original || !original->write_iter)
-		return -EOPNOTSUPP;
 	/* Asynchronous writes keep their native callbacks and are not recorded. */
 	if (!is_sync_kiocb(iocb) || current->flags & PF_IO_WORKER ||
 	    rns_write_nested() || rns_task_is_replayer())
@@ -1572,8 +1515,6 @@ ssize_t rns_capture_splice_write(struct pipe_inode_info *pipe, struct file *file
 	unsigned long irqflags;
 	ssize_t result;
 
-	if (!original || !original->splice_write)
-		return -EOPNOTSUPP;
 	if (current->flags & PF_IO_WORKER || rns_write_nested() || rns_task_is_replayer())
 		return original->splice_write(pipe, file, position, length, flags);
 	result = rns_capture_task_tag(current, &tag);
@@ -1617,8 +1558,6 @@ long rns_capture_fallocate(struct file *file, int mode, loff_t offset,
 	bool executed = false;
 	long result;
 
-	if (!original || !original->fallocate)
-		return -EOPNOTSUPP;
 	if (current->flags & PF_IO_WORKER || rns_write_nested() || rns_task_is_replayer())
 		return original->fallocate(file, mode, offset, length);
 	result = rns_capture_task_tag(current, &tag);
@@ -1640,7 +1579,7 @@ long rns_capture_fallocate(struct file *file, int mode, loff_t offset,
 	if (IS_ERR_OR_NULL(record)) {
 		result = PTR_ERR_OR_ZERO(record);
 		if (result == -ENOMEM)
-			rns_cr_capture_alloc_failed(scope.chain);
+			rns_cr_capture_alloc_failed();
 		rns_capture_scope_leave(&scope);
 		return result ? result : original->fallocate(file, mode, offset, length);
 	}
@@ -1674,7 +1613,7 @@ long rns_capture_fallocate(struct file *file, int mode, loff_t offset,
 	spin_unlock_irqrestore(&rns_native_lock, flags);
 finish:
 	if (!executed && result == -ENOMEM)
-		rns_cr_capture_alloc_failed(scope.chain);
+		rns_cr_capture_alloc_failed();
 	rns_cr_fallocate_finish(record, executed, result,
 				record->source ? i_size_read(record->source) : 0);
 	if (serial) {
@@ -1830,8 +1769,6 @@ struct rns_range_hook {
 	unsigned long replacement;
 };
 
-static DEFINE_PER_CPU(bool, rns_range_redirecting);
-
 static struct rns_range_hook rns_range_hooks[] = {
 	{
 		.name = "vfs_copy_file_range",
@@ -1867,12 +1804,9 @@ static void notrace rns_range_redirect(unsigned long ip, unsigned long parent,
 	int ret;
 
 	preempt_disable_notrace();
-	if (this_cpu_read(rns_range_redirecting))
-		goto enable;
-	this_cpu_write(rns_range_redirecting, true);
 	if (current->flags & PF_IO_WORKER || rns_write_nested() || rns_task_is_replayer() ||
 	    !try_module_get(THIS_MODULE))
-		goto clear;
+		goto enable;
 	if (!S_ISREG(file_inode(output)->i_mode) ||
 	    rns_control_fs(file_inode(output)->i_sb))
 		goto put;
@@ -1889,8 +1823,6 @@ static void notrace rns_range_redirect(unsigned long ip, unsigned long parent,
 	}
 put:
 	module_put(THIS_MODULE);
-clear:
-	this_cpu_write(rns_range_redirecting, false);
 enable:
 	preempt_enable_notrace();
 }
@@ -2206,9 +2138,7 @@ static int rns_preimage_capture(struct inode *source, struct file *file,
 		goto out;
 	if (position < image->old_size)
 		image->length = min_t(u64, length, image->old_size - position);
-	ret = rns_preimage_bytes(image->length, &bytes);
-	if (ret)
-		goto out;
+	bytes = rns_preimage_bytes(image->length);
 	if (required)
 		*required = bytes;
 	if (!reserved) {
@@ -3265,8 +3195,6 @@ __bpf_kfunc void rns_kf_truncate_unframe(const struct path *path, long result)
 		goto unlock;
 	hash_del(&context->node);
 	spin_unlock_irqrestore(&rns_metadata_lock, flags);
-	if (context->truncate)
-		rns_truncate_complete(context, true, result);
 	queue_work(rns_completion_wq, &context->cleanup);
 	return;
 unlock:
@@ -3512,21 +3440,15 @@ static int rns_truncate_wait(struct mnt_idmap *idmap, struct dentry *dentry,
 		ret = rns_tcc_prewrite_validate_current(file, &window->tag);
 		if (ret)
 			return ret;
-		metadata = rns_cr_capture_record_bytes();
-		if (check_add_overflow(metadata,
-				       rns_budget_kvcharge(sizeof(*serial)), &metadata) ||
-		    (!context && check_add_overflow(metadata,
-				 rns_budget_kvcharge(sizeof(*context)), &metadata)))
-			return -EOVERFLOW;
+		metadata = rns_cr_capture_record_bytes() +
+			rns_budget_kvcharge(sizeof(*serial));
+		if (!context)
+			metadata += rns_budget_kvcharge(sizeof(*context));
 		ret = rns_budget_meta_try_reserve(metadata, &meta);
 		if (ret)
 			return ret;
 		old_size = i_size_read(inode);
-		ret = rns_preimage_bytes(size < old_size ? old_size - size : 0, &bytes);
-		if (ret) {
-			rns_budget_ticket_cancel(&meta);
-			return ret;
-		}
+		bytes = rns_preimage_bytes(size < old_size ? old_size - size : 0);
 		epoch = rns_budget_epoch();
 		ret = rns_budget_data_try_reserve(bytes, &window->truncate_data);
 		rns_budget_ticket_cancel(&meta);
@@ -3546,15 +3468,14 @@ static int rns_truncate_wait(struct mnt_idmap *idmap, struct dentry *dentry,
 			return PTR_ERR(serial);
 		}
 		old_size = i_size_read(inode);
-		ret = rns_preimage_bytes(size < old_size ? old_size - size : 0, &actual);
-		if (!ret && actual > window->truncate_data.remaining) {
+		actual = rns_preimage_bytes(size < old_size ? old_size - size : 0);
+		if (actual > window->truncate_data.remaining) {
 			up(&serial->semaphore);
 			rns_serial_put(serial);
 			rns_budget_ticket_cancel(&window->truncate_data);
 			continue;
 		}
-		if (!ret)
-			ret = rns_tcc_prewrite_validate_current(file, &window->tag);
+		ret = rns_tcc_prewrite_validate_current(file, &window->tag);
 		if (!ret) {
 			window->truncate_serial = serial;
 			window->truncate_inode = inode;
@@ -3843,7 +3764,7 @@ __bpf_kfunc int rns_kf_capture_error(const void *value, u32 value__sz, int error
 	memcpy(&tag, value, sizeof(tag));
 	chain = rns_tcc_resolve(&tag);
 	if (!IS_ERR_OR_NULL(chain)) {
-		rns_cr_capture_alloc_failed(chain);
+		rns_cr_capture_alloc_failed();
 		rns_chain_put(chain);
 	}
 	return error;
@@ -4415,12 +4336,8 @@ int rns_tracing_register(void)
 
 	if (rns_kfuncs_registered)
 		return 0;
-#if IS_ENABLED(CONFIG_DEBUG_INFO_BTF_MODULES)
 	if (!THIS_MODULE->btf_data || !THIS_MODULE->btf_data_size)
 		return -EOPNOTSUPP;
-#else
-	return -EOPNOTSUPP;
-#endif
 	/* LSM and TRACING share one kfunc hook; register this set only once. */
 	ret = register_btf_kfunc_id_set(BPF_PROG_TYPE_LSM, &rns_kfunc_set);
 	if (ret)
@@ -4474,8 +4391,6 @@ int rns_lifecycle_init(void)
 	struct rns_task_tracepoints tracepoints = {};
 	int ret;
 
-	if (rns_exit_tracepoint)
-		return -EALREADY;
 	for_each_kernel_tracepoint(rns_find_task_tracepoints, &tracepoints);
 	if (!tracepoints.exit || !tracepoints.exec)
 		return -EOPNOTSUPP;
@@ -4556,8 +4471,6 @@ int rns_tracing_scope_barrier(struct rns_area *area, struct rns_chain *scope)
 	struct rns_seed_value value;
 	int ret;
 
-	if (!area)
-		return -EINVAL;
 	if (scope && rns_chain_retired(scope))
 		return -ESRCH;
 	if (!READ_ONCE(rns_exit_tracepoint) || !READ_ONCE(rns_signal_ready))

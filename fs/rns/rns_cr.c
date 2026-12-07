@@ -249,11 +249,10 @@ struct rns_replay {
 /**
  * struct rns_restore_request - one immutable target and its retained progress
  * @node: registry membership under history control
- * @discard_node: temporary membership while an explicit disposal owns execute
- * @execute: serializes calls; never acquired while waiting under history control
+ * @discard_node: temporary membership in a private disposal list
  * @chain: owned original instance, protecting its parent and preliminary pins
  * @input: immutable selector and request identity; no user addresses retained
- * @result: last confirmed report, protected by execute
+ * @result: restore progress and last reported status
  * @selection: owned original boundary, replaced only by its drained refresh
  * @chains: complete owned M2 snapshot, kept stable through kill-plan release
  * @chain_count: initialized snapshot entries
@@ -263,12 +262,12 @@ struct rns_replay {
  * @next: owned prepared OPEN events, indexed like chains
  * @storage: commit receipt, membership and scratch prepared before effects
  * @commit_generation: original confirmed disk consumption association
+ *
+ * The reclaim mutex serializes execution and disposal of a request.
  */
 struct rns_restore_request {
 	struct list_head node;
 	struct list_head discard_node;
-	/* Lock order: execute then history control; lookup only tries execute. */
-	struct mutex execute;
 	struct rns_chain *chain;
 	struct rns_restore input;
 	struct rns_restore_result result;
@@ -342,7 +341,7 @@ struct rns_catalog {
 };
 
 static void rns_restore_request_free(struct rns_restore_request *request);
-static void rns_restore_request_return(struct rns_restore_request *request);
+static void rns_restore_request_retire_done(struct rns_restore_request *request);
 static bool rns_cold_member(const struct rns_catalog_event *event, u64 boundary,
 			    bool session, u64 chain_id,
 			    struct rns_event *const *resident, size_t count);
@@ -353,7 +352,7 @@ static void rns_restore_request_owns(struct rns_restore_request *request,
 static DEFINE_SPINLOCK(rns_cr_lock);
 /* Sleepable history transitions serialize before taking rns_cr_lock. */
 static DEFINE_MUTEX(rns_cr_control);
-/* Control paths acquire this before history/TCC/storage locks. */
+/* Reclaim and request execution take this before history, TCC and storage. */
 static DEFINE_MUTEX(rns_reclaim_control);
 static DECLARE_WAIT_QUEUE_HEAD(rns_reclaim_wait);
 static atomic64_t rns_reclaim_generation = ATOMIC64_INIT(0);
@@ -796,7 +795,7 @@ void rns_trash_forget(struct rns_trash_ref *reference)
 
 /**
  * rns_trash_link_prepare_at - preserve an inode on its original filesystem
- * @victim: held native inode view
+ * @victim: held native view of a non-directory inode
  * @held_parent: already locked native parent with write guard, or NULL
  * @name: deterministic round owner, or NULL for a new capture link
  * Return: Owned preservation reference or an error before native deletion.
@@ -811,11 +810,9 @@ static struct rns_trash_ref *rns_trash_link_prepare_at(const struct path *victim
 	const struct cred *old;
 	int ret;
 
-	if (!rns_trash_cred || !victim || !victim->mnt || !victim->dentry)
+	if (!rns_trash_cred)
 		return ERR_PTR(-EINVAL);
 	inode = d_inode(victim->dentry);
-	if (!inode || S_ISDIR(inode->i_mode))
-		return ERR_PTR(inode ? -EISDIR : -ENOENT);
 	if ((victim->dentry->d_flags & DCACHE_OP_REAL) ||
 	    inode->i_sb != victim->mnt->mnt_sb)
 		return ERR_PTR(-EOPNOTSUPP);
@@ -832,11 +829,8 @@ static struct rns_trash_ref *rns_trash_link_prepare_at(const struct path *victim
 		ret = -EOPNOTSUPP;
 	if (ret)
 		goto free;
-	reference->inode = igrab(inode);
-	if (!reference->inode) {
-		ret = -ESTALE;
-		goto free;
-	}
+	ihold(inode);
+	reference->inode = inode;
 	reference->ino = inode->i_ino;
 	reference->generation = inode->i_generation;
 	if (name)
@@ -1297,8 +1291,6 @@ static int rns_record_admit(struct rns_chain *chain, struct rns_event *event)
 	u64 chain_id;
 	int ret;
 
-	if (!chain || !event)
-		return -EINVAL;
 	area = rns_chain_area(chain);
 	chain_id = rns_chain_id(chain);
 	spin_lock_irqsave(&rns_cr_lock, flags);
@@ -1327,8 +1319,6 @@ rns_record_prepare(struct rns_chain *chain, struct rns_event *event,
 	bool excluded;
 	int ret;
 
-	if (!chain || !event || !path || !path->mnt || !path->dentry)
-		return ERR_PTR(-EINVAL);
 	ret = rns_record_admit(chain, event);
 	if (ret)
 		return ERR_PTR(ret);
@@ -1351,14 +1341,6 @@ rns_record_prepare(struct rns_chain *chain, struct rns_event *event,
 		}
 	} else {
 		ret = rns_path_identity_get(path, &entry->identity);
-		if (!ret && kind != RNS_RECORD_RENAME && !(kind == RNS_RECORD_UNLINK ?
-			      !S_ISDIR(entry->identity.inode->i_mode) :
-			      kind == RNS_RECORD_RMDIR ?
-			      S_ISDIR(entry->identity.inode->i_mode) :
-			      S_ISREG(entry->identity.inode->i_mode)))
-			ret = -EINVAL;
-		if (!ret && kind == RNS_RECORD_RMDIR && IS_DEADDIR(entry->identity.inode))
-			ret = -ENOENT;
 	}
 	if (ret) {
 		queue_work(rns_cr_release_wq, &entry->release);
@@ -1474,10 +1456,6 @@ rns_structure_prepare(struct rns_chain *chain, struct rns_event *event,
 	struct rns_record *entry;
 	int ret;
 
-	if (kind == RNS_RECORD_CREATE &&
-	    !(S_ISREG(mode) || S_ISDIR(mode) || S_ISFIFO(mode) ||
-	      S_ISSOCK(mode) || S_ISCHR(mode) || S_ISBLK(mode)))
-		return ERR_PTR(-EINVAL);
 	entry = rns_record_prepare(chain, event, path, gfp, kind);
 	if (IS_ERR_OR_NULL(entry))
 		return entry;
@@ -1515,13 +1493,8 @@ rns_cr_unlink_prepare(struct rns_chain *chain, struct rns_event *event,
 		      const struct path *path, gfp_t gfp)
 {
 	struct rns_record *entry;
-	struct inode *inode;
+	struct inode *inode = d_inode(path->dentry);
 
-	if (!path || !path->dentry || !gfpflags_allow_blocking(gfp))
-		return ERR_PTR(-EINVAL);
-	inode = d_inode(path->dentry);
-	if (!inode || S_ISDIR(inode->i_mode))
-		return ERR_PTR(inode ? -EISDIR : -ENOENT);
 	/* Metadata is captured before the preservation link changes ctime. */
 	inode_lock(inode);
 	entry = rns_structure_prepare(chain, event, path, 0, gfp, RNS_RECORD_UNLINK);
@@ -1599,13 +1572,7 @@ rns_cr_rename_prepare(struct rns_chain *chain, struct rns_event *event,
 	state->flags = rd->flags;
 	victim = d_inode(target->dentry);
 	if (victim) {
-		ret = rns_path_identity_get(target, &state->identity);
-		if (ret)
-			goto cancel;
-		if (victim == entry->identity.inode) {
-			ret = 0;
-			goto cancel;
-		}
+		rns_path_identity_get(target, &state->identity);
 	} else {
 		state->identity.path = *target;
 		path_get(&state->identity.path);
@@ -1840,10 +1807,6 @@ void rns_cr_create_finish(struct rns_create_record *record,
 
 	if (!entry)
 		return;
-	if (entry->kind != RNS_RECORD_CREATE) {
-		rns_record_commit(entry, true, 0);
-		return;
-	}
 	entry->result = result;
 	entry->structure.state = state;
 	entry->structure.result_known = result_known;
@@ -1917,10 +1880,6 @@ void rns_cr_rmdir_finish(struct rns_rmdir_record *record,
 
 	if (!entry)
 		return;
-	if (entry->kind != RNS_RECORD_RMDIR) {
-		rns_record_commit(entry, true, 0);
-		return;
-	}
 	invalid = victim != entry->identity.inode || !victim ||
 		victim->i_sb != entry->identity.path.mnt->mnt_sb ||
 		victim->i_ino != entry->identity.ino ||
@@ -1978,10 +1937,6 @@ void rns_cr_rename_finish(struct rns_rename_record *record,
 
 	if (!entry)
 		return;
-	if (entry->kind != RNS_RECORD_RENAME) {
-		rns_record_commit(entry, true, 0);
-		return;
-	}
 	state = &entry->rename;
 	source = entry->identity.inode;
 	target = state->identity.inode;
@@ -2258,21 +2213,12 @@ int rns_cr_chain_prepare(struct rns_chain *chain, struct rns_policy *policy,
 	if (!chain || !policy || !policy->config)
 		return -EINVAL;
 	mutex_lock(&rns_cr_control);
-	if (rns_catalog_find(rns_chain_area(chain))) {
-		ret = -EBUSY;
-		goto out;
-	}
 	if (!rns_cr_release_wq || rns_chain_retired(chain)) {
 		ret = -ESRCH;
 		goto out;
 	}
 	spin_lock_irqsave(&rns_cr_lock, flags);
 	history = rns_history_find(chain);
-	if (history && history->discarded) {
-		ret = -EBUSY;
-		spin_unlock_irqrestore(&rns_cr_lock, flags);
-		goto out;
-	}
 	if (history && history->open) {
 		if (history->open->discarding)
 			ret = -EBUSY;
@@ -2568,9 +2514,7 @@ rns_record_decode(struct rns_event *event, const struct rns_log_view *view,
 				return ERR_PTR(ret);
 		}
 	}
-	ret = rns_log_describe(*stored, &location);
-	if (ret)
-		return ERR_PTR(ret);
+	rns_log_describe(*stored, &location);
 	if (location.area != view->area || location.chain_id != view->chain_id ||
 	    location.event_id != view->event_id || location.order != view->order ||
 	    !location.generation || !location.segment || !location.length ||
@@ -2802,11 +2746,7 @@ int rns_cr_history_chain_get(struct rns_area *area, u64 chain_id, struct rns_cha
 	struct rns_chain *resident;
 	int ret;
 
-	if (!chain)
-		return -EINVAL;
 	*chain = NULL;
-	if (IS_ERR_OR_NULL(area))
-		return -EINVAL;
 	resident = rns_tcc_chain_in_area(area, chain_id);
 	if (resident) {
 		*chain = resident;
@@ -2912,11 +2852,7 @@ struct rns_event *rns_cr_capture_pin(struct rns_chain *chain, u64 selector,
 	struct rns_event *event;
 	unsigned long flags;
 
-	if (!event_id)
-		return ERR_PTR(-EINVAL);
 	*event_id = 0;
-	if (!chain)
-		return ERR_PTR(-EINVAL);
 	spin_lock_irqsave(&rns_cr_lock, flags);
 	event = rns_event_find(rns_history_find(chain), selector);
 	if (!event || event->closed) {
@@ -3434,53 +3370,52 @@ void rns_cr_chain_drop(struct rns_chain *chain)
 }
 
 /**
- * rns_restore_requests_unlock - release disposal ownership without losing state
- * @held: privately linked requests whose execute mutexes the caller owns
- * Context: History control held; registry membership and pins are unchanged.
+ * rns_restore_requests_unlink - clear a private disposal list after failure
+ * @held: requests collected for disposal and still in the registry
+ * Context: Reclaim and history control held. Registry and pins stay intact.
  */
-static void rns_restore_requests_unlock(struct list_head *held)
+static void rns_restore_requests_unlink(struct list_head *held)
 {
-	struct rns_restore_request *request, *next;
+	lockdep_assert_held(&rns_reclaim_control);
+	lockdep_assert_held(&rns_cr_control);
 
-	list_for_each_entry_safe(request, next, held, discard_node) {
-		list_del_init(&request->discard_node);
-		mutex_unlock(&request->execute);
-	}
+	while (!list_empty(held))
+		list_del_init(held->next);
 }
 
 /**
- * rns_restore_requests_lock - reserve every idle request in an area for disposal
+ * rns_restore_requests_collect - collect an area's requests for disposal
  * @area: held parent whose new work is closed
  * @held: initially empty private list, filled without allocating new nodes
- * Context: History control held; never waits on an executor under that mutex.
- * Return: Zero owning every matching request, or -EBUSY with no state changed.
+ * Context: Reclaim and history control held. Reclaim control must remain
+ * held until the list is unlinked or its detached requests are freed.
  */
-static int rns_restore_requests_lock(struct rns_area *area, struct list_head *held)
+static void rns_restore_requests_collect(struct rns_area *area,
+					 struct list_head *held)
 {
 	struct rns_restore_request *request;
 
-	list_for_each_entry(request, &rns_restore_requests, node) {
-		if (rns_chain_area(request->chain) != area)
-			continue;
-		if (!mutex_trylock(&request->execute)) {
-			rns_restore_requests_unlock(held);
-			return -EBUSY;
-		}
-		list_add_tail(&request->discard_node, held);
-	}
-	return 0;
+	lockdep_assert_held(&rns_reclaim_control);
+	lockdep_assert_held(&rns_cr_control);
+
+	list_for_each_entry(request, &rns_restore_requests, node)
+		if (rns_chain_area(request->chain) == area)
+			list_add_tail(&request->discard_node, held);
 }
 
 /**
  * rns_restore_requests_detach - remove confirmed-disposable request identities
- * @held: privately owned requests, still locked and indexed
- * Context: History control held, after persistence or explicit discard confirms.
+ * @held: privately linked requests still in the registry
+ * Context: Reclaim and history control held once disposal can proceed.
  */
 static void rns_restore_requests_detach(struct list_head *held)
 {
 	struct rns_restore_request *request;
 	struct rns_history *history;
 	unsigned long flags;
+
+	lockdep_assert_held(&rns_reclaim_control);
+	lockdep_assert_held(&rns_cr_control);
 
 	list_for_each_entry(request, held, discard_node) {
 		rns_restore_request_owns(request, NULL);
@@ -3495,8 +3430,8 @@ static void rns_restore_requests_detach(struct list_head *held)
 
 /**
  * rns_restore_requests_free - release detached request resources outside control
- * @held: privately linked, detached requests whose execute locks remain owned
- * Context: Sleepable, before M2 ownership facilities are destroyed.
+ * @held: privately linked requests no longer in the registry
+ * Context: Sleepable with reclaim control held, outside history control.
  */
 static void rns_restore_requests_free(struct list_head *held)
 {
@@ -3504,7 +3439,6 @@ static void rns_restore_requests_free(struct list_head *held)
 
 	list_for_each_entry_safe(request, next, held, discard_node) {
 		list_del_init(&request->discard_node);
-		mutex_unlock(&request->execute);
 		rns_restore_request_free(request);
 	}
 }
@@ -3512,8 +3446,9 @@ static void rns_restore_requests_free(struct list_head *held)
 /**
  * rns_discard_pins - count pins owned by exclusively reserved restore requests
  * @event: indexed event whose baseline history reference is still held
- * @held: all area requests, locked until disk disposal has a definitive result
- * Context: History control held; no capture spinlock spans the traversal.
+ * @held: all area requests collected for disposal
+ * Context: Reclaim and history control held; no capture spinlock spans the
+ * traversal.
  * Return: Expected references; other capture/export/replay users remain busy.
  */
 static u64 rns_discard_pins(struct rns_event *event, struct list_head *held)
@@ -3714,16 +3649,10 @@ int rns_cr_area_discard(struct rns_area *area, bool *changed)
 	LIST_HEAD(held);
 	int bucket, ret;
 
-	if (!changed)
-		return -EINVAL;
 	*changed = false;
-	if (!area)
-		return -EINVAL;
 	rns_cr_reclaim_pause();
 	mutex_lock(&rns_cr_control);
-	ret = rns_restore_requests_lock(area, &held);
-	if (ret)
-		goto unlock;
+	rns_restore_requests_collect(area, &held);
 	ret = rns_discard_reserve(area, changed, &held);
 	if (!ret) {
 		rns_discard_indices(area, &held, true);
@@ -3762,12 +3691,11 @@ int rns_cr_area_discard(struct rns_area *area, bool *changed)
 		}
 	}
 	if (ret) {
-		rns_restore_requests_unlock(&held);
+		rns_restore_requests_unlink(&held);
 	} else {
 		rns_restore_requests_detach(&held);
 		rns_directory_forget(area);
 	}
-unlock:
 	mutex_unlock(&rns_cr_control);
 	if (!ret) {
 		rns_restore_requests_free(&held);
@@ -4093,7 +4021,6 @@ rns_event_read_source(struct rns_area *area, u64 chain_id, u64 baseline,
 	int ret;
 
 	scoped.chain_id = chain_id;
-	scoped.chain_bound = true;
 	ret = rns_persist_visit_event(&scoped, id, rns_event_load_view, &load);
 	if (ret)
 		return ERR_PTR(ret);
@@ -4166,12 +4093,8 @@ int rns_cr_history_event_get(struct rns_chain *chain, u64 selector,
 	unsigned long flags;
 	int ret = 0;
 
-	if (!resolved_event_id || !held)
-		return -EINVAL;
 	*resolved_event_id = 0;
 	*held = NULL;
-	if (IS_ERR_OR_NULL(chain))
-		return -EINVAL;
 	mutex_lock(&rns_cr_control);
 	history = rns_history_find(chain);
 	if (!history || history->discarded || history->catalog_chain) {
@@ -4299,17 +4222,16 @@ out:
 
 /**
  * rns_restore_boundary - find the exact retained seal while control is held
- * @chain: caller-held selected chain
+ * @history: selected chain history held under rns_cr_control
  * @request: validated selector fields
  * @target: borrowed surviving event, NULL for baseline; cleared on failure
  * @boundary: target seal, original chain start for all turns, or zero for all
  * Return: Zero or -ENOENT/-ERANGE, without removing events or signaling tasks.
  */
-static int rns_restore_boundary(struct rns_chain *chain,
+static int rns_restore_boundary(struct rns_history *history,
 				const struct rns_restore *request,
 				struct rns_event **target, u64 *boundary)
 {
-	struct rns_history *history = rns_history_find(chain);
 	struct rns_event *event;
 
 	*target = NULL;
@@ -4317,8 +4239,6 @@ static int rns_restore_boundary(struct rns_chain *chain,
 	if (request->target_kind == RNS_RESTORE_EVENT &&
 	    !request->target_event_id)
 		return 0;
-	if (!history)
-		return request->target_kind == RNS_RESTORE_EVENT ? -ENOENT : -ERANGE;
 	if (request->target_kind == RNS_RESTORE_TURNS)
 		return rns_restore_turn_boundary(history, request->turns_back, target, boundary);
 	list_for_each_entry_reverse(event, &history->events, node) {
@@ -4337,7 +4257,7 @@ static int rns_restore_boundary(struct rns_chain *chain,
 
 		if (rns_event_find(history, request->target_event_id))
 			return -ENOENT;
-		index = rns_persist_index_area(rns_chain_area(chain));
+		index = rns_persist_index_area(rns_chain_area(history->chain));
 		if (IS_ERR(index))
 			return PTR_ERR(index);
 		reader = rns_persist_index_reader(index);
@@ -4445,7 +4365,7 @@ static struct rns_restore_selection *rns_restore_collect(struct rns_chain *chain
 	struct rns_manifest_event saved;
 	const struct rns_persist_reader *reader;
 	struct rns_event_cursor cursor = {};
-	size_t count = 0, bytes;
+	size_t count = 0;
 	unsigned long flags;
 	int bucket, ret = 0;
 
@@ -4461,18 +4381,10 @@ static struct rns_restore_selection *rns_restore_collect(struct rns_chain *chain
 			cond_resched();
 			if (event->seal_order && event->seal_order <= boundary)
 				continue;
-			if (check_add_overflow(count, (size_t)1, &count)) {
-				ret = -EOVERFLOW;
-				goto out;
-			}
+			count++;
 		}
 	}
-	bytes = struct_size(selection, events, count);
-	if (bytes == SIZE_MAX) {
-		ret = -EOVERFLOW;
-		goto out;
-	}
-	selection = rns_budget_kvzalloc(bytes, GFP_KERNEL);
+	selection = rns_budget_kvzalloc(struct_size(selection, events, count), GFP_KERNEL);
 	if (!selection) {
 		ret = -ENOMEM;
 		goto out;
@@ -4569,9 +4481,6 @@ rns_restore_refresh(struct rns_chain *chain,
 	struct rns_history *history;
 	int ret;
 
-	if (!chain || !original || original->area != rns_chain_area(chain) ||
-	    original->chain_id != rns_chain_id(chain) || !rns_task_is_replayer())
-		return ERR_PTR(-EINVAL);
 	ret = rns_restore_gate_wait(original->area,
 				    original->session ? chain : NULL, ktime_get());
 	if (ret)
@@ -4651,10 +4560,9 @@ static int rns_stream_disk_next(struct rns_replay *replay, struct rns_replay_str
 	struct rns_persist_reader reader = *rns_persist_index_reader(replay->cold);
 	int ret;
 
-	reader.chain_bound = true;
 	reader.chain_id = stream->chain;
 	reader.event_id = stream->event;
-	ret = rns_persist_record_next(&reader, stream->event, true, &stream->position,
+	ret = rns_persist_record_next(&reader, stream->event, &stream->position,
 				      &stream->disk);
 	stream->disk_valid = !ret;
 	return ret == -ENOENT ? 0 : ret;
@@ -4743,8 +4651,6 @@ static int rns_replay_streams_prepare(struct rns_replay *replay, u64 cold_count)
 	size_t count, bytes, i;
 	int ret;
 
-	if (cold_count > SIZE_MAX - replay->event_count)
-		return -EOVERFLOW;
 	count = replay->event_count + cold_count;
 	if (check_mul_overflow(count, sizeof(*stream) + sizeof(*replay->heap), &bytes))
 		return -EOVERFLOW;
@@ -4805,7 +4711,6 @@ static struct rns_record *rns_replay_peek(struct rns_replay *replay)
 			decode.event = cold_event;
 		}
 		reader = *rns_persist_index_reader(replay->cold);
-		reader.chain_bound = true;
 		reader.chain_id = stream->chain;
 		reader.event_id = stream->event;
 		ret = rns_persist_visit_record(&reader, rns_chain_area(replay->chain),
@@ -5003,10 +4908,9 @@ static int rns_overlap_disk(struct rns_replay *replay, struct rns_event *event,
 	u64 cursor = 0;
 	int ret;
 
-	reader.chain_bound = true;
 	reader.chain_id = event->chain_id;
 	reader.event_id = event->id;
-	while (!(ret = rns_persist_record_next(&reader, event->id, true, &cursor, &row))) {
+	while (!(ret = rns_persist_record_next(&reader, event->id, &cursor, &row))) {
 		decode.record = NULL;
 		ret = rns_persist_visit_record(&reader, event->area, cursor, rns_disk_decode_record,
 					       &decode);
@@ -5137,11 +5041,6 @@ rns_replay_prepare(struct rns_chain *chain,
 	count = selection->cold_records;
 	for (i = 0; i < selection->count; i++) {
 		event = selection->events[i];
-		if (event->area != area ||
-		    (selection->session && event->chain_id != rns_chain_id(chain))) {
-			ret = -ESTALE;
-			goto unlock;
-		}
 		if (event->discarding || rns_event_unsafe(event) || event->exports) {
 			ret = rns_event_unsafe(event) ? -EIO : -EBUSY;
 			goto unlock;
@@ -5372,14 +5271,8 @@ static int rns_replay_remove(struct rns_area *area,
 	int ret;
 
 	ret = rns_replay_parent(area, state, &parent);
-	if (!ret && original->inode && !original->path.dentry && original->path.mnt) {
-		/* A missing native inode must be verified by the locked lookup below. */
-		object = *original;
-		mntget(object.path.mnt);
-		ihold(object.inode);
-	} else if (!ret) {
+	if (!ret)
 		ret = rns_replay_identity(area, original, &object);
-	}
 	if (ret)
 		goto put;
 	ret = mnt_want_write(parent.path.mnt);
@@ -5629,10 +5522,6 @@ static int rns_replay_move(struct rns_area *area, struct rns_record *record)
 		ret = rns_replay_identity(area, &record->identity, &source);
 	if (ret)
 		goto put;
-	if (from.path.mnt != to.path.mnt) {
-		ret = -EXDEV;
-		goto put;
-	}
 	ret = mnt_want_write(from.path.mnt);
 	if (ret)
 		goto put;
@@ -5710,8 +5599,6 @@ static int rns_replay_rename(struct rns_area *area, struct rns_replay_item *item
 			return ret;
 		item->stage = 3;
 	}
-	if (item->stage < 3 || item->stage > 5)
-		return -EINVAL;
 	if (item->stage == 3) {
 		ret = rns_replay_identity(area, &record->identity, &identity);
 		if (!ret)
@@ -5749,8 +5636,6 @@ static int rns_replay_namespace(struct rns_area *area, struct rns_replay_item *i
 		return 0;
 	switch (record->kind) {
 	case RNS_RECORD_CREATE:
-		if (item->stage > 1)
-			return -EINVAL;
 		ret = item->stage ? 0 :
 			rns_replay_remove(area, &record->structure, &record->identity);
 		if (!ret)
@@ -5845,8 +5730,6 @@ static int rns_replay_bytes(struct rns_replay_item *item, u8 *buffer)
 
 	if (item->stage == UINT_MAX)
 		return 0;
-	if (item->stage > 2)
-		return -EINVAL;
 	if (item->uncertain)
 		return -EUCLEAN;
 	if (!image || image->old_size < 0 || image->position < 0 ||
@@ -5961,11 +5844,13 @@ static int rns_replay_run(struct rns_replay *replay, u32 *remaining)
 /**
  * rns_restore_request_free - release detached request ownership without thawing
  * @request: exclusively owned request, absent from the registry
- * Context: Sleepable, outside history control, before M2 teardown.
+ * Context: Sleepable with reclaim control held, outside history control.
  */
 static void rns_restore_request_free(struct rns_restore_request *request)
 {
 	size_t i;
+
+	lockdep_assert_held(&rns_reclaim_control);
 
 	rns_replay_put(request->replay);
 	rns_persist_restore_free(request->storage);
@@ -6042,8 +5927,8 @@ static int rns_restore_routes_check(struct rns_restore_selection *selection)
  * rns_restore_request_new - fix identity and boundary before closing admission
  * @chain: original held published instance
  * @input: validated immutable selector and nonzero request ID
- * Context: History control held; caller has excluded conflicting requests.
- * Return: Indexed, locked request or errno, with no signals or file effects.
+ * Context: Reclaim and history control held; no conflicting request exists.
+ * Return: Indexed request or errno, with no signals or file effects.
  */
 static struct rns_restore_request *
 rns_restore_request_new(struct rns_chain *chain, const struct rns_restore *input)
@@ -6062,11 +5947,11 @@ rns_restore_request_new(struct rns_chain *chain, const struct rns_restore *input
 	ret = rns_gate_enter(chain);
 	if (ret)
 		return ERR_PTR(ret == -EAGAIN ? -EBUSY : ret);
-	if (!history || history->requests == U32_MAX) {
-		ret = history ? -EOVERFLOW : -ENOENT;
+	if (history->requests == U32_MAX) {
+		ret = -EOVERFLOW;
 		goto exit_gate;
 	}
-	ret = rns_restore_boundary(chain, input, &target, &boundary);
+	ret = rns_restore_boundary(history, input, &target, &boundary);
 	if (ret)
 		goto exit_gate;
 	selection = rns_restore_collect(chain, input->flags & RNS_RESTORE_SESSION_ONLY, boundary,
@@ -6092,21 +5977,15 @@ rns_restore_request_new(struct rns_chain *chain, const struct rns_restore *input
 		if (ret)
 			goto put;
 	}
+	/* Gate admission keeps the chain published for this lookup. */
 	held = rns_tcc_chain_in_area(rns_chain_area(chain), rns_chain_id(chain));
-	if (held != chain) {
-		rns_chain_put(held);
-		ret = -ESTALE;
-		goto put;
-	}
 	request = rns_budget_kvzalloc(sizeof(*request), GFP_KERNEL);
 	if (!request) {
 		ret = -ENOMEM;
 		goto put_chain;
 	}
 	__module_get(THIS_MODULE);
-	mutex_init(&request->execute);
 	INIT_LIST_HEAD(&request->discard_node);
-	mutex_lock(&request->execute);
 	request->chain = held;
 	request->input = (struct rns_restore) {
 		.area_id = input->area_id,
@@ -6208,8 +6087,6 @@ static int rns_restore_request_heads(struct rns_restore_request *request, bool i
 	for (i = 0; i < request->chain_count; i++) {
 		struct rns_chain *chain = request->chains[i];
 
-		if (request->selection->session && chain != request->chain)
-			continue;
 		event = request->next[i];
 		if (!event) {
 			history = rns_history_find(chain);
@@ -6244,45 +6121,32 @@ static int rns_restore_request_report(struct rns_restore_request *request,
 /**
  * rns_restore_commit_member - export one held original identity without locking
  * @context: exclusively executing request under history control
- * @index: original ordinal
+ * @index: original ordinal below the resident selection count
  * @identity: required output
- * Return: One for a member, zero at end, or errno.
  */
-static int rns_restore_commit_member(void *context, u64 index, u64 *identity)
+static void rns_restore_commit_member(void *context, u64 index, u64 *identity)
 {
 	struct rns_restore_request *request = context;
 
-	*identity = 0;
-	if (index >= request->selection->count)
-		return 0;
 	*identity = request->selection->events[index]->id;
-	return 1;
 }
 
 /**
  * rns_restore_commit_chain - export an original chain baseline for first storage
  * @context: exclusively executing request under history control
- * @index: original termination-scope ordinal
+ * @index: original ordinal below the termination-scope chain count
  * @identity: required original chain ID output
  * @baseline: required original history boundary output
- * Return: One for a row, zero at end, or errno without creating history.
  */
-static int rns_restore_commit_chain(void *context, u64 index, u64 *identity,
-				    u64 *baseline)
+static void rns_restore_commit_chain(void *context, u64 index, u64 *identity,
+				     u64 *baseline)
 {
 	struct rns_restore_request *request = context;
-	struct rns_history *history;
+	struct rns_chain *chain = request->chains[index];
+	struct rns_history *history = rns_history_find(chain);
 
-	*identity = 0;
-	*baseline = 0;
-	if (index >= request->chain_count)
-		return 0;
-	history = rns_history_find(request->chains[index]);
-	if (!history)
-		return -ESTALE;
-	*identity = rns_chain_id(request->chains[index]);
+	*identity = rns_chain_id(chain);
 	*baseline = history->baseline;
-	return 1;
 }
 
 /**
@@ -6342,9 +6206,7 @@ static int rns_restore_request_commit(struct rns_restore_request *request)
 	int ret;
 
 	mutex_lock(&rns_cr_control);
-	ret = rns_restore_request_report(request, 0, NULL, 0, &filled, &total);
-	if (ret)
-		goto out;
+	rns_restore_request_report(request, 0, NULL, 0, &filled, &total);
 	saved.result.phase = RNS_RESTORE_DONE;
 	saved.result.error = 0;
 	saved.result.event_id = saved.survivor;
@@ -6504,7 +6366,7 @@ static int rns_restore_request_prepare(struct rns_restore_request *request)
 /**
  * rns_restore_request_reject - withdraw a newly prepared request without effects
  * @chain: caller-held chain keeping its original parent alive through cleanup
- * @request: new locked request whose first preparation failed before execution
+ * @request: new request whose first preparation failed before execution
  * Context: Reclaim serialization held, outside history control. Never for retry.
  */
 static void rns_restore_request_reject(struct rns_chain *chain,
@@ -6693,6 +6555,8 @@ static int rns_cr_restore_point_serialized(struct rns_chain *chain,
 	resolved = *input;
 	resolved.area_id = rns_area_id(area);
 	input = &resolved;
+
+	lockdep_assert_held(&rns_reclaim_control);
 	mutex_lock(&rns_cr_control);
 	list_for_each_entry(entry, &rns_restore_requests, node) {
 		if (rns_chain_area(entry->chain) != area)
@@ -6710,11 +6574,8 @@ static int rns_cr_restore_point_serialized(struct rns_chain *chain,
 		    (input->action == RNS_RESTORE_START &&
 		     (request->input.target_kind != input->target_kind ||
 		      request->input.target_event_id != input->target_event_id ||
-		      request->input.turns_back != input->turns_back))) {
+		      request->input.turns_back != input->turns_back)))
 			ret = -EINVAL;
-		} else if (!mutex_trylock(&request->execute)) {
-			ret = -EBUSY;
-		}
 		mutex_unlock(&rns_cr_control);
 		if (ret)
 			return ret;
@@ -6759,13 +6620,13 @@ static int rns_cr_restore_point_serialized(struct rns_chain *chain,
 report:
 	report = rns_restore_request_report(request, 0, killed, capacity, &filled, &total);
 	if (report) {
-		rns_restore_request_return(request);
+		rns_restore_request_retire_done(request);
 		return report;
 	}
 	request->result.killed_count = total;
 	*result = request->result;
 	ret = input->action == RNS_RESTORE_QUERY ? 0 : result->error;
-	rns_restore_request_return(request);
+	rns_restore_request_retire_done(request);
 	return ret;
 }
 
@@ -6783,33 +6644,30 @@ int rns_cr_restore_point(struct rns_chain *chain,
 }
 
 /**
- * rns_restore_request_return - release a reply owner or retire a persisted DONE
- * @request: registered request whose execute lock is held by this caller
- * Context: Sleepable outside history control, after reply data has been copied.
+ * rns_restore_request_retire_done - retire a persisted DONE request
+ * @request: registered request owned under reclaim control
+ * Context: Sleepable, outside history control, after report data is collected.
  * A confirmed DONE remains queryable through its original disk receipt. Failed
  * or unconfirmed requests retain their original selection and inverse progress.
  */
-static void rns_restore_request_return(struct rns_restore_request *request)
+static void rns_restore_request_retire_done(struct rns_restore_request *request)
 {
 	struct rns_history *history;
 	unsigned long flags;
-	bool retired = false;
 
-	if (request->result.phase == RNS_RESTORE_DONE && request->commit_generation) {
-		mutex_lock(&rns_cr_control);
-		history = rns_history_find(request->chain);
-		rns_restore_request_owns(request, NULL);
-		spin_lock_irqsave(&rns_cr_lock, flags);
-		if (history)
-			history->requests--;
-		spin_unlock_irqrestore(&rns_cr_lock, flags);
-		list_del_init(&request->node);
-		retired = true;
-		mutex_unlock(&rns_cr_control);
-	}
-	mutex_unlock(&request->execute);
-	if (retired)
-		rns_restore_request_free(request);
+	lockdep_assert_held(&rns_reclaim_control);
+	if (request->result.phase != RNS_RESTORE_DONE || !request->commit_generation)
+		return;
+	mutex_lock(&rns_cr_control);
+	history = rns_history_find(request->chain);
+	rns_restore_request_owns(request, NULL);
+	spin_lock_irqsave(&rns_cr_lock, flags);
+	if (history)
+		history->requests--;
+	spin_unlock_irqrestore(&rns_cr_lock, flags);
+	list_del_init(&request->node);
+	mutex_unlock(&rns_cr_control);
+	rns_restore_request_free(request);
 }
 
 /* Lower bound under rns_cr_lock; disk-only records have no tree entry. */
@@ -6855,10 +6713,6 @@ static int rns_log_hold(struct rns_log_item *item)
 	if (!chain)
 		return -ESRCH;
 	history = rns_history_find(chain);
-	if (!history) {
-		rns_chain_put(chain);
-		return -ESTALE;
-	}
 	item->chain = chain;
 	item->event = event;
 	spin_lock_irqsave(&rns_cr_lock, flags);
@@ -6951,12 +6805,9 @@ static int rns_log_select(struct rns_log_item *item, u64 after, u64 through)
 	return ret;
 }
 
-int rns_cr_log_view(struct rns_log_item *item, struct rns_log_view *view)
+void rns_cr_log_view(struct rns_log_item *item, struct rns_log_view *view)
 {
-	if (!item || !item->event || !view)
-		return -EINVAL;
 	*view = item->view;
-	return 0;
 }
 
 /**
@@ -6977,11 +6828,7 @@ int rns_cr_log_read(struct rns_log_item *item, void *buffer,
 	u64 read;
 	int ret;
 
-	if (!filled)
-		return -EINVAL;
 	*filled = 0;
-	if (!item || !item->record || !buffer || !capacity || capacity > PAGE_SIZE)
-		return -EINVAL;
 	image = rns_record_image(item->record);
 	if (!image)
 		return 0;
@@ -7035,13 +6882,8 @@ static int rns_record_install(struct rns_log_item *item, struct rns_log_ref **re
 	struct rns_record *record = item->record;
 	struct rns_preimage *image = rns_record_image(record);
 	struct rns_log_location location;
-	int ret;
 
-	if (IS_ERR_OR_NULL(*ref) || record->stored)
-		return -EINVAL;
-	ret = rns_log_describe(*ref, &location);
-	if (ret)
-		return ret;
+	rns_log_describe(*ref, &location);
 	if (location.area != record->event->area ||
 	    location.chain_id != record->event->chain_id ||
 	    location.event_id != record->event->id || location.order != record->order ||
@@ -7170,11 +7012,7 @@ struct rns_catalog *rns_cr_catalog_open(struct rns_area *area,
 	unsigned long flags;
 	int bucket, ret;
 
-	if (!info)
-		return ERR_PTR(-EINVAL);
 	*info = (struct rns_catalog_info) {};
-	if (!area)
-		return ERR_PTR(-EINVAL);
 	catalog = rns_budget_kvzalloc(sizeof(*catalog), GFP_KERNEL);
 	if (!catalog)
 		return ERR_PTR(-ENOMEM);
@@ -7191,10 +7029,6 @@ struct rns_catalog *rns_cr_catalog_open(struct rns_area *area,
 	if (ret)
 		goto fail;
 	mutex_lock(&rns_cr_control);
-	if (!rns_cr_release_wq || rns_catalog_find(area)) {
-		ret = -EBUSY;
-		goto unlock;
-	}
 	if (rns_area_has_request(area)) {
 		ret = -EBUSY;
 		goto unlock;
@@ -7203,10 +7037,6 @@ struct rns_catalog *rns_cr_catalog_open(struct rns_area *area,
 	hash_for_each(rns_histories, bucket, history, index) {
 		if (rns_chain_area(history->chain) != area)
 			continue;
-		if (history->open || history->discarded || history->catalog_chain) {
-			ret = -EBUSY;
-			goto unlock;
-		}
 		list_for_each_entry(event, &history->events, node) {
 			spin_lock_irqsave(&rns_cr_lock, flags);
 			ret = event->exports || event->discarding ||
@@ -7373,10 +7203,6 @@ found:
 	};
 	if (rns_event_unsafe(event))
 		view->state |= RNS_TURN_INCOMPLETE;
-	if (event->request)
-		view->state |= RNS_TURN_RESTORING;
-	if (event->request && event->request->result.error)
-		view->state |= RNS_TURN_RESTORE_FAILED;
 	memcpy(view->label, event->label, sizeof(view->label));
 	return 1;
 }
@@ -7506,8 +7332,6 @@ int rns_cr_catalog_rebind(struct rns_catalog *catalog, u64 index,
 
 int rns_cr_init(void)
 {
-	if (rns_cr_release_wq)
-		return -EALREADY;
 	rns_cr_release_wq = alloc_workqueue("rns_history", WQ_MEM_RECLAIM, 0);
 	if (!rns_cr_release_wq)
 		return -ENOMEM;
@@ -7545,8 +7369,6 @@ int rns_cr_drain(void)
 void rns_cr_fini(void)
 {
 	rns_cr_reclaim_stop();
-	if (!rns_cr_release_wq)
-		return;
 	/* The controller has stopped producers and drained M2 chain destruction. */
 	destroy_workqueue(rns_cr_release_wq);
 	rns_cr_release_wq = NULL;

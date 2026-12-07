@@ -33,7 +33,6 @@ struct rns_persist_reader {
 	struct rns_area *area;
 	const struct rns_manifest_header *header;
 	u64 chain_id, event_id;
-	bool chain_bound;
 };
 
 struct rns_event_cursor {
@@ -78,7 +77,7 @@ int rns_persist_visit_event(const struct rns_persist_reader *reader, u64 event_i
 int rns_persist_chain_info(const struct rns_persist_reader *reader, u64 chain_id,
 			   struct rns_rebuild_info *info);
 /* index is a physical block number; zero starts at the committed tail. */
-int rns_persist_record_next(const struct rns_persist_reader *reader, u64 event_id, bool reverse,
+int rns_persist_record_next(const struct rns_persist_reader *reader, u64 event_id,
 			    u64 *index, struct rns_manifest_record *record);
 int rns_persist_visit_record(const struct rns_persist_reader *reader, struct rns_area *area,
 			     u64 index,

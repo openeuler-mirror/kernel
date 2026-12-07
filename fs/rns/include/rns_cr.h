@@ -490,7 +490,6 @@ rns_trash_reopen(struct vfsmount *mount, const struct rns_saved_identity *parent
 
 /**
  * rns_cr_capture_alloc_failed - notify the background reclaimer after failure
- * @chain: borrowed live chain identifying the affected area
  *
  * Context: Any capture context, including atomic and held filesystem locks.
  * Wake the sole reclaim worker without allocating, waiting or filesystem I/O.
@@ -498,7 +497,7 @@ rns_trash_reopen(struct vfsmount *mount, const struct rns_saved_identity *parent
  * retains its original errno and chain ownership. Reclaim remains subject to
  * eligible completed material and the current global budget state.
  */
-void rns_cr_capture_alloc_failed(struct rns_chain *chain);
+void rns_cr_capture_alloc_failed(void);
 
 /**
  * rns_cr_rename_prepare - reserve one native rename with both original names
@@ -1188,9 +1187,8 @@ struct rns_log_view {
  * rns_cr_log_view - copy a held record's immutable encoding descriptor
  * @item: synchronous export owned by M4
  * @view: required output, borrowing the export's native fields
- * Return: Zero or -EINVAL.
  */
-int rns_cr_log_view(struct rns_log_item *item, struct rns_log_view *view);
+void rns_cr_log_view(struct rns_log_item *item, struct rns_log_view *view);
 
 /**
  * rns_cr_log_unrestorable - mark a held record's event as not restorable
@@ -1541,19 +1539,16 @@ int rns_cr_area_discard(struct rns_area *area, bool *changed);
 /**
  * rns_path_exclusion_prepare - interpret a prefix in a stable native path view
  * @root: held CREATE root snapshot, identical to mount preparation's root
- * @prefix: complete kernel-owned absolute input, possibly not yet existing
- * @view: initially empty; receives an owned native view identity on success
- * @name: caller-owned output buffer for the normalized absolute prefix
- * @capacity: output size including the required terminating NUL
+ * @prefix: validated kernel-owned absolute input shorter than PATH_MAX
+ * @view: receives an owned native view identity
+ * @name: caller-owned PATH_MAX-byte buffer for the normalized prefix
  *
  * Context: Sleepable. M4 owns mount/path interpretation. A later capture query
  * must identify the actual operation in this same native view before supplying
  * its normalized name; current root or matching text alone is insufficient.
- * Prefixes need not exist yet. Failure releases intermediate references and
- * leaves view empty. Success transfers a path reference, released with path_put.
- * Return: Zero or negative errno, including -EOPNOTSUPP before M4 delivery.
+ * Prefixes need not exist yet. The caller releases the view with path_put().
  */
-int rns_path_exclusion_prepare(const struct path *root, const char *prefix,
-			       struct path *view, char *name, size_t capacity);
+void rns_path_exclusion_prepare(const struct path *root, const char *prefix,
+				struct path *view, char *name);
 
 #endif /* _RNS_CR_H */

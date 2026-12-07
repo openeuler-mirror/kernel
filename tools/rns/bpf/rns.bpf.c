@@ -55,8 +55,6 @@ int BPF_PROG(rns_file_permission, struct file *file, int mask, int ret)
 {
 	struct rns_seed_value value = {};
 
-	if (ret)
-		return ret;
 	if (!rns_kf_write_candidate(file, mask))
 		return 0;
 	ret = rns_tag_current(&rns_tags, &rns_seed_map, &value);
@@ -91,8 +89,6 @@ int BPF_PROG(rns_rename_path_enter, const struct path *source, struct dentry *ol
 {
 	struct rns_seed_value value = {};
 
-	if (ret)
-		return ret;
 	ret = rns_tag_metadata(&rns_tags, &rns_seed_map, &value);
 	if (ret || !value.handle)
 		return rns_lsm_errno(ret);
@@ -126,8 +122,6 @@ int BPF_PROG(rns_inode_rename, struct inode *old_dir, struct dentry *old,
 {
 	struct rns_seed_value value = {};
 
-	if (ret)
-		return ret;
 	ret = rns_tag_metadata(&rns_tags, &rns_seed_map, &value);
 	if (ret || !value.handle)
 		return rns_lsm_errno(ret);
@@ -167,8 +161,6 @@ int BPF_PROG(rns_inode_setattr, struct dentry *dentry, struct iattr *attr, int r
 {
 	struct rns_seed_value value = {};
 
-	if (ret)
-		return ret;
 	/* ATTR_SIZE is bit 3 in the target kernel's native iattr contract. */
 	if (!(BPF_CORE_READ(attr, ia_valid) & 8))
 		return 0;
@@ -200,8 +192,6 @@ int BPF_PROG(rns_inode_unlink, struct inode *dir, struct dentry *dentry, int ret
 {
 	struct rns_seed_value value = {};
 
-	if (ret)
-		return ret;
 	ret = rns_tag_metadata(&rns_tags, &rns_seed_map, &value);
 	if (ret || !value.handle)
 		return rns_lsm_errno(ret);
@@ -230,8 +220,6 @@ int BPF_PROG(rns_inode_rmdir, struct inode *dir, struct dentry *dentry, int ret)
 {
 	struct rns_seed_value value = {};
 
-	if (ret)
-		return ret;
 	ret = rns_tag_metadata(&rns_tags, &rns_seed_map, &value);
 	if (ret || !value.handle)
 		return rns_lsm_errno(ret);
@@ -301,8 +289,6 @@ int BPF_PROG(rns_inode_mkdir, struct inode *dir, struct dentry *dentry,
 {
 	struct rns_seed_value value = {};
 
-	if (ret)
-		return ret;
 	ret = rns_tag_metadata(&rns_tags, &rns_seed_map, &value);
 	if (ret || !value.handle)
 		return rns_lsm_errno(ret);
@@ -317,8 +303,6 @@ int BPF_PROG(rns_inode_create, struct inode *dir, struct dentry *dentry,
 {
 	struct rns_seed_value value = {};
 
-	if (ret)
-		return ret;
 	ret = rns_tag_metadata(&rns_tags, &rns_seed_map, &value);
 	if (ret || !value.handle)
 		return rns_lsm_errno(ret);
@@ -403,8 +387,6 @@ int BPF_PROG(rns_inode_mknod, struct inode *dir, struct dentry *dentry,
 {
 	struct rns_seed_value value = {};
 
-	if (ret)
-		return ret;
 	ret = rns_tag_metadata(&rns_tags, &rns_seed_map, &value);
 	if (ret || !value.handle)
 		return rns_lsm_errno(ret);
@@ -461,8 +443,6 @@ SEC("lsm.s/task_alloc")
 int BPF_PROG(rns_task_alloc, struct task_struct *child, unsigned long flags,
 	     int ret)
 {
-	if (ret)
-		return ret;
 	return rns_lsm_errno(rns_fork_inherit(&rns_tags, &rns_seed_map, child));
 }
 
@@ -504,7 +484,5 @@ SEC("lsm/unix_stream_connect")
 int BPF_PROG(rns_unix_connect, struct sock *sock, struct sock *listener,
 	     struct sock *accepted, int ret)
 {
-	if (ret)
-		return ret;
 	return rns_lsm_errno(rns_ipc_connect(&rns_tags, &rns_seed_map, listener));
 }
