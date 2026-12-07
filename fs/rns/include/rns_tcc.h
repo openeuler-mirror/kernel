@@ -212,12 +212,13 @@ void rns_tcc_ipc_end(struct rns_ipc_publication *publication);
  * @area: caller-held parent whose membership cannot be deleted by this caller
  * @scope: held selected chain, or NULL for the whole area
  *
- * Context: Outside BPF programs. The native caller consumes the seed through
- * the existing BPF task-query protocol after this function drops TCC's lock.
+ * Context: The caller holds area->management and keeps the restore scope frozen.
+ * The native caller consumes the seed through the existing BPF task-query
+ * protocol after this function drops TCC's lock.
  * No role or request is changed here. A repeated owner after a successful
  * query means publication has not made progress; the caller returns EAGAIN.
  * Exiting owners are skipped: they can no longer consume or publish a seed.
- * Return: Owned task, NULL with no pending relation, or a scope/state errno.
+ * Return: Owned task, NULL with no pending relation, or an error pointer.
  */
 struct task_struct *
 rns_tcc_pending_task(struct rns_area *area, struct rns_chain *scope);

@@ -519,11 +519,8 @@ static struct rns_inode_serial *rns_serial_get(struct inode *inode, bool try_onl
 	candidate = rns_budget_kzalloc(sizeof(*candidate), gfp);
 	if (!candidate)
 		return ERR_PTR(-ENOMEM);
-	candidate->inode = igrab(inode);
-	if (!candidate->inode) {
-		rns_budget_kfree(candidate);
-		return ERR_PTR(-ESTALE);
-	}
+	ihold(inode);
+	candidate->inode = inode;
 	sema_init(&candidate->semaphore, 1);
 	candidate->users = 1;
 	spin_lock_irqsave(&rns_serial_lock, flags);
@@ -1243,9 +1240,6 @@ rns_write_prepare_once(struct kiocb *iocb, loff_t position, size_t length,
 	}
 	state->record = record;
 	inode = record->source;
-	ret = -EIO;
-	if (!inode || !S_ISREG(inode->i_mode))
-		goto cancel;
 	state->serial = rns_serial_get(inode, nowait, gfp);
 	if (IS_ERR(state->serial)) {
 		ret = PTR_ERR(state->serial);
@@ -1373,13 +1367,9 @@ rns_write_prepare(struct kiocb *iocb, loff_t position, size_t length,
 		if (range && range->method == RNS_RANGE_CLONE && !length)
 			clipped = start < size ? size - start : 0;
 		required = rns_preimage_bytes(clipped);
-		metadata = rns_cr_capture_record_bytes();
-		if (check_add_overflow(metadata,
-				       rns_budget_kvcharge(sizeof(*state)), &metadata) ||
-		    check_add_overflow(metadata,
-				       rns_budget_kvcharge(sizeof(struct rns_inode_serial)),
-				       &metadata))
-			return ERR_PTR(-EOVERFLOW);
+		metadata = rns_cr_capture_record_bytes() +
+			rns_budget_kvcharge(sizeof(*state)) +
+			rns_budget_kvcharge(sizeof(struct rns_inode_serial));
 		ret = rns_budget_meta_try_reserve(metadata, &meta);
 		if (ret)
 			return ERR_PTR(ret);
@@ -3484,12 +3474,10 @@ static int rns_truncate_wait(struct mnt_idmap *idmap, struct dentry *dentry,
 		ret = rns_tcc_prewrite_validate_current(file, &window->tag);
 		if (ret)
 			return ret;
-		metadata = rns_cr_capture_record_bytes();
-		if (check_add_overflow(metadata,
-				       rns_budget_kvcharge(sizeof(*serial)), &metadata) ||
-		    (!context && check_add_overflow(metadata,
-				 rns_budget_kvcharge(sizeof(*context)), &metadata)))
-			return -EOVERFLOW;
+		metadata = rns_cr_capture_record_bytes() +
+			rns_budget_kvcharge(sizeof(*serial));
+		if (!context)
+			metadata += rns_budget_kvcharge(sizeof(*context));
 		ret = rns_budget_meta_try_reserve(metadata, &meta);
 		if (ret)
 			return ret;
