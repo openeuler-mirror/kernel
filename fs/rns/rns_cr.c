@@ -249,11 +249,10 @@ struct rns_replay {
 /**
  * struct rns_restore_request - one immutable target and its retained progress
  * @node: registry membership under history control
- * @discard_node: temporary membership while an explicit disposal owns execute
- * @execute: serializes calls; never acquired while waiting under history control
+ * @discard_node: temporary membership in a private disposal list
  * @chain: owned original instance, protecting its parent and preliminary pins
  * @input: immutable selector and request identity; no user addresses retained
- * @result: last confirmed report, protected by execute
+ * @result: restore progress and last reported status
  * @selection: owned original boundary, replaced only by its drained refresh
  * @chains: complete owned M2 snapshot, kept stable through kill-plan release
  * @chain_count: initialized snapshot entries
@@ -263,12 +262,12 @@ struct rns_replay {
  * @next: owned prepared OPEN events, indexed like chains
  * @storage: commit receipt, membership and scratch prepared before effects
  * @commit_generation: original confirmed disk consumption association
+ *
+ * The reclaim mutex serializes execution and disposal of a request.
  */
 struct rns_restore_request {
 	struct list_head node;
 	struct list_head discard_node;
-	/* Lock order: execute then history control; lookup only tries execute. */
-	struct mutex execute;
 	struct rns_chain *chain;
 	struct rns_restore input;
 	struct rns_restore_result result;
@@ -342,7 +341,7 @@ struct rns_catalog {
 };
 
 static void rns_restore_request_free(struct rns_restore_request *request);
-static void rns_restore_request_return(struct rns_restore_request *request);
+static void rns_restore_request_retire_done(struct rns_restore_request *request);
 static bool rns_cold_member(const struct rns_catalog_event *event, u64 boundary,
 			    bool session, u64 chain_id,
 			    struct rns_event *const *resident, size_t count);
@@ -353,7 +352,7 @@ static void rns_restore_request_owns(struct rns_restore_request *request,
 static DEFINE_SPINLOCK(rns_cr_lock);
 /* Sleepable history transitions serialize before taking rns_cr_lock. */
 static DEFINE_MUTEX(rns_cr_control);
-/* Control paths acquire this before history/TCC/storage locks. */
+/* Reclaim and request execution take this before history, TCC and storage. */
 static DEFINE_MUTEX(rns_reclaim_control);
 static DECLARE_WAIT_QUEUE_HEAD(rns_reclaim_wait);
 static atomic64_t rns_reclaim_generation = ATOMIC64_INIT(0);
@@ -3434,53 +3433,52 @@ void rns_cr_chain_drop(struct rns_chain *chain)
 }
 
 /**
- * rns_restore_requests_unlock - release disposal ownership without losing state
- * @held: privately linked requests whose execute mutexes the caller owns
- * Context: History control held; registry membership and pins are unchanged.
+ * rns_restore_requests_unlink - clear a private disposal list after failure
+ * @held: requests collected for disposal and still in the registry
+ * Context: Reclaim and history control held. Registry and pins stay intact.
  */
-static void rns_restore_requests_unlock(struct list_head *held)
+static void rns_restore_requests_unlink(struct list_head *held)
 {
-	struct rns_restore_request *request, *next;
+	lockdep_assert_held(&rns_reclaim_control);
+	lockdep_assert_held(&rns_cr_control);
 
-	list_for_each_entry_safe(request, next, held, discard_node) {
-		list_del_init(&request->discard_node);
-		mutex_unlock(&request->execute);
-	}
+	while (!list_empty(held))
+		list_del_init(held->next);
 }
 
 /**
- * rns_restore_requests_lock - reserve every idle request in an area for disposal
+ * rns_restore_requests_collect - collect an area's requests for disposal
  * @area: held parent whose new work is closed
  * @held: initially empty private list, filled without allocating new nodes
- * Context: History control held; never waits on an executor under that mutex.
- * Return: Zero owning every matching request, or -EBUSY with no state changed.
+ * Context: Reclaim and history control held. Reclaim control must remain
+ * held until the list is unlinked or its detached requests are freed.
  */
-static int rns_restore_requests_lock(struct rns_area *area, struct list_head *held)
+static void rns_restore_requests_collect(struct rns_area *area,
+					 struct list_head *held)
 {
 	struct rns_restore_request *request;
 
-	list_for_each_entry(request, &rns_restore_requests, node) {
-		if (rns_chain_area(request->chain) != area)
-			continue;
-		if (!mutex_trylock(&request->execute)) {
-			rns_restore_requests_unlock(held);
-			return -EBUSY;
-		}
-		list_add_tail(&request->discard_node, held);
-	}
-	return 0;
+	lockdep_assert_held(&rns_reclaim_control);
+	lockdep_assert_held(&rns_cr_control);
+
+	list_for_each_entry(request, &rns_restore_requests, node)
+		if (rns_chain_area(request->chain) == area)
+			list_add_tail(&request->discard_node, held);
 }
 
 /**
  * rns_restore_requests_detach - remove confirmed-disposable request identities
- * @held: privately owned requests, still locked and indexed
- * Context: History control held, after persistence or explicit discard confirms.
+ * @held: privately linked requests still in the registry
+ * Context: Reclaim and history control held once disposal can proceed.
  */
 static void rns_restore_requests_detach(struct list_head *held)
 {
 	struct rns_restore_request *request;
 	struct rns_history *history;
 	unsigned long flags;
+
+	lockdep_assert_held(&rns_reclaim_control);
+	lockdep_assert_held(&rns_cr_control);
 
 	list_for_each_entry(request, held, discard_node) {
 		rns_restore_request_owns(request, NULL);
@@ -3495,8 +3493,8 @@ static void rns_restore_requests_detach(struct list_head *held)
 
 /**
  * rns_restore_requests_free - release detached request resources outside control
- * @held: privately linked, detached requests whose execute locks remain owned
- * Context: Sleepable, before M2 ownership facilities are destroyed.
+ * @held: privately linked requests no longer in the registry
+ * Context: Sleepable with reclaim control held, outside history control.
  */
 static void rns_restore_requests_free(struct list_head *held)
 {
@@ -3504,7 +3502,6 @@ static void rns_restore_requests_free(struct list_head *held)
 
 	list_for_each_entry_safe(request, next, held, discard_node) {
 		list_del_init(&request->discard_node);
-		mutex_unlock(&request->execute);
 		rns_restore_request_free(request);
 	}
 }
@@ -3512,8 +3509,9 @@ static void rns_restore_requests_free(struct list_head *held)
 /**
  * rns_discard_pins - count pins owned by exclusively reserved restore requests
  * @event: indexed event whose baseline history reference is still held
- * @held: all area requests, locked until disk disposal has a definitive result
- * Context: History control held; no capture spinlock spans the traversal.
+ * @held: all area requests collected for disposal
+ * Context: Reclaim and history control held; no capture spinlock spans the
+ * traversal.
  * Return: Expected references; other capture/export/replay users remain busy.
  */
 static u64 rns_discard_pins(struct rns_event *event, struct list_head *held)
@@ -3721,9 +3719,7 @@ int rns_cr_area_discard(struct rns_area *area, bool *changed)
 		return -EINVAL;
 	rns_cr_reclaim_pause();
 	mutex_lock(&rns_cr_control);
-	ret = rns_restore_requests_lock(area, &held);
-	if (ret)
-		goto unlock;
+	rns_restore_requests_collect(area, &held);
 	ret = rns_discard_reserve(area, changed, &held);
 	if (!ret) {
 		rns_discard_indices(area, &held, true);
@@ -3762,12 +3758,11 @@ int rns_cr_area_discard(struct rns_area *area, bool *changed)
 		}
 	}
 	if (ret) {
-		rns_restore_requests_unlock(&held);
+		rns_restore_requests_unlink(&held);
 	} else {
 		rns_restore_requests_detach(&held);
 		rns_directory_forget(area);
 	}
-unlock:
 	mutex_unlock(&rns_cr_control);
 	if (!ret) {
 		rns_restore_requests_free(&held);
@@ -5961,11 +5956,13 @@ static int rns_replay_run(struct rns_replay *replay, u32 *remaining)
 /**
  * rns_restore_request_free - release detached request ownership without thawing
  * @request: exclusively owned request, absent from the registry
- * Context: Sleepable, outside history control, before M2 teardown.
+ * Context: Sleepable with reclaim control held, outside history control.
  */
 static void rns_restore_request_free(struct rns_restore_request *request)
 {
 	size_t i;
+
+	lockdep_assert_held(&rns_reclaim_control);
 
 	rns_replay_put(request->replay);
 	rns_persist_restore_free(request->storage);
@@ -6042,8 +6039,8 @@ static int rns_restore_routes_check(struct rns_restore_selection *selection)
  * rns_restore_request_new - fix identity and boundary before closing admission
  * @chain: original held published instance
  * @input: validated immutable selector and nonzero request ID
- * Context: History control held; caller has excluded conflicting requests.
- * Return: Indexed, locked request or errno, with no signals or file effects.
+ * Context: Reclaim and history control held; no conflicting request exists.
+ * Return: Indexed request or errno, with no signals or file effects.
  */
 static struct rns_restore_request *
 rns_restore_request_new(struct rns_chain *chain, const struct rns_restore *input)
@@ -6104,9 +6101,7 @@ rns_restore_request_new(struct rns_chain *chain, const struct rns_restore *input
 		goto put_chain;
 	}
 	__module_get(THIS_MODULE);
-	mutex_init(&request->execute);
 	INIT_LIST_HEAD(&request->discard_node);
-	mutex_lock(&request->execute);
 	request->chain = held;
 	request->input = (struct rns_restore) {
 		.area_id = input->area_id,
@@ -6504,7 +6499,7 @@ static int rns_restore_request_prepare(struct rns_restore_request *request)
 /**
  * rns_restore_request_reject - withdraw a newly prepared request without effects
  * @chain: caller-held chain keeping its original parent alive through cleanup
- * @request: new locked request whose first preparation failed before execution
+ * @request: new request whose first preparation failed before execution
  * Context: Reclaim serialization held, outside history control. Never for retry.
  */
 static void rns_restore_request_reject(struct rns_chain *chain,
@@ -6693,6 +6688,8 @@ static int rns_cr_restore_point_serialized(struct rns_chain *chain,
 	resolved = *input;
 	resolved.area_id = rns_area_id(area);
 	input = &resolved;
+
+	lockdep_assert_held(&rns_reclaim_control);
 	mutex_lock(&rns_cr_control);
 	list_for_each_entry(entry, &rns_restore_requests, node) {
 		if (rns_chain_area(entry->chain) != area)
@@ -6710,11 +6707,8 @@ static int rns_cr_restore_point_serialized(struct rns_chain *chain,
 		    (input->action == RNS_RESTORE_START &&
 		     (request->input.target_kind != input->target_kind ||
 		      request->input.target_event_id != input->target_event_id ||
-		      request->input.turns_back != input->turns_back))) {
+		      request->input.turns_back != input->turns_back)))
 			ret = -EINVAL;
-		} else if (!mutex_trylock(&request->execute)) {
-			ret = -EBUSY;
-		}
 		mutex_unlock(&rns_cr_control);
 		if (ret)
 			return ret;
@@ -6759,13 +6753,13 @@ static int rns_cr_restore_point_serialized(struct rns_chain *chain,
 report:
 	report = rns_restore_request_report(request, 0, killed, capacity, &filled, &total);
 	if (report) {
-		rns_restore_request_return(request);
+		rns_restore_request_retire_done(request);
 		return report;
 	}
 	request->result.killed_count = total;
 	*result = request->result;
 	ret = input->action == RNS_RESTORE_QUERY ? 0 : result->error;
-	rns_restore_request_return(request);
+	rns_restore_request_retire_done(request);
 	return ret;
 }
 
@@ -6783,33 +6777,30 @@ int rns_cr_restore_point(struct rns_chain *chain,
 }
 
 /**
- * rns_restore_request_return - release a reply owner or retire a persisted DONE
- * @request: registered request whose execute lock is held by this caller
- * Context: Sleepable outside history control, after reply data has been copied.
+ * rns_restore_request_retire_done - retire a persisted DONE request
+ * @request: registered request owned under reclaim control
+ * Context: Sleepable, outside history control, after report data is collected.
  * A confirmed DONE remains queryable through its original disk receipt. Failed
  * or unconfirmed requests retain their original selection and inverse progress.
  */
-static void rns_restore_request_return(struct rns_restore_request *request)
+static void rns_restore_request_retire_done(struct rns_restore_request *request)
 {
 	struct rns_history *history;
 	unsigned long flags;
-	bool retired = false;
 
-	if (request->result.phase == RNS_RESTORE_DONE && request->commit_generation) {
-		mutex_lock(&rns_cr_control);
-		history = rns_history_find(request->chain);
-		rns_restore_request_owns(request, NULL);
-		spin_lock_irqsave(&rns_cr_lock, flags);
-		if (history)
-			history->requests--;
-		spin_unlock_irqrestore(&rns_cr_lock, flags);
-		list_del_init(&request->node);
-		retired = true;
-		mutex_unlock(&rns_cr_control);
-	}
-	mutex_unlock(&request->execute);
-	if (retired)
-		rns_restore_request_free(request);
+	lockdep_assert_held(&rns_reclaim_control);
+	if (request->result.phase != RNS_RESTORE_DONE || !request->commit_generation)
+		return;
+	mutex_lock(&rns_cr_control);
+	history = rns_history_find(request->chain);
+	rns_restore_request_owns(request, NULL);
+	spin_lock_irqsave(&rns_cr_lock, flags);
+	if (history)
+		history->requests--;
+	spin_unlock_irqrestore(&rns_cr_lock, flags);
+	list_del_init(&request->node);
+	mutex_unlock(&rns_cr_control);
+	rns_restore_request_free(request);
 }
 
 /* Lower bound under rns_cr_lock; disk-only records have no tree entry. */
