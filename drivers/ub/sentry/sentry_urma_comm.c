@@ -1304,8 +1304,18 @@ int sentry_create_urma_resource(union ubcore_eid eid[], int eid_num)
  *
  * This function formats the client information string for procfs display,
  * including server EIDs and client jetty ID in a human-readable format.
+ *
+ * Must be called with sentry_urma_mutex held (via urma_mutex_lock_op): it
+ * reads sentry_urma_dev[] / sentry_urma_ctx fields that
+ * proc_client_info_write() updates under the same lock, and writes the shared
+ * client_info_show_buf. The caller must keep the lock held across the
+ * subsequent simple_read_from_buffer() too, so a concurrent reader/writer
+ * cannot memset/rebuild client_info_show_buf and tear the string copied to
+ * userspace.
+ *
+ * Return: length of the formatted NUL-terminated string in client_info_show_buf
  */
-static void format_client_info_show_str(void)
+static size_t format_client_info_show_str(void)
 {
 	bool is_not_single_die = false;
 	char *p;
@@ -1392,7 +1402,7 @@ static void format_client_info_show_str(void)
 			goto fallback;
 		}
 		scnprintf(p, left, ", client_jetty_id:%d\n", sentry_urma_ctx.client_jetty_id);
-		return;
+		return strlen(buf);
 	}
 
 	/*
@@ -1405,6 +1415,7 @@ static void format_client_info_show_str(void)
 fallback:
 	scnprintf(sentry_urma_ctx.client_info_show_buf, READ_CLIENT_INFO_MAX_LEN,
 		  "server_eid:%s, client_jetty_id:%d\n", "null", DEFAULT_INVALID_JETTY_ID);
+	return strlen(sentry_urma_ctx.client_info_show_buf);
 }
 
 /**
@@ -1532,10 +1543,11 @@ static ssize_t proc_client_info_write(struct file *file, const char __user *user
 {
 	int n = 0;
 	int ret;
-	union ubcore_eid server_ub_eid_tmp[MAX_DIE_NUM][MAX_NODE_NUM];
+	union ubcore_eid server_ub_eid_tmp[MAX_DIE_NUM][MAX_NODE_NUM] = {0};
 	int server_eid_valid_num[MAX_DIE_NUM] = {0};
 	uint32_t client_jetty_id;
 	int i;
+	bool is_locked = false;
 	char *kbuf; /* server_buf, save service eid info and client_jetty_id info */
 	char *server_buf_part; /* save service eid strings */
 	char *client_jetty_id_part; /* save jetty id */
@@ -1587,6 +1599,8 @@ static ssize_t proc_client_info_write(struct file *file, const char __user *user
 		goto free_client_info;
 	}
 
+	urma_mutex_lock_op(URMA_LOCK);
+	is_locked = true;
 	/* Process server EIDs */
 	ret = process_server_eid_str(server_buf_part,
 				     server_ub_eid_tmp, server_eid_valid_num);
@@ -1610,7 +1624,6 @@ static ssize_t proc_client_info_write(struct file *file, const char __user *user
 	pr_info("client_jetty_id is %u\n", client_jetty_id);
 
 	/* Update global configuration */
-	urma_mutex_lock_op(URMA_LOCK);
 	for (i = 0; i < MAX_DIE_NUM; i++) {
 		if (server_eid_valid_num[i] == 0)
 			break;
@@ -1623,7 +1636,6 @@ static ssize_t proc_client_info_write(struct file *file, const char __user *user
 				sentry_urma_ctx.server_eid_num_configured,
 				sentry_urma_ctx.local_eid_num_configured);
 		ret = -EINVAL;
-		urma_mutex_lock_op(URMA_UNLOCK);
 		goto free_client_info;
 	}
 	sentry_urma_ctx.is_valid_client_info = true;
@@ -1634,6 +1646,7 @@ static ssize_t proc_client_info_write(struct file *file, const char __user *user
 		       sizeof(union ubcore_eid) * MAX_NODE_NUM);
 		sentry_urma_dev[i].server_eid_valid_num = server_eid_valid_num[i];
 	}
+	is_locked = false;
 	urma_mutex_lock_op(URMA_UNLOCK);
 
 	/* Import URMA resources */
@@ -1647,6 +1660,8 @@ static ssize_t proc_client_info_write(struct file *file, const char __user *user
 	ret = count;
 
 free_client_info:
+	if (is_locked)
+		urma_mutex_lock_op(URMA_UNLOCK);
 	kfree(kbuf);
 	kfree(server_buf_part);
 	kfree(client_jetty_id_part);
@@ -1668,10 +1683,24 @@ free_client_info:
 static ssize_t proc_client_info_show(struct file *file, char __user *buf,
 				     size_t count, loff_t *ppos)
 {
-	format_client_info_show_str();
-	return simple_read_from_buffer(buf, count, ppos,
-				       sentry_urma_ctx.client_info_show_buf,
-				       strlen(sentry_urma_ctx.client_info_show_buf));
+	size_t len;
+	ssize_t ret;
+
+	/*
+	 * Hold sentry_urma_mutex across both the format and the copy. Without
+	 * it, a concurrent proc_client_info_show()/write() could memset/rebuild
+	 * client_info_show_buf between format_client_info_show_str() returning
+	 * and the simple_read_from_buffer() below, handing userspace a torn
+	 * (zeroed or truncated-EID) string. urma_mutex_lock_op() is a no-op only
+	 * in panic mode, which is entered solely from panic_handler; proc reads
+	 * do not occur during a panic, so the lock genuinely serializes here.
+	 */
+	urma_mutex_lock_op(URMA_LOCK);
+	len = format_client_info_show_str();
+	ret = simple_read_from_buffer(buf, count, ppos,
+				      sentry_urma_ctx.client_info_show_buf, len);
+	urma_mutex_lock_op(URMA_UNLOCK);
+	return ret;
 }
 
 static const struct proc_ops proc_client_info_file_operations = {
@@ -2000,6 +2029,12 @@ static int rebuild_tjetty(int idx, int die_index)
 	struct ubcore_tpid *tpid_tmp = NULL;
 	struct ubcore_tpid *tpid_to_clear = NULL;
 
+	if (die_index < 0 || die_index >= MAX_DIE_NUM) {
+		pr_err("invalid die_index (%d), range is [0, %d]\n",
+		       die_index, MAX_DIE_NUM - 1);
+		return -EINVAL;
+	}
+
 	if (!sentry_urma_dev[die_index].sentry_ubcore_dev) {
 		pr_err("%s failed: urma %d dev is not exist\n", __func__, die_index);
 		return -EINVAL;
@@ -2011,12 +2046,6 @@ static int rebuild_tjetty(int idx, int die_index)
 		.trans_mode = UBCORE_TP_RM,
 		.type = UBCORE_JETTY,
 	};
-
-	if (die_index < 0 || die_index >= MAX_DIE_NUM) {
-		pr_err("invalid die_index (%d), range is [0, %d]\n",
-		       die_index, MAX_DIE_NUM - 1);
-		return -EINVAL;
-	}
 
 	if (!sentry_urma_ctx.is_panic_mode &&
 	    !mutex_trylock(&sentry_urma_mutex)) {
