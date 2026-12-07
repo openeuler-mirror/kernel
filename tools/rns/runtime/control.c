@@ -31,10 +31,6 @@ int rns_admin_setup(int fd, const struct rns_config *config, int storage,
 {
 	struct rns_setup request;
 
-	if (!config || !generation || count > UINT32_MAX || (count && !links)) {
-		errno = EINVAL;
-		return -1;
-	}
 	request = (struct rns_setup) {
 		.action = RNS_SETUP_CONFIG, .storage_root_fd = storage,
 		.memory_limit_mb = config->memory_limit_mb,

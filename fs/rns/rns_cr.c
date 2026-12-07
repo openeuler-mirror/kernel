@@ -1294,8 +1294,6 @@ static int rns_record_admit(struct rns_chain *chain, struct rns_event *event)
 	u64 chain_id;
 	int ret;
 
-	if (!chain || !event)
-		return -EINVAL;
 	area = rns_chain_area(chain);
 	chain_id = rns_chain_id(chain);
 	spin_lock_irqsave(&rns_cr_lock, flags);
@@ -1584,10 +1582,6 @@ rns_cr_rename_prepare(struct rns_chain *chain, struct rns_event *event,
 		ret = rns_path_identity_get(target, &state->identity);
 		if (ret)
 			goto cancel;
-		if (victim == entry->identity.inode) {
-			ret = 0;
-			goto cancel;
-		}
 	} else {
 		state->identity.path = *target;
 		path_get(&state->identity.path);
@@ -2550,9 +2544,7 @@ rns_record_decode(struct rns_event *event, const struct rns_log_view *view,
 				return ERR_PTR(ret);
 		}
 	}
-	ret = rns_log_describe(*stored, &location);
-	if (ret)
-		return ERR_PTR(ret);
+	rns_log_describe(*stored, &location);
 	if (location.area != view->area || location.chain_id != view->chain_id ||
 	    location.event_id != view->event_id || location.order != view->order ||
 	    !location.generation || !location.segment || !location.length ||
@@ -2784,11 +2776,7 @@ int rns_cr_history_chain_get(struct rns_area *area, u64 chain_id, struct rns_cha
 	struct rns_chain *resident;
 	int ret;
 
-	if (!chain)
-		return -EINVAL;
 	*chain = NULL;
-	if (IS_ERR_OR_NULL(area))
-		return -EINVAL;
 	resident = rns_tcc_chain_in_area(area, chain_id);
 	if (resident) {
 		*chain = resident;
@@ -2894,11 +2882,7 @@ struct rns_event *rns_cr_capture_pin(struct rns_chain *chain, u64 selector,
 	struct rns_event *event;
 	unsigned long flags;
 
-	if (!event_id)
-		return ERR_PTR(-EINVAL);
 	*event_id = 0;
-	if (!chain)
-		return ERR_PTR(-EINVAL);
 	spin_lock_irqsave(&rns_cr_lock, flags);
 	event = rns_event_find(rns_history_find(chain), selector);
 	if (!event || event->closed) {
@@ -3695,11 +3679,7 @@ int rns_cr_area_discard(struct rns_area *area, bool *changed)
 	LIST_HEAD(held);
 	int bucket, ret;
 
-	if (!changed)
-		return -EINVAL;
 	*changed = false;
-	if (!area)
-		return -EINVAL;
 	rns_cr_reclaim_pause();
 	mutex_lock(&rns_cr_control);
 	rns_restore_requests_collect(area, &held);
@@ -4144,12 +4124,8 @@ int rns_cr_history_event_get(struct rns_chain *chain, u64 selector,
 	unsigned long flags;
 	int ret = 0;
 
-	if (!resolved_event_id || !held)
-		return -EINVAL;
 	*resolved_event_id = 0;
 	*held = NULL;
-	if (IS_ERR_OR_NULL(chain))
-		return -EINVAL;
 	mutex_lock(&rns_cr_control);
 	history = rns_history_find(chain);
 	if (!history || history->discarded || history->catalog_chain) {
@@ -4621,7 +4597,7 @@ static int rns_stream_disk_next(struct rns_replay *replay, struct rns_replay_str
 	reader.chain_bound = true;
 	reader.chain_id = stream->chain;
 	reader.event_id = stream->event;
-	ret = rns_persist_record_next(&reader, stream->event, true, &stream->position,
+	ret = rns_persist_record_next(&reader, stream->event, &stream->position,
 				      &stream->disk);
 	stream->disk_valid = !ret;
 	return ret == -ENOENT ? 0 : ret;
@@ -4710,8 +4686,6 @@ static int rns_replay_streams_prepare(struct rns_replay *replay, u64 cold_count)
 	size_t count, bytes, i;
 	int ret;
 
-	if (cold_count > SIZE_MAX - replay->event_count)
-		return -EOVERFLOW;
 	count = replay->event_count + cold_count;
 	if (check_mul_overflow(count, sizeof(*stream) + sizeof(*replay->heap), &bytes))
 		return -EOVERFLOW;
@@ -4973,7 +4947,7 @@ static int rns_overlap_disk(struct rns_replay *replay, struct rns_event *event,
 	reader.chain_bound = true;
 	reader.chain_id = event->chain_id;
 	reader.event_id = event->id;
-	while (!(ret = rns_persist_record_next(&reader, event->id, true, &cursor, &row))) {
+	while (!(ret = rns_persist_record_next(&reader, event->id, &cursor, &row))) {
 		decode.record = NULL;
 		ret = rns_persist_visit_record(&reader, event->area, cursor, rns_disk_decode_record,
 					       &decode);
@@ -5672,8 +5646,6 @@ static int rns_replay_rename(struct rns_area *area, struct rns_replay_item *item
 			return ret;
 		item->stage = 3;
 	}
-	if (item->stage < 3 || item->stage > 5)
-		return -EINVAL;
 	if (item->stage == 3) {
 		ret = rns_replay_identity(area, &record->identity, &identity);
 		if (!ret)
@@ -5711,8 +5683,6 @@ static int rns_replay_namespace(struct rns_area *area, struct rns_replay_item *i
 		return 0;
 	switch (record->kind) {
 	case RNS_RECORD_CREATE:
-		if (item->stage > 1)
-			return -EINVAL;
 		ret = item->stage ? 0 :
 			rns_replay_remove(area, &record->structure, &record->identity);
 		if (!ret)
@@ -5807,8 +5777,6 @@ static int rns_replay_bytes(struct rns_replay_item *item, u8 *buffer)
 
 	if (item->stage == UINT_MAX)
 		return 0;
-	if (item->stage > 2)
-		return -EINVAL;
 	if (item->uncertain)
 		return -EUCLEAN;
 	if (!image || image->old_size < 0 || image->position < 0 ||
@@ -6794,10 +6762,6 @@ static int rns_log_hold(struct rns_log_item *item)
 	if (!chain)
 		return -ESRCH;
 	history = rns_history_find(chain);
-	if (!history) {
-		rns_chain_put(chain);
-		return -ESTALE;
-	}
 	item->chain = chain;
 	item->event = event;
 	spin_lock_irqsave(&rns_cr_lock, flags);
@@ -6890,12 +6854,9 @@ static int rns_log_select(struct rns_log_item *item, u64 after, u64 through)
 	return ret;
 }
 
-int rns_cr_log_view(struct rns_log_item *item, struct rns_log_view *view)
+void rns_cr_log_view(struct rns_log_item *item, struct rns_log_view *view)
 {
-	if (!item || !item->event || !view)
-		return -EINVAL;
 	*view = item->view;
-	return 0;
 }
 
 /**
@@ -6916,11 +6877,7 @@ int rns_cr_log_read(struct rns_log_item *item, void *buffer,
 	u64 read;
 	int ret;
 
-	if (!filled)
-		return -EINVAL;
 	*filled = 0;
-	if (!item || !item->record || !buffer || !capacity || capacity > PAGE_SIZE)
-		return -EINVAL;
 	image = rns_record_image(item->record);
 	if (!image)
 		return 0;
@@ -6974,13 +6931,8 @@ static int rns_record_install(struct rns_log_item *item, struct rns_log_ref **re
 	struct rns_record *record = item->record;
 	struct rns_preimage *image = rns_record_image(record);
 	struct rns_log_location location;
-	int ret;
 
-	if (IS_ERR_OR_NULL(*ref) || record->stored)
-		return -EINVAL;
-	ret = rns_log_describe(*ref, &location);
-	if (ret)
-		return ret;
+	rns_log_describe(*ref, &location);
 	if (location.area != record->event->area ||
 	    location.chain_id != record->event->chain_id ||
 	    location.event_id != record->event->id || location.order != record->order ||
@@ -7109,11 +7061,7 @@ struct rns_catalog *rns_cr_catalog_open(struct rns_area *area,
 	unsigned long flags;
 	int bucket, ret;
 
-	if (!info)
-		return ERR_PTR(-EINVAL);
 	*info = (struct rns_catalog_info) {};
-	if (!area)
-		return ERR_PTR(-EINVAL);
 	catalog = rns_budget_kvzalloc(sizeof(*catalog), GFP_KERNEL);
 	if (!catalog)
 		return ERR_PTR(-ENOMEM);
@@ -7130,10 +7078,6 @@ struct rns_catalog *rns_cr_catalog_open(struct rns_area *area,
 	if (ret)
 		goto fail;
 	mutex_lock(&rns_cr_control);
-	if (!rns_cr_release_wq || rns_catalog_find(area)) {
-		ret = -EBUSY;
-		goto unlock;
-	}
 	if (rns_area_has_request(area)) {
 		ret = -EBUSY;
 		goto unlock;
@@ -7312,10 +7256,6 @@ found:
 	};
 	if (rns_event_unsafe(event))
 		view->state |= RNS_TURN_INCOMPLETE;
-	if (event->request)
-		view->state |= RNS_TURN_RESTORING;
-	if (event->request && event->request->result.error)
-		view->state |= RNS_TURN_RESTORE_FAILED;
 	memcpy(view->label, event->label, sizeof(view->label));
 	return 1;
 }
@@ -7445,8 +7385,6 @@ int rns_cr_catalog_rebind(struct rns_catalog *catalog, u64 index,
 
 int rns_cr_init(void)
 {
-	if (rns_cr_release_wq)
-		return -EALREADY;
 	rns_cr_release_wq = alloc_workqueue("rns_history", WQ_MEM_RECLAIM, 0);
 	if (!rns_cr_release_wq)
 		return -ENOMEM;
@@ -7484,8 +7422,6 @@ int rns_cr_drain(void)
 void rns_cr_fini(void)
 {
 	rns_cr_reclaim_stop();
-	if (!rns_cr_release_wq)
-		return;
 	/* The controller has stopped producers and drained M2 chain destruction. */
 	destroy_workqueue(rns_cr_release_wq);
 	rns_cr_release_wq = NULL;

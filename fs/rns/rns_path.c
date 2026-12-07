@@ -92,11 +92,7 @@ int rns_path_identity_missing(struct vfsmount *mount,
 	struct rns_identity_saved *descriptor;
 	int ret;
 
-	if (!identity)
-		return -EINVAL;
 	*identity = (struct rns_file_identity) {};
-	if (!mount || !saved || !object_id || saved->mode != S_IFDIR)
-		return -EINVAL;
 	descriptor = rns_budget_kmalloc(sizeof(*descriptor), GFP_KERNEL);
 	if (!descriptor)
 		return -ENOMEM;
@@ -119,11 +115,7 @@ int rns_path_identity_get(const struct path *path,
 	struct rns_mount_entry *entry;
 	struct inode *inode;
 
-	if (!identity)
-		return -EINVAL;
 	*identity = (struct rns_file_identity) {};
-	if (!path || !path->mnt || !path->dentry)
-		return -EINVAL;
 	inode = d_inode(path->dentry);
 	/* A transient lower inode cannot serve as a stable capture identity. */
 	if (path->dentry->d_flags & DCACHE_OP_REAL)
@@ -164,8 +156,6 @@ bool rns_path_file_valid(const struct rns_file_identity *identity)
 
 void rns_path_file_put(struct rns_file_identity *identity)
 {
-	if (!identity)
-		return;
 	if (identity->inode)
 		iput(identity->inode);
 	if (identity->path.mnt)
@@ -188,8 +178,6 @@ static bool rns_path_nameless(const struct path *path)
 	struct inode *inode;
 	bool nameless;
 
-	if (!path || !path->mnt || !path->dentry)
-		return false;
 	spin_lock(&path->dentry->d_lock);
 	inode = d_inode(path->dentry);
 	nameless = inode && S_ISREG(inode->i_mode) &&
@@ -476,10 +464,6 @@ retry:
 				break;
 			}
 			anchor = list_entry(next, struct rns_mount_anchor, node);
-			if (!path_equal(&cursor, &anchor->lower)) {
-				ret = -ESTALE;
-				break;
-			}
 			cursor = anchor->upper;
 			next = next->next;
 			continue;
@@ -693,11 +677,7 @@ int rns_path_excluded_capture(const struct rns_exclusions *rules,
 	struct rns_path_temporary *temporary;
 	int ret;
 
-	if (!excluded)
-		return -EINVAL;
 	*excluded = false;
-	if (!path || !path->mnt || !path->dentry)
-		return -EINVAL;
 	/*
 	 * Kernel control interfaces have no file-history inverse. Match the
 	 * actual filesystem, including bind mounts, independently of user rules.
@@ -797,13 +777,9 @@ int rns_path_identity_encode(const struct rns_file_identity *identity,
 	int words = RNS_IDENTITY_HANDLE_WORDS;
 	int type;
 
-	if (!saved)
-		return -EINVAL;
 	*saved = (struct rns_saved_identity) {};
 	if (identity && !identity->inode && !identity->path.dentry &&
 	    identity->path.mnt && identity->object_id && identity->ino) {
-		if (!identity->saved)
-			return -ESTALE;
 		value = identity->saved->value;
 		if (value.ino != identity->ino ||
 		    value.generation != identity->generation || value.mode != S_IFDIR ||
@@ -877,8 +853,6 @@ static int rns_identity_decode_at(struct vfsmount *mount,
 	struct path path;
 	int ret;
 
-	if (!identity)
-		return -EINVAL;
 	*identity = (struct rns_file_identity) {};
 	if (!mount || !saved || !saved->handle_words ||
 	    saved->handle_words > RNS_IDENTITY_HANDLE_WORDS ||
@@ -949,11 +923,7 @@ int rns_path_view_encode(struct vfsmount *mount, struct rns_saved_identity *save
 	struct path root;
 	int ret;
 
-	if (!saved)
-		return -EINVAL;
 	*saved = (struct rns_saved_identity) {};
-	if (!mount)
-		return -EINVAL;
 	root = (struct path) { .mnt = mount, .dentry = mount->mnt_root };
 	ret = rns_path_identity_get(&root, &identity);
 	if (ret)
@@ -1005,8 +975,6 @@ int rns_path_route_encode(const struct rns_file_identity *identity,
 	struct path view;
 	int ret;
 
-	if (!saved || !name || !capacity)
-		return -EINVAL;
 	*saved = (struct rns_saved_view) {};
 	name[0] = '\0';
 	if (!root || !root->mnt || !root->dentry || !rns_path_file_valid(identity))
@@ -1047,8 +1015,6 @@ int rns_path_route_resolve(const struct path *root, const struct rns_saved_view 
 	bool unidentified_root;
 	int native_id, ret;
 
-	if (!mount)
-		return -EINVAL;
 	*mount = NULL;
 	if (!root || !root->mnt || !root->dentry || !saved || !name || name[0] != '/' ||
 	    strnlen(name, PATH_MAX) == PATH_MAX)

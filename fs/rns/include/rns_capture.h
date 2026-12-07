@@ -292,8 +292,8 @@ int rns_tracing_register(void);
  * rns_lifecycle_init - subscribe to native task exec and exit notifications
  *
  * Context: Serialized module initialization after TCC initialization.
- * Return: Zero, -EALREADY if subscribed, -EOPNOTSUPP if a native tracepoint
- * or module BTF is unavailable, or the native registration error.
+ * Return: Zero, -EOPNOTSUPP if a native tracepoint or module BTF is
+ * unavailable, or the native registration error.
  */
 int rns_lifecycle_init(void);
 

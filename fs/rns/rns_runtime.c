@@ -114,15 +114,12 @@ static int rns_runtime_link_check(struct bpf_link *link, u32 *slot)
 	struct bpf_link_info info = {};
 	const struct bpf_prog *prog = link->prog;
 	u32 i;
-	int ret;
 
 	if (link->type != BPF_LINK_TYPE_TRACING || !prog || !prog->aux ||
 	    !link->ops || !link->ops->fill_link_info || link->ops->detach ||
 	    link->ops->update_prog || !prog->aux->attach_func_name)
 		return -EINVAL;
-	ret = link->ops->fill_link_info(link, &info);
-	if (ret)
-		return ret;
+	link->ops->fill_link_info(link, &info);
 	if (info.tracing.target_btf_id != prog->aux->attach_btf_id)
 		return -ESTALE;
 	for (i = 0; i < ARRAY_SIZE(rns_required); i++) {
@@ -464,9 +461,7 @@ int rns_runtime_capture_check(void)
 	int ret;
 
 	mutex_lock(&rns_runtime_lock);
-	ret = !rns_runtime_generation ? -EAGAIN :
-		rns_runtime_state != RNS_STOP_NOT_STARTED ? -ESHUTDOWN :
-		rns_runtime_validate(rns_links, rns_runtime_map);
+	ret = rns_runtime_validate(rns_links, rns_runtime_map);
 	mutex_unlock(&rns_runtime_lock);
 	return ret;
 }
@@ -768,8 +763,6 @@ static int rns_runtime_cancel(void)
 			rns_runtime_area_retired(entry);
 			continue;
 		}
-		if (ret)
-			goto cancel_abort;
 		chains = rns_budget_kvzalloc(array_size(count.total, sizeof(*chains)),
 					     GFP_KERNEL);
 		if (count.total && !chains) {

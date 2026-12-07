@@ -453,7 +453,7 @@ int rns_unload(void)
 	int error, ret;
 
 	/* Native BPF frees run after RCU/work callbacks, outside the holder. */
-	for (unsigned int attempt = 0; attempt < 100; attempt++) {
+	for (unsigned int attempt = 0; ; attempt++) {
 		ret = syscall(SYS_delete_module, "rns", O_NONBLOCK);
 		error = errno;
 		if (!ret || error == ENOENT) {
@@ -468,8 +468,6 @@ int rns_unload(void)
 		}
 		nanosleep(&pause, NULL);
 	}
-	errno = EBUSY;
-	return -1;
 }
 
 /**
@@ -616,8 +614,6 @@ int rns_stop_rpc(struct rns_rpc_result *reply)
  */
 int rns_stop_rpc_for_pid(struct rns_rpc_result *reply, pid_t expected)
 {
-	if (expected <= 0)
-		return rpc_failure(reply, EINVAL);
 	return stop_rpc(reply, expected);
 }
 
