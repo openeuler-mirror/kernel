@@ -2219,10 +2219,6 @@ int rns_cr_chain_prepare(struct rns_chain *chain, struct rns_policy *policy,
 	if (!chain || !policy || !policy->config)
 		return -EINVAL;
 	mutex_lock(&rns_cr_control);
-	if (rns_catalog_find(rns_chain_area(chain))) {
-		ret = -EBUSY;
-		goto out;
-	}
 	if (!rns_cr_release_wq || rns_chain_retired(chain)) {
 		ret = -ESRCH;
 		goto out;
@@ -4497,9 +4493,6 @@ rns_restore_refresh(struct rns_chain *chain,
 	struct rns_history *history;
 	int ret;
 
-	if (!chain || !original || original->area != rns_chain_area(chain) ||
-	    original->chain_id != rns_chain_id(chain) || !rns_task_is_replayer())
-		return ERR_PTR(-EINVAL);
 	ret = rns_restore_gate_wait(original->area,
 				    original->session ? chain : NULL, ktime_get());
 	if (ret)
@@ -5293,14 +5286,8 @@ static int rns_replay_remove(struct rns_area *area,
 	int ret;
 
 	ret = rns_replay_parent(area, state, &parent);
-	if (!ret && original->inode && !original->path.dentry && original->path.mnt) {
-		/* A missing native inode must be verified by the locked lookup below. */
-		object = *original;
-		mntget(object.path.mnt);
-		ihold(object.inode);
-	} else if (!ret) {
+	if (!ret)
 		ret = rns_replay_identity(area, original, &object);
-	}
 	if (ret)
 		goto put;
 	ret = mnt_want_write(parent.path.mnt);
@@ -5550,10 +5537,6 @@ static int rns_replay_move(struct rns_area *area, struct rns_record *record)
 		ret = rns_replay_identity(area, &record->identity, &source);
 	if (ret)
 		goto put;
-	if (from.path.mnt != to.path.mnt) {
-		ret = -EXDEV;
-		goto put;
-	}
 	ret = mnt_want_write(from.path.mnt);
 	if (ret)
 		goto put;
