@@ -84,7 +84,7 @@ static void udma_put_usva_tid(struct udma_dev *dev, struct udma_context *ctx)
 
 static int udma_get_usva_tid(struct udma_dev *dev, struct udma_context *ctx)
 {
-	struct tdev_opt opt = { current->mm, true };
+	struct tdev_opt opt = { ctx->mm, true };
 	int ret = -ENOMEM;
 
 	if (dev->caps.sva_sep_mode_en) {
@@ -115,7 +115,7 @@ static int udma_get_usva_tid(struct udma_dev *dev, struct udma_context *ctx)
 		}
 		mutex_unlock(&g_seg_tree_mutex);
 	} else {
-		ctx->sva = iommu_sva_bind_device_isolated(dev->dev, current->mm, NULL);
+		ctx->sva = iommu_sva_bind_device_isolated(dev->dev, ctx->mm, NULL);
 		if (IS_ERR(ctx->sva)) {
 			dev_err(dev->dev, "SVA failed to bind device.\n");
 			return -EINVAL;
@@ -152,6 +152,9 @@ struct ubcore_ucontext *udma_alloc_ucontext(struct ubcore_device *ub_dev,
 	if (ctx == NULL)
 		return ERR_PTR(-ENOMEM);
 
+	mmgrab(current->mm);
+	ctx->mm = current->mm;
+	ctx->files = current->files;
 	ret = udma_get_usva_tid(dev, ctx);
 	if (ret) {
 		dev_err(dev->dev, "failed to get USVA TID, ret = %d.\n", ret);
@@ -164,7 +167,6 @@ struct ubcore_ucontext *udma_alloc_ucontext(struct ubcore_device *ub_dev,
 		ctx->dtu_en = false;
 	}
 	ctx->dev = dev;
-	ctx->mm = current->mm;
 	INIT_LIST_HEAD(&ctx->pgdir_list);
 	mutex_init(&ctx->pgdir_mutex);
 	INIT_LIST_HEAD(&ctx->hugepage_list);
@@ -190,6 +192,7 @@ err_init_ctx_resp:
 	udma_unset_dtu_va_info(dev, ctx);
 	udma_put_usva_tid(dev, ctx);
 err_free_ctx:
+	mmdrop(ctx->mm);
 	kfree(ctx);
 
 	return ERR_PTR(ret);
@@ -206,15 +209,12 @@ static void udma_destroy_u_hugepage_list(struct udma_context *ctx)
 	list_for_each_entry_safe(priv, tmp, &ctx->hugepage_list, list) {
 		list_del(&priv->list);
 		udma_matt_unmap_by_priv(ctx, priv);
-		if (current->mm) {
-			mmap_write_lock(current->mm);
-			vma = find_vma(current->mm, (uintptr_t)priv->va_base);
-			if (vma != NULL && vma->vm_start <= (uintptr_t)priv->va_base &&
-			    vma->vm_end >= (uintptr_t)(priv->va_base + priv->va_len))
-				zap_vma_ptes(vma, (uintptr_t)priv->va_base, priv->va_len);
-			mmap_write_unlock(current->mm);
-		}
-
+		mmap_write_lock(ctx->mm);
+		vma = find_vma(ctx->mm, (uintptr_t)priv->va_base);
+		if (vma != NULL && vma->vm_start <= (uintptr_t)priv->va_base &&
+			vma->vm_end >= (uintptr_t)(priv->va_base + priv->va_len))
+			zap_vma_ptes(vma, (uintptr_t)priv->va_base, priv->va_len);
+		mmap_write_unlock(ctx->mm);
 		if (debug_switch)
 			udma_info_rl(ctx->dev->dev, "free_hugepage, seq=%u.\n", priv->seq);
 		for (i = 0; i < priv->page_num; i++)
@@ -237,13 +237,11 @@ static void udma_destroy_u_reserved_list(struct udma_context *ctx)
 	list_for_each_entry_safe(priv, tmp, &ctx->reserved_list, list) {
 		list_del(&priv->list);
 		udma_matt_unmap_by_priv(ctx, priv);
-		if (current->mm) {
-			mmap_write_lock(current->mm);
-			vma = vma_lookup(current->mm, (uintptr_t)priv->va_base);
-			if (vma != NULL)
-				zap_vma_ptes(vma, (uintptr_t)priv->va_base, priv->va_len);
-			mmap_write_unlock(current->mm);
-		}
+		mmap_write_lock(ctx->mm);
+		vma = vma_lookup(ctx->mm, (uintptr_t)priv->va_base);
+		if (vma != NULL)
+			zap_vma_ptes(vma, (uintptr_t)priv->va_base, priv->va_len);
+		mmap_write_unlock(ctx->mm);
 		if (debug_switch)
 			udma_info_rl(ctx->dev->dev, "free_reserved, seq=%u.\n", priv->seq);
 		udma_id_free(&ctx->dev->sq_reserved_info.ida_table, priv->seq);
@@ -266,10 +264,32 @@ int udma_free_ucontext(struct ubcore_ucontext *ucontext)
 	udma_destroy_u_hugepage_list(ctx);
 	mutex_destroy(&ctx->page_lock);
 	udma_destroy_u_reserved_list(ctx);
+	if (ctx->tid_file)
+		fput(ctx->tid_file);
 	udma_put_usva_tid(udma_dev, ctx);
+	mmdrop(ctx->mm);
 	kfree(ctx);
 
 	return 0;
+}
+
+int udma_invalidate_ucontext(struct ubcore_ucontext *ucontext)
+{
+	struct udma_dev *dev = to_udma_dev(ucontext->ub_dev);
+	struct udma_context *ctx = to_udma_context(ucontext);
+	int ret = -EOPNOTSUPP;
+
+	if (dev->caps.sva_sep_mode_en) {
+		ctx->tid_file = ummu_core_get_tid_file(ctx->files);
+		if (ctx->tid_file) {
+			ret = 0;
+		} else {
+			ret = -EFAULT;
+			udma_err_rl(dev->dev, "failed to ummu_core_get_tid_file.\n");
+		}
+	}
+
+	return ret;
 }
 
 static int udma_mmap_jetty_dsqe(struct udma_dev *dev, struct ubcore_ucontext *uctx,
@@ -488,8 +508,8 @@ udma_get_page_priv(struct udma_context *ctx, uint64_t va, uint32_t len)
 	struct vm_area_struct *vma;
 	int ret = 0;
 
-	mmap_write_lock(current->mm);
-	vma = find_vma(current->mm, va);
+	mmap_write_lock(ctx->mm);
+	vma = find_vma(ctx->mm, va);
 	if (vma == NULL || vma->vm_start != va || vma->vm_end < va + align_size ||
 	    va & ~PAGE_MASK || vma->vm_end & ~PAGE_MASK) {
 		dev_err(ctx->dev->dev, "failed to find VMA.\n");
@@ -511,7 +531,7 @@ udma_get_page_priv(struct udma_context *ctx, uint64_t va, uint32_t len)
 		ret = -EINVAL;
 	}
 err_unlock:
-	mmap_write_unlock(current->mm);
+	mmap_write_unlock(ctx->mm);
 
 	return ret ? NULL : priv;
 }
@@ -522,14 +542,12 @@ static void udma_free_page_priv(struct udma_context *ctx, struct udma_page_priv 
 	uint32_t i;
 
 	sg_free_table(&priv->sgt);
-	if (current->mm) {
-		mmap_write_lock(current->mm);
-		vma = find_vma(current->mm, (unsigned long)priv->va_base);
-		if (vma != NULL && vma->vm_start <= (unsigned long)priv->va_base &&
-		    vma->vm_end >= (unsigned long)(priv->va_base + priv->va_len))
-			zap_vma_ptes(vma, (unsigned long)priv->va_base, priv->va_len);
-		mmap_write_unlock(current->mm);
-	}
+	mmap_write_lock(ctx->mm);
+	vma = find_vma(ctx->mm, (uintptr_t)priv->va_base);
+	if (vma != NULL && vma->vm_start <= (uintptr_t)priv->va_base &&
+		vma->vm_end >= (uintptr_t)(priv->va_base + priv->va_len))
+		zap_vma_ptes(vma, (uintptr_t)priv->va_base, priv->va_len);
+	mmap_write_unlock(ctx->mm);
 
 	for (i = 0; i < priv->page_num; i++)
 		udma_free_pages(priv->pages[i], 0);
@@ -550,7 +568,7 @@ struct udma_page_priv *udma_get_map_page_priv(struct udma_context *ctx, uint64_t
 		return priv;
 
 	if (ctx->dev->caps.sva_sep_mode_en) {
-		ret = udma_ioummu_map(ctx->tid, UMMU_INVALID_TID, IOMMU_READ | IOMMU_WRITE,
+		ret = udma_ioummu_map(ctx->mm, ctx->tid, UMMU_INVALID_TID, IOMMU_READ | IOMMU_WRITE,
 				      (uint64_t)priv->va_base, &(priv->sgt));
 		if (ret) {
 			dev_err(ctx->dev->dev, "UDMA IOMMU map failed, ret = %d.\n", ret);
@@ -565,7 +583,7 @@ struct udma_page_priv *udma_get_map_page_priv(struct udma_context *ctx, uint64_t
 void udma_put_map_page_priv(struct udma_context *ctx, struct udma_page_priv *priv)
 {
 	if (ctx->dev->caps.sva_sep_mode_en)
-		udma_ioummu_unmap(ctx->tid, UMMU_INVALID_TID,
+		udma_ioummu_unmap(ctx->mm, ctx->tid, UMMU_INVALID_TID,
 				  (uintptr_t)priv->va_base, priv->va_len);
 
 	udma_free_page_priv(ctx, priv);
@@ -593,7 +611,7 @@ int udma_matt_map_by_priv(struct udma_context *ctx, struct udma_hugepage_priv *p
 			sg_mark_end(sg);
 	}
 
-	ret = udma_ioummu_map(ctx->tid, UMMU_INVALID_TID, IOMMU_READ | IOMMU_WRITE,
+	ret = udma_ioummu_map(ctx->mm, ctx->tid, UMMU_INVALID_TID, IOMMU_READ | IOMMU_WRITE,
 			      (uintptr_t)priv->va_base, &priv->sgt);
 	if (ret) {
 		dev_err(ctx->dev->dev, "failed to map SGT, ret = %d.\n", ret);
@@ -606,8 +624,8 @@ int udma_matt_map_by_priv(struct udma_context *ctx, struct udma_hugepage_priv *p
 void udma_matt_unmap_by_priv(struct udma_context *ctx, struct udma_hugepage_priv *priv)
 {
 	if (ctx->dev->caps.sva_sep_mode_en) {
-		udma_ioummu_unmap(ctx->tid, UMMU_INVALID_TID, (uintptr_t)priv->va_base,
-				  priv->va_len);
+		udma_ioummu_unmap(ctx->mm, ctx->tid, UMMU_INVALID_TID,
+				  (uintptr_t)priv->va_base, priv->va_len);
 		sg_free_table(&priv->sgt);
 	}
 }
@@ -745,8 +763,8 @@ bool udma_alloc_u_hugepage(struct udma_context *ctx, uint64_t buf_addr, uint32_t
 		refcount_inc(&priv->refcnt);
 		goto unlock_hugepage;
 	} else {
-		mmap_write_lock(current->mm);
-		vma = find_vma(current->mm, buf_addr);
+		mmap_write_lock(ctx->mm);
+		vma = find_vma(ctx->mm, buf_addr);
 		if (vma == NULL || vma->vm_start > buf_addr || vma->vm_end < buf_addr + buf_len) {
 			dev_err(ctx->dev->dev, "failed to find_vma.\n");
 			goto unlock_mm;
@@ -764,7 +782,7 @@ bool udma_alloc_u_hugepage(struct udma_context *ctx, uint64_t buf_addr, uint32_t
 	}
 
 unlock_mm:
-	mmap_write_unlock(current->mm);
+	mmap_write_unlock(ctx->mm);
 unlock_hugepage:
 	mutex_unlock(&ctx->hugepage_lock);
 
@@ -798,16 +816,12 @@ void udma_free_u_hugepage(struct udma_context *ctx, uint64_t buf_addr)
 	}
 
 	udma_matt_unmap_by_priv(ctx, priv);
-	if (current->mm) {
-		mmap_write_lock(current->mm);
-		vma = find_vma(current->mm, (unsigned long)priv->va_base);
-		if (vma != NULL && vma->vm_start <= (unsigned long)priv->va_base &&
-		    vma->vm_end >= (unsigned long)(priv->va_base + priv->va_len))
-			zap_vma_ptes(vma, (unsigned long)priv->va_base, priv->va_len);
-		mmap_write_unlock(current->mm);
-	} else {
-		udma_warn_rl(ctx->dev->dev, "current mm released.\n");
-	}
+	mmap_write_lock(ctx->mm);
+	vma = find_vma(ctx->mm, (uintptr_t)priv->va_base);
+	if (vma != NULL && vma->vm_start <= (uintptr_t)priv->va_base &&
+		vma->vm_end >= (uintptr_t)(priv->va_base + priv->va_len))
+		zap_vma_ptes(vma, (uintptr_t)priv->va_base, priv->va_len);
+	mmap_write_unlock(ctx->mm);
 	mutex_unlock(&ctx->hugepage_lock);
 
 	for (i = 0; i < priv->page_num; i++)

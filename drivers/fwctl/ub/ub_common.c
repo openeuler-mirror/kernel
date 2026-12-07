@@ -134,7 +134,9 @@ static int ubctl_cmd_send_deal(struct ubctl_dev *ucdev,
 #define UTOOL_EOPNOTSUPP (-95)
 	int *retval = &query_cmd_param->out->retval;
 	u32 rpc_cmd = query_cmd_param->in->rpc_cmd;
+	bool skip_cmd_send = false;
 	struct ubctl_cmd cmd = {};
+	u32 env_type;
 	int ret = 0;
 
 	cmd.op_code = query_dp->op_code;
@@ -145,18 +147,28 @@ static int ubctl_cmd_send_deal(struct ubctl_dev *ucdev,
 		return ret;
 	}
 
-	*retval = ubctl_ubase_cmd_send(ucdev->adev, &cmd);
-	if (*retval == UTOOL_EOPNOTSUPP) {
-		ubctl_warn(ucdev, "this opcode(%#x) is not supported.\n", cmd.op_code);
-		if (rpc_cmd == UTOOL_CMD_QUERY_CONF_USER_COMM)
-			return -EINVAL;
-		*retval = 0;
+	env_type = ubase_get_hw_ver(ucdev->adev);
+	if (env_type == UBASE_HW_VER_K_1 && cmd.op_code == UBCTL_QUERY_BA_MAR_DFX) {
+		ubctl_dbg(ucdev, "opcode %#x on K_1 HW, skipping cmd send.\n", cmd.op_code);
+		skip_cmd_send = true;
 	}
 
-	if (*retval) {
-		ubctl_err(ucdev, "failed to execute ubctl ubase cmd send, retval = %d, opcode = %#x.\n",
-			  *retval, cmd.op_code);
-		return -EINVAL;
+	if (skip_cmd_send) {
+		*retval = 0;
+	} else {
+		*retval = ubctl_ubase_cmd_send(ucdev->adev, &cmd);
+		if (*retval == UTOOL_EOPNOTSUPP) {
+			ubctl_warn(ucdev, "this opcode(%#x) is not supported.\n", cmd.op_code);
+			if (rpc_cmd == UTOOL_CMD_QUERY_CONF_USER_COMM)
+				return -EINVAL;
+			*retval = 0;
+		}
+
+		if (*retval) {
+			ubctl_err(ucdev, "failed to execute ubctl ubase cmd send, retval = %d, opcode = %#x.\n",
+				*retval, cmd.op_code);
+			return -EINVAL;
+		}
 	}
 
 	ret = cmd_data->query_func->data_deal(ucdev, query_cmd_param, &cmd,

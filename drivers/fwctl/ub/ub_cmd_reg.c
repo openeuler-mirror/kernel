@@ -276,6 +276,53 @@ static int ubctl_query_tp_rx_bank_data(struct ubctl_dev *ucdev,
 				   query_dp, ARRAY_SIZE(query_dp));
 }
 
+static int ubctl_config_tp_rrp_err(struct ubctl_dev *ucdev,
+				   struct ubctl_query_cmd_param *query_cmd_param,
+				   struct ubctl_func_dispatch *query_func)
+{
+#define UBCTL_MAX_INDEX_K_1 1U
+#define UBCTL_MAX_INDEX_A_1 3U
+
+	struct ubctl_query_dp query_dp[] = {
+		{ UBCTL_QUERY_CONF_TP_RRP_ERR_DFX, UBCTL_TP_RRP_ERR_DFX_LEN, UBCTL_WRITE, NULL, 0 },
+	};
+	u32 env_type = ubase_get_hw_ver(ucdev->adev);
+	struct fwctl_pkt_in_index_value *pkt_in;
+	u32 max_index;
+
+	if (!query_cmd_param || !query_cmd_param->in)
+		return -EINVAL;
+
+	if (query_cmd_param->in->data_size != sizeof(*pkt_in)) {
+		ubctl_err(ucdev, "rrp err data size = %u bytes, it must be %zu bytes.\n",
+			  query_cmd_param->in->data_size, sizeof(*pkt_in));
+		return -EINVAL;
+	}
+
+	pkt_in = (struct fwctl_pkt_in_index_value *)(query_cmd_param->in->data);
+	max_index = (env_type == UBASE_HW_VER_A_1) ? UBCTL_MAX_INDEX_A_1 : UBCTL_MAX_INDEX_K_1;
+	if (pkt_in->index > max_index) {
+		ubctl_err(ucdev, "param index = %u is invalid, it must be in [0, %u].\n",
+			  pkt_in->index, max_index);
+		return -EINVAL;
+	}
+
+	return ubctl_query_data(ucdev, query_cmd_param, query_func, query_dp,
+				ARRAY_SIZE(query_dp));
+}
+
+static int ubctl_query_tp_rrp_err(struct ubctl_dev *ucdev,
+				  struct ubctl_query_cmd_param *query_cmd_param,
+				  struct ubctl_func_dispatch *query_func)
+{
+	struct ubctl_query_dp query_dp[] = {
+		{ UBCTL_QUERY_CONF_TP_RRP_ERR_DFX, UBCTL_TP_RRP_ERR_DFX_LEN, UBCTL_READ, NULL, 0 },
+	};
+
+	return ubctl_query_data(ucdev, query_cmd_param, query_func, query_dp,
+				ARRAY_SIZE(query_dp));
+}
+
 static int ubctl_query_ta_data(struct ubctl_dev *ucdev,
 			       struct ubctl_query_cmd_param *query_cmd_param,
 			       struct ubctl_func_dispatch *query_func)
@@ -910,6 +957,10 @@ static struct ubctl_func_dispatch g_ubctl_query_reg[] = {
 	{ UTOOL_CMD_QUERY_TP_TX_ROUTE, ubctl_query_tp_tx_route_data,
 	  ubctl_query_data_deal },
 	{ UTOOL_CMD_QUERY_TP_RX_BANK, ubctl_query_tp_rx_bank_data,
+	  ubctl_query_data_deal },
+	{ UTOOL_CMD_CONF_TP_RRP_ERR, ubctl_config_tp_rrp_err,
+	  ubctl_query_data_deal },
+	{ UTOOL_CMD_QUERY_TP_RRP_ERR, ubctl_query_tp_rrp_err,
 	  ubctl_query_data_deal },
 
 	{ UTOOL_CMD_QUERY_TA, ubctl_query_ta_data, ubctl_query_data_deal },

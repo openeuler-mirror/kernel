@@ -16,6 +16,7 @@
 #include <linux/slab.h>
 #include <linux/fs.h>
 #include <linux/property.h>
+#include <linux/fdtable.h>
 
 #include "ummu_core_priv.h"
 
@@ -860,7 +861,9 @@ int ummu_core_invalidate_tid(struct mm_struct *mm, u32 tid)
 {
 	struct proc_manager *manager;
 	struct iommu_domain *domain;
-	struct ktid_info *entry;
+	struct mm_struct *tid_mm;
+	struct device *dev;
+	int ret;
 
 	mutex_lock(&global_proc_mtx);
 	manager = xa_load(&proc_info_xa, (uintptr_t)mm);
@@ -868,26 +871,38 @@ int ummu_core_invalidate_tid(struct mm_struct *mm, u32 tid)
 		mutex_unlock(&global_proc_mtx);
 		return -ESRCH;
 	}
-
 	guard(mutex)(&manager->proc_mtx);
 	mutex_unlock(&global_proc_mtx);
 
-	entry = xa_load(&manager->tid_xa, tid);
-	if (!entry)
-		return -ENOENT;
-
-	if (entry->sva)
-		domain = entry->sva->handle.domain;
-	else
-		domain = iommu_get_domain_for_dev(entry->dev);
-
-	if (!domain)
+	if (!global_core_device)
 		return -ENODEV;
 
-	if (!global_core_device->ops || !global_core_device->ops->invalidate_cfg)
-		return -EOPNOTSUPP;
+	dev = ummu_core_get_device(global_core_device, tid);
+	if (!dev)
+		return -ENOENT;
 
-	return global_core_device->ops->invalidate_cfg(to_ummu_base_domain(domain));
+	tid_mm = ummu_core_get_mm(global_core_device, tid);
+	if (tid_mm != mm) {
+		ret = -EAGAIN;
+		goto out_put_device;
+	}
+
+	domain = ummu_core_get_domain_by_tid(dev, tid);
+	if (!domain) {
+		ret = -EINVAL;
+		goto out_put_device;
+	}
+
+	if (!global_core_device->ops || !global_core_device->ops->invalidate_cfg) {
+		ret = -EOPNOTSUPP;
+		goto out_put_device;
+	}
+	ret = global_core_device->ops->invalidate_cfg(to_ummu_base_domain(domain));
+
+out_put_device:
+	ummu_core_put_device(dev);
+
+	return ret;
 }
 
 static const struct file_operations misc_fops = {
@@ -914,3 +929,27 @@ void tid_misc_exit(void)
 {
 	misc_deregister(&tid_misc_device);
 }
+
+struct file *ummu_core_get_tid_file(struct files_struct *files)
+{
+	struct file *file, *tid_file = NULL;
+	struct fdtable *fdt;
+	int fd;
+
+	if (!files)
+		return NULL;
+
+	spin_lock(&files->file_lock);
+	fdt = files_fdtable(files);
+	for (fd = 0; fd < fdt->max_fds; fd++) {
+		file = rcu_dereference_check_fdtable(files, fdt->fd[fd]);
+		if (file && file->f_op == &misc_fops) {
+			get_file(file);
+			tid_file = file;
+			break;
+		}
+	}
+	spin_unlock(&files->file_lock);
+	return tid_file;
+}
+EXPORT_SYMBOL_GPL(ummu_core_get_tid_file);

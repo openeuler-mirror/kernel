@@ -110,6 +110,14 @@ enum ub_fwctl_cmdrpc_type {
 	 * @UTOOL_CMD_QUERY_TP_RX_BANK: Query TP layer RX_BANK related registers
 	 */
 	UTOOL_CMD_QUERY_TP_RX_BANK = 0x0025,
+	/**
+	 * @UTOOL_CMD_CONF_TP_RRP_ERR: Config TP layer RRP_ERR related registers
+	 */
+	UTOOL_CMD_CONF_TP_RRP_ERR = 0x0026,
+	/**
+	 * @UTOOL_CMD_QUERY_TP_RRP_ERR: Query TP layer RRP_ERR related registers
+	 */
+	UTOOL_CMD_QUERY_TP_RRP_ERR = 0x0027,
 
 	/**
 	 * @UTOOL_CMD_QUERY_DL: Query all registers at the DL layer
@@ -483,6 +491,16 @@ struct fwctl_pkt_in_dev_name {
 struct ubctl_cmd_in_head {
 	__u32 opcode;
 	__u32 is_read;
+};
+
+/**
+ * struct fwctl_pkt_in_index_value - ioctl(FWCTL_RPC) input
+ * @index: The value of param '-i'
+ * @value: The value of param '-e'
+ */
+struct fwctl_pkt_in_index_value {
+	__u32 index;
+	__u32 value;
 };
 
 #endif
