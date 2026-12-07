@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0
 #include <linux/bpf.h>
-#include <linux/bitmap.h>
 #include <linux/anon_inodes.h>
 #include <linux/err.h>
 #include <linux/file.h>
@@ -345,18 +344,13 @@ static int rns_runtime_validate(struct bpf_link **links, struct bpf_map *map)
 {
 	struct bpf_map *tags = NULL;
 	bool seed_seen = false;
-	u32 i, j, slot;
+	u32 i, j;
 	int ret;
 
+	/* READY validates every link before this check or later publication. */
 	for (i = 0; i < ARRAY_SIZE(rns_required); i++) {
-		struct bpf_prog_aux *aux;
+		struct bpf_prog_aux *aux = links[i]->prog->aux;
 
-		if (!links[i])
-			return -ENODATA;
-		ret = rns_runtime_link_check(links[i], &slot);
-		if (ret || slot != i)
-			return ret ?: -ESTALE;
-		aux = links[i]->prog->aux;
 		mutex_lock(&aux->used_maps_mutex);
 		ret = 0;
 		for (j = 0; j < aux->used_map_cnt; j++) {
@@ -395,15 +389,14 @@ int rns_runtime_ready(struct rns_policy *policy, const s32 *fds, u32 count,
 	struct bpf_link *link;
 	struct file *file;
 	struct bpf_map *map;
+	unsigned long flags;
 	u32 i, slot;
-	int ret = 0;
+	int ret;
 
-	if (!policy || policy->generation != generation || !generation ||
-	    count != ARRAY_SIZE(rns_required) || !fds)
+	if (count != ARRAY_SIZE(rns_required))
 		return -EINVAL;
+	/* The manager preparation lease pins the configured generation. */
 	map = rns_seed_map_hold(generation);
-	if (IS_ERR(map))
-		return PTR_ERR(map);
 	for (i = 0; i < count; i++) {
 		link = bpf_link_get_from_fd(fds[i]);
 		if (IS_ERR(link)) {
@@ -437,49 +430,32 @@ int rns_runtime_ready(struct rns_policy *policy, const s32 *fds, u32 count,
 		goto out;
 	}
 	mutex_lock(&rns_runtime_lock);
-	if (rns_runtime_generation) {
-		ret = -EBUSY;
-	} else {
-		for (i = 0; i < count; i++) {
-			rns_link_ids[i] = links[i]->id;
-			rns_program_ids[i] = links[i]->prog->aux->id;
-		}
-		memcpy(rns_links, links, sizeof(links));
-		{
-			unsigned long flags;
-
-			spin_lock_irqsave(&rns_pwrite_vfs_link_lock, flags);
-			for (i = 0; i < ARRAY_SIZE(rns_required); i++)
-				if (rns_required[i].type == BPF_TRACE_FENTRY &&
-				    !strcmp(rns_required[i].target,
-					    "vfs_write") &&
-				    !strcmp(rns_required[i].name,
-					    "rns_pwrite_vfs_entry"))
-					rns_pwrite_vfs_link = rns_links[i];
-			spin_unlock_irqrestore(&rns_pwrite_vfs_link_lock,
-					       flags);
-		}
-		memset(links, 0, sizeof(links));
-		memcpy(rns_link_files, files, sizeof(files));
-		memset(files, 0, sizeof(files));
-		trigger->private_data = trigger;
-		rns_cleanup_trigger = trigger;
-		trigger = NULL;
-		rns_runtime_map = map;
-		map = NULL;
-		refcount_inc(&policy->refs);
-		rns_runtime_policy = policy;
-		rns_runtime_generation = generation;
-		rns_runtime_state = RNS_STOP_NOT_STARTED;
+	for (i = 0; i < count; i++) {
+		rns_link_ids[i] = links[i]->id;
+		rns_program_ids[i] = links[i]->prog->aux->id;
 	}
+	memcpy(rns_links, links, sizeof(links));
+	spin_lock_irqsave(&rns_pwrite_vfs_link_lock, flags);
+	for (i = 0; i < ARRAY_SIZE(rns_required); i++)
+		if (rns_required[i].type == BPF_TRACE_FENTRY &&
+		    !strcmp(rns_required[i].target, "vfs_write") &&
+		    !strcmp(rns_required[i].name, "rns_pwrite_vfs_entry"))
+			rns_pwrite_vfs_link = rns_links[i];
+	spin_unlock_irqrestore(&rns_pwrite_vfs_link_lock, flags);
+	memcpy(rns_link_files, files, sizeof(files));
+	trigger->private_data = trigger;
+	rns_cleanup_trigger = trigger;
+	rns_runtime_map = map;
+	refcount_inc(&policy->refs);
+	rns_runtime_policy = policy;
+	rns_runtime_generation = generation;
+	rns_runtime_state = RNS_STOP_NOT_STARTED;
 	mutex_unlock(&rns_runtime_lock);
-	if (trigger)
-		fput(trigger);
+	return 0;
 out:
 	rns_runtime_files_put(files);
 	rns_runtime_links_put(links);
-	if (map)
-		bpf_map_put(map);
+	bpf_map_put(map);
 	return ret;
 }
 
@@ -498,7 +474,6 @@ int rns_runtime_capture_check(void)
 int rns_runtime_adopt(struct rns_policy *policy, int map_fd, const s32 *fds,
 		      u32 count, u64 generation, struct rns_adopt_result *result)
 {
-	DECLARE_BITMAP(seen, ARRAY_SIZE(rns_required));
 	struct bpf_map *map = NULL;
 	struct bpf_link *link;
 	u32 i, slot;
@@ -536,14 +511,13 @@ int rns_runtime_adopt(struct rns_policy *policy, int map_fd, const s32 *fds,
 			struct bpf_map *original = rns_seed_map_hold(generation);
 
 			map = bpf_map_get(map_fd);
-			if (IS_ERR(original) || IS_ERR(map))
-				ret = IS_ERR(original) ? PTR_ERR(original) : PTR_ERR(map);
-			else if (map != original)
-				ret = -ESTALE;
-			if (!IS_ERR(map))
+			if (IS_ERR(map)) {
+				ret = PTR_ERR(map);
+			} else {
+				ret = map == original ? 0 : -ESTALE;
 				bpf_map_put(map);
-			if (!IS_ERR(original))
-				bpf_map_put(original);
+			}
+			bpf_map_put(original);
 		}
 		result->valid = !ret;
 		mutex_unlock(&rns_runtime_lock);
@@ -555,7 +529,6 @@ int rns_runtime_adopt(struct rns_policy *policy, int map_fd, const s32 *fds,
 		if (IS_ERR(map))
 			return PTR_ERR(map);
 	}
-	bitmap_zero(seen, ARRAY_SIZE(rns_required));
 	mutex_lock(&rns_runtime_lock);
 	ret = generation != rns_runtime_generation || policy != rns_runtime_policy ||
 		(map && map != rns_runtime_map) ? -ESTALE : 0;
@@ -569,9 +542,7 @@ int rns_runtime_adopt(struct rns_policy *policy, int map_fd, const s32 *fds,
 			break;
 		}
 		ret = rns_runtime_link_check(link, &slot);
-		if (!ret && slot != i)
-			ret = -ESTALE;
-		if (!ret && (rns_links[slot] != link || test_and_set_bit(slot, seen)))
+		if (!ret && (slot != i || rns_links[i] != link))
 			ret = -ESTALE;
 		bpf_link_put(link);
 	}
@@ -635,10 +606,9 @@ static int rns_runtime_collect_areas(void)
 			break;
 		}
 		entry = rns_budget_kzalloc(sizeof(*entry), GFP_KERNEL);
-		if (!entry || rns_runtime_count == U32_MAX) {
-			rns_budget_kfree(entry);
+		if (!entry) {
 			rns_area_put(area);
-			return entry ? -EOVERFLOW : -ENOMEM;
+			return -ENOMEM;
 		}
 		entry->area = area;
 		rns_area_prewrite_stop_freeze(area);

@@ -216,10 +216,6 @@ static int rns_chain_request(union rns_request *request, bool exit)
 		if (ret)
 			goto out;
 	}
-	if (IS_ERR(chain)) {
-		ret = PTR_ERR(chain);
-		goto out;
-	}
 	if (chain) {
 		ret = exit ? rns_chain_exit(chain, RNS_CHAIN_EXIT) : 0;
 		if (!exit) {
@@ -291,8 +287,6 @@ static long rns_ioctl(struct file *file, unsigned int command,
 		return rns_control_del(&request.del);
 	case RNS_SAVE_AND_STOP:
 		return rns_control_stop(file, &request.stop, (void __user *)argument);
-	default:
-		return -EAGAIN;
 	}
 	return (command == RNS_SETUP || !ret) &&
 		copy_to_user((void __user *)argument, &request, _IOC_SIZE(command)) ?
@@ -573,11 +567,7 @@ static int rns_create_mounts(const struct rns_create *request,
 
 	if (!request->mounts_count)
 		return 0;
-	if (!request->mounts_ptr)
-		return -EINVAL;
-	if (check_mul_overflow((size_t)request->mounts_count,
-			       sizeof(*mounts), &bytes))
-		return -EOVERFLOW;
+	bytes = (size_t)request->mounts_count * sizeof(*mounts);
 	/* Reject sizes unsupported by the backing allocator. */
 	if (bytes > INT_MAX)
 		return -ENOMEM;
@@ -854,19 +844,11 @@ struct rns_policy *rns_manager_policy_get(void)
 
 void rns_policy_put(struct rns_policy *policy)
 {
-	u64 accounted;
-
 	if (!policy || !refcount_dec_and_test(&policy->refs))
 		return;
-	accounted = policy->accounted;
 	fput(policy->storage);
-	if (accounted) {
-		rns_budget_kfree(policy->config);
-		rns_budget_kfree(policy);
-	} else {
-		kfree(policy->config);
-		kfree(policy);
-	}
+	rns_budget_kfree(policy->config);
+	rns_budget_kfree(policy);
 }
 
 /**
@@ -954,7 +936,6 @@ struct rns_policy *rns_policy_from_history(const struct rns_config *config, u32 
 	struct rns_config *copy;
 	struct rns_policy *policy;
 	struct rns_setup request;
-	u64 accounted;
 	int ret;
 
 	if (!config || bytes < sizeof(*config) || bytes > RNS_CONFIG_MAX_BYTES ||
@@ -981,12 +962,10 @@ struct rns_policy *rns_policy_from_history(const struct rns_config *config, u32 
 		ret = -ENOMEM;
 		goto free;
 	}
-	accounted = ksize(policy) + ksize(copy);
 	refcount_set(&policy->refs, 1);
 	policy->config = copy;
 	policy->storage = get_file(storage);
 	policy->generation = identity;
-	policy->accounted = accounted;
 	return policy;
 free:
 	rns_budget_kfree(copy);
@@ -1077,7 +1056,6 @@ struct rns_policy *rns_policy_merge(struct rns_policy *base, const char *list,
 	policy->config = config;
 	policy->storage = get_file(base->storage);
 	policy->generation = base->generation;
-	policy->accounted = ksize(policy) + ksize(config);
 	return policy;
 fail:
 	rns_budget_kfree(config);
@@ -1225,11 +1203,7 @@ int rns_manager_stop(struct file *file,
 	int ret;
 
 	mutex_lock(&rns_manager_lock);
-	if (request->action < RNS_STOP_REQUEST ||
-	    request->action > RNS_STOP_CANCEL || !request->generation) {
-		ret = -EINVAL;
-	} else if (request->generation != rns_manager_generation ||
-		   !rns_manager_policy) {
+	if (request->generation != rns_manager_generation || !rns_manager_policy) {
 		ret = -EAGAIN;
 	} else if (!query && rns_manager_owner != file) {
 		ret = rns_manager_owner ? -EBUSY : -EAGAIN;
@@ -1346,7 +1320,6 @@ int rns_manager_setup(struct file *file, struct rns_setup *request)
 		refcount_set(&candidate->refs, 1);
 		candidate->config = config;
 		candidate->storage = storage;
-		candidate->accounted = ksize(candidate) + ksize(config);
 		config = NULL;
 		storage = NULL;
 	}
@@ -1398,9 +1371,6 @@ status:
 				if (!ret)
 					rns_manager_map = true;
 			}
-			break;
-		default:
-			ret = -EOPNOTSUPP;
 			break;
 		}
 	}
@@ -1830,21 +1800,13 @@ int rns_control_restore(const struct rns_restore *request, void __user *output)
 	struct rns_task_entry *killed = NULL;
 	struct rns_chain *chain;
 	struct rns_area *area;
-	size_t bytes = 0;
+	size_t bytes = (size_t)request->killed_buf_cap * sizeof(*killed);
 	u32 count, i;
 	bool managed = false, entered = false;
 	int ret;
 
-	ret = rns_report_capacity_check(request->killed_buf_cap);
-	if (ret)
-		return ret;
 	if (request->action != RNS_RESTORE_QUERY && !rns_manager_can_modify())
 		return -EAGAIN;
-	if (request->killed_buf_cap && !request->killed_buf_ptr)
-		return -EINVAL;
-	if (check_mul_overflow((size_t)request->killed_buf_cap, sizeof(*killed),
-			       &bytes))
-		return -EOVERFLOW;
 	/* Reject an impossible user range before allocating its report buffer. */
 	if (bytes && !access_ok(u64_to_user_ptr(request->killed_buf_ptr), bytes))
 		return -EFAULT;
@@ -1970,10 +1932,6 @@ static int rns_control_del_corrupt(u64 area_id)
 		goto unlock;
 	}
 	policy = rns_manager_policy_get();
-	if (!policy) {
-		ret = -EAGAIN;
-		goto unlock;
-	}
 	area = rns_area_alloc(id, current_euid());
 	if (IS_ERR(area)) {
 		ret = PTR_ERR(area);
@@ -2026,20 +1984,10 @@ int rns_control_stop(struct file *file,
 	struct rns_save_and_stop reply = *request;
 	struct rns_stop_result result = {};
 	struct rns_stop_area *areas = NULL;
-	size_t bytes;
+	size_t bytes = (size_t)request->areas_cap * sizeof(*areas);
 	u32 count;
 	int ret;
 
-	ret = rns_report_capacity_check(request->areas_cap);
-	if (ret)
-		return ret;
-	if (request->flags || request->reserved || !request->generation ||
-	    request->response_valid || request->response_reserved ||
-	    request->action < RNS_STOP_REQUEST || request->action > RNS_STOP_CANCEL ||
-	    (request->areas_cap && !request->areas_ptr))
-		return -EINVAL;
-	if (check_mul_overflow((size_t)request->areas_cap, sizeof(*areas), &bytes))
-		return -EOVERFLOW;
 	if (!capable(CAP_SYS_ADMIN))
 		return -EPERM;
 	if (bytes) {

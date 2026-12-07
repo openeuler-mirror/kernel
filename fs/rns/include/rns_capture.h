@@ -43,8 +43,7 @@ void rns_capture_internal_leave(struct rns_native_write *native);
  * @leader: held original group leader
  * @items: complete held fixed-registration snapshot of the frozen scope
  * @count: initialized snapshot entries
- * @members: caller-owned, precharged scratch reused by this synchronous plan
- * @capacity: task-pointer slots available in members, at least count
+ * @members: caller-owned scratch with at least count task-pointer slots
  *
  * Context: Sleepable process context outside tracing callbacks. The caller
  * retains task/leader references, frozen binding admission and module lifetime
@@ -57,7 +56,7 @@ void rns_capture_internal_leave(struct rns_native_write *native);
  */
 int rns_tracing_kill_group(struct task_struct *leader,
 			   const struct rns_registered_task *items, size_t count,
-			   struct task_struct **members, size_t capacity);
+			   struct task_struct **members);
 struct rns_event;
 struct rns_seed_value;
 struct rns_tag_query;

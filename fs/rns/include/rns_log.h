@@ -30,9 +30,10 @@ struct rns_restore_result;
  * @killed: read one original observation and transfer an owned PID reference
  * @confirmed_generation: optional output assigned only after full consumption commit
  *
- * Callbacks return one row, zero at end, or errno. They do not acquire M4
- * history control or change the held request. They read retained memory;
- * M5 enumerates selected cold rounds directly from its own directory. All
+ * The member and chain callbacks receive indices within their snapshot counts.
+ * The killed callback returns one row, zero at end, or errno. The callbacks
+ * read retained memory without acquiring history control or changing the
+ * held request. M5 enumerates selected cold rounds from its own directory. All
  * references remain borrowed through the synchronous commit call, except each
  * successful killed callback transfers its PID reference to M5. M5 releases
  * those references on commit failure or final receipt teardown; they never
@@ -42,8 +43,8 @@ struct rns_log_completion {
 	const struct rns_catalog_request *saved;
 	u64 event_highwater, order_highwater;
 	void *context;
-	int (*member)(void *context, u64 index, u64 *identity);
-	int (*chain)(void *context, u64 index, u64 *identity, u64 *baseline);
+	void (*member)(void *context, u64 index, u64 *identity);
+	void (*chain)(void *context, u64 index, u64 *identity, u64 *baseline);
 	u64 *confirmed_generation;
 	int (*killed)(void *context, u64 index, struct rns_catalog_killed *view,
 		      struct pid **pid);

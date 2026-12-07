@@ -3612,13 +3612,8 @@ int rns_log_restore_commit(struct rns_area *area, const struct rns_restore *requ
 		done->tasks[i].pid = NULL;
 	}
 	done->saved = *completion->saved;
-	for (i = 0; i < selection->count; i++) {
-		ret = completion->member(completion->context, i, &members[i]);
-		if (ret != 1) {
-			ret = ret < 0 ? ret : -ESTALE;
-			return ret;
-		}
-	}
+	for (i = 0; i < selection->count; i++)
+		completion->member(completion->context, i, &members[i]);
 	for (i = 0; i < done->saved.result.killed_count; i++) {
 		ret = completion->killed(completion->context, i, &done->tasks[i].saved,
 					 &done->tasks[i].pid);
@@ -3635,11 +3630,7 @@ int rns_log_restore_commit(struct rns_area *area, const struct rns_restore *requ
 	if (ret)
 		goto unlock;
 	for (i = 0; i < completion->saved->chain_count; i++) {
-		ret = completion->chain(completion->context, i, &chain, &baseline);
-		if (ret != 1) {
-			ret = ret < 0 ? ret : -ESTALE;
-			goto unlock;
-		}
+		completion->chain(completion->context, i, &chain, &baseline);
 		ret = rns_chain_save(store, chain, baseline);
 		if (ret)
 			goto unlock;
