@@ -1087,23 +1087,6 @@ jfr_table_failed:
 	return ret;
 }
 
-static bool ipourma_check_dev_name(struct net_device *dev)
-{
-	char buf[IPOURMA_MAX_DEV_NAME] = {0};
-	u16 dev_num = 0;
-	int ret = 0;
-
-	if (IS_ERR_OR_NULL(dev) || IS_ERR_OR_NULL(dev->name))
-		return false;
-	ret = sscanf(dev->name, "ipourma%hu", &dev_num);
-	if (ret != 1)
-		return false;
-	ret = snprintf(buf, IPOURMA_MAX_DEV_NAME, "ipourma%hu", dev_num);
-	if (ret <= 0 || strcmp(buf, dev->name) != 0)
-		return false;
-	return true;
-}
-
 int ipourma_init_urma_resources_by_jetty(struct ipourma_dev_priv *priv, u32 jetty_idx)
 {
 	struct net_device *dev = priv->dev;
@@ -1112,10 +1095,6 @@ int ipourma_init_urma_resources_by_jetty(struct ipourma_dev_priv *priv, u32 jett
 	if (priv->anchor_eid_idx < 0) {
 		netdev_err(dev, "no anchor eid, refuse to create urma resources\n");
 		return -EINVAL;
-	}
-	if (!ipourma_check_dev_name(dev)) {
-		ret = IPOURMA_INVALID_DEV_NAME;
-		goto invalid_name;
 	}
 
 	priv->jfr[jetty_idx] = ipourma_create_jfr(dev, priv->jfr_depth,
@@ -1141,17 +1120,12 @@ jetty_failed:
 	priv->jfr[jetty_idx] = NULL;
 jfr_failed:
 	return ret;
-invalid_name:
-	return ret;
 }
 
 int ipourma_init_urma_resources(struct net_device *dev)
 {
 	struct ipourma_dev_priv *priv = netdev_priv(dev);
 	int ret = IPOURMA_OK;
-
-	if (!ipourma_check_dev_name(dev))
-		goto invalid_name;
 
 	ret = ipourma_init_urma_resources_table(dev);
 	if (ret != IPOURMA_OK)
@@ -1188,7 +1162,5 @@ rx_jfc_failed:
 tx_jfc_failed:
 	ipourma_uninit_urma_resources_table(priv->dev);
 init_table_failed:
-	return ret;
-invalid_name:
 	return ret;
 }
