@@ -1500,10 +1500,6 @@ int rns_control_create(const struct rns_create *request)
 	if (IS_ERR(tasks))
 		return PTR_ERR(tasks);
 	base = rns_manager_policy_get();
-	if (!base) {
-		ret = -EAGAIN;
-		goto out_tasks;
-	}
 	id = rns_area_resolve_id(request->area_id, current_euid());
 	area = rns_area_lookup(id);
 	ret = rns_create_authorize(area);
@@ -1615,7 +1611,6 @@ out_root:
 out_area:
 	rns_area_put(area);
 	rns_policy_put(base);
-out_tasks:
 	rns_put_tasks(tasks);
 	return ret;
 }

@@ -983,10 +983,6 @@ static void rns_pwrite_window_end(struct task_struct *task)
 	if (w) {
 		rns_pwrite_window_disarm(w, true);
 		rns_budget_ticket_cancel(&w->truncate_data);
-		if (w->truncate_serial) {
-			up(&w->truncate_serial->semaphore);
-			rns_serial_put(w->truncate_serial);
-		}
 		if (w->file)
 			fput(w->file);
 		put_task_struct(w->task);
@@ -1019,10 +1015,6 @@ static int rns_pwrite_trace_init(void)
 		goto free_bits;
 	}
 	for_each_kernel_tracepoint(rns_pwrite_find_tracepoint, NULL);
-	if (!rns_pwrite_sys_enter_tp || !rns_pwrite_sys_exit_tp) {
-		ret = -EOPNOTSUPP;
-		goto free_bits;
-	}
 	ret = tracepoint_probe_register(rns_pwrite_sys_exit_tp,
 					rns_pwrite_sys_exit, NULL);
 	if (ret)

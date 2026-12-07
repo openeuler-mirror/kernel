@@ -33,7 +33,6 @@ struct rns_persist_reader {
 	struct rns_area *area;
 	const struct rns_manifest_header *header;
 	u64 chain_id, event_id;
-	bool chain_bound;
 };
 
 struct rns_event_cursor {

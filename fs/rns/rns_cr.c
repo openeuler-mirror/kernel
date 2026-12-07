@@ -1456,10 +1456,6 @@ rns_structure_prepare(struct rns_chain *chain, struct rns_event *event,
 	struct rns_record *entry;
 	int ret;
 
-	if (kind == RNS_RECORD_CREATE &&
-	    !(S_ISREG(mode) || S_ISDIR(mode) || S_ISFIFO(mode) ||
-	      S_ISSOCK(mode) || S_ISCHR(mode) || S_ISBLK(mode)))
-		return ERR_PTR(-EINVAL);
 	entry = rns_record_prepare(chain, event, path, gfp, kind);
 	if (IS_ERR_OR_NULL(entry))
 		return entry;
@@ -1576,9 +1572,7 @@ rns_cr_rename_prepare(struct rns_chain *chain, struct rns_event *event,
 	state->flags = rd->flags;
 	victim = d_inode(target->dentry);
 	if (victim) {
-		ret = rns_path_identity_get(target, &state->identity);
-		if (ret)
-			goto cancel;
+		rns_path_identity_get(target, &state->identity);
 	} else {
 		state->identity.path = *target;
 		path_get(&state->identity.path);
@@ -2225,11 +2219,6 @@ int rns_cr_chain_prepare(struct rns_chain *chain, struct rns_policy *policy,
 	}
 	spin_lock_irqsave(&rns_cr_lock, flags);
 	history = rns_history_find(chain);
-	if (history && history->discarded) {
-		ret = -EBUSY;
-		spin_unlock_irqrestore(&rns_cr_lock, flags);
-		goto out;
-	}
 	if (history && history->open) {
 		if (history->open->discarding)
 			ret = -EBUSY;
@@ -4032,7 +4021,6 @@ rns_event_read_source(struct rns_area *area, u64 chain_id, u64 baseline,
 	int ret;
 
 	scoped.chain_id = chain_id;
-	scoped.chain_bound = true;
 	ret = rns_persist_visit_event(&scoped, id, rns_event_load_view, &load);
 	if (ret)
 		return ERR_PTR(ret);
@@ -4572,7 +4560,6 @@ static int rns_stream_disk_next(struct rns_replay *replay, struct rns_replay_str
 	struct rns_persist_reader reader = *rns_persist_index_reader(replay->cold);
 	int ret;
 
-	reader.chain_bound = true;
 	reader.chain_id = stream->chain;
 	reader.event_id = stream->event;
 	ret = rns_persist_record_next(&reader, stream->event, &stream->position,
@@ -4724,7 +4711,6 @@ static struct rns_record *rns_replay_peek(struct rns_replay *replay)
 			decode.event = cold_event;
 		}
 		reader = *rns_persist_index_reader(replay->cold);
-		reader.chain_bound = true;
 		reader.chain_id = stream->chain;
 		reader.event_id = stream->event;
 		ret = rns_persist_visit_record(&reader, rns_chain_area(replay->chain),
@@ -4922,7 +4908,6 @@ static int rns_overlap_disk(struct rns_replay *replay, struct rns_event *event,
 	u64 cursor = 0;
 	int ret;
 
-	reader.chain_bound = true;
 	reader.chain_id = event->chain_id;
 	reader.event_id = event->id;
 	while (!(ret = rns_persist_record_next(&reader, event->id, &cursor, &row))) {
@@ -6221,9 +6206,7 @@ static int rns_restore_request_commit(struct rns_restore_request *request)
 	int ret;
 
 	mutex_lock(&rns_cr_control);
-	ret = rns_restore_request_report(request, 0, NULL, 0, &filled, &total);
-	if (ret)
-		goto out;
+	rns_restore_request_report(request, 0, NULL, 0, &filled, &total);
 	saved.result.phase = RNS_RESTORE_DONE;
 	saved.result.error = 0;
 	saved.result.event_id = saved.survivor;
@@ -7054,10 +7037,6 @@ struct rns_catalog *rns_cr_catalog_open(struct rns_area *area,
 	hash_for_each(rns_histories, bucket, history, index) {
 		if (rns_chain_area(history->chain) != area)
 			continue;
-		if (history->open || history->discarded || history->catalog_chain) {
-			ret = -EBUSY;
-			goto unlock;
-		}
 		list_for_each_entry(event, &history->events, node) {
 			spin_lock_irqsave(&rns_cr_lock, flags);
 			ret = event->exports || event->discarding ||
