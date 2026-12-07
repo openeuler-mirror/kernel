@@ -115,6 +115,7 @@ configure specific aspects of kernel behavior to your liking.
    module-signing
    mono
    namespaces/index
+   nds
    numastat
    parport
    perf-security
