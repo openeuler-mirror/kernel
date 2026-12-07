@@ -224,7 +224,7 @@ rns_tcc_pending_task(struct rns_area *area, struct rns_chain *scope);
 
 /**
  * rns_tcc_fill_registered - snapshot selected confirmed fixed task relations
- * @chains: held complete selected chain set
+ * @chains: held complete selected chain set with unique, non-NULL entries
  * @count: number of chains
  * @out: output array, or NULL with capacity zero
  * @capacity: independent output capacity, without a hidden total limit
@@ -235,7 +235,7 @@ rns_tcc_pending_task(struct rns_area *area, struct rns_chain *scope);
  * request, fork or IPC publication returns -EAGAIN before taking references;
  * the pending request of an exiting task is ignored. Each item
  * owns task, leader and chain references; release only the filled prefix.
- * Return: Zero, -EINVAL malformed, -ESRCH retired, or -EAGAIN pending ownership.
+ * Return: Zero, -ESRCH retired, or -EAGAIN pending ownership.
  */
 int rns_tcc_fill_registered(struct rns_chain *const *chains, size_t count,
 			    struct rns_registered_task *out, size_t capacity,
@@ -973,7 +973,7 @@ int rns_tcc_kill_run(struct rns_kill_plan *plan);
  * No signals are sent and no reports are consumed. An offset at or beyond the
  * current total copies no entries. PID values use the caller's namespace.
  * Context: Sleepable.
- * Return: Zero or -EINVAL for invalid arguments.
+ * Return: Zero.
  */
 int rns_tcc_kill_report_range(struct rns_kill_plan *plan, size_t offset,
 			      struct rns_task_entry *out, size_t capacity,

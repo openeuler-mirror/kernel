@@ -251,7 +251,7 @@ static void rns_signal_unregister(void)
 
 int rns_tracing_kill_group(struct task_struct *leader,
 			   const struct rns_registered_task *items, size_t count,
-			   struct task_struct **members, size_t capacity)
+			   struct task_struct **members)
 {
 	struct rns_signal_guard guard = {
 		.sender = current, .leader = leader, .members = members,
@@ -261,8 +261,6 @@ int rns_tracing_kill_group(struct task_struct *leader,
 	size_t i;
 	int ret = -ESRCH;
 
-	if (!leader || !items || !count || !members || capacity < count)
-		return -EINVAL;
 	if (!READ_ONCE(rns_signal_ready))
 		return -EOPNOTSUPP;
 	for (i = 0; i < count; i++) {
@@ -350,8 +348,6 @@ int rns_capture_scope_enter(const struct rns_seed_value *tag,
 	u64 event_id = 0;
 	int ret;
 
-	if (!scope)
-		return -EINVAL;
 	*scope = (struct rns_capture_scope) {};
 	chain = rns_tcc_resolve(tag);
 	if (IS_ERR_OR_NULL(chain))
@@ -396,8 +392,6 @@ int rns_capture_prewrite_enter(struct rns_prewrite *prewrite, struct file *file,
 	u64 selector, event_id = 0;
 	int ret;
 
-	if (!scope || scope->chain || scope->event)
-		return -EINVAL;
 	ret = rns_tcc_prewrite_selector(prewrite, &selector);
 	if (ret)
 		return ret;
@@ -418,7 +412,7 @@ int rns_capture_prewrite_enter(struct rns_prewrite *prewrite, struct file *file,
 
 void rns_capture_prewrite_leave(struct rns_capture_scope *scope)
 {
-	if (!scope || !scope->chain)
+	if (!scope->chain)
 		return;
 	rns_cr_capture_unpin(scope->event);
 	*scope = (struct rns_capture_scope){};
@@ -426,7 +420,7 @@ void rns_capture_prewrite_leave(struct rns_capture_scope *scope)
 
 void rns_capture_scope_leave(struct rns_capture_scope *scope)
 {
-	if (!scope || !scope->chain)
+	if (!scope->chain)
 		return;
 	rns_cr_capture_unpin(scope->event);
 	rns_gate_exit(scope->chain);
@@ -1101,13 +1095,11 @@ static void rns_pwrite_bits_fini(void)
  * @scope: owned synchronous admission
  * @record: owned prepared M4 record until final consumption
  * @serial: locked backing inode entry, released after record consumption
- * @held: effective scope owned by this state or its synchronous frame
  * @range: record uses the original range-operation contract
  * @executed: set only immediately before invoking the original method
  */
 struct rns_write_state {
 	struct rns_capture_scope scope;
-	const struct rns_capture_scope *held;
 	struct rns_write_record *record;
 	struct rns_inode_serial *serial;
 	bool range;
@@ -1126,7 +1118,7 @@ static void rns_write_finish(void *data, struct kiocb *iocb, long result)
 	struct rns_write_record *record = state->record;
 
 	if (!state->executed && result == -ENOMEM)
-		rns_cr_capture_alloc_failed(state->held->chain);
+		rns_cr_capture_alloc_failed();
 	if (record) {
 		if (state->range)
 			rns_cr_range_finish(record, state->executed, result, iocb->ki_pos,
@@ -1168,15 +1160,12 @@ static ssize_t rns_write_invoke(struct rns_write_state *state,
 	return result;
 }
 
-static int rns_preimage_bytes(u64 length, u64 *bytes)
+static u64 rns_preimage_bytes(u64 length)
 {
-	u64 blocks, rounded;
 	u64 payload = PAGE_SIZE - sizeof(struct rns_preimage_block);
 
-	if (check_add_overflow(length, payload - 1, &rounded))
-		return -EOVERFLOW;
-	blocks = div64_u64(rounded, payload);
-	return check_mul_overflow(blocks, (u64)PAGE_SIZE, bytes) ? -EOVERFLOW : 0;
+	/* Callers bound length to S64_MAX, so the page charge fits in u64. */
+	return div64_u64(length + payload - 1, payload) * PAGE_SIZE;
 }
 
 static int rns_preimage_capture(struct inode *source, struct file *file,
@@ -1246,7 +1235,6 @@ rns_write_prepare_once(struct kiocb *iocb, loff_t position, size_t length,
 	state->scope = scope;
 	state->range = !!range;
 	held = borrowed ? borrowed : &state->scope;
-	state->held = held;
 	if (range)
 		record = rns_cr_range_prepare(held->chain, held->event, range, gfp);
 	else
@@ -1288,7 +1276,7 @@ cancel:
 	return ERR_PTR(ret);
 leave:
 	if (ret == -ENOMEM)
-		rns_cr_capture_alloc_failed(borrowed ? borrowed->chain : scope.chain);
+		rns_cr_capture_alloc_failed();
 	rns_capture_scope_leave(&scope);
 	return ERR_PTR(ret);
 }
@@ -1388,9 +1376,7 @@ rns_write_prepare(struct kiocb *iocb, loff_t position, size_t length,
 		clipped = start < size ? min_t(u64, length, size - start) : 0;
 		if (range && range->method == RNS_RANGE_CLONE && !length)
 			clipped = start < size ? size - start : 0;
-		ret = rns_preimage_bytes(clipped, &required);
-		if (ret)
-			return ERR_PTR(ret);
+		required = rns_preimage_bytes(clipped);
 		metadata = rns_cr_capture_record_bytes();
 		if (check_add_overflow(metadata,
 				       rns_budget_kvcharge(sizeof(*state)), &metadata) ||
@@ -1640,7 +1626,7 @@ long rns_capture_fallocate(struct file *file, int mode, loff_t offset,
 	if (IS_ERR_OR_NULL(record)) {
 		result = PTR_ERR_OR_ZERO(record);
 		if (result == -ENOMEM)
-			rns_cr_capture_alloc_failed(scope.chain);
+			rns_cr_capture_alloc_failed();
 		rns_capture_scope_leave(&scope);
 		return result ? result : original->fallocate(file, mode, offset, length);
 	}
@@ -1674,7 +1660,7 @@ long rns_capture_fallocate(struct file *file, int mode, loff_t offset,
 	spin_unlock_irqrestore(&rns_native_lock, flags);
 finish:
 	if (!executed && result == -ENOMEM)
-		rns_cr_capture_alloc_failed(scope.chain);
+		rns_cr_capture_alloc_failed();
 	rns_cr_fallocate_finish(record, executed, result,
 				record->source ? i_size_read(record->source) : 0);
 	if (serial) {
@@ -2206,9 +2192,7 @@ static int rns_preimage_capture(struct inode *source, struct file *file,
 		goto out;
 	if (position < image->old_size)
 		image->length = min_t(u64, length, image->old_size - position);
-	ret = rns_preimage_bytes(image->length, &bytes);
-	if (ret)
-		goto out;
+	bytes = rns_preimage_bytes(image->length);
 	if (required)
 		*required = bytes;
 	if (!reserved) {
@@ -3522,11 +3506,7 @@ static int rns_truncate_wait(struct mnt_idmap *idmap, struct dentry *dentry,
 		if (ret)
 			return ret;
 		old_size = i_size_read(inode);
-		ret = rns_preimage_bytes(size < old_size ? old_size - size : 0, &bytes);
-		if (ret) {
-			rns_budget_ticket_cancel(&meta);
-			return ret;
-		}
+		bytes = rns_preimage_bytes(size < old_size ? old_size - size : 0);
 		epoch = rns_budget_epoch();
 		ret = rns_budget_data_try_reserve(bytes, &window->truncate_data);
 		rns_budget_ticket_cancel(&meta);
@@ -3546,15 +3526,14 @@ static int rns_truncate_wait(struct mnt_idmap *idmap, struct dentry *dentry,
 			return PTR_ERR(serial);
 		}
 		old_size = i_size_read(inode);
-		ret = rns_preimage_bytes(size < old_size ? old_size - size : 0, &actual);
-		if (!ret && actual > window->truncate_data.remaining) {
+		actual = rns_preimage_bytes(size < old_size ? old_size - size : 0);
+		if (actual > window->truncate_data.remaining) {
 			up(&serial->semaphore);
 			rns_serial_put(serial);
 			rns_budget_ticket_cancel(&window->truncate_data);
 			continue;
 		}
-		if (!ret)
-			ret = rns_tcc_prewrite_validate_current(file, &window->tag);
+		ret = rns_tcc_prewrite_validate_current(file, &window->tag);
 		if (!ret) {
 			window->truncate_serial = serial;
 			window->truncate_inode = inode;
@@ -3843,7 +3822,7 @@ __bpf_kfunc int rns_kf_capture_error(const void *value, u32 value__sz, int error
 	memcpy(&tag, value, sizeof(tag));
 	chain = rns_tcc_resolve(&tag);
 	if (!IS_ERR_OR_NULL(chain)) {
-		rns_cr_capture_alloc_failed(chain);
+		rns_cr_capture_alloc_failed();
 		rns_chain_put(chain);
 	}
 	return error;

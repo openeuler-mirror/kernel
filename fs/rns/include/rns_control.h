@@ -303,14 +303,12 @@ int rns_manager_fini(void);
  * @config: owned immutable configuration snapshot
  * @storage: held configured directory file
  * @generation: successful CONFIG generation, immutable after publication
- * @accounted: charged history-only allocation bytes, zero for existing live policies
  */
 struct rns_policy {
 	refcount_t refs;
 	const struct rns_config *config;
 	struct file *storage;
 	u64 generation;
-	u64 accounted;
 };
 
 /**

@@ -125,8 +125,6 @@ int rns_path_identity_get(const struct path *path,
 	if (!path || !path->mnt || !path->dentry)
 		return -EINVAL;
 	inode = d_inode(path->dentry);
-	if (!inode)
-		return -EINVAL;
 	/* A transient lower inode cannot serve as a stable capture identity. */
 	if (path->dentry->d_flags & DCACHE_OP_REAL)
 		return -EOPNOTSUPP;
@@ -493,7 +491,7 @@ retry:
 		}
 		take_dentry_name_snapshot(&name, cursor.dentry);
 		length = name.name.len;
-		if (!length || length >= left) {
+		if (length >= left) {
 			ret = -ENAMETOOLONG;
 		} else {
 			left -= length;
@@ -776,28 +774,19 @@ void rns_mount_clear(void)
 	rns_trash_mount_clear();
 }
 
-int rns_path_exclusion_prepare(const struct path *root, const char *prefix,
-			       struct path *view, char *name, size_t capacity)
+void rns_path_exclusion_prepare(const struct path *root, const char *prefix,
+				struct path *view, char *name)
 {
 	size_t length;
 
-	if (!view || !name || !capacity)
-		return -EINVAL;
-	*view = (struct path) {};
-	name[0] = '\0';
-	if (!root || !root->mnt || !root->dentry || !prefix || *prefix != '/')
-		return -EINVAL;
 	length = strnlen(prefix, PATH_MAX);
 	/* Prefixes describe names, including names which do not exist yet. */
 	while (length > 1 && prefix[length - 1] == '/')
 		length--;
-	if (length >= capacity)
-		return -ENAMETOOLONG;
 	memcpy(name, prefix, length);
 	name[length] = '\0';
 	*view = *root;
 	path_get(view);
-	return 0;
 }
 
 int rns_path_identity_encode(const struct rns_file_identity *identity,
