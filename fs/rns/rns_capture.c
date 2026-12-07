@@ -696,9 +696,6 @@ static bool rns_pwrite_snapshot_misses(struct rns_pwrite_window *w)
 			return false;
 		w->misses[cpu] = rns_pwrite_read_misses(link->prog, cpu);
 	}
-	if (w->miss_capacity != READ_ONCE(nr_cpu_ids) ||
-	    !cpumask_equal(&w->possible_mask, cpu_possible_mask))
-		return false;
 	return true;
 }
 
@@ -709,9 +706,6 @@ static bool rns_pwrite_misses_unchanged(const struct rns_pwrite_window *w)
 	if (!w->miss_link || !w->miss_link->prog ||
 	    !w->miss_link->prog->stats || !w->misses)
 		return false;
-	if (w->miss_capacity != READ_ONCE(nr_cpu_ids) ||
-	    !cpumask_equal(&w->possible_mask, cpu_possible_mask))
-		return false;
 	for_each_cpu(cpu, &w->possible_mask) {
 		if (cpu >= w->miss_capacity ||
 		    w->misses[cpu] !=
@@ -719,9 +713,6 @@ static bool rns_pwrite_misses_unchanged(const struct rns_pwrite_window *w)
 			return false;
 		}
 	}
-	if (w->miss_capacity != READ_ONCE(nr_cpu_ids) ||
-	    !cpumask_equal(&w->possible_mask, cpu_possible_mask))
-		return false;
 	return true;
 }
 
@@ -932,14 +923,6 @@ static void rns_pwrite_sys_enter(void *unused, struct pt_regs *regs, long nr)
 	}
 	w = rns_budget_kzalloc(sizeof(*w), GFP_ATOMIC);
 	spin_lock_irqsave(&rns_pwrite_window_lock, flags);
-	if (test_bit(pid, rns_pwrite_active_bits)) {
-		set_bit(pid, rns_pwrite_failure_bits);
-		spin_unlock_irqrestore(&rns_pwrite_window_lock, flags);
-		rns_budget_kfree(w);
-		if (file)
-			fput(file);
-		return;
-	}
 	if (!try_module_get(THIS_MODULE)) {
 		spin_unlock_irqrestore(&rns_pwrite_window_lock, flags);
 		rns_budget_kfree(w);
@@ -1794,8 +1777,6 @@ struct rns_range_hook {
 	unsigned long replacement;
 };
 
-static DEFINE_PER_CPU(bool, rns_range_redirecting);
-
 static struct rns_range_hook rns_range_hooks[] = {
 	{
 		.name = "vfs_copy_file_range",
@@ -1831,12 +1812,9 @@ static void notrace rns_range_redirect(unsigned long ip, unsigned long parent,
 	int ret;
 
 	preempt_disable_notrace();
-	if (this_cpu_read(rns_range_redirecting))
-		goto enable;
-	this_cpu_write(rns_range_redirecting, true);
 	if (current->flags & PF_IO_WORKER || rns_write_nested() || rns_task_is_replayer() ||
 	    !try_module_get(THIS_MODULE))
-		goto clear;
+		goto enable;
 	if (!S_ISREG(file_inode(output)->i_mode) ||
 	    rns_control_fs(file_inode(output)->i_sb))
 		goto put;
@@ -1853,8 +1831,6 @@ static void notrace rns_range_redirect(unsigned long ip, unsigned long parent,
 	}
 put:
 	module_put(THIS_MODULE);
-clear:
-	this_cpu_write(rns_range_redirecting, false);
 enable:
 	preempt_enable_notrace();
 }
@@ -3227,8 +3203,6 @@ __bpf_kfunc void rns_kf_truncate_unframe(const struct path *path, long result)
 		goto unlock;
 	hash_del(&context->node);
 	spin_unlock_irqrestore(&rns_metadata_lock, flags);
-	if (context->truncate)
-		rns_truncate_complete(context, true, result);
 	queue_work(rns_completion_wq, &context->cleanup);
 	return;
 unlock:
@@ -4370,12 +4344,8 @@ int rns_tracing_register(void)
 
 	if (rns_kfuncs_registered)
 		return 0;
-#if IS_ENABLED(CONFIG_DEBUG_INFO_BTF_MODULES)
 	if (!THIS_MODULE->btf_data || !THIS_MODULE->btf_data_size)
 		return -EOPNOTSUPP;
-#else
-	return -EOPNOTSUPP;
-#endif
 	/* LSM and TRACING share one kfunc hook; register this set only once. */
 	ret = register_btf_kfunc_id_set(BPF_PROG_TYPE_LSM, &rns_kfunc_set);
 	if (ret)

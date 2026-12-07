@@ -1167,10 +1167,6 @@ int rns_tcc_fill_registered(struct rns_chain *const *chains, size_t count,
 			goto out;
 		}
 		list_for_each_entry(relation, &chain->relations, chain_node) {
-			if (rns_relation_pending(relation)) {
-				ret = -EAGAIN;
-				goto out;
-			}
 			if (relation->roles & RNS_TASK_FIXED_KILL)
 				(*total)++;
 		}
@@ -2235,7 +2231,6 @@ static void rns_pending_target_remove(struct rns_relation *target)
 
 int rns_chain_exit(struct rns_chain *chain, enum rns_chain_end mode)
 {
-	struct rns_relation *relation, *next;
 	unsigned long flags;
 	bool removed = false;
 	int ret = mode == RNS_CHAIN_INACTIVE ? -ESRCH :
@@ -2250,12 +2245,6 @@ int rns_chain_exit(struct rns_chain *chain, enum rns_chain_end mode)
 		ret = -EBUSY;
 	} else if (chain->handle) {
 		rns_main_detach(chain);
-		if (mode == RNS_CHAIN_REMOVE) {
-			list_for_each_entry_safe(relation, next, &chain->relations, chain_node) {
-				rns_pending_target_remove(relation);
-				rns_relation_clear(relation, ~0U);
-			}
-		}
 		removed = mode == RNS_CHAIN_REMOVE ||
 			  (mode == RNS_CHAIN_EXIT && !chain->gate.inflight &&
 			   list_empty(&chain->prewrite_list) &&
@@ -2528,22 +2517,6 @@ void rns_chain_unfreeze(struct rns_chain *chain)
 }
 
 /**
- * rns_replayer_matches_locked - check the executor's exact registered scope
- * @chain: held chain with the metadata lock held
- * Return: True for this area-wide executor or this single-chain executor.
- */
-static bool rns_replayer_matches_locked(struct rns_chain *chain)
-{
-	struct rns_replayer_context *context;
-
-	if (chain->area->replayer != current)
-		return false;
-	context = xa_load(&rns_replayers, (unsigned long)current);
-	return context && context->area == chain->area &&
-		(!context->chain || context->chain == chain);
-}
-
-/**
  * rns_gate_enter_locked - admit in both domains under the private metadata lock
  * @chain: held published chain
  * Return: Zero, -ESRCH retired, -EAGAIN frozen, or -EOVERFLOW for full counters.
@@ -2552,8 +2525,7 @@ static int rns_gate_enter_locked(struct rns_chain *chain)
 {
 	if (!chain || !chain->handle || chain->retired || chain->area->retired)
 		return -ESRCH;
-	if ((chain->gate.frozen || chain->area->gate.frozen) &&
-	    !rns_replayer_matches_locked(chain))
+	if (chain->gate.frozen || chain->area->gate.frozen)
 		return -EAGAIN;
 	if (chain->gate.inflight == U64_MAX || chain->area->gate.inflight == U64_MAX)
 		return -EOVERFLOW;
@@ -3420,10 +3392,7 @@ int rns_replayer_enter(struct rns_area *area, struct rns_chain *chain)
 	ret = xa_reserve(&rns_replayers, (unsigned long)current, GFP_KERNEL);
 	if (ret)
 		goto out;
-	if (!try_module_get(THIS_MODULE)) {
-		ret = -ENODEV;
-		goto out_reservation;
-	}
+	__module_get(THIS_MODULE);
 	spin_lock_irqsave(&rns_tcc_lock, flags);
 	if (!area->aid || area->retired || area->deleting ||
 	    (chain && (!chain->handle || chain->retired)) ||
@@ -3438,22 +3407,17 @@ int rns_replayer_enter(struct rns_area *area, struct rns_chain *chain)
 		context->task = get_task_struct(current);
 		context->area = area;
 		context->chain = chain;
-		ret = xa_err(xa_store(&rns_replayers, (unsigned long)current,
-				      context, GFP_NOWAIT));
-		if (!ret) {
-			refcount_inc(&area->refs);
-			if (chain)
-				refcount_inc(&chain->refs);
-			WRITE_ONCE(area->replayer, current);
-		}
+		/* No allocation is needed to replace the reserved entry. */
+		xa_store(&rns_replayers, (unsigned long)current, context, GFP_NOWAIT);
+		refcount_inc(&area->refs);
+		if (chain)
+			refcount_inc(&chain->refs);
+		WRITE_ONCE(area->replayer, current);
 	}
 	spin_unlock_irqrestore(&rns_tcc_lock, flags);
 	if (!ret)
 		return 0;
-	if (context->task)
-		put_task_struct(context->task);
 	module_put(THIS_MODULE);
-out_reservation:
 	xa_release(&rns_replayers, (unsigned long)current);
 out:
 	rns_tcc_free(context);
@@ -3811,7 +3775,7 @@ static int rns_kill_scope(struct rns_area *area, struct rns_chain *scope,
 {
 	struct rns_chain *chain;
 	unsigned long flags;
-	size_t i, observed = 0;
+	size_t i;
 	int ret = 0;
 
 	spin_lock_irqsave(&rns_tcc_lock, flags);
@@ -3835,10 +3799,7 @@ static int rns_kill_scope(struct rns_area *area, struct rns_chain *scope,
 				ret = -EAGAIN;
 				goto out;
 			}
-			observed++;
 		}
-		if (!retained && observed != count)
-			ret = -EAGAIN;
 	}
 out:
 	spin_unlock_irqrestore(&rns_tcc_lock, flags);
