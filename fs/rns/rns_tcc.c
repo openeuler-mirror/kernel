@@ -1126,14 +1126,6 @@ rns_tcc_pending_task(struct rns_area *area, struct rns_chain *scope)
 	if (!area || (scope && scope->area != area))
 		return ERR_PTR(-EINVAL);
 	spin_lock_irqsave(&rns_tcc_lock, flags);
-	if (area->retired || area->deleting || (scope && scope->retired)) {
-		task = ERR_PTR(-ESRCH);
-		goto out;
-	}
-	if (!area->gate.frozen && !(scope && scope->gate.frozen)) {
-		task = ERR_PTR(-EINVAL);
-		goto out;
-	}
 	list_for_each_entry(chain, &area->chains, siblings) {
 		if (scope && chain != scope)
 			continue;
@@ -3811,6 +3803,7 @@ struct rns_kill_plan {
  * @count: actual selected count
  * @retained: allow already retired empty chains in an existing fixed snapshot
  *
+ * Context: The restore request pins the scope and holds area->management.
  * Return: Zero or the first deleting, retired or incomplete error.
  */
 static int rns_kill_scope(struct rns_area *area, struct rns_chain *scope,
@@ -3824,10 +3817,6 @@ static int rns_kill_scope(struct rns_area *area, struct rns_chain *scope,
 	spin_lock_irqsave(&rns_tcc_lock, flags);
 	if (area->deleting) {
 		ret = -EBUSY;
-		goto out;
-	}
-	if (!area->aid || area->retired || (scope && scope->retired)) {
-		ret = -ESRCH;
 		goto out;
 	}
 	if (!retained) {

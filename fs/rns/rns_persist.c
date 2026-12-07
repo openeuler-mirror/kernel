@@ -160,7 +160,7 @@ struct rns_persist_area {
 	u64 id, incarnation, generation, count, digest[2], manifest_blocks;
 	struct rns_manifest_header highwater;
 	kuid_t owner;
-	bool admitted, fresh, discarded, deleting;
+	bool admitted, fresh, deleting;
 	struct rns_policy *policy;
 	struct rns_exclusions *rules;
 	/* At most one uncertain publication; retry syncs these exact bytes. */
@@ -5174,10 +5174,6 @@ int rns_log_discard(struct rns_area *area, bool *changed)
 
 	*changed = false;
 	mutex_lock(&store->lock);
-	if (store->discarded) {
-		ret = 0;
-		goto out;
-	}
 	if (rns_round_held(store, 0, true)) {
 		ret = -EBUSY;
 		goto out;
@@ -5271,7 +5267,6 @@ remove_directory:
 	ret = rns_store_remove(store->root, store->directory);
 	if (!ret) {
 		store->admitted = false;
-		store->discarded = true;
 		store->gc_needed = false;
 	}
 out:

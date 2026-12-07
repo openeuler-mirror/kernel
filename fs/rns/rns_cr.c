@@ -829,11 +829,8 @@ static struct rns_trash_ref *rns_trash_link_prepare_at(const struct path *victim
 		ret = -EOPNOTSUPP;
 	if (ret)
 		goto free;
-	reference->inode = igrab(inode);
-	if (!reference->inode) {
-		ret = -ESTALE;
-		goto free;
-	}
+	ihold(inode);
+	reference->inode = inode;
 	reference->ino = inode->i_ino;
 	reference->generation = inode->i_generation;
 	if (name)
@@ -1816,10 +1813,6 @@ void rns_cr_create_finish(struct rns_create_record *record,
 
 	if (!entry)
 		return;
-	if (entry->kind != RNS_RECORD_CREATE) {
-		rns_record_commit(entry, true, 0);
-		return;
-	}
 	entry->result = result;
 	entry->structure.state = state;
 	entry->structure.result_known = result_known;
@@ -1893,10 +1886,6 @@ void rns_cr_rmdir_finish(struct rns_rmdir_record *record,
 
 	if (!entry)
 		return;
-	if (entry->kind != RNS_RECORD_RMDIR) {
-		rns_record_commit(entry, true, 0);
-		return;
-	}
 	invalid = victim != entry->identity.inode || !victim ||
 		victim->i_sb != entry->identity.path.mnt->mnt_sb ||
 		victim->i_ino != entry->identity.ino ||
@@ -1954,10 +1943,6 @@ void rns_cr_rename_finish(struct rns_rename_record *record,
 
 	if (!entry)
 		return;
-	if (entry->kind != RNS_RECORD_RENAME) {
-		rns_record_commit(entry, true, 0);
-		return;
-	}
 	state = &entry->rename;
 	source = entry->identity.inode;
 	target = state->identity.inode;
