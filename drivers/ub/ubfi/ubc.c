@@ -29,6 +29,8 @@
 
 #define ACPI_UBC_DEVICE_HID "HISI0541"
 
+#define UBRT_VERSION 2
+
 #define to_ub_ubc(n) container_of(n, struct ub_bus_controller, dev)
 
 LIST_HEAD(ubc_list);
@@ -54,22 +56,30 @@ EXPORT_SYMBOL_GPL(ubc_feature);
 
 static bool cluster_mode;
 
+struct ubc_acpi_ctx {
+	struct ub_bus_controller *ubc;
+	u32 uid;
+};
+
 static acpi_status acpi_processor_ubc(acpi_handle handle, u32 lvl,
 				      void *context, void **rv)
 {
-	struct ub_bus_controller *ubc = context;
+	struct ubc_acpi_ctx *ctx = context;
+	struct ub_bus_controller *ubc;
 	struct acpi_device *adev;
 	unsigned long long uid;
 	acpi_status status;
 	struct device *dev;
 	int ret;
 
+	ubc = ctx->ubc;
 	status = acpi_evaluate_integer(handle, "_UID", NULL, &uid);
 	if (ACPI_FAILURE(status))
 		return AE_CTRL_TERMINATE;
 
-	pr_info("ubc acpi ubc->ctl_no %u, uid: %llu\n", ubc->ctl_no, uid);
-	if (ubc->ctl_no != (u32)uid)
+	pr_info("ubc acpi ubc->ctl_no %u, ctx->uid %u, uid: %llu\n",
+		 ubc->ctl_no, ctx->uid, uid);
+	if (ctx->uid != (u32)uid)
 		return AE_OK;
 
 	adev = acpi_get_acpi_dev(handle);
@@ -94,16 +104,24 @@ out:
 	return status;
 }
 
-static int acpi_update_ubc_msi_domain(void)
+static int acpi_update_ubc_msi_domain(void *info_node)
 {
+	struct ubrt_ubc_table *ubc_table = info_node;
 	struct ub_bus_controller *ubc;
 	acpi_status status;
 
 	list_for_each_entry(ubc, &ubc_list, node) {
+		struct ubc_acpi_ctx ctx = {
+			.ubc = ubc,
+			.uid = ubc->ctl_no,
+		};
+
+		if (ubc_table->header.version >= UBRT_VERSION)
+			ctx.uid = ubc_table->ubcs[ubc->ctl_no].ubc_uid;
+
 		/* Get UB Bus Controller from DSDT */
 		status = acpi_get_devices(ACPI_UBC_DEVICE_HID,
-					  acpi_processor_ubc,
-					  ubc, NULL);
+					  acpi_processor_ubc, &ctx, NULL);
 		if (ACPI_FAILURE(status))
 			return -ENODEV;
 	}
@@ -664,6 +682,7 @@ static int parse_ubc_table(void *info_node)
 	ubc_feature = ubc_table->feature;
 	cluster_mode = ubc_table->cluster_mode;
 
+	pr_info("ubc_table_version=%u\n", ubc_table->header.version);
 	pr_info("cna_start=%u, cna_end=%u\n", ubc_cna_start, ubc_cna_end);
 	pr_info("eid_start=%u, eid_end=%u\n", ubc_eid_start, ubc_eid_end);
 	pr_info("ubc_count=%u, firmware_cluster_mode=%u, feature=%u\n", count,
@@ -723,7 +742,7 @@ int handle_ubc_table(u64 pointer)
 	pr_debug("Update msi domain for ub bus controller\n");
 	/* Update msi domain for ub bus controller */
 	if (firmware_mode == ACPI)
-		ret = acpi_update_ubc_msi_domain();
+		ret = acpi_update_ubc_msi_domain(info_node);
 	else
 		ret = dts_update_ubc_msi_domain();
 

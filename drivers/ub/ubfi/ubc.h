@@ -36,6 +36,8 @@
  *			bit1: High level (rising edge) OR Low level (falling edge)
  *			0: High level (rising edge)
  *			1: Low level (falling edge)
+ * @ubc_uid:		When the version field in the ubc_table table is greater than or equal to 2,
+ *			this field is enabled. This field provides the UID value of UBC.
  * @vendor_info:	Vendor-defined information
  */
 struct ubc_node {
@@ -53,7 +55,8 @@ struct ubc_node {
 	u16 msg_queue_depth;
 	u16 msg_int;
 	u8 msg_int_attr;
-	u8 reserved2[59];
+	u8 ubc_uid;
+	u8 reserved2[58];
 	u64 ubc_guid_low;
 	u64 ubc_guid_high;
 	u8 vendor_info[UBC_VENDOR_INFO_SIZE];
