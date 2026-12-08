@@ -1342,7 +1342,7 @@ void enfs_query_xprt_shard(struct rpc_clnt *clnt, struct rpc_xprt *xprt)
 	uint64_t lsid = 0;
 	uint64_t wwn = 0;
 	uint32_t cpuId = 0;
-	char buf[64];
+	char buf[64] = { 0 };
 	struct enfs_xprt_context *ctx =
 		(struct enfs_xprt_context *)xprt_get_reserve_context(xprt);
 
