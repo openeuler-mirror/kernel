@@ -505,7 +505,8 @@ int multipath_query_dns(struct multipath_mount_options *opt,
 	dns_info = opt->pRemoteDnsInfo;
 	slot = enfs_get_config_link_count_per_mount() /
 	       dns_info->dnsNameCount;
-	dns_name = kmalloc(dns_info->dnsNameCount * EXTEND_MAX_DNS_NAME_LEN, GFP_KERNEL);
+	dns_name = kcalloc(dns_info->dnsNameCount, EXTEND_MAX_DNS_NAME_LEN,
+			   GFP_KERNEL);
 	if (!dns_name) {
 		kfree(ip_list);
 		return -ENOMEM;
