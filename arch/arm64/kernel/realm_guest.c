@@ -5,6 +5,11 @@
 #include <linux/io.h>
 #include <linux/dma-mapping.h>
 #include <linux/swiotlb.h>
+#include <linux/fs.h>
+#include <linux/init.h>
+#include <linux/security.h>
+#include <linux/string.h>
+#include <linux/uaccess.h>
 #include <asm/rsi.h>
 #ifdef CONFIG_HISI_CCADA_GUEST
 #include <linux/pci.h>
@@ -187,3 +192,97 @@ int ccada_ub_unshare_queue(struct device *dev, void *addr, size_t size,
 }
 EXPORT_SYMBOL_GPL(ccada_ub_unshare_queue);
 #endif
+
+/* please use 'data_encrypt_enable=0' to disable cvm memory encryption */
+static bool data_encrypt_enable = true;
+/* please use 'data_encrypt_alg=xxx' to set cvm memory encryption algorithm */
+#define DATA_ENCRYPT_ALG_LEN 16
+static char data_encrypt_alg[DATA_ENCRYPT_ALG_LEN] = "AES_GCM";
+
+static int __init setup_data_encrypt_enable(char *str)
+{
+	unsigned int val;
+
+	if (!str)
+		return 0;
+
+	if (kstrtouint(str, 10, &val)) {
+		pr_warn("Unable to parse data_encrypt_enable.\n");
+		return -EINVAL;
+	}
+
+	data_encrypt_enable = !!val;
+
+	return 0;
+}
+early_param("data_encrypt_enable", setup_data_encrypt_enable);
+
+static int __init setup_data_encrypt_alg(char *str)
+{
+	if (!str)
+		return 0;
+
+	strscpy(data_encrypt_alg, str, sizeof(data_encrypt_alg));
+
+	return 0;
+}
+early_param("data_encrypt_alg", setup_data_encrypt_alg);
+
+static struct dentry *cvm_guest_dir;
+
+static ssize_t data_encrypt_enable_read(struct file *file, char __user *buf,
+					size_t count, loff_t *ppos)
+{
+	char tmp[8];
+	int len;
+
+	len = snprintf(tmp, sizeof(tmp), "%d\n", data_encrypt_enable ? 1 : 0);
+
+	return simple_read_from_buffer(buf, count, ppos, tmp, len);
+}
+
+static ssize_t data_encrypt_alg_read(struct file *file, char __user *buf,
+				     size_t count, loff_t *ppos)
+{
+	char tmp[DATA_ENCRYPT_ALG_LEN + 2];
+	int len;
+
+	if (!data_encrypt_enable)
+		len = snprintf(tmp, sizeof(tmp), "none\n");
+	else
+		len = snprintf(tmp, sizeof(tmp), "%s\n", data_encrypt_alg);
+
+	return simple_read_from_buffer(buf, count, ppos, tmp, len);
+}
+
+static const struct file_operations data_encrypt_enable_fops = {
+	.owner = THIS_MODULE,
+	.read = data_encrypt_enable_read,
+};
+
+static const struct file_operations data_encrypt_alg_fops = {
+	.owner = THIS_MODULE,
+	.read = data_encrypt_alg_read,
+};
+
+static int __init cvm_guest_secfs_init(void)
+{
+	if (!is_realm_world())
+		return 0;
+
+	cvm_guest_dir = securityfs_create_dir("cvm_guest", NULL);
+	if (IS_ERR_OR_NULL(cvm_guest_dir)) {
+		cvm_guest_dir = NULL;
+		pr_warn("create /sys/kernel/security/cvm_guest failed\n");
+		return 0;
+	}
+
+	securityfs_create_file("data_encrypt_enable", 0444, cvm_guest_dir,
+			       NULL, &data_encrypt_enable_fops);
+	securityfs_create_file("data_encrypt_alg", 0444, cvm_guest_dir,
+			       NULL, &data_encrypt_alg_fops);
+
+	pr_info("cvm_guest securityfs node init success\n");
+	return 0;
+}
+late_initcall(cvm_guest_secfs_init);
