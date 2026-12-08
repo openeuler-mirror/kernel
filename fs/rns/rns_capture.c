@@ -2796,8 +2796,6 @@ __bpf_kfunc void rns_kf_open_finish(long result)
 	context = rns_metadata_finish_outer_locked();
 	if (!context)
 		goto unlock;
-	if (!context->file)
-		goto unlock;
 	hash_del(&context->node);
 	spin_unlock_irqrestore(&rns_metadata_lock, flags);
 	if (context->record) {
