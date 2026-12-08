@@ -423,7 +423,7 @@ int enfs_server_query_dns(struct rpc_clnt *clnt, struct enfs_route_dns_info *dns
 	ret = enfs_dns_process_ip(dns_query_ip_info, &dns_query_lsid_info, &lsid_count,
 				  ipNumber);
 	if (ret)
-		return ret;
+		goto out;
 
 	i = 0;
 	while (ip_list->count <
