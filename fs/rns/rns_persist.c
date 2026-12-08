@@ -4187,11 +4187,8 @@ int rns_log_flush(struct rns_area *area, struct rns_catalog *catalog,
 		goto unlock;
 	}
 	for (at = 0; at < info->chains; at++) {
-		ret = rns_cr_catalog_chain(catalog, at, &chain, &baseline);
-		if (ret == 1)
-			ret = rns_chain_save(store, chain, baseline);
-		else
-			ret = ret < 0 ? ret : -ENODATA;
+		rns_cr_catalog_chain(catalog, at, &chain, &baseline);
+		ret = rns_chain_save(store, chain, baseline);
 		if (ret)
 			goto unlock;
 	}
@@ -4218,11 +4215,7 @@ int rns_log_flush(struct rns_area *area, struct rns_catalog *catalog,
 			goto put;
 	}
 	for (at = 0; at < info->rebinds; at++) {
-		ret = rns_cr_catalog_rebind(catalog, at, &original, &replacement);
-		if (ret != 1) {
-			ret = ret < 0 ? ret : -ENODATA;
-			goto put;
-		}
+		rns_cr_catalog_rebind(catalog, at, &original, &replacement);
 		ret = rns_identity_save(&identities[0], original);
 		if (!ret)
 			ret = rns_identity_save(&identities[1], replacement);

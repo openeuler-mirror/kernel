@@ -3469,17 +3469,6 @@ static u64 rns_discard_pins(struct rns_event *event, struct list_head *held)
 	return pins;
 }
 
-/* History control held. A request must leave the registry before normal stop. */
-static bool rns_area_has_request(struct rns_area *area)
-{
-	struct rns_restore_request *request;
-
-	list_for_each_entry(request, &rns_restore_requests, node)
-		if (rns_chain_area(request->chain) == area)
-			return true;
-	return false;
-}
-
 int rns_cr_stop_seal(struct rns_area *area)
 {
 	struct rns_history *history;
@@ -3498,10 +3487,6 @@ int rns_cr_stop_seal(struct rns_area *area)
 	if (ret)
 		goto leave;
 	mutex_lock(&rns_cr_control);
-	if (rns_area_has_request(area)) {
-		ret = -EBUSY;
-		goto unlock;
-	}
 	/* Reject external users before changing the first current event. */
 	hash_for_each(rns_histories, bucket, history, index) {
 		if (rns_chain_area(history->chain) != area || !history->open)
@@ -7020,10 +7005,6 @@ struct rns_catalog *rns_cr_catalog_open(struct rns_area *area,
 	if (ret)
 		goto fail;
 	mutex_lock(&rns_cr_control);
-	if (rns_area_has_request(area)) {
-		ret = -EBUSY;
-		goto unlock;
-	}
 	/* Validate the complete stopped set before acquiring any event pins. */
 	hash_for_each(rns_histories, bucket, history, index) {
 		if (rns_chain_area(history->chain) != area)
