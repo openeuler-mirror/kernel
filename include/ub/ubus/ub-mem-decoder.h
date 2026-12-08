@@ -118,6 +118,8 @@ static inline void ub_mem_event_handler_unregister(void) {}
 static inline ubmem_event_handler ub_mem_event_handler_get(void) { return NULL; };
 static inline void ub_mem_drain_start(u32 scna) {}
 static inline int ub_mem_drain_state(u32 scna) { return -EINVAL; }
+static inline void ub_mem_drain_start_enhanced(void) {}
+static inline int ub_mem_drain_state_enhanced(void) { return -EINVAL; }
 static inline int ub_mem_get_numa_id(u32 scna) { return NUMA_NO_NODE; }
 static inline bool ub_memory_validate_pa(u32 scna, u64 pa_start, u64 pa_end,
 					 bool cacheable)
