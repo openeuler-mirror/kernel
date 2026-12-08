@@ -236,21 +236,6 @@ const struct file_operations *rns_capture_original(struct file *file);
 ssize_t rns_capture_write_iter(struct kiocb *iocb, struct iov_iter *iter);
 
 /**
- * rns_capture_write - capture a legacy synchronous file method
- * @file: held wrapped regular file
- * @buffer: unchanged original user pointer
- * @count: unchanged original requested length
- * @position: unchanged original offset pointer, advanced by the native method
- *
- * Context: Sleepable legacy write callback. Shares record preparation and inode
- * serialization with write_iter. Short, zero and error results go to M4
- * unchanged.
- * Return: Native result or an error before executing an unprepared operation.
- */
-ssize_t rns_capture_write(struct file *file, const char __user *buffer,
-			  size_t count, loff_t *position);
-
-/**
  * rns_capture_splice_write - capture a synchronous native pipe-to-file method
  * @pipe: unchanged native pipe and buffered payload
  * @file: actual wrapped output file
