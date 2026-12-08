@@ -1014,6 +1014,18 @@ static void queue_inc_cons(struct ub_decoder_queue *q)
 	q->cons.eventq_rd_idx = Q_WRP(q->qs, cons) | Q_IDX(q->qs, cons);
 }
 
+static bool queue_sync_cons_ovf(struct ub_decoder_queue *q)
+{
+	if (likely(Q_OVF(q->cons.val) == Q_OVF(q->prod.val)))
+		return false;
+
+	q->cons.val = Q_OVF(q->prod.val) |
+		      Q_WRP(q->qs, q->cons.eventq_rd_idx) |
+		      Q_IDX(q->qs, q->cons.eventq_rd_idx);
+
+	return true;
+}
+
 enum event_op_type {
 	RESERVED = 0x0,
 	EVENT_ADDR_OUT_OF_RANGE = 0x01,
@@ -1095,33 +1107,47 @@ void hi_decoder_event_deal(struct ub_decoder *decoder)
 	struct ub_entity *uent = decoder->uent;
 	u64 evt[EVTQ_ENT_DWORDS];
 	void *ci;
+	u32 prod;
 	int i;
 
 	if (ub_cfg_read_dword(uent, DECODER_EVENTQ_PROD, &(evtq->prod.val))) {
-		ub_err(uent, "decoder handle event, read eventq pi fail\n");
+		dev_err_ratelimited(&uent->dev,
+				    "decoder handle event, read eventq pi failed\n");
 		return;
 	}
 
-	while (!queue_empty(evtq)) {
-		ci = evtq->qbase + Q_IDX(evtq->qs, evtq->cons.eventq_rd_idx) *
-		     EVT_ENTRY_SIZE;
+	do {
+		while (!queue_empty(evtq)) {
+			ci = evtq->qbase + Q_IDX(evtq->qs, evtq->cons.eventq_rd_idx) *
+			     EVT_ENTRY_SIZE;
 
-		for (i = 0; i < EVTQ_ENT_DWORDS; i++)
-			evt[i] = readq(ci + i * sizeof(u64));
+			for (i = 0; i < EVTQ_ENT_DWORDS; i++)
+				evt[i] = readq(ci + i * sizeof(u64));
 
-		handle_evt(decoder, evt);
-		queue_inc_cons(evtq);
+			handle_evt(decoder, evt);
+			queue_inc_cons(evtq);
 
-		if (ub_cfg_write_dword(uent, DECODER_EVENTQ_CONS,
-				       evtq->cons.val))
-			ub_err(uent, "decoder handle event, write eventq ci fail\n");
-	}
+			if (ub_cfg_write_dword(uent, DECODER_EVENTQ_CONS,
+					       evtq->cons.val))
+				dev_err_ratelimited(&uent->dev,
+						    "decoder handle event, write eventq ci failed\n");
+		}
 
-	if (Q_OVF(evtq->cons.val) != Q_OVF(evtq->prod.val)) {
-		dev_err_ratelimited(&uent->dev, "decoder handle eventq overflow\n");
+		if (ub_cfg_read_dword(uent, DECODER_EVENTQ_PROD, &prod)) {
+			dev_err_ratelimited(&uent->dev,
+					    "decoder handle event, read eventq pi failed\n");
+			break;
+		}
 
-		evtq->cons.eventq_ovfl_err_resp = (evtq->prod.val >> Q_OVERFLOW_SHIFT) & 0x1;
+		if (Q_OVF(prod) != Q_OVF(evtq->prod.val))
+			dev_err_ratelimited(&uent->dev,
+					    "decoder handle eventq overflow -- events lost\n");
+
+		evtq->prod.val = prod;
+	} while (!queue_empty(evtq));
+
+	if (queue_sync_cons_ovf(evtq))
 		if (ub_cfg_write_dword(uent, DECODER_EVENTQ_CONS, evtq->cons.val))
-			ub_err(uent, "decoder handle event, write eventq ovfl err resp failed\n");
-	}
+			dev_err_ratelimited(&uent->dev,
+					    "decoder handle event, write eventq overflow failed\n");
 }

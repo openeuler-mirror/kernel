@@ -41,8 +41,8 @@
  * @decoder_unmap: Tear down ubus address mapping and release mappings within
  *		the specified physical address range.
  * @decoder_event_deal: Process events from the decoder event queue. Called in
- *		decoder interrupt context to read and handle event queue
- *		responses.
+ *		decoder threaded interrupt context to read and handle event
+ *		queue responses.
  * @realm_validate: Run the vendor-specific validation of a ub_entity after
  *		its bus instance is bound (for example the confidential realm
  *		handshake). Optional; skipped when NULL.
