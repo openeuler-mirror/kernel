@@ -59,6 +59,7 @@ struct p2p_provider *p2p_provider_find(u64 pa, u64 len)
 
 static const struct pci_device_id p2p_npu_device_ids[] = {
 	{ PCI_DEVICE(PCI_VENDOR_ID_HUAWEI, 0xd802) },
+	{ PCI_DEVICE(PCI_VENDOR_ID_HUAWEI, 0xd806) },
 	{ }
 };
 
