@@ -4027,6 +4027,18 @@ static void arm_smmu_get_resv_regions(struct device *dev,
 
 	list_add_tail(&region->list, head);
 
+#ifdef CONFIG_HISI_CCADA_GUEST
+	if (is_realm_world()) {
+		region = iommu_alloc_resv_region(REALM_MSI_IOVA_BASE,
+						 MAX_MSI_PAGE * MSI_PAGE_SIZE,
+						 prot,
+						 IOMMU_RESV_DIRECT_RELAXABLE,
+						 GFP_KERNEL);
+		if (region)
+			list_add_tail(&region->list, head);
+	}
+#endif
+
 	iommu_dma_get_resv_regions(dev, head);
 }
 
