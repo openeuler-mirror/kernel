@@ -332,8 +332,9 @@ static inline bool fixup_guest_exit(struct kvm_vcpu *vcpu, u64 *exit_code)
 	return __fixup_guest_exit(vcpu, exit_code, hyp_exit_handlers);
 }
 
-static void __pvm_load_stage1(struct kvm_vcpu *vcpu,
-			      struct kvm_cpu_context *host_ctxt)
+/* Keep both TCR switches within the caller's PAC frame. */
+static __always_inline void __pvm_load_stage1(struct kvm_vcpu *vcpu,
+					      struct kvm_cpu_context *host_ctxt)
 {
 	struct kvm_pvm_mmu *shadow = vcpu_to_pvm(vcpu)->suser_mmu;
 	struct kvm_pvm_mmu *kernel = vcpu_to_pvm(vcpu)->skern_mmu;
@@ -407,7 +408,7 @@ static __always_inline u64 __pvm_load_el0_controls(struct kvm_vcpu *vcpu,
 	return sctlr;
 }
 
-static void __pvm_restore_stage1(struct kvm_cpu_context *ctxt)
+static __always_inline void __pvm_restore_stage1(struct kvm_cpu_context *ctxt)
 {
 	cpu_set_reserved_ttbr0();
 	write_sysreg_el2(ctxt_sys_reg(ctxt, TCR_EL1), SYS_TCR);
