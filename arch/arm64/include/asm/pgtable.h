@@ -537,9 +537,16 @@ static inline pmd_t pmd_mkspecial(pmd_t pmd)
 	return set_pmd_bit(pmd, __pgprot(PTE_SPECIAL));
 }
 
+/*
+ * A special huge VMA without ->huge_fault needs a deposited page table,
+ * so that a split can refill the PTEs from the old PMD. A VMA with
+ * ->huge_fault maps the range again on the next fault, so a split can
+ * clear the PMD and the VMA does not pay one PTE table per PMD.
+ */
 extern bool nohugepfnmap;
 #define arch_needs_pgtable_deposit(vma) \
-	(nohugepfnmap ? false : (!vma_is_dax(vma) && vma_is_special_huge(vma)))
+	(nohugepfnmap ? false : (!vma_is_dax(vma) && vma_is_special_huge(vma) && \
+				 !((vma)->vm_ops && (vma)->vm_ops->huge_fault)))
 
 #endif
 

@@ -289,8 +289,7 @@ int nds_io_submit(struct nds_io_ctx *ctx, int nr,
 {
 	struct p2p_io_batch_param batch = { 0 };
 	struct p2p_io_param *items;
-	unsigned int built = 0;
-	int build_err = 0;
+	int i;
 	int ret;
 
 	if (!ctx || !iocb)
@@ -306,24 +305,13 @@ int nds_io_submit(struct nds_io_ctx *ctx, int nr,
 	if (!items)
 		return -ENOMEM;
 
-	/*
-	 * Build the valid prefix in iocb order, then submit its independent
-	 * requests through one ioctl. Translation and kernel acceptance are
-	 * both fail-stop: return the accepted prefix, or -errno if item zero
-	 * fails.
-	 */
-	while (built < (unsigned int)nr) {
-		build_err = nds_build_one_iocb(&iocb[built], &items[built]);
-		if (build_err)
-			break;
-		built++;
-	}
-	if (!built) {
-		ret = build_err;
-		goto out;
+	for (i = 0; i < nr; i++) {
+		ret = nds_build_one_iocb(&iocb[i], &items[i]);
+		if (ret)
+			goto out;
 	}
 
-	batch.nr = built;
+	batch.nr = nr;
 	batch.items = (uint64_t)(uintptr_t)items;
 	ret = ioctl(ctx->p2p_fd, IOCTL_SUBMIT_IO, &batch);
 	if (ret < 0) {

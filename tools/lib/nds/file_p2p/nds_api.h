@@ -213,13 +213,13 @@ int nds_io_destroy_ctx(struct nds_io_ctx *ctx);
  *
  * Each iocb is one logical I/O: its iov[] is scatter-gather on a single
  * obj.fd / offset and completes as one event (user_data). Different iocbs
- * may target different files; the library submits the valid prefix as
- * independent IOCTL_SUBMIT_IO items without cross-iocb merging.
+ * may target different files. The library builds the full batch before
+ * submitting the requests as independent IOCTL_SUBMIT_IO items. If any
+ * iocb fails to build, return its -errno without submitting the batch.
  *
- * Fail-stop like Linux io_submit: on a mid-batch failure return the count
- * of iocbs already accepted (positive); the failed iocb's errno is not
- * returned. If nothing was accepted, return -errno. Accepted I/Os are not
- * rolled back — reap them with nds_io_getevents().
+ * If the kernel rejects an item, return the number of iocbs it accepted
+ * before that item, or -errno if it accepted none. Reap accepted I/Os
+ * with nds_io_getevents().
  */
 int nds_io_submit(struct nds_io_ctx *ctx, int nr,
 		  const struct nds_io_cb *iocb);

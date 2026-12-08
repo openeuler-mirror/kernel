@@ -3,6 +3,7 @@
  * Copyright (C) 2001 Jens Axboe <axboe@kernel.dk>
  */
 #include <linux/mm.h>
+#include <linux/memremap.h>
 #include <linux/swap.h>
 #include <linux/bio.h>
 #include <linux/blkdev.h>
@@ -1211,7 +1212,7 @@ void __bio_release_pages(struct bio *bio, bool mark_dirty)
 		struct page *page;
 		size_t nr_pages;
 
-		if (mark_dirty) {
+		if (mark_dirty && !is_pci_p2pdma_page(&fi.folio->page)) {
 			folio_lock(fi.folio);
 			folio_mark_dirty(fi.folio);
 			folio_unlock(fi.folio);
@@ -1533,6 +1534,8 @@ void bio_set_pages_dirty(struct bio *bio)
 	struct folio_iter fi;
 
 	bio_for_each_folio_all(fi, bio) {
+		if (is_pci_p2pdma_page(&fi.folio->page))
+			continue;
 		folio_lock(fi.folio);
 		folio_mark_dirty(fi.folio);
 		folio_unlock(fi.folio);
@@ -1583,6 +1586,8 @@ void bio_check_pages_dirty(struct bio *bio)
 	unsigned long flags;
 
 	bio_for_each_folio_all(fi, bio) {
+		if (is_pci_p2pdma_page(&fi.folio->page))
+			continue;
 		if (!folio_test_dirty(fi.folio))
 			goto defer;
 	}
