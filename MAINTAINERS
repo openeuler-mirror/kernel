@@ -15369,6 +15369,7 @@ F:	drivers/input/touchscreen/novatek-nvt-ts.c
 NPU DIRECT STORAGE (NDS)
 M:	Hou Tao <houtao1@huawei.com>
 S:	Supported
+F:	Documentation/admin-guide/nds.md
 F:	Documentation/admin-guide/nds.rst
 F:	drivers/nds/
 F:	include/uapi/linux/p2p_dev_uapi.h
