@@ -318,15 +318,21 @@ static int adopt_bpf(struct runtime *runtime)
 	if (pins_validate(true))
 		return -1;
 	runtime->seed = bpf_obj_get(RNS_PINS "/seed");
-	if (runtime->seed < 0 && errno != ENOENT)
-		return -1;
+	if (runtime->seed < 0) {
+		if (errno != ENOENT)
+			return -1;
+		runtime->seed = -1;
+	}
 	runtime->seed_removed = runtime->seed < 0;
 	for (size_t i = 0; i < HOOKS; i++) {
 		if (pin_path(path, sizeof(path), i))
 			return -1;
 		runtime->fds[i] = bpf_obj_get(path);
-		if (runtime->fds[i] < 0 && errno != ENOENT)
-			return -1;
+		if (runtime->fds[i] < 0) {
+			if (errno != ENOENT)
+				return -1;
+			runtime->fds[i] = -1;
+		}
 		runtime->removed[i] = runtime->fds[i] < 0;
 	}
 	/* The kernel validates its retained objects when a userspace pin is gone. */
