@@ -1381,9 +1381,7 @@ rns_write_prepare(struct kiocb *iocb, loff_t position, size_t length,
 			return state;
 		if (!may_wait)
 			return state;
-		ret = rns_write_data_park(&resume);
-		if (ret)
-			return ret == 1 ? NULL : ERR_PTR(ret);
+		rns_write_data_park(&resume);
 		revalidate = true;
 	}
 }
@@ -2169,9 +2167,6 @@ static int rns_wrapper_reuse(struct rns_file_wrapper *wrapper, struct file *file
 	if (wrapper->original->write_iter &&
 	     wrapper->ops->write_iter != methods->write_iter)
 		return -EBUSY;
-	if (methods->fallocate && wrapper->original->fallocate &&
-	    wrapper->ops->fallocate != methods->fallocate)
-		return -EBUSY;
 	return 0;
 }
 
@@ -2705,10 +2700,6 @@ __bpf_kfunc void rns_kf_path_rejected(struct dentry *child, int result)
 		goto unlock;
 	hash_del(&context->node);
 	spin_unlock_irqrestore(&rns_metadata_lock, flags);
-	if (context->unlink_prepared) {
-		rns_cr_unlink_finish(context->unlink, context->victim, result);
-		rns_capture_scope_leave(&context->scope);
-	}
 	queue_work(rns_completion_wq, &context->cleanup);
 	return;
 unlock:
