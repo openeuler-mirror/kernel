@@ -311,6 +311,7 @@
 /Documentation/admin-guide/mm/userfaultfd.rst @wkfxxx @mawupeng @sun_nanyong
 /Documentation/admin-guide/cifs/ @chenxiaosonggitcode @zhangguodong11
 /Documentation/admin-guide/sysctl/sunrpc.rst @chenxiaosonggitcode @zhangguodong11
+/Documentation/admin-guide/nds.md @htforge
 /Documentation/admin-guide/nds.rst @htforge
 /Documentation/devicetree/bindings/infiniband/hisilicon-hns-roce.txt @hellotcc
 /Documentation/devicetree/bindings/scsi/hisilicon-sas.txt @LiYihang226
