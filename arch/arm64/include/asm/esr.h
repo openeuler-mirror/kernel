@@ -473,6 +473,26 @@ static inline bool esr_fsc_is_addr_sz_fault(unsigned long esr)
 	       (esr == ESR_ELx_FSC_ADDRSZ_L(-1));
 }
 
+static inline bool esr_fsc_is_sea_ttw(unsigned long esr)
+{
+	esr = esr & ESR_ELx_FSC;
+
+	return (esr == ESR_ELx_FSC_SEA_TTW3) ||
+	       (esr == ESR_ELx_FSC_SEA_TTW2) ||
+	       (esr == ESR_ELx_FSC_SEA_TTW1) ||
+	       (esr == ESR_ELx_FSC_SEA_TTW0);
+}
+
+static inline bool esr_fsc_is_secc_ttw(unsigned long esr)
+{
+	esr = esr & ESR_ELx_FSC;
+
+	return (esr == ESR_ELx_FSC_SECC_TTW3) ||
+	       (esr == ESR_ELx_FSC_SECC_TTW2) ||
+	       (esr == ESR_ELx_FSC_SECC_TTW1) ||
+	       (esr == ESR_ELx_FSC_SECC_TTW0);
+}
+
 const char *esr_get_class_string(unsigned long esr);
 #endif /* __ASSEMBLY */
 

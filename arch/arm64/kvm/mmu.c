@@ -2059,10 +2059,31 @@ int kvm_handle_guest_abort(struct kvm_vcpu *vcpu)
 	unsigned long shadow_seq = 0;
 	unsigned long walk_seq = 0;
 
+	/* Synchronous External Abort? */
+	if (kvm_vcpu_abt_issea(vcpu)) {
+		/*
+		 * For RAS the host kernel may handle this abort.
+		 * There is no need to pass the error into the guest.
+		 */
+		if (kvm_handle_guest_sea())
+			kvm_inject_vabt(vcpu);
+
+		return 1;
+	}
+
 	fault_status = kvm_vcpu_trap_get_fault_type(vcpu);
 
-	fault_ipa = is_pvm_mode() ? kvm_vcpu_get_hfar(vcpu) :
-				   kvm_vcpu_get_fault_ipa(vcpu);
+	if (is_pvm_mode()) {
+		fault_ipa = kvm_vcpu_get_hfar(vcpu);
+	} else {
+		/*
+		 * The fault IPA should be reliable at this point as we're not
+		 * dealing with an SEA.
+		 */
+		fault_ipa = kvm_vcpu_get_fault_ipa(vcpu);
+		if (KVM_BUG_ON(fault_ipa == INVALID_GPA, vcpu->kvm))
+			return -EFAULT;
+	}
 	ipa = fault_ipa;
 	is_iabt = kvm_vcpu_trap_is_iabt(vcpu);
 
@@ -2093,18 +2114,6 @@ int kvm_handle_guest_abort(struct kvm_vcpu *vcpu)
 				kvm_inject_dabt(vcpu, fault_ipa);
 			return 1;
 		}
-	}
-
-	/* Synchronous External Abort? */
-	if (kvm_vcpu_abt_issea(vcpu)) {
-		/*
-		 * For RAS the host kernel may handle this abort.
-		 * There is no need to pass the error into the guest.
-		 */
-		if (kvm_handle_guest_sea(fault_ipa, kvm_vcpu_get_esr(vcpu)))
-			kvm_inject_vabt(vcpu);
-
-		return 1;
 	}
 
 	trace_kvm_guest_fault(*vcpu_pc(vcpu), kvm_vcpu_get_esr(vcpu),
