@@ -3469,6 +3469,17 @@ static u64 rns_discard_pins(struct rns_event *event, struct list_head *held)
 	return pins;
 }
 
+/* History control held. A request must leave the registry before normal stop. */
+static bool rns_area_has_request(struct rns_area *area)
+{
+	struct rns_restore_request *request;
+
+	list_for_each_entry(request, &rns_restore_requests, node)
+		if (rns_chain_area(request->chain) == area)
+			return true;
+	return false;
+}
+
 int rns_cr_stop_seal(struct rns_area *area)
 {
 	struct rns_history *history;
@@ -3487,6 +3498,10 @@ int rns_cr_stop_seal(struct rns_area *area)
 	if (ret)
 		goto leave;
 	mutex_lock(&rns_cr_control);
+	if (rns_area_has_request(area)) {
+		ret = -EBUSY;
+		goto unlock;
+	}
 	/* Reject external users before changing the first current event. */
 	hash_for_each(rns_histories, bucket, history, index) {
 		if (rns_chain_area(history->chain) != area || !history->open)
@@ -4464,9 +4479,12 @@ rns_restore_refresh(struct rns_chain *chain,
 {
 	struct rns_restore_selection *selection;
 	struct rns_history *history;
+	int ret;
 
-	rns_restore_gate_wait(original->area,
-			      original->session ? chain : NULL, ktime_get());
+	ret = rns_restore_gate_wait(original->area,
+				    original->session ? chain : NULL, ktime_get());
+	if (ret)
+		return ERR_PTR(ret);
 
 	mutex_lock(&rns_cr_control);
 	history = rns_history_find(chain);
@@ -5006,8 +5024,10 @@ rns_replay_prepare(struct rns_chain *chain,
 	    !rns_task_is_replayer() || !rns_cr_release_wq)
 		return ERR_PTR(-EINVAL);
 	area = rns_chain_area(chain);
-	rns_restore_gate_wait(area, selection->session ? chain : NULL,
-			      ktime_get());
+	ret = rns_restore_gate_wait(area, selection->session ? chain : NULL,
+				    ktime_get());
+	if (ret)
+		return ERR_PTR(ret);
 	mutex_lock(&rns_cr_control);
 	if (selection->target && (rns_event_unsafe(selection->target) ||
 				  selection->target->discarding || selection->target->exports)) {
@@ -6527,7 +6547,7 @@ static int rns_cr_restore_point_serialized(struct rns_chain *chain,
 	struct rns_area *area;
 	bool conflict = false, created = false;
 	size_t filled, total;
-	int ret = 0;
+	int ret = 0, report;
 
 	*result = (struct rns_restore_result) {};
 	area = rns_chain_area(chain);
@@ -6598,7 +6618,11 @@ static int rns_cr_restore_point_serialized(struct rns_chain *chain,
 	request->result.error = ret;
 	mutex_unlock(&rns_cr_control);
 report:
-	rns_restore_request_report(request, 0, killed, capacity, &filled, &total);
+	report = rns_restore_request_report(request, 0, killed, capacity, &filled, &total);
+	if (report) {
+		rns_restore_request_retire_done(request);
+		return report;
+	}
 	request->result.killed_count = total;
 	*result = request->result;
 	ret = input->action == RNS_RESTORE_QUERY ? 0 : result->error;
@@ -7005,6 +7029,10 @@ struct rns_catalog *rns_cr_catalog_open(struct rns_area *area,
 	if (ret)
 		goto fail;
 	mutex_lock(&rns_cr_control);
+	if (rns_area_has_request(area)) {
+		ret = -EBUSY;
+		goto unlock;
+	}
 	/* Validate the complete stopped set before acquiring any event pins. */
 	hash_for_each(rns_histories, bucket, history, index) {
 		if (rns_chain_area(history->chain) != area)

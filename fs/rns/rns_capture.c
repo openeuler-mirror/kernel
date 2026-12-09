@@ -1381,9 +1381,64 @@ rns_write_prepare(struct kiocb *iocb, loff_t position, size_t length,
 			return state;
 		if (!may_wait)
 			return state;
-		rns_write_data_park(&resume);
+		ret = rns_write_data_park(&resume);
+		if (ret)
+			return ret == 1 ? NULL : ERR_PTR(ret);
 		revalidate = true;
 	}
+}
+
+/**
+ * rns_legacy_invoke - forward unchanged legacy arguments within native scope
+ * @file: held wrapped file
+ * @buffer: original user pointer, consumed only by the native method
+ * @count: original byte count
+ * @position: original mutable offset pointer
+ * Return: Actual synchronous legacy result, including short writes and errors.
+ */
+static ssize_t rns_legacy_invoke(struct file *file, const char __user *buffer,
+				 size_t count, loff_t *position)
+{
+	struct rns_native_write native = { .task = current };
+	unsigned long flags;
+	ssize_t result;
+
+	spin_lock_irqsave(&rns_native_lock, flags);
+	hash_add(rns_native_writes, &native.index, (unsigned long)current);
+	spin_unlock_irqrestore(&rns_native_lock, flags);
+	result = rns_capture_original(file)->write(file, buffer, count, position);
+	spin_lock_irqsave(&rns_native_lock, flags);
+	hash_del(&native.index);
+	spin_unlock_irqrestore(&rns_native_lock, flags);
+	return result;
+}
+
+ssize_t rns_capture_write(struct file *file, const char __user *buffer,
+			  size_t count, loff_t *position)
+{
+	const struct file_operations *original = rns_capture_original(file);
+	struct rns_write_state *state;
+	struct kiocb sync, *iocb = &sync;
+	ssize_t result;
+
+	if (current->flags & PF_IO_WORKER || rns_write_nested() || rns_task_is_replayer())
+		return original->write(file, buffer, count, position);
+	init_sync_kiocb(&sync, file);
+	sync.ki_pos = position ? *position : 0;
+	state = rns_write_prepare(iocb, sync.ki_pos, count, NULL, NULL);
+	if (IS_ERR(state))
+		return PTR_ERR(state);
+	if (!state)
+		return original->write(file, buffer, count, position);
+	if (!position) {
+		rns_write_finish(state, iocb, -EOPNOTSUPP);
+		return -EOPNOTSUPP;
+	}
+	state->executed = true;
+	result = rns_legacy_invoke(file, buffer, count, position);
+	sync.ki_pos = *position;
+	rns_write_finish(state, iocb, result);
+	return result;
 }
 
 ssize_t rns_capture_write_iter(struct kiocb *iocb, struct iov_iter *iter)
@@ -2140,6 +2195,8 @@ static void rns_wrapper_init(struct rns_file_wrapper *wrapper,
 
 	*ops = *original;
 	ops->owner = THIS_MODULE;
+	if (original->write)
+		ops->write = methods->write;
 	if (original->write_iter)
 		ops->write_iter = methods->write_iter;
 	if (original->fallocate && methods->fallocate)
@@ -2164,8 +2221,12 @@ static int rns_wrapper_reuse(struct rns_file_wrapper *wrapper, struct file *file
 		return 1;
 	if (READ_ONCE(file->f_op) != wrapper->ops)
 		return -ESTALE;
-	if (wrapper->original->write_iter &&
-	     wrapper->ops->write_iter != methods->write_iter)
+	if ((wrapper->original->write && wrapper->ops->write != methods->write) ||
+	    (wrapper->original->write_iter &&
+	     wrapper->ops->write_iter != methods->write_iter))
+		return -EBUSY;
+	if (methods->fallocate && wrapper->original->fallocate &&
+	    wrapper->ops->fallocate != methods->fallocate)
 		return -EBUSY;
 	return 0;
 }
@@ -2205,15 +2266,12 @@ int rns_capture_wrap_file(struct file *file,
 	}
 	original = READ_ONCE(file->f_op);
 	ret = -EOPNOTSUPP;
-	if (!original)
-		goto unlock;
-	/* vfs_write() calls ->write before ->write_iter. */
-	if ((file->f_mode & FMODE_WRITE) && original->write)
-		goto unlock;
-	if (!original->write_iter &&
-	    !(original->splice_write && methods->splice_write) &&
-	    !(original->fallocate && methods->fallocate) &&
-	    !original->copy_file_range && !original->remap_file_range)
+	if (!original || (!original->write && !original->write_iter &&
+			  !(original->splice_write && methods->splice_write) &&
+			  !(original->fallocate && methods->fallocate) &&
+			  !original->copy_file_range && !original->remap_file_range) ||
+	    (original->write && !methods->write) ||
+	    (original->write_iter && !methods->write_iter))
 		goto unlock;
 	rns_wrapper_init(wrapper, original, methods);
 	ret = xa_insert(&rns_wrapped_files, (unsigned long)file, wrapper,
@@ -2700,6 +2758,10 @@ __bpf_kfunc void rns_kf_path_rejected(struct dentry *child, int result)
 		goto unlock;
 	hash_del(&context->node);
 	spin_unlock_irqrestore(&rns_metadata_lock, flags);
+	if (context->unlink_prepared) {
+		rns_cr_unlink_finish(context->unlink, context->victim, result);
+		rns_capture_scope_leave(&context->scope);
+	}
 	queue_work(rns_completion_wq, &context->cleanup);
 	return;
 unlock:
@@ -2795,6 +2857,8 @@ __bpf_kfunc void rns_kf_open_finish(long result)
 	spin_lock_irqsave(&rns_metadata_lock, flags);
 	context = rns_metadata_finish_outer_locked();
 	if (!context)
+		goto unlock;
+	if (!context->file)
 		goto unlock;
 	hash_del(&context->node);
 	spin_unlock_irqrestore(&rns_metadata_lock, flags);
@@ -3710,6 +3774,7 @@ __bpf_kfunc int rns_kf_arm_write_or_deny(struct file *file, const void *request,
 					 u32 request__sz)
 {
 	const struct file_operations methods = {
+		.write = rns_capture_write,
 		.write_iter = rns_capture_write_iter,
 		.fallocate = rns_capture_fallocate,
 		.splice_write = rns_capture_splice_write,
