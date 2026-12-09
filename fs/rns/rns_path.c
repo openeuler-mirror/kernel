@@ -659,11 +659,25 @@ static void rns_path_temporary_release(struct work_struct *work)
 
 bool rns_control_fs(const struct super_block *sb)
 {
+	/* These control filesystems keep their magic values private. */
+	if (sb->s_type && sb->s_type->name &&
+	    (!strcmp(sb->s_type->name, "configfs") ||
+	     !strcmp(sb->s_type->name, "fusectl")))
+		return true;
+
 	switch (sb->s_magic) {
 	case PROC_SUPER_MAGIC:
 	case SYSFS_MAGIC:
+	case SECURITYFS_MAGIC:
 	case DEBUGFS_MAGIC:
 	case TRACEFS_MAGIC:
+	case CGROUP_SUPER_MAGIC:
+	case CGROUP2_SUPER_MAGIC:
+	case BPF_FS_MAGIC:
+	case SELINUX_MAGIC:
+	case SMACK_MAGIC:
+	case EFIVARFS_MAGIC:
+	case ANON_INODE_FS_MAGIC:
 		return true;
 	default:
 		return false;
