@@ -39,11 +39,15 @@ struct ubaseproxy_ctrlq_update_seid_info {
 };
 
 struct ubaseproxy_ctrlq_query_sl_resp {
-	__le16 um_sl_bitmap;
+	__le16 unic_sl_bitmap;
 	__le16 rc_max_cnt;
 	__le16 tp_sl_bitmap;
 	__le16 ctp_sl_bitmap;
-	u8 rsv1[12];
+	u8 utp_sl_valid : 1;
+	u8 rsv : 7;
+	u8 rsv1;
+	__le16 utp_sl_bitmap;
+	u8 rsv2[8];
 };
 
 int ubaseproxy_ctrlq_handle_query_sl_resp(struct auxiliary_device *adev,

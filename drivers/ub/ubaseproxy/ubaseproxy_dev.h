@@ -76,9 +76,9 @@ struct ubaseproxy_ue_ctx_buf {
 };
 
 struct ubaseproxy_ue_ctx_qos {
-	unsigned long	um_sl_bitmap;
 	unsigned long	tp_sl_bitmap;
 	unsigned long	ctp_sl_bitmap;
+	unsigned long	utp_sl_bitmap;
 	unsigned long	total_sl_bitmap;
 };
 
