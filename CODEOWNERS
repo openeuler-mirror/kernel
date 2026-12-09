@@ -111,6 +111,7 @@
 /arch/arm64/include/asm/virtcca_cvm* @hjx_gitff
 /arch/arm64/include/asm/kvm_coproc.h @kevinzhu1 @yuzenghui
 /arch/arm64/include/asm/kvm_para.h @kevinzhu1 @yuzenghui
+/arch/arm64/include/asm/kvm_pvm.h @did-you-collect-the-wool-today
 /arch/arm64/include/asm/kvm_rme* @YiweiZ
 /arch/arm64/include/asm/qspinlock* @LiuYongQiang0816 @stkid
 /arch/arm64/include/asm/cca* @YiweiZ
@@ -138,6 +139,9 @@
 /arch/arm64/kernel/realm_guest.c @YiweiZ
 /arch/arm64/kernel/rsi.c @YiweiZ
 /arch/arm64/kvm/ @kevinzhu1 @yuzenghui
+/arch/arm64/kvm/pvm/ @did-you-collect-the-wool-today
+/arch/arm64/kvm/hyp/pvm-entry.S @did-you-collect-the-wool-today
+/arch/arm64/kvm/hyp/pvm-switch.S @did-you-collect-the-wool-today
 /arch/arm64/kvm/tmi.c @hjx_gitff
 /arch/arm64/kvm/virtcca_cvm* @hjx_gitff
 /arch/arm64/kvm/cca_base.c @YiweiZ
@@ -303,6 +307,7 @@
 /Documentation/ABI/testing/sysfs-fs-ext4 @zhangyi089
 /Documentation/ABI/testing/sysfs-fs-xfs @zhangyi089
 /Documentation/ABI/testing/sysfs-class-iommu-ummu*-mpam @henryze
+/Documentation/ABI/tesing/sysfs-kerenl-pvm @did-you-collect-the-wool-today
 /Documentation/admin-guide/perf/hisi-p* @yushan_wang
 /Documentation/admin-guide/bcache.rst @colyli
 /Documentation/admin-guide/ext4.rst @zhangyi089
@@ -1980,6 +1985,7 @@
 /include/uapi/sound/intel/ @zeng_zhaorong @juntianlinux
 /include/vdso/ @chriszjh @zouyipeng
 /include/kvm/ @kevinzhu1 @yuzenghui
+/inclulde/kvm/arm_rv_timer.h @did-you-collect-the-wool-today
 /include/drm/amd_asic_type.h @kile2009 @sming56_admin
 /include/drm/intel* @zeng_zhaorong @juntianlinux
 /include/dt-bindings/power/raspberrypi-power.h @woqidaideshi
