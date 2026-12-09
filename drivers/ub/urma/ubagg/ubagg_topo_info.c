@@ -28,21 +28,38 @@ struct ubagg_topo_eid_index_entry {
 	uint32_t dev_idx;
 };
 
+struct ubagg_topo_index {
+	refcount_t refs;
+	size_t count;
+	struct ubagg_topo_eid_index_entry entries[];
+};
+
+struct ubagg_topo_node_obj {
+	refcount_t refs;
+	struct ubagg_topo_node data;
+};
+
 struct ubagg_topo {
 	refcount_t refs;
-	struct ubagg_topo_eid_index_entry *index;
-	size_t index_cnt;
+	struct ubagg_topo_index *index;
 	u32 node_num;
-	struct ubagg_topo_node topo_infos[];
+	/* Insertion-order slots, not node IDs; nodes and index are shared by views. */
+	struct ubagg_topo_node_obj *nodes[MAX_NODE_NUM];
 };
 
 static struct ubagg_topo __rcu *g_topo;
 
 static void ubagg_topo_free(struct ubagg_topo *topo)
 {
+	u32 i;
+
 	if (topo == NULL)
 		return;
-	kvfree(topo->index);
+	for (i = 0; i < topo->node_num; i++)
+		if (refcount_dec_and_test(&topo->nodes[i]->refs))
+			kvfree(topo->nodes[i]);
+	if (topo->index != NULL && refcount_dec_and_test(&topo->index->refs))
+		kvfree(topo->index);
 	kvfree(topo);
 }
 
@@ -117,9 +134,12 @@ static void ubagg_append_topo_eid_index_entry(
 	(*count)++;
 }
 
-/* A NULL index counts entries; otherwise fill the exactly sized index. */
+/*
+ * Collect only additions: existing devices cannot change and slots never move.
+ * A NULL index counts entries; otherwise fill the exactly sized index.
+ */
 static size_t ubagg_collect_topo_eids(const struct ubagg_topo *topo,
-	struct ubagg_topo_eid_index_entry *index)
+	const struct ubagg_topo *old, struct ubagg_topo_eid_index_entry *index)
 {
 	size_t entry_cnt = 0;
 	uint32_t node_idx;
@@ -128,10 +148,20 @@ static size_t ubagg_collect_topo_eids(const struct ubagg_topo *topo,
 	uint32_t port_idx;
 
 	for (node_idx = 0; node_idx < topo->node_num; node_idx++) {
+		const struct ubagg_topo_node *old_node = NULL;
+
+		if (old != NULL && node_idx < old->node_num) {
+			if (topo->nodes[node_idx] == old->nodes[node_idx])
+				continue;
+			old_node = &old->nodes[node_idx]->data;
+		}
 		for (dev_idx = 0; dev_idx < DEV_NUM; dev_idx++) {
 			const struct ubagg_topo_agg_dev *agg_dev =
-				&topo->topo_infos[node_idx].agg_devs[dev_idx];
+				&topo->nodes[node_idx]->data.agg_devs[dev_idx];
 
+			if (old_node != NULL &&
+			    memchr_inv(old_node->agg_devs[dev_idx].agg_eid, 0, EID_LEN) != NULL)
+				continue;
 			if (memchr_inv(agg_dev->agg_eid, 0, EID_LEN) == NULL)
 				continue;
 			ubagg_append_topo_eid_index_entry(index, &entry_cnt,
@@ -153,86 +183,126 @@ static size_t ubagg_collect_topo_eids(const struct ubagg_topo *topo,
 }
 
 static int ubagg_build_topo_eid_index(const struct ubagg_topo *topo,
-	struct ubagg_topo_eid_index_entry **index, size_t *index_cnt)
+	const struct ubagg_topo *old, struct ubagg_topo_index **index)
 {
-	struct ubagg_topo_eid_index_entry *new_index;
-	size_t entry_cnt;
+	struct ubagg_topo_index *new_index;
+	size_t added, old_count = old == NULL ? 0 : old->index->count;
+	size_t left, right, dst;
 
-	entry_cnt = ubagg_collect_topo_eids(topo, NULL);
-	new_index = kvmalloc_array(entry_cnt, sizeof(*new_index), GFP_KERNEL);
-	if (entry_cnt != 0 && new_index == NULL)
+	added = ubagg_collect_topo_eids(topo, old, NULL);
+	if (added == 0 && old != NULL) {
+		*index = old->index;
+		refcount_inc(&(*index)->refs);
+		return 0;
+	}
+	new_index = kvmalloc(struct_size(new_index, entries, old_count + added), GFP_KERNEL);
+	if (new_index == NULL)
 		return -ENOMEM;
-	ubagg_collect_topo_eids(topo, new_index);
+	refcount_set(&new_index->refs, 1);
+	new_index->count = old_count + added;
+	ubagg_collect_topo_eids(topo, old, new_index->entries);
 
-	sort(new_index, entry_cnt, sizeof(*new_index),
+	sort(new_index->entries, added, sizeof(new_index->entries[0]),
 	     ubagg_topo_eid_index_cmp, NULL);
 
-	*index = new_index;
-	*index_cnt = entry_cnt;
-	return 0;
-}
-
-/* Count distinct additions, including duplicate IDs in the same update. */
-static int ubagg_count_merged_nodes(const struct ubagg_topo *old,
-	const struct ubagg_topo_node *nodes, u32 count, u32 *total)
-{
-	u32 i, j, old_num = old == NULL ? 0 : old->node_num;
-
-	*total = old_num;
-	for (i = 0; i < count; i++) {
-		for (j = 0; j < old_num; j++)
-			if (old->topo_infos[j].node_id == nodes[i].node_id)
-				break;
-		if (j < old_num)
-			continue;
-		for (j = 0; j < i; j++)
-			if (nodes[j].node_id == nodes[i].node_id)
-				break;
-		if (j < i)
-			continue;
-		if (*total == MAX_NODE_NUM)
-			return -ENOSPC;
-		(*total)++;
+	/* Merge backwards so the sorted additions need no separate allocation. */
+	left = old_count;
+	right = added;
+	dst = new_index->count;
+	while (left != 0 && right != 0) {
+		if (ubagg_topo_eid_index_cmp(&old->index->entries[left - 1],
+					   &new_index->entries[right - 1]) > 0)
+			new_index->entries[--dst] = old->index->entries[--left];
+		else
+			new_index->entries[--dst] = new_index->entries[--right];
 	}
+	if (left != 0)
+		memcpy(new_index->entries, old->index->entries,
+		       left * sizeof(new_index->entries[0]));
+	/* Any remaining additions are already in their final positions. */
+	*index = new_index;
 	return 0;
 }
 
-/* Only the unpublished snapshot is modified; any failure discards it. */
+/* Copy a shared node on its first write; private nodes can be reused. */
+static struct ubagg_topo_node *ubagg_topo_writable_node(struct ubagg_topo *topo,
+	const struct ubagg_topo *old, u32 slot)
+{
+	struct ubagg_topo_node_obj *obj;
+
+	if (old == NULL || slot >= old->node_num ||
+	    topo->nodes[slot] != old->nodes[slot])
+		return &topo->nodes[slot]->data;
+	obj = kvmalloc(sizeof(*obj), GFP_KERNEL);
+	if (obj == NULL)
+		return NULL;
+	refcount_set(&obj->refs, 1);
+	obj->data = topo->nodes[slot]->data;
+	/* The old view still owns a reference under g_topo_mutex. */
+	refcount_dec(&topo->nodes[slot]->refs);
+	topo->nodes[slot] = obj;
+	return &obj->data;
+}
+
+/* Check and apply each device against the accumulated, unpublished result. */
 static int ubagg_merge_topo_nodes(struct ubagg_topo *topo,
-	const struct ubagg_topo_node *nodes, u32 count)
+	const struct ubagg_topo *old, const struct ubagg_topo_node *nodes, u32 count,
+	bool *changed)
 {
 	u32 i, j, dev_idx, local_idx, remote_idx;
 
 	for (i = 0; i < count; i++) {
 		const struct ubagg_topo_node *src = &nodes[i];
+		struct ubagg_topo_node_obj *obj;
 		struct ubagg_topo_node *dst;
 
 		for (j = 0; j < topo->node_num; j++)
-			if (topo->topo_infos[j].node_id == src->node_id)
+			if (topo->nodes[j]->data.node_id == src->node_id)
 				break;
 		if (j == topo->node_num) {
-			topo->topo_infos[topo->node_num++] = *src;
+			if (topo->node_num >= MAX_NODE_NUM)
+				return -ENOSPC;
+			obj = kvmalloc(sizeof(*obj), GFP_KERNEL);
+			if (obj == NULL)
+				return -ENOMEM;
+			refcount_set(&obj->refs, 1);
+			obj->data = *src;
+			topo->nodes[topo->node_num++] = obj;
+			*changed = true;
 			continue;
 		}
-		dst = &topo->topo_infos[j];
+		dst = &topo->nodes[j]->data;
 		for (dev_idx = 0; dev_idx < DEV_NUM; dev_idx++) {
 			const struct ubagg_topo_agg_dev *new_dev = &src->agg_devs[dev_idx];
-			struct ubagg_topo_agg_dev *old_dev = &dst->agg_devs[dev_idx];
+			const struct ubagg_topo_agg_dev *old_dev = &dst->agg_devs[dev_idx];
 
 			if (memchr_inv(new_dev, 0, sizeof(*new_dev)) == NULL)
 				continue;
-			if (memchr_inv(old_dev, 0, sizeof(*old_dev)) != NULL &&
-			    memcmp(old_dev, new_dev, sizeof(*old_dev)) != 0) {
-				ubagg_log_err("Conflicting device %u on node %u\n",
-					      dev_idx, src->node_id);
-				return -EINVAL;
+			if (memchr_inv(old_dev, 0, sizeof(*old_dev)) != NULL) {
+				if (memcmp(old_dev, new_dev, sizeof(*old_dev)) != 0) {
+					ubagg_log_err("Conflicting device %u on node %u\n",
+						      dev_idx, src->node_id);
+					return -EINVAL;
+				}
+				continue;
 			}
-			*old_dev = *new_dev;
+			dst = ubagg_topo_writable_node(topo, old, j);
+			if (dst == NULL)
+				return -ENOMEM;
+			dst->agg_devs[dev_idx] = *new_dev;
+			*changed = true;
 		}
 		for (local_idx = 0; local_idx < IODIE_NUM * PORT_NUM; local_idx++)
-			for (remote_idx = 0; remote_idx < IODIE_NUM * PORT_NUM; remote_idx++)
-				dst->links[local_idx][remote_idx] |=
-					src->links[local_idx][remote_idx];
+			for (remote_idx = 0; remote_idx < IODIE_NUM * PORT_NUM; remote_idx++) {
+				if (!src->links[local_idx][remote_idx] ||
+				    dst->links[local_idx][remote_idx])
+					continue;
+				dst = ubagg_topo_writable_node(topo, old, j);
+				if (dst == NULL)
+					return -ENOMEM;
+				dst->links[local_idx][remote_idx] = true;
+				*changed = true;
+			}
 	}
 	return 0;
 }
@@ -240,7 +310,8 @@ static int ubagg_merge_topo_nodes(struct ubagg_topo *topo,
 int ubagg_topo_update(const struct ubagg_topo_node *nodes, u32 count)
 {
 	struct ubagg_topo *topo = NULL, *old;
-	u32 node_num;
+	bool changed = false;
+	u32 i;
 	int ret;
 
 	if (nodes == NULL || count == 0 || count > MAX_NODE_NUM)
@@ -249,10 +320,7 @@ int ubagg_topo_update(const struct ubagg_topo_node *nodes, u32 count)
 	mutex_lock(&g_topo_mutex);
 	old = rcu_dereference_protected(g_topo,
 				      lockdep_is_held(&g_topo_mutex));
-	ret = ubagg_count_merged_nodes(old, nodes, count, &node_num);
-	if (ret)
-		goto out;
-	topo = kvzalloc(struct_size(topo, topo_infos, node_num), GFP_KERNEL);
+	topo = kvzalloc(sizeof(*topo), GFP_KERNEL);
 	if (topo == NULL) {
 		ret = -ENOMEM;
 		goto out;
@@ -260,20 +328,20 @@ int ubagg_topo_update(const struct ubagg_topo_node *nodes, u32 count)
 	refcount_set(&topo->refs, 1);
 	if (old != NULL) {
 		topo->node_num = old->node_num;
-		memcpy(topo->topo_infos, old->topo_infos,
-		       sizeof(topo->topo_infos[0]) * old->node_num);
+		for (i = 0; i < old->node_num; i++) {
+			topo->nodes[i] = old->nodes[i];
+			refcount_inc(&topo->nodes[i]->refs);
+		}
 	}
-	ret = ubagg_merge_topo_nodes(topo, nodes, count);
-	if (ret)
+	ret = ubagg_merge_topo_nodes(topo, old, nodes, count, &changed);
+	if (ret || !changed)
 		goto out;
-	ret = ubagg_build_topo_eid_index(topo, &topo->index,
-					 &topo->index_cnt);
+	ret = ubagg_build_topo_eid_index(topo, old, &topo->index);
 	if (ret)
 		goto out;
 	ubagg_topo_replace(topo);
-	ubagg_log_notice_rl("Topo node count: %u, topo memory size: %zu bytes.\n",
-			    topo->node_num,
-			    struct_size(topo, topo_infos, node_num));
+	ubagg_log_notice_rl("Topo node count: %u, topo directory size: %zu bytes.\n",
+			    topo->node_num, sizeof(*topo));
 	topo = NULL;
 out:
 	ubagg_topo_free(topo);
@@ -289,10 +357,10 @@ static int ubagg_lookup_topo_eid_index(const struct ubagg_topo *topo,
 	size_t right;
 	int ret = -ENOENT;
 
-	right = topo->index_cnt;
+	right = topo->index->count;
 	while (left < right) {
 		size_t mid = left + (right - left) / 2;
-		int cmp = memcmp(topo->index[mid].eid.raw, eid->raw,
+		int cmp = memcmp(topo->index->entries[mid].eid.raw, eid->raw,
 				 EID_LEN);
 
 		if (cmp < 0)
@@ -301,10 +369,10 @@ static int ubagg_lookup_topo_eid_index(const struct ubagg_topo *topo,
 			right = mid;
 	}
 
-	if (left < topo->index_cnt &&
-	    memcmp(topo->index[left].eid.raw, eid->raw, EID_LEN) == 0) {
-		*node_idx = topo->index[left].node_idx;
-		*dev_idx = topo->index[left].dev_idx;
+	if (left < topo->index->count &&
+	    memcmp(topo->index->entries[left].eid.raw, eid->raw, EID_LEN) == 0) {
+		*node_idx = topo->index->entries[left].node_idx;
+		*dev_idx = topo->index->entries[left].dev_idx;
 		ret = 0;
 	}
 
@@ -337,10 +405,10 @@ static int ubagg_find_topo_by_eid(const struct ubagg_topo *topo,
 		return -EIO;
 
 	if (matched_node != NULL)
-		*matched_node = &topo->topo_infos[node_idx];
+		*matched_node = &topo->nodes[node_idx]->data;
 	if (matched_dev != NULL)
 		*matched_dev =
-			&topo->topo_infos[node_idx].agg_devs[dev_idx];
+			&topo->nodes[node_idx]->data.agg_devs[dev_idx];
 	if (matched_dev_idx != NULL)
 		*matched_dev_idx = dev_idx;
 	return 0;
@@ -456,8 +524,8 @@ static const struct ubagg_topo_node *
 find_cur_topo_node(const struct ubagg_topo *topo)
 {
 	for (int i = 0; i < topo->node_num; i++)
-		if (topo->topo_infos[i].is_current)
-			return &(topo->topo_infos[i]);
+		if (topo->nodes[i]->data.is_current)
+			return &topo->nodes[i]->data;
 	ubagg_log_err("can not find cur node index\n");
 	return NULL;
 }
@@ -762,8 +830,8 @@ int ubagg_topo_get_peer_eid(uint32_t peer_node_id,
 	}
 
 	for (node_id = 0; node_id < topo->node_num; node_id++) {
-		if (topo->topo_infos[node_id].node_id == peer_node_id) {
-			peer_node = &topo->topo_infos[node_id];
+		if (topo->nodes[node_id]->data.node_id == peer_node_id) {
+			peer_node = &topo->nodes[node_id]->data;
 			break;
 		}
 	}
@@ -854,7 +922,7 @@ int ubagg_topo_get_node(u32 index, struct ubagg_topo_node *out, u32 *total)
 		ret = -EINVAL;
 		goto out;
 	}
-	*out = topo->topo_infos[index];
+	*out = topo->nodes[index]->data;
 	ret = 0;
 out:
 	rcu_read_unlock();
@@ -865,6 +933,7 @@ static int ubagg_topo_export_user_inner(struct ubagg_topo_node __user *dst,
 	u32 capacity, u32 *required, bool truncate)
 {
 	struct ubagg_topo *topo;
+	u32 i;
 	int ret = 0;
 
 	if (required == NULL)
@@ -887,9 +956,12 @@ static int ubagg_topo_export_user_inner(struct ubagg_topo_node __user *dst,
 		ret = -EINVAL;
 		goto out;
 	}
-	if (copy_to_user(dst, topo->topo_infos,
-			sizeof(*dst) * *required))
-		ret = -EFAULT;
+	for (i = 0; i < *required; i++) {
+		if (copy_to_user(&dst[i], &topo->nodes[i]->data, sizeof(*dst))) {
+			ret = -EFAULT;
+			break;
+		}
+	}
 out:
 	ubagg_topo_put(topo);
 	return ret;
