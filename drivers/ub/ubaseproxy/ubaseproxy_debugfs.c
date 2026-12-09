@@ -64,12 +64,12 @@ static int ubaseproxy_dbg_dump_ue_qos_info(struct seq_file *s, void *data)
 			continue;
 
 		seq_printf(s, "UE%u:\n", i);
-		seq_printf(s, "\tum_sl_bitmap: 0x%lx\n",
-			   udev->ue_res_info[i].ue_ctx_qos.um_sl_bitmap);
 		seq_printf(s, "\ttp_sl_bitmap: 0x%lx\n",
 			   udev->ue_res_info[i].ue_ctx_qos.tp_sl_bitmap);
 		seq_printf(s, "\tctp_sl_bitmap: 0x%lx\n",
 			   udev->ue_res_info[i].ue_ctx_qos.ctp_sl_bitmap);
+		seq_printf(s, "\tutp_sl_bitmap: 0x%lx\n",
+			   udev->ue_res_info[i].ue_ctx_qos.utp_sl_bitmap);
 		seq_printf(s, "\ttotal_sl_bitmap: 0x%lx\n",
 			   udev->ue_res_info[i].ue_ctx_qos.total_sl_bitmap);
 		seq_printf(s, "\trc_max_cnt: %u\n",
