@@ -421,12 +421,6 @@ HWCAP2_SME_SF8DP2
 HWCAP2_SME_SF8DP4
     Functionality implied by ID_AA64SMFR0_EL1.SF8DP4 == 0b1.
 
-HWCAP3_LS64
-    Functionality implied by ID_AA64ISAR1_EL1.LS64 == 0b0001.
-
-HWCAP3_LS64_V
-    Functionality implied by ID_AA64ISAR1_EL1.LS64 == 0b0010.
-
 4. Unused AT_HWCAP bits
 -----------------------
 
