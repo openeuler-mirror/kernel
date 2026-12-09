@@ -3605,3 +3605,10 @@ EndSysreg
 Sysreg	VTLBID3_EL2	3	4	2	8	3
 Field	63:0	TD
 EndSysreg
+
+Sysreg	HPFAR_EL2	3	4	6	0	4
+Field	63	NS
+Res0	62:48
+Field	47:4	FIPA
+Res0	3:0
+EndSysreg
