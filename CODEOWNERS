@@ -419,6 +419,7 @@
 /drivers/bus/mhi/ @chen-jun-hw
 /drivers/bus/mips_cdmm.c @chen-jun-hw
 /drivers/bus/moxtet.c @chen-jun-hw
+/drivers/cache/hisi_soc_hha.c @yushan_wang
 /drivers/cdrom/ @chen-jun-hw
 /drivers/char/ @UNMAINTAINED
 /drivers/char/hpet.c @chriszjh @zouyipeng
@@ -821,7 +822,7 @@
 /drivers/reset/reset-raspberrypi.c @woqidaideshi
 /drivers/reset/reset-intel-gw.c @zeng_zhaorong @juntianlinux
 /drivers/soc/bcm/raspberrypi-power.c @woqidaideshi
-/drivers/soc/hisilicon/ @li-huisong
+/drivers/soc/hisilicon/ @yushan_wang
 /drivers/soc/hisilicon/hisi_mem_ras.c @hunan4222
 /drivers/soc/hisilicon/hisi_mem_ras.h @hunan4222
 /drivers/soc/loongson/ @lixuefeng-loongson @maobibo @gaojuxin09 @robinorg
@@ -2120,6 +2121,7 @@
 /lib/bucket_locks.c @chen-jun-hw
 /lib/build* @chen-jun-hw
 /lib/bust_spinlocks.c @chen-jun-hw
+/lib/cache_maint.c @yushan_wang
 /lib/check_signature.c @chen-jun-hw
 /lib/checksum.c @chen-jun-hw
 /lib/clz* @chen-jun-hw
