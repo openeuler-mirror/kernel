@@ -39,6 +39,8 @@
 
 #ifdef CONFIG_HISI_CCADA_HOST
 #include "arm-r-smmu-v3.h"
+#endif
+#if defined(CONFIG_HISI_CCADA_HOST) || defined(CONFIG_HISI_CCADA_GUEST)
 #include <asm/hisi_cca_da.h>
 #endif
 
