@@ -276,7 +276,7 @@ static int ubcore_h2d_send_handler(struct ubmad_agent *agent,
 	if (send_cr->cr->user_ctx != 0)
 		return 0;
 
-	ctx = ubcore_h2d_lookup_context_by_dev(agent->device);
+	ctx = ubcore_h2d_lookup_context_by_dev_any(agent->device);
 	if (ctx == NULL) {
 		ubcore_log_err_rl("Failed to find h2d ctx of send device.\n");
 		return -ENODEV;

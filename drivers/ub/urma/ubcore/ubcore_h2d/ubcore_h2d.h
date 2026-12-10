@@ -25,6 +25,8 @@ void ubcore_h2d_uninit(void);
 
 void ubcore_h2d_put_context(struct ubcore_h2d_context *ctx);
 struct ubcore_h2d_context *ubcore_h2d_lookup_context_by_dev(struct ubcore_device *dev);
+struct ubcore_h2d_context *ubcore_h2d_lookup_context_by_dev_any(
+	struct ubcore_device *dev);
 
 struct ubcore_h2d_context *ubcore_h2d_get_context_by_npu(uint32_t npu_id,
 							 union ubcore_eid *remote_eid);

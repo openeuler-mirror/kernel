@@ -76,12 +76,12 @@ void ubcore_h2d_put_context(struct ubcore_h2d_context *ctx)
 }
 
 static struct ubcore_h2d_context *ubcore_h2d_find_context_locked(
-	struct ubcore_device *dev)
+	struct ubcore_device *dev, bool agent_live)
 {
 	struct ubcore_h2d_context *ctx;
 
 	list_for_each_entry(ctx, &g_ubcore_h2d_ctx_list, node) {
-		if (ctx->ub_dev == dev)
+		if (ctx->ub_dev == dev && (!agent_live || ctx->agent != NULL))
 			return ctx;
 	}
 	return NULL;
@@ -98,7 +98,25 @@ struct ubcore_h2d_context *ubcore_h2d_lookup_context_by_dev(struct ubcore_device
 	}
 
 	spin_lock(&g_ubcore_h2d_ctx_lock);
-	ctx = ubcore_h2d_find_context_locked(dev);
+	ctx = ubcore_h2d_find_context_locked(dev, true);
+	if (ctx != NULL && !kref_get_unless_zero(&ctx->kref))
+		ctx = NULL;
+	spin_unlock(&g_ubcore_h2d_ctx_lock);
+	return ctx;
+}
+
+struct ubcore_h2d_context *ubcore_h2d_lookup_context_by_dev_any(
+	struct ubcore_device *dev)
+{
+	struct ubcore_h2d_context *ctx;
+
+	if (IS_ERR_OR_NULL(dev)) {
+		ubcore_log_err_rl("Invalid parameter.\n");
+		return NULL;
+	}
+
+	spin_lock(&g_ubcore_h2d_ctx_lock);
+	ctx = ubcore_h2d_find_context_locked(dev, false);
 	if (ctx != NULL && !kref_get_unless_zero(&ctx->kref))
 		ctx = NULL;
 	spin_unlock(&g_ubcore_h2d_ctx_lock);
@@ -148,13 +166,16 @@ struct ubcore_h2d_context *ubcore_h2d_get_context_by_npu(uint32_t npu_id,
 
 
 static int ubcore_h2d_add_device(struct ubcore_device *dev);
+static void ubcore_h2d_stop_device(struct ubcore_device *dev, void *client_ctx);
 static void ubcore_h2d_remove_device(struct ubcore_device *dev, void *client_ctx);
 static void ubcore_h2d_eid_ops_all(struct work_struct *work);
+static void ubcore_h2d_flush_routes_of_rmv_dev(struct ubcore_device *dev);
 
 static struct ubcore_client g_ubcore_h2d_client = {
 	.list_node = LIST_HEAD_INIT(g_ubcore_h2d_client.list_node),
 	.client_name = UBCORE_H2D_MODULE_NAME,
 	.add = ubcore_h2d_add_device,
+	.stop = ubcore_h2d_stop_device,
 	.remove = ubcore_h2d_remove_device,
 };
 
@@ -209,6 +230,19 @@ static void ubcore_h2d_flush_routes_of_rmv_dev(struct ubcore_device *dev)
 		route->valid = false;
 	}
 	spin_unlock(&g_ubcore_h2d_route_lock);
+}
+
+static void ubcore_h2d_stop_device(struct ubcore_device *dev, void *client_ctx)
+{
+	struct ubcore_h2d_context *ctx = client_ctx;
+
+	if (ctx == NULL || ctx->ub_dev != dev) {
+		ubcore_log_err_rl("Invalid parameter in h2d stop.\n");
+		return;
+	}
+
+	ubcore_h2d_flush_routes_of_rmv_dev(dev);
+	ubcore_h2d_agent_release(ctx);
 }
 
 static void ubcore_h2d_remove_device(struct ubcore_device *dev, void *client_ctx)
@@ -658,6 +692,9 @@ static void ubcore_h2d_eid_ops_for_all_devices(int eid_pair_idx)
 	list_for_each_entry(ctx, &g_ubcore_h2d_ctx_list, node) {
 		if (idx == dev_cnt)
 			break;
+		/* skip devices whose h2d agent has been torn down by .stop */
+		if (ctx->agent == NULL)
+			continue;
 		ubcore_get_device(ctx->ub_dev);
 		dev_list[idx++] = ctx->ub_dev;
 	}
