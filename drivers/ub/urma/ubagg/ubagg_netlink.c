@@ -8,7 +8,6 @@
 #include <linux/kernel.h>
 #include <linux/module.h>
 #include <linux/netlink.h>
-#include <linux/rcupdate.h>
 #include <linux/slab.h>
 #include <linux/string.h>
 #include <linux/types.h>
@@ -18,17 +17,12 @@
 
 #include "ubagg_device.h"
 #include "ubagg_dfx.h"
-#include "ubagg_failback.h"
 #include "ubagg_log.h"
 #include "ubagg_ioctl.h"
 #include "ubagg_netlink.h"
 
-#define UBAGG_MAX_NL_MSG_BUF_LEN 2048
-
 static const struct nla_policy ubagg_genl_policy[UBAGG_ATTR_MAX] = {
 	[UBAGG_ATTR_UNSPEC] = { 0 },
-	[UBAGG_ATTR_PAYLOAD] = { .type = NLA_BINARY,
-				 .len = UBAGG_MAX_NL_MSG_BUF_LEN },
 	[UBAGG_HDR_ARGS_ADDR] = { .type = NLA_U64 },
 	[UBAGG_ATTR_EID] = { .type = NLA_BINARY,
 			     .len = sizeof(union ubcore_eid) },
@@ -52,15 +46,6 @@ static int ubagg_nl_get_physical_device_ops(struct sk_buff *skb,
 					    struct genl_info *info);
 static int ubagg_nl_get_v2p_res_ops(struct sk_buff *skb,
 				    struct genl_info *info);
-
-enum ubagg_genl_mcgrp {
-	UBAGG_NL_MCGRP_USER_PAYLOAD,
-	UBAGG_NL_MCGRP_MAX,
-};
-
-static const struct genl_multicast_group ubagg_genl_mcgrps[] = {
-	[UBAGG_NL_MCGRP_USER_PAYLOAD] = { .name = "bonding" },
-};
 
 static const struct genl_ops ubagg_genl_ops[] = {
 	{
@@ -93,85 +78,7 @@ static struct genl_family genl_family __ro_after_init = {
 	.module = THIS_MODULE,
 	.ops = ubagg_genl_ops,
 	.n_ops = ARRAY_SIZE(ubagg_genl_ops),
-	.mcgrps = ubagg_genl_mcgrps,
-	.n_mcgrps = ARRAY_SIZE(ubagg_genl_mcgrps),
 };
-
-int ubagg_nl_broadcast(uint8_t cmd, uint16_t attr_type, const void *data,
-		       uint16_t data_len)
-{
-	void *hdr = NULL;
-	struct sk_buff *skb = NULL;
-	int ret;
-
-	if ((data == NULL && data_len != 0) ||
-	    data_len > UBAGG_MAX_NL_MSG_BUF_LEN) {
-		ubagg_log_err(
-			"Invalid netlink broadcast param, cmd:%u attr:%u\n",
-			cmd, attr_type);
-		return -EINVAL;
-	}
-
-	skb = genlmsg_new(NLMSG_DEFAULT_SIZE, GFP_KERNEL);
-	if (skb == NULL) {
-		ubagg_log_err(
-			"Failed to alloc skb for netlink broadcast, cmd:%u\n",
-			cmd);
-		return -ENOMEM;
-	}
-
-	hdr = genlmsg_put(skb, 0, 0, &genl_family, 0, cmd);
-	if (hdr == NULL) {
-		nlmsg_free(skb);
-		ubagg_log_err("Failed to build netlink msg, cmd:%u\n", cmd);
-		return -EMSGSIZE;
-	}
-
-	if (nla_put(skb, attr_type, data_len, data)) {
-		genlmsg_cancel(skb, hdr);
-		nlmsg_free(skb);
-		ubagg_log_err("Failed to append attr:%u to cmd:%u\n", attr_type,
-			      cmd);
-		return -EMSGSIZE;
-	}
-
-	genlmsg_end(skb, hdr);
-	rcu_read_lock();
-	ret = genlmsg_multicast_allns(&genl_family, skb, 0,
-				      UBAGG_NL_MCGRP_USER_PAYLOAD);
-	rcu_read_unlock();
-	if (ret == -ESRCH)
-		return 0;
-	if (ret != 0)
-		ubagg_log_err("Failed to multicast cmd:%u attr:%u, ret:%d\n",
-			      cmd, attr_type, ret);
-	return ret;
-}
-
-int ubagg_nl_parse_attr(struct genl_info *info, uint16_t attr_type,
-			void *data_out, uint32_t data_size)
-{
-	const void *data;
-	uint32_t data_len;
-
-	if (info == NULL || info->attrs[attr_type] == NULL ||
-	    data_out == NULL) {
-		ubagg_log_err("Invalid netlink attr parse param, attr:%u\n",
-			      attr_type);
-		return -EINVAL;
-	}
-
-	data = nla_data(info->attrs[attr_type]);
-	data_len = nla_len(info->attrs[attr_type]);
-	if (data == NULL || data_len != data_size) {
-		ubagg_log_err("Invalid netlink attr:%u len:%u, expected:%u\n",
-			      attr_type, data_len, data_size);
-		return -EINVAL;
-	}
-
-	memcpy(data_out, data, data_size);
-	return 0;
-}
 
 static int ubagg_nl_get_physical_device_ops(struct sk_buff *skb,
 					    struct genl_info *info)
