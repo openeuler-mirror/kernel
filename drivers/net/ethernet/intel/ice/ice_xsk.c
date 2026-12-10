@@ -1174,6 +1174,13 @@ void ice_xsk_clean_rx_ring(struct ice_rx_ring *rx_ring)
 	u16 ntc = rx_ring->next_to_clean;
 	u16 ntu = rx_ring->next_to_use;
 
+	/* Free the partially received frame stashed by ice_clean_rx_irq_zc().
+	 * Its buffers are behind next_to_clean, so the loop below will not
+	 * reach them.
+	 */
+	if (ntc != rx_ring->first_desc)
+		xsk_buff_free(*ice_xdp_buf(rx_ring, rx_ring->first_desc));
+
 	while (ntc != ntu) {
 		struct xdp_buff *xdp = *ice_xdp_buf(rx_ring, ntc);
 
