@@ -2698,7 +2698,9 @@ struct rns_prewrite *rns_tcc_prewrite_begin(const struct rns_seed_value *tag,
 
 	if (!tag || !tag->handle || !file)
 		return ERR_PTR(-EINVAL);
-	rns_request_live(current, tag);
+	ret = rns_request_live(current, tag);
+	if (ret)
+		return ERR_PTR(ret);
 	if (!rns_manager_can_modify())
 		return ERR_PTR(-EAGAIN);
 	chain = rns_tcc_resolve(tag);
