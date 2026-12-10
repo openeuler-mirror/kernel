@@ -6,7 +6,6 @@
  */
 
 #include <linux/module.h>
-#include <linux/atomic.h>
 #include <linux/kref.h>
 #include <linux/list.h>
 #include <linux/slab.h>
@@ -19,7 +18,6 @@
 
 #include "ubagg_device.h"
 
-static atomic_t g_ucontext_cnt = ATOMIC_INIT(0);
 static LIST_HEAD(g_ubagg_dev_list);
 static DEFINE_SPINLOCK(g_ubagg_dev_list_lock);
 
@@ -51,7 +49,6 @@ struct ubcore_ucontext *ubagg_alloc_ucontext(struct ubcore_device *dev,
 	if (uctx == NULL)
 		return NULL;
 
-	atomic_inc(&g_ucontext_cnt);
 	return uctx;
 }
 
@@ -60,14 +57,8 @@ int ubagg_free_ucontext(struct ubcore_ucontext *uctx)
 	if (uctx == NULL)
 		return 0;
 
-	atomic_dec(&g_ucontext_cnt);
 	kfree(uctx);
 	return 0;
-}
-
-uint32_t ubagg_get_ucontext_count(void)
-{
-	return (uint32_t)atomic_read(&g_ucontext_cnt);
 }
 
 struct ubagg_device *ubagg_get_device_by_name(const char *dev_name)
@@ -108,25 +99,6 @@ struct ubagg_device *ubagg_get_device_by_eid(const union ubcore_eid *eid)
 	spin_unlock_irqrestore(&g_ubagg_dev_list_lock, flags);
 
 	return NULL;
-}
-
-struct ubagg_device *ubagg_get_first_device(void)
-{
-	struct ubagg_device *dev;
-	unsigned long flags;
-
-	spin_lock_irqsave(&g_ubagg_dev_list_lock, flags);
-	if (list_empty(&g_ubagg_dev_list)) {
-		spin_unlock_irqrestore(&g_ubagg_dev_list_lock, flags);
-		return NULL;
-	}
-
-	dev = list_first_entry(&g_ubagg_dev_list, struct ubagg_device,
-			       list_node);
-	ubagg_get_device(dev);
-	spin_unlock_irqrestore(&g_ubagg_dev_list_lock, flags);
-
-	return dev;
 }
 
 int ubagg_add_dev_to_list(struct ubagg_device *ubagg_dev)
