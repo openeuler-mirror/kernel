@@ -1628,6 +1628,8 @@ static int cpufreq_online(unsigned int cpu)
 	/* Let the per-policy boost flag mirror the cpufreq_driver boost during init */
 	if (cpufreq_driver->set_boost &&
 	    policy->boost_enabled != cpufreq_boost_enabled()) {
+		guard(cpufreq_policy_write)(policy);
+
 		policy->boost_enabled = cpufreq_boost_enabled();
 		ret = cpufreq_driver->set_boost(policy, policy->boost_enabled);
 		if (ret) {
@@ -2847,6 +2849,8 @@ static int cpufreq_boost_trigger_state(int state)
 
 	cpus_read_lock();
 	for_each_active_policy(policy) {
+		guard(cpufreq_policy_write)(policy);
+
 		policy->boost_enabled = state;
 		ret = cpufreq_driver->set_boost(policy, state);
 		if (ret) {
