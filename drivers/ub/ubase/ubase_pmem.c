@@ -7,6 +7,7 @@
 #include <linux/math.h>
 #include <ub/ubase/ubase_comm_dev.h>
 
+#include "ubase_mem.h"
 #include "ubase_rct.h"
 #include "ubase_pmem.h"
 
@@ -318,6 +319,7 @@ int ubase_prealloc_mem_init(struct ubase_dev *udev)
 	}
 
 	set_bit(UBASE_STATE_PREALLOC_OK_B, &udev->state_bits);
+	ubase_mem_ops_prealloc_init(udev);
 
 	return 0;
 }

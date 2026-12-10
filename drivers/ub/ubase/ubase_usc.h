@@ -23,11 +23,11 @@ void ubase_cmd_ctx_buf_free_usc(struct ubase_dev *udev,
 				struct ubase_ctx_buf_cap *ctx_buf,
 				u16 mb_cmd);
 
-typedef int (*mem_init_t)(struct device *dev, struct ubase_mm_ops *mm_ops);
-typedef void (*mem_uninit_t)(struct device *dev, struct ubase_mm_ops *mm_ops);
+typedef int (*mem_init_t)(struct device *dev, struct ubase_usc_mem_ops *mm_ops);
+typedef void (*mem_uninit_t)(struct device *dev, struct ubase_usc_mem_ops *mm_ops);
 
-extern int usc_mem_init(struct device *dev, struct ubase_mm_ops *mm_ops);
-extern void usc_mem_uninit(struct device *dev, struct ubase_mm_ops *mm_ops);
+extern int usc_mem_init(struct device *dev, struct ubase_usc_mem_ops *mm_ops);
+extern void usc_mem_uninit(struct device *dev, struct ubase_usc_mem_ops *mm_ops);
 
 int ubase_alloc_rc_buf_usc(struct ubase_dev *udev,
 			   struct ubase_rc_queue *entry, size_t size);

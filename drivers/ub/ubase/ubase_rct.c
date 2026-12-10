@@ -8,71 +8,6 @@
 #include "ubase_usc.h"
 #include "ubase_rct.h"
 
-static dma_addr_t ubase_get_rc_queue_iova_from_pmem(struct ubase_dev *udev,
-						    u32 rc_queue_idx)
-{
-	u32 buf_num_per_hugepage;
-	dma_addr_t iova;
-	u32 rcq_size;
-
-	rcq_size = ALIGN(udev->caps.udma_caps.rc_que_depth * UBASE_RCE_SIZE,
-			 PAGE_SIZE);
-	if (rcq_size > UBASE_PMEM_PAGE_SIZE) {
-		iova = udev->pmem_info.udma.dma_addr + rc_queue_idx * rcq_size;
-	} else {
-		buf_num_per_hugepage = UBASE_PMEM_PAGE_SIZE / rcq_size;
-		iova = udev->pmem_info.udma.dma_addr +
-		       rc_queue_idx / buf_num_per_hugepage * UBASE_PMEM_PAGE_SIZE +
-		       rc_queue_idx % buf_num_per_hugepage * rcq_size;
-	}
-
-	return iova;
-}
-
-static int ubase_alloc_rc_buf(struct ubase_dev *udev, u32 rc_queue_idx)
-{
-	size_t size = udev->caps.udma_caps.rc_que_depth * UBASE_RCE_SIZE;
-	struct ubase_rc_queue *entry = &udev->rc_entry[rc_queue_idx];
-
-	if (ubase_dev_usc_supported(udev))
-		return ubase_alloc_rc_buf_usc(udev, entry, size);
-
-	if (test_bit(UBASE_STATE_PREALLOC_OK_B, &udev->state_bits)) {
-		entry->iova = ubase_get_rc_queue_iova_from_pmem(udev,
-								rc_queue_idx);
-		return 0;
-	}
-
-	entry->va = ubase_alloc_buf(udev, size, &entry->iova, &entry->page);
-	if (!entry->va)
-		return -ENOMEM;
-
-	return 0;
-}
-
-static void ubase_free_rc_buf(struct ubase_dev *udev, u32 rc_queue_idx)
-{
-	size_t size = udev->caps.udma_caps.rc_que_depth * UBASE_RCE_SIZE;
-	struct ubase_rc_queue *entry = &udev->rc_entry[rc_queue_idx];
-
-	if (ubase_dev_usc_supported(udev)) {
-		ubase_free_rc_buf_usc(udev, entry, size);
-		return;
-	}
-
-	if (test_bit(UBASE_STATE_PREALLOC_OK_B, &udev->state_bits))
-		return;
-
-	if (!entry->va || !entry->iova)
-		return;
-
-	ubase_free_buf(udev, size, entry->va, entry->iova, entry->page);
-
-	entry->va = NULL;
-	entry->iova = 0;
-	entry->page = NULL;
-}
-
 int ubase_create_rc_queue_ctx(struct ubase_dev *udev, u32 rc_queue_idx)
 {
 	u32 depth = udev->caps.udma_caps.rc_que_depth;
@@ -141,17 +76,25 @@ int ubase_destroy_rc_queue_ctx(struct ubase_dev *udev, u32 rc_queue_idx)
 
 int ubase_rc_init(struct ubase_dev *udev)
 {
+	size_t size = udev->caps.udma_caps.rc_que_depth * UBASE_RCE_SIZE;
 	u32 rc_max_cnt = udev->caps.udma_caps.rc_max_cnt;
 	int ret;
 	u32 i;
 
-	udev->rc_entry = kcalloc(rc_max_cnt, sizeof(struct ubase_rc_queue),
-				 GFP_KERNEL);
-	if (!udev->rc_entry)
-		return -ENOMEM;
+	/*
+	 * During the resetting stage, the DTU flow only clears the memory without
+	 * freeing it. This array stores the memory base address, so it must not
+	 * be freed during reset.
+	 */
+	if (!test_bit(UBASE_STATE_RST_HANDLING_B, &udev->state_bits)) {
+		udev->rc_entry = kcalloc(rc_max_cnt, sizeof(struct ubase_rc_queue),
+					 GFP_KERNEL);
+		if (!udev->rc_entry)
+			return -ENOMEM;
+	}
 
 	for (i = 0; i < rc_max_cnt; i++) {
-		ret = ubase_alloc_rc_buf(udev, i);
+		ret = udev->mem_ops.rc_buf.alloc(udev, &udev->rc_entry[i], size);
 		if (ret) {
 			ubase_err(udev, "failed to init rc entry[%u], ret = %d.\n",
 				  i, ret);
@@ -162,7 +105,7 @@ int ubase_rc_init(struct ubase_dev *udev)
 		if (ret) {
 			ubase_err(udev, "failed to create ctx for rc entry[%u], ret = %d.\n",
 				  i, ret);
-			ubase_free_rc_buf(udev, i);
+			udev->mem_ops.rc_buf.free(udev, &udev->rc_entry[i], size);
 			goto err_rc_init;
 		}
 	}
@@ -172,17 +115,20 @@ int ubase_rc_init(struct ubase_dev *udev)
 err_rc_init:
 	for (; i > 0; i--) {
 		(void)ubase_destroy_rc_queue_ctx(udev, i - 1);
-		ubase_free_rc_buf(udev, i - 1);
+		udev->mem_ops.rc_buf.free(udev, &udev->rc_entry[i - 1], size);
 	}
 
-	kfree(udev->rc_entry);
-	udev->rc_entry = NULL;
+	if (!test_bit(UBASE_STATE_RST_HANDLING_B, &udev->state_bits)) {
+		kfree(udev->rc_entry);
+		udev->rc_entry = NULL;
+	}
 
 	return ret;
 }
 
 void ubase_rc_uninit(struct ubase_dev *udev)
 {
+	size_t size = udev->caps.udma_caps.rc_que_depth * UBASE_RCE_SIZE;
 	u32 rc_max_cnt = udev->caps.udma_caps.rc_max_cnt;
 	u32 i;
 
@@ -191,11 +137,13 @@ void ubase_rc_uninit(struct ubase_dev *udev)
 
 	for (i = rc_max_cnt; i > 0; i--) {
 		(void)ubase_destroy_rc_queue_ctx(udev, i - 1);
-		ubase_free_rc_buf(udev, i - 1);
+		udev->mem_ops.rc_buf.free(udev, &udev->rc_entry[i - 1], size);
 	}
 
-	kfree(udev->rc_entry);
-	udev->rc_entry = NULL;
+	if (!test_bit(UBASE_STATE_RST_HANDLING_B, &udev->state_bits)) {
+		kfree(udev->rc_entry);
+		udev->rc_entry = NULL;
+	}
 }
 
 int ubase_adev_query_rc_ctx(struct auxiliary_device *adev, u32 rc_queue_idx,
