@@ -32,7 +32,6 @@
 #include "ubcore_priv.h"
 #include "net/ubcore_session.h"
 #include "net/ubcore_cm.h"
-#include "ubcore_h2d/ubcore_h2d.h"
 
 #define UBCORE_MAX_MUE_NUM 16
 #define UBCORE_DEVICE_NAME "ubcore"
@@ -2874,9 +2873,6 @@ void ubcore_dispatch_mgmt_event(struct ubcore_mgmt_event *event)
 	if (ubcore_call_cm_eid_ops(event->ub_dev, event->element.eid_info,
 				   event->event_type) != 0)
 		ubcore_log_warn_rl("cast eid to ubcm failed.\n");
-
-	if (event->event_type == UBCORE_MGMT_EVENT_EID_ADD)
-		ubcore_h2d_eid_ops(event->ub_dev);
 }
 EXPORT_SYMBOL(ubcore_dispatch_mgmt_event);
 
