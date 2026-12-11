@@ -706,14 +706,19 @@ static int ipourma_init_rings_tables(struct net_device *dev)
 
 tx_ring_locks_failed:
 	kfree(priv->rx_ring);
+	priv->rx_ring = NULL;
 rx_ring_failed:
 	kfree(priv->tx_ring);
+	priv->tx_ring = NULL;
 tx_ring_failed:
 	kfree(priv->tx_count);
+	priv->tx_count = NULL;
 tx_count_failed:
 	kfree(priv->tx_tail);
+	priv->tx_tail = NULL;
 tx_tail_failed:
 	kfree(priv->tx_head);
+	priv->tx_head = NULL;
 tx_head_failed:
 	kfree(priv->rx_buf_aligned);
 	priv->rx_buf_aligned = NULL;
