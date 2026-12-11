@@ -3739,6 +3739,7 @@ __bpf_kfunc int rns_kf_write_candidate(struct file *file, int mask)
 	    !(file->f_mode & FMODE_WRITE) ||
 	    !(file->f_mode & FMODE_OPENED) ||
 	    !S_ISREG(file_inode(file)->i_mode) ||
+	    (file->f_path.dentry->d_flags & DCACHE_OP_REAL) ||
 	    rns_control_fs(file_inode(file)->i_sb) ||
 	    rns_write_nested() || rns_task_is_replayer())
 		return 0;
