@@ -533,7 +533,6 @@ static int pool_thread_init(struct conti_mem_allocator *allocator)
 {
 	struct task_struct *work;
 
-	init_waitqueue_head(&allocator->pool_wq);
 	work = kthread_create_on_node(conti_pool_thread, allocator, allocator->nid,
 				      "pooling-%s", allocator->name);
 	if (IS_ERR(work)) {
@@ -687,58 +686,60 @@ int conti_mem_allocator_init(struct conti_mem_allocator *allocator, int nid, siz
 	spin_lock_init(&allocator->lock);
 	INIT_LIST_HEAD(&allocator->memseg_ready);
 	init_waitqueue_head(&allocator->clear_wq);
+	init_waitqueue_head(&allocator->pool_wq);
 	INIT_LIST_HEAD(&allocator->memseg_uncleared);
 	INIT_LIST_HEAD(&allocator->memseg_poisoned);
 	allocator->memseg_clearing = NULL;
 	allocator->ops = ops;
 
-	if (ops->clear_memseg) {
-		ret = clear_thread_init(allocator);
-		if (ret)
-			goto err_free_name;
-	}
-
-	ret = pool_thread_init(allocator);
-	if (ret)
-		goto err_stop_clear_thread;
-
-	/* Initialize sysfs */
+	/* Initialize sysfs before starting workers: a worker may expand the
+	 * pool immediately, and a sysfs failure must not leak those memsegs.
+	 */
 	if (parent) {
 		ret = kobject_init_and_add(&allocator->kobj, &conti_ktype,
 					   parent, "%s", allocator->name);
 		if (ret) {
 			pr_err("Failed to create sysfs directory for %s: %d\n",
 			       allocator->name, ret);
-			goto err_stop_pool_thread;
+			kobject_put(&allocator->kobj);
+			goto err_free_name;
 		}
 
 		ret = sysfs_create_group(&allocator->kobj, &conti_attr_group);
 		if (ret) {
 			pr_err("Failed to create sysfs attributes for %s: %d\n",
 			       allocator->name, ret);
-			goto err_cleanup_sysfs;
+			kobject_put(&allocator->kobj);
+			goto err_free_name;
 		}
 
 		allocator->sysfs_initialized = true;
 	}
 
+	if (ops->clear_memseg) {
+		ret = clear_thread_init(allocator);
+		if (ret)
+			goto err_cleanup_sysfs;
+	}
+
+	ret = pool_thread_init(allocator);
+	if (ret)
+		goto err_stop_clear_thread;
+
 	allocator->initialized = true;
 	return 0;
 
 /* Exception paths: cleanup in reverse order of initialization */
-err_cleanup_sysfs:
-	kobject_put(&allocator->kobj);
-
-err_stop_pool_thread:
-	if (allocator->pool_work) {
-		kthread_stop(allocator->pool_work);
-		allocator->pool_work = NULL;
-	}
-
 err_stop_clear_thread:
 	if (allocator->clear_work) {
 		kthread_stop(allocator->clear_work);
 		allocator->clear_work = NULL;
+	}
+
+err_cleanup_sysfs:
+	if (allocator->sysfs_initialized) {
+		kobject_put(&allocator->kobj);
+		allocator->sysfs_initialized = false;
 	}
 
 err_free_name:

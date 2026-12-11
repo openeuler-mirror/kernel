@@ -265,8 +265,11 @@ int obmm_export_pool_validate_spec(const struct obmm_export_pool_spec *spec,
 	return 0;
 }
 
-/* teardown_ummu (rolls back on failure), free_memory_contiguous, vendor
- * copy; the object is freed by obmm_backend_put regardless of the result.
+/* teardown_ummu (rolls back on failure) and the pool memory; the object and
+ * its vendor copy are released by the backend's final free.
+ *
+ * Export teardown does not perform a cache writeback: close/switch paths own
+ * cache maintenance, and destroy must not add a second terminal flush.
  */
 static int export_pool_destroy(struct obmm_backend *be)
 {
@@ -275,14 +278,10 @@ static int export_pool_destroy(struct obmm_backend *be)
 
 	ret = teardown_ummu(&pb->exp);
 	if (ret)
-		goto out_free_vendor;
-
+		return ret;
 	sg_free_table(&pb->exp.sgt);
 	free_memory_contiguous(&pb->desc);
-
-out_free_vendor:
-	kfree(pb->exp.vendor_info);
-	return ret;
+	return 0;
 }
 
 static vm_fault_t export_pool_pte_fault(struct obmm_export_pool_backend *pb,
@@ -347,7 +346,7 @@ struct obmm_backend *
 obmm_export_pool_backend_create(const struct obmm_export_pool_spec *spec, u64 mem_size)
 {
 	struct obmm_export_pool_backend *pb;
-	int ret;
+	int i, ret;
 
 	pb = kzalloc(sizeof(*pb), GFP_KERNEL);
 	if (!pb) {
@@ -355,6 +354,8 @@ obmm_export_pool_backend_create(const struct obmm_export_pool_spec *spec, u64 me
 		kfree(spec->vendor_info);
 		return ERR_PTR(-ENOMEM);
 	}
+	for (i = 0; i < OBMM_MAX_LOCAL_NUMA_NODES; i++)
+		INIT_LIST_HEAD(&pb->desc.head[i]);
 
 	pb->base.type = OBMM_BACKEND_EXPORT_POOLED;
 	pb->base.mem_size = mem_size;
@@ -374,8 +375,16 @@ obmm_export_pool_backend_create(const struct obmm_export_pool_spec *spec, u64 me
 	pb->exp.vendor_len = spec->vendor_len;
 
 	ret = export_pool_alloc_memory(pb, spec->export_flags);
-	if (ret)
+	if (ret) {
+		bool pending = false;
+
+		for (i = 0; i < OBMM_MAX_LOCAL_NUMA_NODES; i++)
+			if (!list_empty(&pb->desc.head[i]))
+				pending = true;
+		if (pending)
+			return ERR_PTR(ret);
 		goto out_free_vendor;
+	}
 
 	ret = setup_ummu(&pb->exp);
 	if (ret)
@@ -384,6 +393,8 @@ obmm_export_pool_backend_create(const struct obmm_export_pool_spec *spec, u64 me
 	return &pb->base;
 
 out_free_memory:
+	if (pb->exp.ummu_dev)
+		return ERR_PTR(-ENOTRECOVERABLE);
 	sg_free_table(&pb->exp.sgt);
 	free_memory_contiguous(&pb->desc);
 out_free_vendor:
