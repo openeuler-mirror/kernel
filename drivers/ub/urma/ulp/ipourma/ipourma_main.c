@@ -551,6 +551,7 @@ static void __exit ipourma_exit(void)
 	unregister_netdevice_notifier(&ipourma_netdev_nb);
 	ipourma_unregister_debugfs();
 	ipourma_netlink_uninit();
+	ipourma_route_tbl_uninit();
 }
 #if !defined(CONFIG_IPOURMA_TEST) && !defined(CONFIG_IPOURMA_KFUZZ)
 
