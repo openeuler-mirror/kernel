@@ -72,7 +72,6 @@ int ubagg_topo_update(const struct ubagg_topo_node *nodes, u32 count);
 void ubagg_topo_clear(void);
 int ubagg_topo_get_local_agg(const union ubcore_eid *eid,
 	struct ubagg_topo_agg_dev *out);
-int ubagg_topo_get_peer_eid(u32 node_id, union ubcore_eid *out);
 /* out is large and must not be allocated on the kernel stack. */
 int ubagg_topo_get_node(u32 index, struct ubagg_topo_node *out, u32 *total);
 /* Process context; required is set even on -ENOSPC. Zero capacity queries size. */
