@@ -1594,9 +1594,15 @@ void mini_qdisc_pair_swap(struct mini_Qdisc_pair *miniqp,
 	struct mini_Qdisc *miniq_old =
 		rcu_dereference_protected(*miniqp->p_miniq, 1);
 	struct mini_Qdisc *miniq;
+	bool own_old;
+
+	own_old = miniq_old == &miniqp->miniq1 ||
+		  miniq_old == &miniqp->miniq2;
 
 	if (!tp_head) {
-		RCU_INIT_POINTER(*miniqp->p_miniq, NULL);
+		if (own_old)
+			cmpxchg((struct mini_Qdisc **)miniqp->p_miniq,
+				miniq_old, NULL);
 	} else {
 		miniq = miniq_old != &miniqp->miniq1 ?
 			&miniqp->miniq1 : &miniqp->miniq2;
@@ -1604,9 +1610,13 @@ void mini_qdisc_pair_swap(struct mini_Qdisc_pair *miniqp,
 		/* We need to make sure that readers won't see the miniq
 		 * we are about to modify. So ensure that at least one RCU
 		 * grace period has elapsed since the miniq was made
-		 * inactive.
+		 * inactive. A foreign Qdisc may have retired this buffer
+		 * without updating miniq->rcu_state, so the cookie can be
+		 * stale; use a full grace period.
 		 */
-		if (IS_ENABLED(CONFIG_PREEMPT_RT))
+		if (!own_old)
+			synchronize_rcu();
+		else if (IS_ENABLED(CONFIG_PREEMPT_RT))
 			cond_synchronize_rcu(miniq->rcu_state);
 		else if (!poll_state_synchronize_rcu(miniq->rcu_state))
 			synchronize_rcu_expedited();
@@ -1615,7 +1625,7 @@ void mini_qdisc_pair_swap(struct mini_Qdisc_pair *miniqp,
 		rcu_assign_pointer(*miniqp->p_miniq, miniq);
 	}
 
-	if (miniq_old)
+	if (own_old)
 		/* This is counterpart of the rcu sync above. We need to
 		 * block potential new user of miniq_old until all readers
 		 * are not seeing it.
