@@ -197,8 +197,13 @@ static int modify_hugetlb_prot(pte_t *pte, unsigned long hmask __always_unused,
 
 	info->hugetlb_cnt++;
 
-	prot = cacheable ? pgprot_tagged(pte_pgprot(entry)) :
-			   pgprot_writecombine(pte_pgprot(entry));
+	/* Change only the memory-attribute index. pgprot_writecombine() also
+	 * sets PXN/UXN on arm64, which cannot be undone by pgprot_tagged() on
+	 * restore and would turn an executable export permanently NX.
+	 */
+	prot = __pgprot_modify(pte_pgprot(entry), PTE_ATTRINDX_MASK,
+			       PTE_ATTRINDX(cacheable ? MT_NORMAL_TAGGED :
+							    MT_NORMAL_NC));
 	entry = pte_modify(entry, prot);
 	__set_pte(pte, entry);
 
@@ -209,6 +214,7 @@ static int modify_hugetlb_prot(pte_t *pte, unsigned long hmask __always_unused,
 int modify_pgtable_prot(struct mm_struct *mm, void *va, size_t size, bool cacheable)
 {
 	struct modify_info info = { 0 };
+	int ret;
 	struct mm_walk_ops walk_ops = {
 		.hugetlb_entry = modify_hugetlb_prot,
 	};
@@ -218,9 +224,9 @@ int modify_pgtable_prot(struct mm_struct *mm, void *va, size_t size, bool cachea
 	unsigned long end = start + size;
 
 	mmap_read_lock(mm);
-	walk_page_range(mm, start, end, &walk_ops, &info);
+	ret = walk_page_range(mm, start, end, &walk_ops, &info);
 	mmap_read_unlock(mm);
 	obmm_flush_tlb(mm);
 
-	return 0;
+	return ret;
 }

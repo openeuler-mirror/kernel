@@ -6,6 +6,7 @@
 #ifndef OBMM_BACKEND_H
 #define OBMM_BACKEND_H
 
+#include <linux/list.h>
 #include <linux/refcount.h>
 #include <linux/types.h>
 #include "obmm_core.h"		/* struct obmm_region, resource handles */
@@ -48,7 +49,8 @@ struct obmm_export_user_spec {
 };
 
 /* vendor_info ownership, both export specs: handed off at the creator call,
- * which consumes it on every path - stored in the backend (freed by destroy)
+ * which consumes it on every path - stored in the backend (freed when the
+ * backend object is finally released, not by ops->destroy, which may abort)
  * or freed on kzalloc failure; callers must not free or reuse it after.
  */
 
@@ -82,7 +84,7 @@ struct obmm_backend_ops {
 	/* @out: nullable; when set, backend-shaped detail for the range */
 	bool (*covers_pa)(struct obmm_backend *be, u64 pa, u64 len,
 			  struct obmm_ext_addr *out);
-	int (*destroy)(struct obmm_backend *be);	/* freed regardless */
+	int (*destroy)(struct obmm_backend *be);
 };
 
 struct obmm_backend {
@@ -108,13 +110,18 @@ struct obmm_import_backend {
 	u8 base_dist;
 	bool numa_remote:1;		/* classification from import flags */
 	bool preimport:1;		/* classification from import flags */
+	bool pa_ready;
+	bool pa_range_removed;
+	bool numa_ready;
+	bool numa_removed;
+	bool numa_isolated;
 	int numa_id;
 	/* void * per obmm_preimport.h handle convention */
 	void *preimport_handle;
-	/* DIRECT_IMPORT_UBMEM resource, lifetime == backend; the MEMID leaf
-	 * (memdev_res) is shell-owned and attach-managed, not here.
-	 */
+	/* DIRECT_IMPORT_UBMEM resource, lifetime == backend. */
 	struct ubmem_resource *ubmem_res;
+	/* MEMID leaf is backend-owned across detach/reattach. */
+	struct resource *memdev_res;
 };
 
 /* Fields shared by both export variants; each allocates an sg_table and
@@ -124,6 +131,7 @@ struct obmm_export_common {
 	/* pool: memsegs merged; user: pinned pages */
 	struct sg_table sgt;
 	struct device *ummu_dev;	/* ummu_core_alloc_tdev return type */
+	bool ummu_mapped;
 	int affinity;			/* pxm_numa as passed in */
 	u32 tokenid;
 	u64 uba;
@@ -150,7 +158,16 @@ struct obmm_export_user_backend {	/* EXPORT_USER */
 	int pid;
 	int pinned;
 	void __user *user_va;
-	u64 start_time;
+	/* target address space; the reference is held from creation to
+	 * destroy so exec() or a recycled PID cannot redirect the teardown
+	 */
+	struct mm_struct *mm;
+	/* Serialized by the module-local export-user overlap registry. */
+	struct list_head overlap_node;
+	struct mm_struct *overlap_mm;
+	unsigned long overlap_va;
+	u64 overlap_size;
+	bool overlap_registered;
 };
 
 static inline struct obmm_import_backend *
@@ -210,37 +227,39 @@ obmm_export_user_backend_create(const struct obmm_export_user_spec *spec);
 /* Attach/detach/put lifetime contract.
  *
  * attach (state_mutex held): takes the ATTACHMENT reference and, for import
- * backends, creates the MEMID_{regionid} iomem leaf. On failure it is
- * reference-neutral: no refcount_inc, no promised_cap change, no leaf.
+ * backends, creates or restores the backend-owned MEMID_{regionid} iomem leaf.
+ * On failure it is reference-neutral: no refcount_inc or promised_cap change;
+ * an existing leaf remains sheltered.
  *
  * detach (state_mutex held): drops only the attachment reference and returns
- * the backend; the caller owns the EXISTENCE reference and must
- * obmm_backend_put it on success. A failed MEMID release sets *errp and must
- * never be followed by the put - destroy would free the parent resource under
- * the unreleased leaf, so the backend leaks loudly instead. errp non-NULL
- * propagates that errno, NULL logs; switch paths pass NULL deliberately.
+ * the backend through its EXISTENCE reference. The backend-owned MEMID leaf
+ * is sheltered, not freed. A failed shelter leaves the backend fully attached
+ * and returns NULL with *errp set; callers must keep the region/backend alive
+ * and retry or strand it.
  *
- * put drops one reference; the last waits out an RCU grace period (lockless
- * readers may still hold the backend), then runs ops->destroy and returns its
- * result (the object is freed regardless).
+ * put drops one reference; the last waits out an RCU grace period, runs
+ * ops->destroy and returns its result. First-rollback success (clean
+ * remote-NUMA remove failure) returns -EAGAIN; the sheltered MEMID leaf is
+ * restored and re-attached by obmm_region_release_backend(). Later failures
+ * are terminal and get no second rollback.
  */
 int obmm_backend_attach(struct obmm_region *reg, struct obmm_backend *be);
 struct obmm_backend *obmm_backend_detach(struct obmm_region *reg, int *errp);
 int obmm_backend_put(struct obmm_backend *be);
 
-/* Creation-ioctl publish tail: attach_or_put + register + activate, with the
- * full shell unwind on failure (backend released with propagate == false,
- * uninit, device put). A failure returns the errno with everything torn
- * down; callers read their ioctl output off the backend first.
+/* Creation-ioctl publish tail: register the inactive shell first, then attach
+ * the backend and activate it. Register-first makes a publish failure
+ * detach-free: an attach failure is reference-neutral and the shell can be
+ * unpublished immediately. Callers read ioctl output off the backend first.
  */
 int obmm_region_publish(struct obmm_region *reg, struct obmm_backend *be,
 			const char *kind);
 
-/* Unified detach + put release under the site's error policy: unimport and
- * unexport pass @propagate_detach_err true (a failed detach or destroy
- * aborts the teardown); creation-path unwinds pass false (warn-only, the
- * register error stands). Full matrix in obmm_backend.c.
+/* Abortable unimport/unexport release. A failed detach keeps the backend
+ * attached for a user retry. First-rollback success returns -EAGAIN, restores
+ * MEMID and re-attaches; later destroy failures leak without a second rollback.
+ * The caller reactivates only an attached backend.
  */
-int obmm_region_release_backend(struct obmm_region *reg, bool propagate_detach_err);
+int obmm_region_release_backend(struct obmm_region *reg);
 
 #endif /* OBMM_BACKEND_H */

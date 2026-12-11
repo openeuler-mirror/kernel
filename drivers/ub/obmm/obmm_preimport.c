@@ -119,6 +119,7 @@ int preimport_prepare_common(struct preimport_range *pr, uint8_t base_dist)
 	}
 	WARN_ON(pr->numa_id != NUMA_NO_NODE && pr->numa_id != ret);
 	pr->numa_id = ret;
+	pr->numa_ready = true;
 
 	ret = obmm_set_numa_distance(pr->scna, pr->numa_id, base_dist);
 	if (ret < 0) {
@@ -128,6 +129,7 @@ int preimport_prepare_common(struct preimport_range *pr, uint8_t base_dist)
 
 	mutex_lock(&list_mutex);
 	list_add(&pr->node, &pr_list);
+	pr->listed = true;
 	mutex_unlock(&list_mutex);
 
 	return 0;
@@ -136,6 +138,8 @@ err_remove_memory_remote:
 	pr_debug("call external: remove_memory_remote(nid=%d)\n", pr->numa_id);
 	ret_err = remove_memory_remote(pr->numa_id, pr->start, pr->end - pr->start + 1);
 	pr_debug("external called: remove_memory_remote() returned %d\n", ret_err);
+	if (!ret_err)
+		pr->numa_ready = false;
 	if (ret_err)
 		pr_err("failed to roll back add_memory_remote(nid=%d, pa=%#llx): %pe; remote memory may be orphaned.\n",
 		       pr->numa_id, pr->start, ERR_PTR(ret_err));
@@ -154,9 +158,14 @@ int preimport_release_common(struct preimport_range *pr, bool force)
 		       pr->numa_id, pr->end - pr->start + 1, ERR_PTR(ret));
 		return ret;
 	}
+	if (!ret)
+		pr->numa_ready = false;
 
 	mutex_lock(&list_mutex);
-	list_del(&pr->node);
+	if (pr->listed) {
+		list_del(&pr->node);
+		pr->listed = false;
+	}
 	mutex_unlock(&list_mutex);
 	return ret;
 }
@@ -199,16 +208,8 @@ int obmm_preimport(struct obmm_cmd_preimport *cmd)
 	int ret;
 
 	print_preimport_param(cmd);
-	if (!try_module_get(THIS_MODULE)) {
-		pr_err("Module is dying. Reject all preimport requests\n");
-		return -EPERM;
-	}
-
 	ret = preimport_prepare_prefilled(cmd);
-
-	if (ret)
-		module_put(THIS_MODULE);
-	else
+	if (!ret)
 		pr_debug("%s: preimport on nid=%d finished.\n", __func__, cmd->numa_id);
 	return ret;
 }
@@ -237,8 +238,6 @@ int obmm_unpreimport(struct obmm_cmd_preimport *cmd)
 		return ret;
 
 	ret = preimport_release_prefilled(cmd->pa, cmd->pa + cmd->length - 1);
-	if (ret == 0)
-		module_put(THIS_MODULE);
 	pr_debug("%s: unpreimport on pa=%#llx finished.\n", __func__, cmd->pa);
 
 	return ret;

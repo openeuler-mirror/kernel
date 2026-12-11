@@ -12,11 +12,13 @@ struct ubmem_resource;
 
 struct ubmem_resource *setup_ubmem_resource(phys_addr_t pa, resource_size_t size, bool preimport);
 int release_ubmem_resource(struct ubmem_resource *ubmem_res);
-int lock_save_memdev_descendents(struct ubmem_resource *ubmem_res);
-void restore_unlock_memdev_descendents(struct ubmem_resource *ubmem_res);
+int restore_unlock_memdev_descendents(struct ubmem_resource *ubmem_res);
+int lock_memdev_descendents(struct ubmem_resource *ubmem_res);
 
 struct resource *setup_memdev_resource(struct ubmem_resource *ubmem_res, phys_addr_t pa,
 				       resource_size_t size, int mem_id);
-int release_memdev_resource(struct ubmem_resource *ubmem_res, struct resource *memdev_res);
+int shelter_memdev_resource(struct ubmem_resource *ubmem_res, struct resource *memdev_res);
+int restore_memdev_resource(struct ubmem_resource *ubmem_res, struct resource *memdev_res);
+int free_memdev_resource(struct ubmem_resource *ubmem_res, struct resource *memdev_res);
 
 #endif

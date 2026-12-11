@@ -24,6 +24,8 @@ struct preimport_range {
 	u8 seid[16];
 	u8 deid[16];
 	unsigned int use_count;
+	bool listed;
+	bool numa_ready;
 
 	struct list_head node;
 };
