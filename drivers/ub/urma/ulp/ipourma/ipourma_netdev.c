@@ -107,7 +107,8 @@ static int prepare_route_rule(struct ipourma_dev_priv *priv, struct sk_buff *skb
 	return 0;
 }
 
-static int ipourma_add_route_rule(struct ipourma_dev_priv *priv, union ubcore_eid *eid)
+static int ipourma_add_route_rule(struct ipourma_dev_priv *priv, union ubcore_eid *eid,
+				 struct net *net)
 {
 	struct in6_addr addr;
 	struct sk_buff *skb;
@@ -135,7 +136,7 @@ static int ipourma_add_route_rule(struct ipourma_dev_priv *priv, union ubcore_ei
 		return ret;
 	}
 
-	ret = rtnl_unicast(skb, dev_net(priv->dev), 0);
+	ret = rtnl_unicast(skb, net, 0);
 	if (ret)
 		netdev_err(priv->dev, "Failed to new route\n");
 
@@ -144,7 +145,7 @@ static int ipourma_add_route_rule(struct ipourma_dev_priv *priv, union ubcore_ei
 
 /* Delete the fib rule of one eid in the caller-supplied net. */
 static int ipourma_del_route_rule(struct ipourma_dev_priv *priv, union ubcore_eid *eid,
-				  struct net *net)
+				 struct net *net)
 {
 	struct in6_addr addr;
 	struct sk_buff *skb;
@@ -219,25 +220,33 @@ static void ipourma_add_route_entry(struct work_struct *work)
 {
 	struct ipourma_dev_priv *priv;
 	struct sk_buff *skb;
+	struct net *net;
 	int ret;
 
 	priv = container_of(work, struct ipourma_dev_priv, set_route_entry);
 
+	net = maybe_get_net(dev_net(priv->dev));
+	if (!net)
+		return;
+
 	skb = nlmsg_new(NLMSG_GOODSIZE, GFP_KERNEL);
 	if (IS_ERR_OR_NULL(skb)) {
 		netdev_err(priv->dev, "Failed to alloc skb\n");
+		put_net(net);
 		return;
 	}
 
 	if (prepare_route_entry(priv, skb, RTM_NEWROUTE, priv->dev->ifindex)) {
 		netdev_err(priv->dev, "Failed to prepare route entry\n");
 		nlmsg_free(skb);
+		put_net(net);
 		return;
 	}
 
-	ret = rtnl_unicast(skb, dev_net(priv->dev), 0);
+	ret = rtnl_unicast(skb, net, 0);
 	if (ret)
 		netdev_err(priv->dev, "Failed to new route\n");
+	put_net(net);
 }
 
 /* Delete the route entry against the caller-supplied net/oif. */
@@ -268,28 +277,35 @@ static int ipourma_del_route_entry(struct ipourma_dev_priv *priv, struct net *ne
 void ipourma_add_route(struct work_struct *work)
 {
 	struct ipourma_dev_priv *priv;
+	struct net *net;
 	int i;
 	int ret = -1;
 	bool flag = false;
 
 	priv = container_of(work, struct ipourma_dev_priv, set_route);
 
+	net = maybe_get_net(dev_net(priv->dev));
+	if (!net)
+		return;
+
 	for (i = 0; i < UBCORE_MAX_SIP; i++) {
 		if (eid_is_empty(&priv->eid_info[i].eid)
 				|| priv->eid_info[i].eid_index != i)
 			continue;
-		ret = ipourma_add_route_rule(priv, &(priv->eid_info[i].eid));
+		ret = ipourma_add_route_rule(priv, &(priv->eid_info[i].eid), net);
 		flag = true;
 		if (ret != 0)
 			goto ROUTE_ERR;
 	}
 	if (flag)
 		queue_work(priv->net_config_wq, &(priv->set_route_entry));
+	put_net(net);
 	return;
 
 ROUTE_ERR:
 	for (i--; i >= 0; i--)
-		ipourma_del_route_rule(priv, &(priv->eid_info[i].eid), dev_net(priv->dev));
+		ipourma_del_route_rule(priv, &(priv->eid_info[i].eid), net);
+	put_net(net);
 }
 
 /* Delete the route entry and per-eid rules against the captured old net/oif. */
@@ -815,6 +831,7 @@ static void set_ip_callback(struct work_struct *work)
 	struct ipourma_set_ip_work *set_ip_work =
 					container_of(d_work, struct ipourma_set_ip_work, d_work);
 	struct ipourma_dev_priv *priv = set_ip_work->priv;
+	struct net *net;
 	int eid_idx = set_ip_work->eid_idx;
 	int ret = IPOURMA_OK;
 
@@ -824,18 +841,26 @@ static void set_ip_callback(struct work_struct *work)
 		schedule_delayed_work(d_work, msecs_to_jiffies(MSEC_PER_SEC));
 		return;
 	}
-	ret = ipourma_send_ipv6_netlink(priv->dev, &(priv->eid_info[eid_idx].eid), RTM_NEWADDR);
-	if (ret != 0)
+	net = maybe_get_net(dev_net(priv->dev));
+	if (!net)
 		return;
+	ret = ipourma_send_ipv6_netlink(priv->dev, &(priv->eid_info[eid_idx].eid), RTM_NEWADDR,
+					net);
+	if (ret != 0) {
+		put_net(net);
+		return;
+	}
 
-	ret = ipourma_add_route_rule(priv, &(priv->eid_info[eid_idx].eid));
+	ret = ipourma_add_route_rule(priv, &(priv->eid_info[eid_idx].eid), net);
 	if (ret != 0) {
 		ret = ipourma_send_ipv6_netlink(priv->dev,
 						&(priv->eid_info[eid_idx].eid),
-						RTM_DELADDR);
+						RTM_DELADDR, net);
+		put_net(net);
 		return;
 	}
 	ipourma_add_route_entry(&(priv->set_route_entry));
+	put_net(net);
 }
 
 static void ipourma_init_set_ip_work(struct ipourma_dev_priv *priv, u32 eid_idx)
