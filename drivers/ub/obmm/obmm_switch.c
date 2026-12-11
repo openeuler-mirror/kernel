@@ -140,22 +140,37 @@ static void obmm_switch_to_idle_locked(struct obmm_region *reg, u32 saved_promis
 	wake_up_all(&reg->switch_wqh);
 }
 
-/* Terminal: NULLs switch_old so the caller's staged pointer is the sole
- * existence reference for the post-unlock put; the CALLER wakes the blocked
- * faults after the unlock (they re-check and SIGBUS).
- */
-static void obmm_switch_strand_locked(struct obmm_region *reg)
+static void obmm_switch_strand_state_locked(struct obmm_region *reg,
+					    bool keep_backend)
 {
 	lockdep_assert_held(&reg->state_mutex);
 	lockdep_assert_held_write(&reg->switch_lock);
 
-	rcu_assign_pointer(reg->backend, NULL);
+	if (!keep_backend)
+		rcu_assign_pointer(reg->backend, NULL);
 	reg->switch_old = NULL;
 	reg->switch_keep_old_alive = false;
 	reg->switch_old_mapped = false;
 	reg->switch_new_mapped = false;
 	discard_switch_priv(reg);
 	WRITE_ONCE(reg->switch_state, OBMM_SWITCH_STRANDED);
+}
+
+/* Terminal with no live backend. The caller's staged pointers are the sole
+ * existence references for any post-unlock put/leak.
+ */
+static void obmm_switch_strand_locked(struct obmm_region *reg)
+{
+	obmm_switch_strand_state_locked(reg, false);
+}
+
+/* Terminal while keeping the current backend attached. This is used when a
+ * detach or rollback flush fails: faults must stop, but unimport must still be
+ * able to detach and clean the live backend later.
+ */
+static void obmm_switch_strand_keep_backend_locked(struct obmm_region *reg)
+{
+	obmm_switch_strand_state_locked(reg, true);
 }
 
 void obmm_promised_cap_shrink_maybe(struct obmm_region *reg)
@@ -312,11 +327,18 @@ imp_backend_from_cmd(const struct obmm_cmd_switch_begin *param, u64 mem_size)
  * the gap reference blocks teardown, so the state cannot move underneath;
  * the errno lands in switch_flush_result under the re-acquired locks.
  */
-static void switch_rollback_flush_old(struct obmm_region *reg,
-				      struct obmm_backend *old_be, bool wb)
+static bool switch_backend_cacheable(struct obmm_backend *be)
+{
+	return be && (be->mem_cap & OBMM_MEM_ALLOW_CACHEABLE_MMAP);
+}
+
+static int switch_rollback_flush_old(struct obmm_region *reg,
+				     struct obmm_backend *old_be, bool wb)
 {
 	int fret;
 
+	if (!switch_backend_cacheable(old_be))
+		return 0;
 	up_write(&reg->switch_lock);
 	mutex_unlock(&reg->state_mutex);
 	fret = old_be->ops->flush_range(old_be, 0, old_be->mem_size,
@@ -325,8 +347,8 @@ static void switch_rollback_flush_old(struct obmm_region *reg,
 	mutex_lock(&reg->state_mutex);
 	down_write(&reg->switch_lock);
 	WARN_ON_ONCE(READ_ONCE(reg->switch_state) != OBMM_SWITCH_SWAPPING);
-	/* staged store + log, under locks (KCSAN) */
 	switch_record_flush_err(reg, fret, "old-backend rollback flush failed");
+	return fret;
 }
 
 /* Swap the shell's backend. The search_get reference is the gap reference:
@@ -378,7 +400,6 @@ int obmm_switch_begin(struct obmm_cmd_switch_begin *param,
 	reg = switch_lookup_region(param->mem_id);	/* the gap reference */
 	if (IS_ERR(reg))
 		return PTR_ERR(reg);
-
 	/* advisory fast-fail; authoritative checks under the locks below */
 	state = READ_ONCE(reg->switch_state);
 	if (!obmm_switch_state_can_begin(state)) {
@@ -430,25 +451,19 @@ int obmm_switch_begin(struct obmm_cmd_switch_begin *param,
 
 	mutex_lock(&reg->state_mutex);
 	down_write(&reg->switch_lock);
-
 	/*
 	 * Capture both flush strengths before quiesce opens window 1: a
 	 * last-VMA obmm_vma_close resets mmap_mode to INIT and skips its own
 	 * flush while transitional, so only a WB_INVAL taken from the pre-gap
 	 * mode carries those dirty lines; re-reading mmap_mode at any flush
-	 * site past the quiesce would lose them. Window 2 and the strand
-	 * paths may use the KEEP_OLD_ALIVE-gated strength -- there the old
-	 * backend is dead or dying, so INVAL loses nothing its destroy would
-	 * not. The rollback paths republish or re-attach the old backend as
-	 * the region's live memory, so they flush at the mode-only strength
-	 * instead (NORMAL always writes back); no path out of begin loses
-	 * dirty lines. The plain read is safe: vma_close, fops_mmap and this
-	 * site hold state_mutex. INIT -> NORMAL needs no flush: such a
+	 * site past the quiesce would lose them. Window 2 uses the same
+	 * mode-derived strength because a failed flush rolls the old backend
+	 * back into service. The plain read is safe: vma_close, fops_mmap and
+	 * this site hold state_mutex. INIT -> NORMAL needs no flush: such a
 	 * mapping installs no PTEs yet.
 	 */
 	rollback_wb = reg->mmap_mode == OBMM_MMAP_NORMAL;
-	old_flush_wb = rollback_wb &&
-		       (param->flags & OBMM_SWITCH_FLAG_KEEP_OLD_ALIVE);
+	old_flush_wb = rollback_wb;
 
 	ret = quiesce_old_switch_work(reg);		/* window 1 */
 	if (ret) {
@@ -483,8 +498,16 @@ int obmm_switch_begin(struct obmm_cmd_switch_begin *param,
 		       param->mem_id, reg->mem_size, reg->promised_cap,
 		       new_be->mem_size, new_be->mem_cap, ERR_PTR(-EINVAL));
 		if (be) {
+			int rollback_ret;
+
 			obmm_zap_region_mappings(reg);
-			switch_rollback_flush_old(reg, be, rollback_wb);
+			rollback_ret = switch_rollback_flush_old(reg, be, rollback_wb);
+			if (rollback_ret) {
+				obmm_switch_strand_keep_backend_locked(reg);
+				deferred_put = new_be;
+				ret = -ENOTRECOVERABLE;
+				goto out_unlock_strand;
+			}
 		}
 		obmm_switch_to_idle_locked(reg, saved_promised);
 		deferred_put = new_be;
@@ -500,18 +523,32 @@ int obmm_switch_begin(struct obmm_cmd_switch_begin *param,
 
 	obmm_zap_region_mappings(reg);	/* zap #1 */
 
-	old_be = obmm_backend_detach(reg, NULL);	/* MEMID leaf dropped */
-	if (WARN_ON_ONCE(!old_be)) {
-		/* detach returns NULL only when reg->backend was already NULL
-		 * (it WARNed); window 2's flush needs old_be, so strand.
-		 */
-		pr_err("switch: mem_id=%llu detach got no backend,\n"
-		       "stranding region, ret=%pe\n",
-		       param->mem_id, ERR_PTR(-EINVAL));
-		obmm_switch_strand_locked(reg);
-		deferred_put = new_be;
-		ret = -EINVAL;
-		goto out_unlock_strand;
+	{
+		int detach_err;
+
+		old_be = obmm_backend_detach(reg, &detach_err);
+		if (!old_be) {
+			struct obmm_backend *attached = rcu_dereference_protected(reg->backend,
+							lockdep_is_held(&reg->state_mutex));
+
+			ret = detach_err ? detach_err : -EINVAL;
+			if (attached) {
+				int flush_ret = switch_rollback_flush_old(reg, attached,
+									  rollback_wb);
+
+				if (flush_ret)
+					ret = -ENOTRECOVERABLE;
+			}
+			/* Fail closed even when the rollback flush succeeded: a
+			 * MEMID shelter failure may indicate resource-tree corruption,
+			 * so do not republish IDLE until unimport has cleaned it.
+			 */
+			pr_err("switch: mem_id=%llu detach failed (%pe); stranding region\n",
+			       param->mem_id, ERR_PTR(ret));
+			obmm_switch_strand_keep_backend_locked(reg);
+			deferred_put = new_be;
+			goto out_unlock_strand;
+		}
 	}
 	ret = obmm_backend_attach(reg, new_be);		/* MEMID recreate is fallible */
 	if (ret) {
@@ -521,11 +558,19 @@ int obmm_switch_begin(struct obmm_cmd_switch_begin *param,
 		int rollback_ret = obmm_backend_attach(reg, old_be);
 
 		if (rollback_ret == 0) {
+			int flush_ret;
+
 			/* The close-flushes that window 1 suppressed ride this
 			 * rollback flush (zap #1 already dropped the PTEs, so
 			 * no line can escape it).
 			 */
-			switch_rollback_flush_old(reg, old_be, rollback_wb);
+			flush_ret = switch_rollback_flush_old(reg, old_be, rollback_wb);
+			if (flush_ret) {
+				obmm_switch_strand_keep_backend_locked(reg);
+				deferred_put = new_be;
+				ret = -ENOTRECOVERABLE;
+				goto out_unlock_strand;
+			}
 			obmm_switch_to_idle_locked(reg, saved_promised);
 			deferred_put = new_be;
 			goto out_unlock;
@@ -543,15 +588,61 @@ int obmm_switch_begin(struct obmm_cmd_switch_begin *param,
 	/* ---- window 2: old-backend flush, possibly seconds ---- */
 	up_write(&reg->switch_lock);
 	mutex_unlock(&reg->state_mutex);
-	fret_local = old_be->ops->flush_range(old_be, 0, old_be->mem_size,
-					      old_flush_wb ?
-					      OBMM_SHM_CACHE_WB_INVAL :
-					      OBMM_SHM_CACHE_INVAL);
+	fret_local = switch_backend_cacheable(old_be) ?
+		old_be->ops->flush_range(old_be, 0, old_be->mem_size,
+					 old_flush_wb ?
+					 OBMM_SHM_CACHE_WB_INVAL :
+					 OBMM_SHM_CACHE_INVAL) : 0;
 	mutex_lock(&reg->state_mutex);
 	down_write(&reg->switch_lock);
 	WARN_ON_ONCE(READ_ONCE(reg->switch_state) != OBMM_SWITCH_SWAPPING);
 	/* staged store + log, under locks (KCSAN) */
 	switch_record_flush_err(reg, fret_local, "old-backend gap flush failed");
+	if (fret_local) {
+		int rollback_ret;
+
+		/* Do not enter AWAIT_READY with the old backend's dirty lines
+		 * unflushed: detach the new backend, put the old one back, and
+		 * fail this begin. The old memory stays owned, so no dirty line
+		 * can be lost to reuse.
+		 */
+		{
+			int detach_err;
+
+			deferred_put = obmm_backend_detach(reg, &detach_err);
+		}
+		if (WARN_ON_ONCE(!deferred_put)) {
+			/* The new backend stays attached. Keep the detached old
+			 * backend explicitly staged for flush/leak below.
+			 */
+			obmm_switch_strand_keep_backend_locked(reg);
+			deferred_put_old = old_be;
+			ret = fret_local;
+			goto out_unlock_strand;
+		}
+
+		rollback_ret = obmm_backend_attach(reg, old_be);
+		if (!rollback_ret) {
+			reg->switch_old = NULL;
+			reg->switch_old_mapped = false;
+			reg->switch_new_mapped = false;
+			reg->switch_keep_old_alive = false;
+			/* The gap flush failed; do not expose the old backend as
+			 * IDLE with unmaintained cache lines. Keep it attached in
+			 * STRANDED for a later unimport.
+			 */
+			obmm_switch_strand_keep_backend_locked(reg);
+			ret = -ENOTRECOVERABLE;
+			goto out_unlock_strand;
+		}
+
+		pr_err("switch: mem_id=%llu flush failed and old re-attach failed, ret=%pe; stranding\n",
+		       param->mem_id, ERR_PTR(rollback_ret));
+		obmm_switch_strand_locked(reg);
+		deferred_put_old = old_be;
+		ret = fret_local;
+		goto out_unlock_strand;
+	}
 	/* No cap re-validation: vacuous after the attach check above. */
 
 	obmm_switch_stage_outputs(param, new_be);	/* tokenid/uba into kernel copy */
@@ -574,29 +665,32 @@ int obmm_switch_begin(struct obmm_cmd_switch_begin *param,
 out_unlock:
 	up_write(&reg->switch_lock);
 	mutex_unlock(&reg->state_mutex);
-	if (deferred_put)
-		obmm_backend_put(deferred_put);		/* destroy outside the locks */
+	if (deferred_put) {
+		int put_ret = obmm_backend_put(deferred_put);	/* destroy outside the locks */
+
+		if (put_ret)
+			pr_err("switch: mem_id=%d new-backend cleanup failed: %pe; leaked\n",
+			       reg->regionid, ERR_PTR(put_ret));
+	}
 	goto out_put;
 out_unlock_strand:					/* STRANDED already published */
 	up_write(&reg->switch_lock);
 	mutex_unlock(&reg->state_mutex);
 	wake_up_all(&reg->switch_wqh);
 	if (deferred_put_old) {
-		/* Write back what the suppressed close-flushes left dirty: the
-		 * destroy below only invalidates, which would discard them.
-		 */
-		fret_local = deferred_put_old->ops->flush_range(
-			deferred_put_old, 0, deferred_put_old->mem_size,
-			old_flush_wb ? OBMM_SHM_CACHE_WB_INVAL :
-				       OBMM_SHM_CACHE_INVAL);
-		if (fret_local)
-			switch_record_flush_err(reg, fret_local,
-						"old-backend flush before strand destroy failed");
+		int put_ret = obmm_backend_put(deferred_put_old);
+
+		if (put_ret)
+			pr_err("switch: mem_id=%d old-backend cleanup failed: %pe; leaked\n",
+			       reg->regionid, ERR_PTR(put_ret));
 	}
-	if (deferred_put)
-		obmm_backend_put(deferred_put);
-	if (deferred_put_old)
-		obmm_backend_put(deferred_put_old);
+	if (deferred_put) {
+		int put_ret = obmm_backend_put(deferred_put);
+
+		if (put_ret)
+			pr_err("switch: mem_id=%d new-backend cleanup failed: %pe; leaked\n",
+			       reg->regionid, ERR_PTR(put_ret));
+	}
 out_put:
 	put_obmm_region(reg);
 	return ret;
@@ -657,11 +751,16 @@ int obmm_switch_end(const struct obmm_cmd_switch_end *param)
 	 * The only armer; begin's quiesce drained the previous invocation, so
 	 * the arm cannot fail -- assert rather than build a recovery path.
 	 */
-	if (WARN_ON_ONCE(!queue_work(obmm_switch_wq, &reg->switch_work)))
-		pr_err("switch: mem_id=%d finisher already queued; "
-		       "the pending invocation owns the gap\n", reg->regionid);
-	mutex_unlock(&reg->state_mutex);
 	ret = 0;
+	if (WARN_ON_ONCE(!queue_work(obmm_switch_wq, &reg->switch_work))) {
+		/* queue_work() returns false when the work is already pending.
+		 * Keep FINISHING published and let that invocation own the gap;
+		 * rewinding to AWAIT_READY would race a second switch_end.
+		 */
+		pr_err("switch: mem_id=%d finisher already queued; the pending invocation owns the gap\n",
+		       reg->regionid);
+	}
+	mutex_unlock(&reg->state_mutex);
 
 out_put:
 	put_obmm_region(reg);
@@ -736,6 +835,8 @@ void obmm_switch_finish_fn(struct work_struct *work)
 		reg->switch_old_mapped = false;
 		reg->switch_new_mapped = false;
 	} else {
+		int detach_err;
+
 		/* ABORT: discard migration data before the pool return -- dirty
 		 * NORMAL-mode lines must never reach the allocator.
 		 */
@@ -744,7 +845,27 @@ void obmm_switch_finish_fn(struct work_struct *work)
 			flushes[nflush++] = (struct switch_flush_stage){
 				.be = cur, .cache_ops = OBMM_SHM_CACHE_INVAL,
 				.what = "new-backend INVAL failed on abort" };
-		obmm_backend_detach(reg, NULL);
+
+		cur = obmm_backend_detach(reg, &detach_err);
+		if (detach_err || !cur) {
+			if (!detach_err)
+				detach_err = -EINVAL;
+			/* The new backend stays attached. Stage the old backend for
+			 * flush/leak and strand with the live backend intact so
+			 * a later unimport can still clean it.
+			 */
+			if (reg->switch_old) {
+				if (reg->switch_old_mapped)
+					flushes[nflush++] = (struct switch_flush_stage){
+						.be = old, .cache_ops = OBMM_SHM_CACHE_WB_INVAL,
+						.what = "old WB_INVAL detach abort failed" };
+				put_after[nput++] = old;
+			}
+			obmm_switch_strand_keep_backend_locked(reg);
+			stranded = true;
+			goto out_unlock_finish;
+		}
+
 		put_after[nput++] = cur;
 		if (reg->switch_keep_old_alive) {
 			ret = obmm_backend_attach(reg, old);
@@ -752,29 +873,20 @@ void obmm_switch_finish_fn(struct work_struct *work)
 		}
 		if (restored) {
 			/* Restore the OLD OBJECT; a failed re-attach strands the region. */
-			if (reg->switch_old_mapped) {	/* symmetric WB_INVAL */
+			if (reg->switch_old_mapped) {
 				flushes[nflush++] = (struct switch_flush_stage){
 					.be = old, .cache_ops = OBMM_SHM_CACHE_WB_INVAL,
 					.what = "old-backend WB_INVAL failed on abort" };
 			}
-			reg->switch_old = NULL;	/* ownership moved to backend */
+			reg->switch_old = NULL;
 			reg->switch_old_mapped = false;
 			reg->switch_new_mapped = false;
-			/* Deflate the abort-inflated promise when nothing is open. */
 			obmm_promised_cap_shrink_maybe(reg);
 		} else {
-			/* Keep-old-alive off or re-attach failed: strand_locked
-			 * NULLs switch_old; the staged pointer is the sole ref put.
-			 */
 			if (reg->switch_keep_old_alive)
-				pr_err("switch: mem_id=%d abort could not\n"
-				       "restore old backend, ret=%pe\n",
+				pr_err("switch: mem_id=%d abort could not restore old backend, ret=%pe\n",
 				       reg->regionid, ERR_PTR(ret));
 			if (reg->switch_old) {
-				/* Dirty NORMAL-mode lines must not die with the
-				 * put below: stage the same WB_INVAL the commit
-				 * and abort-restore branches stage.
-				 */
 				if (reg->switch_old_mapped)
 					flushes[nflush++] = (struct switch_flush_stage){
 						.be = old, .cache_ops = OBMM_SHM_CACHE_WB_INVAL,
@@ -785,6 +897,8 @@ void obmm_switch_finish_fn(struct work_struct *work)
 			stranded = true;
 		}
 	}
+
+out_unlock_finish:
 	up_write(&reg->switch_lock);
 	mutex_unlock(&reg->state_mutex);
 
@@ -792,20 +906,39 @@ void obmm_switch_finish_fn(struct work_struct *work)
 	 * under a global cache semaphore; backends stay alive through their
 	 * staged references and the region locks stay dropped.
 	 */
-	for (i = 0; i < nflush; i++)
-		flushes[i].ret = flushes[i].be->ops->flush_range(
-			flushes[i].be, 0, flushes[i].be->mem_size,
-			flushes[i].cache_ops);
+	for (i = 0; i < nflush; i++) {
+		struct obmm_backend *be = flushes[i].be;
+
+		flushes[i].ret = switch_backend_cacheable(be) ?
+			be->ops->flush_range(be, 0, be->mem_size,
+					     flushes[i].cache_ops) : 0;
+	}
+
+	/* A failed flush of the backend that remains attached must not publish
+	 * IDLE: the region would be usable with unmaintained cache lines. Keep
+	 * the backend attached in STRANDED so a later unimport can clean it.
+	 */
+	for (i = 0; i < nflush; i++) {
+		if (flushes[i].ret &&
+		    flushes[i].be == rcu_access_pointer(reg->backend)) {
+			stranded = true;
+			break;
+		}
+	}
 
 	/* Re-key the identity group before the terminal publish: typed readers
 	 * still see -EAGAIN in FINISHING, so IDLE never exposes the new
 	 * backend's type next to the old identity directory. No-op on abort
 	 * (restore keeps the group) and on strand (no backend).
 	 */
-	obmm_region_sysfs_update_identity(reg);
+	if (obmm_region_sysfs_update_identity(reg))
+		stranded = true;
 
 	mutex_lock(&reg->state_mutex);
 	down_write(&reg->switch_lock);
+	if (stranded && READ_ONCE(reg->switch_state) == OBMM_SWITCH_FINISHING &&
+	    rcu_access_pointer(reg->backend))
+		obmm_switch_strand_keep_backend_locked(reg);
 	WARN_ON_ONCE(!stranded &&
 		     READ_ONCE(reg->switch_state) != OBMM_SWITCH_FINISHING);
 	for (i = 0; i < nflush; i++)
@@ -818,6 +951,25 @@ void obmm_switch_finish_fn(struct work_struct *work)
 					 * survivor, STRANDED SIGBUSes
 					 */
 	for (i = 0; i < nput; i++) {
+		int j;
+
+		/* A backend whose flush failed still owns dirty lines: handing
+		 * its memory back to the pool would let a late writeback land in
+		 * memory that is already in use again. Leak it instead.
+		 */
+		for (j = 0; j < nflush; j++) {
+			if (flushes[j].be == put_after[i] && flushes[j].ret)
+				break;
+		}
+		if (j < nflush) {
+			/* Flush failed: do not destroy or retry. Leak the backend
+			 * so its dirty memory cannot be reused.
+			 */
+			switch_record_flush_err(reg, flushes[j].ret,
+						"backend leaked after a failed terminal flush");
+			continue;
+		}
+
 		ret = obmm_backend_put(put_after[i]);	/* pr_err inside on
 							 * destroy failure
 							 */
@@ -826,7 +978,7 @@ void obmm_switch_finish_fn(struct work_struct *work)
 			 * atomic and the gap ref still pins the shell.
 			 */
 			switch_record_flush_err(reg, ret,
-						"backend destroy failed (accepted leak)");
+						"backend destroy failed; leaked");
 		}
 	}
 	put_obmm_region(reg);		/* sole gap-ref drop */

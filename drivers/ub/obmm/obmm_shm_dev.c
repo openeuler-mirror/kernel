@@ -126,6 +126,10 @@ static void obmm_vma_close(struct vm_area_struct *vma)
 	unsigned long npages = (vma->vm_end - vma->vm_start) >> PAGE_SHIFT;
 	int ret;
 
+	/* Close always serializes with detach/switch/UPDATE_RANGE. The simplified
+	 * rollback contract leaves existing PTEs untouched after a rollback
+	 * failure; this hook only performs normal counter/cache maintenance.
+	 */
 	mutex_lock(&reg->state_mutex);
 
 	if (obmm_usp_cc_available()) {
@@ -135,7 +139,8 @@ static void obmm_vma_close(struct vm_area_struct *vma)
 		 * would be lost by the unimport INVAL. WB_INVAL is a superset
 		 * of every release-side op and near-idempotent on clean lines.
 		 */
-		if (reg->mmap_mode == OBMM_MMAP_NORMAL) {
+		if (reg->mmap_mode == OBMM_MMAP_NORMAL &&
+		    !obmm_switch_state_transitional(READ_ONCE(reg->switch_state))) {
 			ret = obmm_region_flush_range(reg, region_pgoff << PAGE_SHIFT,
 						      npages << PAGE_SHIFT,
 						      OBMM_SHM_CACHE_WB_INVAL);
@@ -297,7 +302,6 @@ static vm_fault_t obmm_vma_fault_target(struct vm_fault *vmf,
 		put_obmm_region(reg);
 		return VM_FAULT_SIGBUS;
 	}
-
 	for (;;) {
 		state = READ_ONCE(reg->switch_state);
 		/* Scoped serve only in the gap that authorized this VMA: a
@@ -408,7 +412,7 @@ static vm_fault_t obmm_vma_fault_new(struct vm_fault *vmf)
 
 /* Custom access handler for ptrace/GDB on PFNMAP VMAs, under state_mutex:
  * the mmap_read_lock -> state_mutex order matches update_range, so there is
- * no inversion. Transitional -EAGAIN, STRANDED -EIO, a PA outside the
+ * no inversion. Transitional -EAGAIN, STRANDED -ENOTRECOVERABLE, a PA outside the
  * backend's ranges -EINVAL.
  */
 static int obmm_vma_access(struct vm_area_struct *vma, unsigned long addr,
@@ -433,7 +437,6 @@ static int obmm_vma_access(struct vm_area_struct *vma, unsigned long addr,
 		return -EINVAL;
 
 	mutex_lock(&reg->state_mutex);
-
 	state = READ_ONCE(reg->switch_state);
 	ret = obmm_switch_state_gate_err(state);
 	if (ret) {
@@ -581,12 +584,20 @@ static int obmm_shm_fops_open(struct inode *inode, struct file *file)
 		pr_err("obmm_shmdev open: The device is in creation or destruction process. Open failed.\n");
 		return -EAGAIN;
 	}
+	if (READ_ONCE(reg->switch_state) == OBMM_SWITCH_STRANDED) {
+		put_obmm_region(reg);
+		return -ENOTRECOVERABLE;
+	}
 
 	/* Cacheability check against promised_cap; fd_count is taken under the
 	 * same state_mutex, closing the shrink-vs-open TOCTOU.
 	 */
 	cacheable = !(file->f_flags & O_SYNC);
 	mutex_lock(&reg->state_mutex);
+	if (READ_ONCE(reg->switch_state) == OBMM_SWITCH_STRANDED) {
+		ret = -ENOTRECOVERABLE;
+		goto err_mutex_unlock;
+	}
 	if (cacheable && !(reg->promised_cap & OBMM_MEM_ALLOW_CACHEABLE_MMAP)) {
 		pr_err("Noncacheable region %d cannot be mmaped with cachable mode.\n",
 		       reg->regionid);
@@ -867,6 +878,10 @@ static int obmm_shm_fops_mmap(struct file *file, struct vm_area_struct *vma)
 	vma->vm_page_prot = mem_state_to_pgprot(mem_state);
 
 	mutex_lock(&reg->state_mutex);
+	if (READ_ONCE(reg->switch_state) == OBMM_SWITCH_STRANDED) {
+		ret = -ENOTRECOVERABLE;
+		goto err_rollback_unlock;
+	}
 	old_mmap_mode = reg->mmap_mode;
 
 	/* Freeze the granularity here, under state_mutex: concurrent first
@@ -963,6 +978,10 @@ err_mutex_unlock:
 	 */
 	if (init_mmap_granu == OBMM_MMAP_GRANU_NONE)
 		WRITE_ONCE(reg->mmap_granu, OBMM_MMAP_GRANU_NONE);
+	mutex_unlock(&reg->state_mutex);
+	return ret;
+
+err_rollback_unlock:
 	mutex_unlock(&reg->state_mutex);
 	return ret;
 }
@@ -1113,9 +1132,9 @@ static long update_range_managed(struct file *file,
 	vm_flags_t new_vm_flags, old_vm_flags;
 	unsigned long cursor, region_pgoff, npages, modified_end;
 	unsigned long region_offset, length, done_npages;
-	uint8_t cache_ops, flush_op, old_mem_state;
+	uint8_t cache_ops, flush_op, old_mem_state, rollback_ops;
 	bool cacheable;
-	int ret;
+	int ret, rollback_ret = 0;
 
 	VMA_ITERATOR(vmi, mm, update_info->start);
 
@@ -1262,9 +1281,14 @@ static long update_range_managed(struct file *file,
 			 * VMAs before it were fully updated and are restored
 			 * symmetrically by the rollback below.
 			 */
-			if (done_npages)
-				update_vma_perm_count(reg, region_pgoff, done_npages,
-						      new_access, old_access, NULL, NULL);
+			if (done_npages) {
+				int undo_ret = update_vma_perm_count(reg, region_pgoff,
+								    done_npages, new_access,
+								    old_access, NULL, NULL);
+
+				if (undo_ret && !rollback_ret)
+					rollback_ret = undo_ret;
+			}
 			modified_end = vma->vm_start;
 			goto rollback;
 		}
@@ -1331,19 +1355,30 @@ rollback:
 	cursor = update_info->start;
 	while (cursor < modified_end) {
 		vma = find_vma(mm, cursor);
-		if (WARN_ON(!vma || vma->vm_start > cursor))
+		if (WARN_ON(!vma || vma->vm_start > cursor)) {
+			if (!rollback_ret)
+				rollback_ret = -ENOTRECOVERABLE;
 			break;
+		}
 		old_vm_flags = (vm_flags_t)((uintptr_t)vma->vm_private_data &
 					    OBMM_VMA_STASH_MASK);
 		old_access = vm_flags_to_access(old_vm_flags);
 		region_pgoff = vma->vm_pgoff;
 		npages = (vma->vm_end - vma->vm_start) >> PAGE_SHIFT;
 
-		/* Restore counters */
-		if (update_vma_perm_count(reg, region_pgoff, npages,
-					  new_access, old_access, NULL, NULL))
-			pr_err("Failed to restore ownership counters: vma=[%#lx, %#lx)\n",
-			       vma->vm_start, vma->vm_end);
+		rollback_ops = OBMM_SHM_CACHE_NONE;
+		{
+			int restore_ret = update_vma_perm_count(reg, region_pgoff, npages,
+								new_access, old_access,
+								&rollback_ops, NULL);
+
+			if (restore_ret) {
+				pr_err("Failed to restore ownership counters: vma=[%#lx, %#lx)\n",
+				       vma->vm_start, vma->vm_end);
+				if (!rollback_ret)
+					rollback_ret = restore_ret;
+			}
+		}
 
 		/* Restore vm_flags */
 		vm_flags_clear(vma, OBMM_UPDATE_VM_FLAGS_MASK);
@@ -1363,13 +1398,46 @@ rollback:
 		 * before update_vma_page_range()), the rewrite is a no-op;
 		 * otherwise it installs the old protection again.
 		 */
-		update_vma_page_range(vma, old_mem_state);
+		{
+			int restore_ret = update_vma_page_range(vma, old_mem_state);
+
+			if (restore_ret) {
+				pr_err("Failed to restore PTEs: vma=[%#lx, %#lx) ret=%pe\n",
+				       vma->vm_start, vma->vm_end, ERR_PTR(restore_ret));
+				if (!rollback_ret)
+					rollback_ret = restore_ret;
+			}
+		}
+
+		/* A previous VMA may have been upgraded to writable and dirtied
+		 * before this rollback. Revoke its PTE and stale TLB entry first,
+		 * then publish the release-side cache operation before restoring
+		 * the next VMA.
+		 */
+		if (rollback_ops != OBMM_SHM_CACHE_NONE) {
+			int flush_ret;
+
+			obmm_flush_tlb(mm);
+			flush_ret = obmm_region_flush_range(reg,
+							region_pgoff << PAGE_SHIFT,
+							npages << PAGE_SHIFT,
+							rollback_ops);
+
+			if (flush_ret) {
+				pr_err("rollback cache flush failed: vma=[%#lx, %#lx) ret=%pe\n",
+				       vma->vm_start, vma->vm_end, ERR_PTR(flush_ret));
+				if (!rollback_ret)
+					rollback_ret = flush_ret;
+			}
+		}
 
 		cursor = vma->vm_end;
 	}
 
 	obmm_flush_tlb(mm);
 
+	if (rollback_ret)
+		ret = -ENOTRECOVERABLE;
 	mutex_unlock(&reg->state_mutex);
 	mmap_write_unlock(mm);
 	return ret;
