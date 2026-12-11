@@ -37,6 +37,13 @@
 #define UBCORE_H2D_TPID_LIST_MAX_DATA_LEN (256U * 1024U)
 #define UBCORE_H2D_TPID_REUSE_MAX_DATA_LEN (64U * 1024U)
 
+static void ubcore_h2d_copy_dev_name(char dst[UBCORE_MAX_DEV_NAME],
+	const char src[UBCORE_MAX_DEV_NAME])
+{
+	(void)memcpy(dst, src, UBCORE_MAX_DEV_NAME);
+	dst[UBCORE_MAX_DEV_NAME - 1] = '\0';
+}
+
 /* ---------- set_log_level ---------- */
 
 int ubcore_h2d_set_log_level(uint32_t npu_id, uint32_t level)
@@ -240,6 +247,53 @@ static bool ubcore_h2d_query_res_valid(uint32_t type, uint32_t key_cnt)
 	return true;
 }
 
+/*
+ * The exact result struct size the driver writes into the res_val buffer of
+ * this (type, key_cnt) query form: the device side driver fills the typed
+ * struct (and allocates the trailing list array) regardless of val->len, so
+ * the request res_len must match it exactly. 0 = the form has no struct.
+ */
+static uint32_t ubcore_h2d_query_res_expected_len(uint32_t type, uint32_t key_cnt)
+{
+	if (key_cnt == 0) {
+		if (type == UBCORE_RES_KEY_SEG)
+			return (uint32_t)sizeof(struct ubcore_res_seg_val);
+		/* every other list query writes struct ubcore_res_list_val */
+		return (uint32_t)sizeof(struct ubcore_res_list_val);
+	}
+
+	switch (type) {
+	case UBCORE_RES_KEY_VTP:
+		return (uint32_t)sizeof(struct ubcore_res_vtp_val);
+	case UBCORE_RES_KEY_TP:
+		return (uint32_t)sizeof(struct ubcore_res_tp_val);
+	case UBCORE_RES_KEY_TPG:
+		return (uint32_t)sizeof(struct ubcore_res_tpg_val);
+	case UBCORE_RES_KEY_UTP:
+		return (uint32_t)sizeof(struct ubcore_res_utp_val);
+	case UBCORE_RES_KEY_JFS:
+		return (uint32_t)sizeof(struct ubcore_res_jfs_val);
+	case UBCORE_RES_KEY_JFR:
+		return (uint32_t)sizeof(struct ubcore_res_jfr_val);
+	case UBCORE_RES_KEY_JETTY:
+		return (uint32_t)sizeof(struct ubcore_res_jetty_val);
+	case UBCORE_RES_KEY_JETTY_GROUP:
+		return (uint32_t)sizeof(struct ubcore_res_jetty_group_val);
+	case UBCORE_RES_KEY_JFC:
+		return (uint32_t)sizeof(struct ubcore_res_jfc_val);
+	case UBCORE_RES_KEY_RC:
+		return (uint32_t)sizeof(struct ubcore_res_rc_val);
+	case UBCORE_RES_KEY_SEG:
+		return (uint32_t)sizeof(struct ubcore_res_seg_val);
+	case UBCORE_RES_KEY_DEV_TA:
+		return (uint32_t)sizeof(struct ubcore_res_dev_ta_val);
+	case UBCORE_RES_KEY_DEV_TP:
+		return (uint32_t)sizeof(struct ubcore_res_dev_tp_val);
+	default:
+		return 0;
+	}
+}
+
 
 static int ubcore_h2d_query_res_build(struct ubcore_h2d_context *ctx,
 	const struct ubcore_h2d_hdp_base_header *hdr,
@@ -253,6 +307,8 @@ static int ubcore_h2d_query_res_build(struct ubcore_h2d_context *ctx,
 	/* rebuild resource list parameter*/
 	const void *array = NULL;
 	void *res_buf;
+	char dev_name[UBCORE_MAX_DEV_NAME];
+	uint32_t expect_len;
 	uint32_t element_size;
 	uint32_t ptr_offset;
 	uint32_t array_cnt;
@@ -265,23 +321,27 @@ static int ubcore_h2d_query_res_build(struct ubcore_h2d_context *ctx,
 	if (payload_len < (uint32_t)sizeof(*req) || resp_buf == NULL)
 		return -EINVAL;
 
+	/* res_len must be the exact struct size of the (type, key_cnt) form:
+	 * the driver writes the full typed struct into the buffer. */
+	expect_len = ubcore_h2d_query_res_expected_len(req->type, req->key_cnt);
 	if (!ubcore_h2d_query_res_valid(req->type, req->key_cnt) ||
-	    req->res_len == 0 ||
-	    req->res_len > UBCORE_H2D_INLINE_RESP_DATA_LEN) {
+	    req->res_len != expect_len) {
 		ubcore_log_err_rl(
-			"Invalid h2d query res req, type: %u, key_cnt: %u, res_len: %u.\n",
-			req->type, req->key_cnt, req->res_len);
+			"Invalid h2d query res req, type: %u, key_cnt: %u, res_len: %u, expect_len: %u.\n",
+			req->type, req->key_cnt, req->res_len, expect_len);
 		return -EINVAL;
 	}
+
+	ubcore_h2d_copy_dev_name(dev_name, req->dev_name);
 
 	res_buf = kzalloc(req->res_len, GFP_KERNEL);
 	if (res_buf == NULL)
 		return -ENOMEM;
 
-	dev = ubcore_find_device_with_name(req->dev_name);
+	dev = ubcore_find_device_with_name(dev_name);
 	if (dev == NULL) {
 		ubcore_log_err_rl("h2d query res dev not found, dev_name: %s.\n",
-			req->dev_name);
+			dev_name);
 		kfree(res_buf);
 		return -ENODEV;
 	}
@@ -559,6 +619,7 @@ static int ubcore_h2d_query_tpid_list_build(struct ubcore_h2d_context *ctx,
 	struct ubcore_hash_table *ht;
 	struct ubcore_tpid_list *tl;
 	struct ubcore_tpid_list_node *tl_node;
+	char dev_name[UBCORE_MAX_DEV_NAME];
 	/* cursor struct */
 	struct ubcore_h2d_hdp_tpid_list_cursor next = {0};
 	uint32_t bucket, lpos;
@@ -594,10 +655,12 @@ static int ubcore_h2d_query_tpid_list_build(struct ubcore_h2d_context *ctx,
 		return 0;
 	}
 
-	dev = ubcore_find_device_with_name(req->dev_name);
+	ubcore_h2d_copy_dev_name(dev_name, req->dev_name);
+
+	dev = ubcore_find_device_with_name(dev_name);
 	if (dev == NULL) {
 		ubcore_log_err_rl("h2d query tpid list dev not found, dev_name: %s.\n",
-			req->dev_name);
+			dev_name);
 		return -ENODEV;
 	}
 
@@ -614,7 +677,7 @@ static int ubcore_h2d_query_tpid_list_build(struct ubcore_h2d_context *ctx,
 			if (cnt == 0) {
 				ubcore_log_err_rl(
 				"first list node out of max_write_len, dev_name: %s, len = %llu.\n",
-							req->dev_name, off + now_list_len);
+							dev_name, off + now_list_len);
 				mutex_unlock(&tl->lock);
 				ubcore_tpid_list_kref_put(tl);
 				ubcore_put_device(dev);
@@ -768,14 +831,17 @@ static int ubcore_h2d_query_tpid_state_handler(struct ubcore_h2d_context *ctx,
 	struct ubcore_h2d_hdp_tpid_state_resp resp = {0};
 	struct ubcore_device *dev;
 	struct ubcore_tpid_state *state;
+	char dev_name[UBCORE_MAX_DEV_NAME];
 
 	if (payload_len != (uint32_t)sizeof(*req))
 		return -EINVAL;
 
-	dev = ubcore_find_device_with_name(req->dev_name);
+	ubcore_h2d_copy_dev_name(dev_name, req->dev_name);
+
+	dev = ubcore_find_device_with_name(dev_name);
 	if (dev == NULL) {
 		ubcore_log_err_rl("h2d query tpid state dev not found, dev_name: %s.\n",
-			req->dev_name);
+			dev_name);
 		return -ENODEV;
 	}
 
@@ -915,6 +981,7 @@ static int ubcore_h2d_query_tpid_reuse_build(struct ubcore_h2d_context *ctx,
 	struct ubcore_device *dev;
 	struct ubcore_hash_table *ht;
 	struct ubcore_tpid_reuse *reuse;
+	char dev_name[UBCORE_MAX_DEV_NAME];
 	/* cursor struct */
 	struct ubcore_h2d_hdp_tpid_reuse_cursor next = {0};
 	uint32_t bucket, lpos;
@@ -947,10 +1014,12 @@ static int ubcore_h2d_query_tpid_reuse_build(struct ubcore_h2d_context *ctx,
 		return 0;
 	}
 
-	dev = ubcore_find_device_with_name(req->dev_name);
+	ubcore_h2d_copy_dev_name(dev_name, req->dev_name);
+
+	dev = ubcore_find_device_with_name(dev_name);
 	if (dev == NULL) {
 		ubcore_log_err_rl("h2d query tpid reuse dev not found, dev_name: %s.\n",
-			req->dev_name);
+			dev_name);
 		return -ENODEV;
 	}
 

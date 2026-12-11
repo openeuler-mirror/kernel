@@ -56,6 +56,24 @@ struct ubcore_session *ubcore_session_find(uint32_t session_id);
 void ubcore_session_complete(struct ubcore_session *session);
 
 /**
+ * Atomically claims the completion of a session: returns true exactly once,
+ * for the caller that wins the race against the timeout (and against any
+ * concurrent completion). The winner must finish the session with
+ * ubcore_session_complete().
+ * @param[in] session: Target session
+ * @return True when this caller claimed the completion
+ */
+bool ubcore_session_try_complete(struct ubcore_session *session);
+
+/**
+ * Finishes a session whose completion was claimed through
+ * ubcore_session_try_complete: cancels the timeout work, wakes the waiter
+ * and removes the session. Only call this after a successful try_complete.
+ * @param[in] session: Target session
+ */
+void ubcore_session_finish_complete(struct ubcore_session *session);
+
+/**
  * Blocks caller until the session completes or times out.
  * @param[in] session: Target session
  */
