@@ -45,13 +45,15 @@ static inline bool obmm_switch_state_transitional(enum obmm_switch_state state)
 	       obmm_switch_finisher_applies(state);
 }
 
-/* Gate errno: -EAGAIN while transitional, -EIO when STRANDED, 0 at IDLE. */
+/* Gate errno: -EAGAIN while transitional, -ENOTRECOVERABLE when STRANDED,
+ * 0 at IDLE.  Keep this consistent with open/mmap/query.
+ */
 static inline int obmm_switch_state_gate_err(enum obmm_switch_state state)
 {
 	if (obmm_switch_state_transitional(state))
 		return -EAGAIN;
 	if (state == OBMM_SWITCH_STRANDED)
-		return -EIO;
+		return -ENOTRECOVERABLE;
 	return 0;
 }
 
