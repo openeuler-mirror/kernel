@@ -162,9 +162,15 @@ static int nbl_route_lookup(const struct nbl_common_info *common,
 	}
 
 	dev_hold(real_out_dev);
-	if (!tun_route_info->ttl)
-		tun_route_info->ttl =
-			is_ip6 ? (u8)ip6_dst_hoplimit(dst) : (u8)ip4_dst_hoplimit(dst);
+	if (!tun_route_info->ttl) {
+		if (is_ip6) {
+#if IS_ENABLED(CONFIG_IPV6)
+			tun_route_info->ttl = (u8)ip6_dst_hoplimit(dst);
+#endif
+		} else {
+			tun_route_info->ttl = (u8)ip4_dst_hoplimit(dst);
+		}
+	}
 
 	nbl_debug(common, NBL_DEBUG_FLOW, "route lookup: dst->dev:%s, dst->ops:%p, real_dev:%s, ttl:%u",
 		  dst->dev ? dst->dev->name : "null",
