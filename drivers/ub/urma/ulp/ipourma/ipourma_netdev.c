@@ -21,6 +21,7 @@
 #include <linux/netlink.h>
 #include <linux/rtnetlink.h>
 #include <linux/ethtool.h>
+#include <linux/idr.h>
 
 #include "ipourma_res.h"
 #include "ipourma_ub.h"
@@ -37,7 +38,30 @@
 
 #define IN6_ADDR_BITS   (sizeof(struct in6_addr) * 8)
 
-static u8 g_route_tbl_idx = 100;
+/* 252..255 are RT_TABLE_COMPAT/_DEFAULT/_MAIN/_LOCAL */
+#define IPOURMA_ROUTE_TBL_MIN	100
+#define IPOURMA_ROUTE_TBL_MAX	251
+
+static DEFINE_IDA(g_route_tbl_ida);
+static DEFINE_MUTEX(g_route_tbl_lock);
+
+static int ipourma_alloc_route_tbl_idx(struct ipourma_dev_priv *priv)
+{
+	int tbl;
+
+	mutex_lock(&g_route_tbl_lock);
+	if (priv->route_tbl_idx) {
+		mutex_unlock(&g_route_tbl_lock);
+		return priv->route_tbl_idx;
+	}
+	tbl = ida_alloc_range(&g_route_tbl_ida, IPOURMA_ROUTE_TBL_MIN,
+			      IPOURMA_ROUTE_TBL_MAX, GFP_KERNEL);
+	if (tbl >= 0)
+		priv->route_tbl_idx = (u8)tbl;
+	mutex_unlock(&g_route_tbl_lock);
+
+	return tbl;
+}
 
 static int prepare_route_rule(struct ipourma_dev_priv *priv, struct sk_buff *skb, int type,
 							  struct in6_addr *src_ipv6)
@@ -45,6 +69,7 @@ static int prepare_route_rule(struct ipourma_dev_priv *priv, struct sk_buff *skb
 	struct fib_rule_hdr *frh;
 	struct nlmsghdr *nlh;
 	int nlmsg_flags;
+	int tbl;
 
 	NETLINK_CB(skb).portid = 0;
 	NETLINK_CB(skb).dst_group = 0;
@@ -65,11 +90,13 @@ static int prepare_route_rule(struct ipourma_dev_priv *priv, struct sk_buff *skb
 	frh->family = AF_INET6;
 	frh->action = FR_ACT_TO_TBL;
 	frh->src_len = (u8)IN6_ADDR_BITS;
-	if (priv->route_tbl_idx)
+	if (priv->route_tbl_idx) {
 		frh->table = priv->route_tbl_idx;
-	else {
-		frh->table = g_route_tbl_idx;
-		priv->route_tbl_idx = g_route_tbl_idx++;
+	} else {
+		tbl = ipourma_alloc_route_tbl_idx(priv);
+		if (tbl < 0)
+			return tbl;
+		frh->table = (u8)tbl;
 	}
 
 	if (nla_put(skb, FRA_SRC, sizeof(struct in6_addr), src_ipv6))
@@ -101,10 +128,11 @@ static int ipourma_add_route_rule(struct ipourma_dev_priv *priv, union ubcore_ei
 		return -ENOMEM;
 	}
 
-	if (prepare_route_rule(priv, skb, RTM_NEWRULE, &addr)) {
-		netdev_err(priv->dev, "Failed to prepare rule\n");
+	ret = prepare_route_rule(priv, skb, RTM_NEWRULE, &addr);
+	if (ret != 0) {
+		netdev_err(priv->dev, "Failed to prepare rule, ret = %d\n", ret);
 		kfree_skb(skb);
-		return -EMSGSIZE;
+		return ret;
 	}
 
 	ret = rtnl_unicast(skb, dev_net(priv->dev), 0);
@@ -124,6 +152,10 @@ static int ipourma_del_route_rule(struct ipourma_dev_priv *priv, union ubcore_ei
 
 	if (IS_ERR_OR_NULL(priv) || IS_ERR_OR_NULL(eid))
 		return -EINVAL;
+
+	/* No rule was ever created for this device: nothing to delete. */
+	if (!priv->route_tbl_idx)
+		return 0;
 
 	ret = ipourma_resolve_ipaddr(priv->dev, ETH_P_IPV6, eid, &addr);
 	if (ret != 0)
@@ -762,9 +794,19 @@ int ipourma_unalloc_netdev(struct net_device *dev)
 
 	if (priv->eid_info)
 		ipourma_priv_eid_uninit(priv);
+
+	if (priv->route_tbl_idx) {
+		ida_free(&g_route_tbl_ida, priv->route_tbl_idx);
+		priv->route_tbl_idx = 0;
+	}
 	mutex_destroy(&priv->evt_lock);
 	free_netdev(dev);
 	return 0;
+}
+
+void ipourma_route_tbl_uninit(void)
+{
+	ida_destroy(&g_route_tbl_ida);
 }
 
 static void set_ip_callback(struct work_struct *work)
