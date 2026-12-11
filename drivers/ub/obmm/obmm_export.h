@@ -8,6 +8,7 @@
 #define OBMM_EXPORT_C_H
 
 struct obmm_export_common;
+struct obmm_backend;
 
 int export_flags_to_region_flags(unsigned long *region_flags, unsigned long user_flags);
 

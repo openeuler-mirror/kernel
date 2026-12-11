@@ -24,8 +24,8 @@ typedef int (*walk_fn)(phys_addr_t start, phys_addr_t end, unsigned long offset,
 /*
  * this function stops if walk_fn returns an error.
  */
-static void walk_export_memory(const struct sg_table *sgt, unsigned long offset,
-			       unsigned long length, walk_fn fn, void *arg)
+static int walk_export_memory(const struct sg_table *sgt, unsigned long offset,
+			      unsigned long length, walk_fn fn, void *arg)
 {
 	struct scatterlist *sg;
 	/* the offset of current sg from the backend's beginning */
@@ -34,7 +34,7 @@ static void walk_export_memory(const struct sg_table *sgt, unsigned long offset,
 	int ret = 0;
 
 	if (length == 0)
-		return;
+		return 0;
 
 	for_each_sgtable_sg(sgt, sg, i) {
 		phys_addr_t start, size;
@@ -51,7 +51,7 @@ static void walk_export_memory(const struct sg_table *sgt, unsigned long offset,
 
 		ret = fn(start, start + size - 1, offset_from_head + offset, arg);
 		if (ret)
-			return;
+			return ret;
 
 		offset = 0;
 		length -= size;
@@ -61,8 +61,11 @@ static void walk_export_memory(const struct sg_table *sgt, unsigned long offset,
 		offset_from_head += sg->length;
 	}
 
-	if (ret == 0 && length != 0)
+	if (length != 0) {
 		pr_warn("%s: excessive length: %#lx bytes not walked.\n", __func__, length);
+		return -ERANGE;
+	}
+	return 0;
 }
 
 /* Walk the sg_table: the sg chunk count is unbounded, so no segment array. */
@@ -152,9 +155,12 @@ int export_flush_sgt(const struct sg_table *sgt, unsigned long offset, unsigned 
 		     unsigned long cache_ops)
 {
 	struct flush_cache_info info = { 0 };
+	int ret;
 
 	info.cache_ops = cache_ops;
-	walk_export_memory(sgt, offset, length, flush_cache_call, &info);
+	ret = walk_export_memory(sgt, offset, length, flush_cache_call, &info);
+	if (!info.ret)
+		info.ret = ret;
 
 	pr_debug("export region flushed: flush_offset:0x%lx, flush_len:0x%lx, cache_ops:%lu, flush_round:%d, flush_succ_round:%d, flush_retval:%pe.\n",
 		 offset, length, cache_ops, info.total_flush_count, info.succ_flush_count,
@@ -165,6 +171,7 @@ int export_flush_sgt(const struct sg_table *sgt, unsigned long offset, unsigned 
 struct kernel_pgtable_info {
 	int ret;
 	bool set_inval;
+	bool changed;
 };
 
 static int kernel_pgtable_invalid_call(phys_addr_t start, phys_addr_t end,
@@ -177,6 +184,8 @@ static int kernel_pgtable_invalid_call(phys_addr_t start, phys_addr_t end,
 
 	pr_debug("call external: set_linear_mapping_invalid(set_inval=%d)\n", info->set_inval);
 	ret = set_linear_mapping_invalid(start_pfn, end_pfn, info->set_inval);
+	if (!ret)
+		info->changed = true;
 	if (ret < 0) {
 		pr_err("error calling set_linear_mapping_invalid(set_inval=%d): ret=%pe\n",
 			info->set_inval, ERR_PTR(ret));
@@ -185,24 +194,41 @@ static int kernel_pgtable_invalid_call(phys_addr_t start, phys_addr_t end,
 			 info->set_inval, ERR_PTR(ret));
 	}
 
-	info->ret = ret;
+	if (ret && !info->ret)
+		info->ret = ret;
 	return 0;
 }
 
+/*
+ * @changed reports whether at least one chunk was actually modified.
+ *
+ * The walk is not atomic: a chunk precheck (alignment/PFN range) can fail
+ * before any page table changes.  A caller must not reverse-restore the
+ * whole range in that case because the reverse call can fail on the same
+ * unchanged chunk and turn a clean failure into a permanent pin/mm leak.
+ * Only a forward call needs this state; pass NULL for a reverse call.
+ */
 int kernel_pgtable_set_export_invalid(const struct sg_table *sgt, unsigned long offset,
-				      unsigned long length, bool set_inval)
+				      unsigned long length, bool set_inval, bool *changed)
 {
 	struct kernel_pgtable_info info = { 0 };
+	int ret;
 
-	if (offset % OBMM_MEMSEG_SIZE != 0 || length % OBMM_MEMSEG_SIZE != 0) {
+	if (changed)
+		*changed = false;
+	if (offset % OBMM_BASIC_GRANU != 0 || length % OBMM_BASIC_GRANU != 0) {
 		pr_err("%s: invalid param: offset=%#lx length=%#lx", __func__, offset, length);
 		return -EINVAL;
 	}
 
 	info.set_inval = set_inval;
-	walk_export_memory(sgt, offset, length, kernel_pgtable_invalid_call, &info);
-	pr_debug("%s: [flush_offset=0x%lx, flush_len=0x%lx, set_inval=%d, ret=%pe]\n",
-		 __func__, offset, length, set_inval, ERR_PTR(info.ret));
+	ret = walk_export_memory(sgt, offset, length, kernel_pgtable_invalid_call, &info);
+	if (!info.ret)
+		info.ret = ret;
+	if (changed)
+		*changed = info.changed;
+	pr_debug("%s: [flush_offset=0x%lx, flush_len=0x%lx, set_inval=%d, changed=%d, ret=%pe]\n",
+		 __func__, offset, length, set_inval, info.changed, ERR_PTR(info.ret));
 	return info.ret;
 }
 

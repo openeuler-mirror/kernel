@@ -226,6 +226,10 @@ int obmm_query_by_offset(struct obmm_region *reg, unsigned long offset,
 	int ret;
 
 	mutex_lock(&reg->state_mutex);
+	if (READ_ONCE(reg->switch_state) == OBMM_SWITCH_STRANDED) {
+		mutex_unlock(&reg->state_mutex);
+		return -ENOTRECOVERABLE;
+	}
 	if (region_switch_in_flight(reg)) {
 		mutex_unlock(&reg->state_mutex);
 		return -EAGAIN;
@@ -266,6 +270,14 @@ int obmm_query_by_pa(unsigned long pa, struct obmm_ext_addr *ext_addr)
 			continue;
 		}
 		be = rcu_dereference(region->backend);
+		if (READ_ONCE(region->switch_state) == OBMM_SWITCH_STRANDED) {
+			if (be && be->ops->covers_pa &&
+			    be->ops->covers_pa(be, pa, 1, ext_addr)) {
+				ret = -ENOTRECOVERABLE;
+				break;
+			}
+			continue;
+		}
 		if (be && be->ops->covers_pa &&
 		    be->ops->covers_pa(be, pa, 1, ext_addr)) {
 			ret = 0;
@@ -377,7 +389,6 @@ static void remove_obmm_region(struct obmm_region *reg)
 
 void uninit_obmm_region(struct obmm_region *region)
 {
-	/* drain a pending switch finisher before the machinery goes away */
 	cancel_work_sync(&region->switch_work);
 	/* live mappings keep the file -- hence the region -- referenced */
 	if (region->i_inode) {
@@ -480,10 +491,10 @@ bool obmm_region_teardown_matches(struct obmm_region *region,
 /*
  * Shared shell teardown for unimport/unexport: drain the switch, release
  * any attached backend under the abort policy in
- * obmm_region_release_backend, then deregister and uninit regardless of
- * release failure. A failure leaks only backend resources (already
- * reported) and must not leave a zombie on the global list or block
- * rmmod. Returns the release errno; the region is freed regardless.
+ * obmm_region_release_backend, then deregister and uninit. A detach failure
+ * or a successful first import rollback (-EAGAIN) keeps the backend attached
+ * and re-activates the region for a user retry. Later destroy failures leak the
+ * detached backend without a second rollback. Returns the first release errno.
  */
 int obmm_region_teardown(struct obmm_region *region)
 {
@@ -491,12 +502,24 @@ int obmm_region_teardown(struct obmm_region *region)
 
 	/* a switch gap blocks deactivate itself (-EBUSY via the gap
 	 * reference); once it succeeds only a pending finisher remains. A
-	 * STRANDED region has no backend, so the release is skipped.
+	 * STRANDED region may still own a live backend after a failed detach or
+	 * rollback flush; release it normally when present.
 	 */
 	obmm_switch_force_strand(region);
 
-	if (rcu_access_pointer(region->backend))
-		ret = obmm_region_release_backend(region, true);
+	if (rcu_access_pointer(region->backend)) {
+		ret = obmm_region_release_backend(region);
+		if (ret && rcu_access_pointer(region->backend)) {
+			/* Detach failed, or import returned -EAGAIN after the first
+			 * rollback. The backend is attached again, so only deactivate
+			 * needs undoing. A deactivated region cannot hold a switch gap.
+			 */
+			activate_obmm_region(region);
+			pr_err("mem_id=%d: teardown aborted, region restored, ret=%pe.\n",
+			       region->regionid, ERR_PTR(ret));
+			return ret;
+		}
+	}
 
 	deregister_obmm_region(region);
 	uninit_obmm_region(region);
@@ -602,9 +625,9 @@ static long obmm_dev_ioctl(struct file *file __always_unused, unsigned int cmd, 
 			return ret;
 
 		ret = (int)copy_to_user((void __user *)arg, &cmd_param.create,
-					sizeof(struct obmm_cmd_export));
+					sizeof(cmd_param.create));
 		if (ret) {
-			pr_err("failed to write export result\n");
+			pr_err("failed to write export result; object stays published\n");
 			return -EFAULT;
 		}
 	} break;
@@ -621,9 +644,9 @@ static long obmm_dev_ioctl(struct file *file __always_unused, unsigned int cmd, 
 			return ret;
 
 		ret = (int)copy_to_user((void __user *)arg, &cmd_param.import,
-					sizeof(struct obmm_cmd_import));
+					sizeof(cmd_param.import));
 		if (ret) {
-			pr_err("failed to write import result\n");
+			pr_err("failed to write import result; object stays published\n");
 			return -EFAULT;
 		}
 	} break;
@@ -679,9 +702,9 @@ static long obmm_dev_ioctl(struct file *file __always_unused, unsigned int cmd, 
 			return ret;
 
 		ret = (int)copy_to_user((void __user *)arg, &cmd_param.export_pid,
-					sizeof(struct obmm_cmd_export_pid));
+					sizeof(cmd_param.export_pid));
 		if (ret) {
-			pr_err("failed to write export_pid result.\n");
+			pr_err("failed to write export_pid result; object stays published\n");
 			return -EFAULT;
 		}
 	} break;
@@ -697,13 +720,17 @@ static long obmm_dev_ioctl(struct file *file __always_unused, unsigned int cmd, 
 		if (ret)
 			return ret;
 
-		ret = (int)copy_to_user((void __user *)arg, &cmd_param.preimport,
-					sizeof(struct obmm_cmd_preimport));
-		if (ret) {
-			pr_err("failed to write preimport result\n");
+		if (copy_to_user((void __user *)arg, &cmd_param.preimport,
+				 sizeof(cmd_param.preimport))) {
+			/* The range is already published; the handle is lost. There is
+			 * no safe undo that cannot fail itself, so warn and leave it to
+			 * the accepted-leak class.
+			 */
+			pr_warn("failed to write preimport result; the declared range has no handle\n");
 			return -EFAULT;
 		}
-	} break;
+		return 0;
+	}
 	case OBMM_CMD_UNDECLARE_PREIMPORT: {
 		ret = (int)copy_from_user(&cmd_param.preimport, (void __user *)arg,
 					  sizeof(struct obmm_cmd_preimport));
@@ -828,7 +855,6 @@ static int __init obmm_init(void)
 		pr_err("Failed to register root device. ret=%pe\n", ERR_PTR(ret));
 		goto out_switch_wq_exit;
 	}
-
 	pr_info("obmm_module: init completed\n");
 	return ret;
 

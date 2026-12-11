@@ -84,14 +84,23 @@ int setup_ummu(struct obmm_export_common *exp)
 		goto out_free_device;
 	}
 	pr_debug("dma_map_sgtable returned 0\n");
+	exp->ummu_mapped = true;
 
 	exp->uba = sg_dma_address(exp->sgt.sgl);
 	drain_ummu_info(&attr);
 	return 0;
 
 out_free_device:
-	if (ummu_core_free_tdev(exp->ummu_dev))
-		pr_warn("Failed to create memory region but unable to cleanup allocated UMMU device\n");
+	if (ummu_core_free_tdev(exp->ummu_dev)) {
+		/* The tdev still exists and may still reference the sgtable.
+		 * Keep the handle so the creator leaks the whole backend.
+		 */
+		pr_err("Failed to clean up UMMU device after map failure: %pe\n",
+		       ERR_PTR(-ENOTRECOVERABLE));
+		retval = -ENOTRECOVERABLE;
+	} else {
+		exp->ummu_dev = NULL;
+	}
 out_drain_info:
 	drain_ummu_info(&attr);
 	return retval;
@@ -105,8 +114,15 @@ int teardown_ummu(struct obmm_export_common *exp)
 {
 	int ret, rollback_ret;
 
-	pr_debug("call external: dma_unmap_sgtable\n");
-	dma_unmap_sgtable(exp->ummu_dev, &exp->sgt, DMA_BIDIRECTIONAL, 0);
+	/* Idempotent: a retried destroy must not free the tdev twice. */
+	if (!exp->ummu_dev)
+		return 0;
+
+	if (exp->ummu_mapped) {
+		pr_debug("call external: dma_unmap_sgtable\n");
+		dma_unmap_sgtable(exp->ummu_dev, &exp->sgt, DMA_BIDIRECTIONAL, 0);
+		exp->ummu_mapped = false;
+	}
 
 	pr_debug("call external: ummu_core_free_tdev()\n");
 	ret = ummu_core_free_tdev(exp->ummu_dev);
@@ -115,20 +131,22 @@ int teardown_ummu(struct obmm_export_common *exp)
 		goto err_rollback;
 	}
 
+	exp->ummu_dev = NULL;
 	return 0;
 
 err_rollback:
-
 	rollback_ret = dma_map_sgtable(exp->ummu_dev, &exp->sgt, DMA_BIDIRECTIONAL, 0);
 	if (rollback_ret) {
 		pr_err("Failed to map sgtable on UMMU. ret=%pe\n", ERR_PTR(rollback_ret));
-		ret = -ENOTRECOVERABLE;
+		return -ENOTRECOVERABLE;
 	}
+	exp->ummu_mapped = true;
 	if (exp->uba != sg_dma_address(exp->sgt.sgl)) {
 		pr_err("Tried remapping in UMMU on rollback but UBA changed.\n");
-		ret = -ENOTRECOVERABLE;
 		pr_debug("call external: dma_unmap_sgtable\n");
 		dma_unmap_sgtable(exp->ummu_dev, &exp->sgt, DMA_BIDIRECTIONAL, 0);
+		exp->ummu_mapped = false;
+		return -ENOTRECOVERABLE;
 	}
 	return ret;
 }

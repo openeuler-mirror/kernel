@@ -58,6 +58,7 @@
 
 #include <linux/slab.h>
 #include <linux/mutex.h>
+#include <linux/module.h>
 
 #include "obmm_resource.h"
 
@@ -70,6 +71,7 @@ struct ubmem_resource {
 	/* serialize the children save-restore process (only necessary for preimport range) */
 	struct mutex mutex;
 	struct resource *memdev_res_shelter;
+	bool memdev_restore_pending;
 };
 
 struct ubmem_resource *setup_ubmem_resource(phys_addr_t pa, resource_size_t size, bool preimport)
@@ -77,9 +79,18 @@ struct ubmem_resource *setup_ubmem_resource(phys_addr_t pa, resource_size_t size
 	int ret;
 	struct ubmem_resource *ubmem_res;
 
+	/* A UBMEM resource may outlive its creator on a terminal failure.  Pin
+	 * the module so rmmod cannot unload the static res.name string while the
+	 * resource is still visible through iomem_resource.
+	 */
+	if (!try_module_get(THIS_MODULE))
+		return ERR_PTR(-ENODEV);
+
 	ubmem_res = kzalloc(sizeof(struct ubmem_resource), GFP_KERNEL);
-	if (!ubmem_res)
+	if (!ubmem_res) {
+		module_put(THIS_MODULE);
 		return ERR_PTR(-ENOMEM);
+	}
 
 	ubmem_res->res.start = pa;
 	ubmem_res->res.end = pa + size - 1;
@@ -92,9 +103,21 @@ struct ubmem_resource *setup_ubmem_resource(phys_addr_t pa, resource_size_t size
 	ret = insert_resource(&iomem_resource, &ubmem_res->res);
 	if (ret) {
 		kfree(ubmem_res);
+		module_put(THIS_MODULE);
 		return ERR_PTR(ret);
 	}
 	return ubmem_res;
+}
+
+static void free_memdev_list(struct resource *list)
+{
+	while (list) {
+		struct resource *next = list->sibling;
+
+		kfree(list->name);
+		kfree(list);
+		list = next;
+	}
 }
 
 int release_ubmem_resource(struct ubmem_resource *ubmem_res)
@@ -104,45 +127,68 @@ int release_ubmem_resource(struct ubmem_resource *ubmem_res)
 	ret = remove_resource(&ubmem_res->res);
 	if (ret)
 		return ret;
+	mutex_lock(&ubmem_res->mutex);
+	free_memdev_list(ubmem_res->memdev_res_shelter);
+	mutex_unlock(&ubmem_res->mutex);
 	mutex_destroy(&ubmem_res->mutex);
 	kfree(ubmem_res);
+	module_put(THIS_MODULE);
 	return 0;
 }
 
 /*
- * Move memdev_res saved in the sheltered list back under the refreshed NUMA resource. This function
- * should be called only when the NUMA resource is present.
+ * Move sheltered MEMID leaves back under the refreshed NUMA resource.
+ *
+ * A leaf that still conflicts is dropped from the shelter chain and leaked:
+ * it has parent/sibling/child clear, is outside the resource tree, and has no
+ * safe owner lookup in struct resource.  Freeing it here could race a backend
+ * that still holds its pointer.  Restoring the remaining leaves keeps the
+ * non-leaked part of the shared MEMID tree normal.
  */
-static void restore_sheltered_memdev_locked(struct ubmem_resource *ubmem_res)
+static int restore_sheltered_memdev_locked(struct ubmem_resource *ubmem_res)
 {
-	struct resource *numa_res, *memdev_res;
+	struct resource *numa_res, *memdev_res, *next;
 
 	numa_res = ubmem_res->res.child;
+	if (!numa_res) {
+		/* A preimport range whose NUMA re-add failed has no valid parent
+		 * for its MEMID leaves. Keep them sheltered until add_memory_remote()
+		 * recreates the NUMA resource; inserting them under UBMEM would
+		 * make a later MEMID lookup treat a leaf as the NUMA parent.
+		 */
+		if (ubmem_res->preimport)
+			return -EBUSY;
+		numa_res = &ubmem_res->res;
+	}
 
 	memdev_res = ubmem_res->memdev_res_shelter;
 	while (memdev_res) {
-		ubmem_res->memdev_res_shelter = memdev_res->sibling;
-
+		/* request_resource() overwrites ->sibling with the resource-tree
+		 * successor. Preserve the shelter successor before inserting and
+		 * never clear ->sibling after a successful insertion.
+		 */
+		next = memdev_res->sibling;
 		memdev_res->sibling = NULL;
-		WARN_ON(request_resource(numa_res, memdev_res));
-
-		memdev_res = ubmem_res->memdev_res_shelter;
+		if (request_resource(numa_res, memdev_res)) {
+			/* Explicitly leaked: no parent, no shelter link, no tree. */
+			pr_err("failed to restore memdev resource %s under %s; leaking leaf\n",
+			       memdev_res->name ? memdev_res->name : "(null)",
+			       numa_res->name);
+		}
+		memdev_res = next;
 	}
+	ubmem_res->memdev_res_shelter = NULL;
+	ubmem_res->memdev_restore_pending = false;
+	return 0;
 }
 
-/*
- * Take memory device resource under the NUMA resource to be reset and chain them in the sheltered
- * list
+/* ubmem_res->mutex held. Save current NUMA children and append them to any
+ * existing shelter chain. On failure, restore what was saved and unlock.
  */
-int lock_save_memdev_descendents(struct ubmem_resource *ubmem_res)
+static int lock_save_memdev_descendents_locked(struct ubmem_resource *ubmem_res)
 {
 	int ret;
 	struct resource *numa_res, *memdev_res, *next, **shelter_tail;
-
-	if (!ubmem_res->preimport)
-		return 0;
-
-	mutex_lock(&ubmem_res->mutex);
 
 	numa_res = ubmem_res->res.child;
 	if (!numa_res)
@@ -150,7 +196,11 @@ int lock_save_memdev_descendents(struct ubmem_resource *ubmem_res)
 	WARN_ON(numa_res->sibling != NULL);
 
 	memdev_res = numa_res->child;
+	if (memdev_res)
+		ubmem_res->memdev_restore_pending = true;
 	shelter_tail = &ubmem_res->memdev_res_shelter;
+	while (*shelter_tail)
+		shelter_tail = &(*shelter_tail)->sibling;
 	while (memdev_res) {
 		next = memdev_res->sibling;
 
@@ -169,18 +219,39 @@ int lock_save_memdev_descendents(struct ubmem_resource *ubmem_res)
 	return 0;
 
 out_restore:
-	restore_sheltered_memdev_locked(ubmem_res);
+	{
+		int restore_ret = restore_sheltered_memdev_locked(ubmem_res);
+
+		if (restore_ret)
+			ret = -ENOTRECOVERABLE;
+	}
 	mutex_unlock(&ubmem_res->mutex);
 	return ret;
 }
 
-void restore_unlock_memdev_descendents(struct ubmem_resource *ubmem_res)
+int restore_unlock_memdev_descendents(struct ubmem_resource *ubmem_res)
+{
+	int ret = 0;
+
+	if (!ubmem_res->preimport)
+		return 0;
+
+	ret = restore_sheltered_memdev_locked(ubmem_res);
+	mutex_unlock(&ubmem_res->mutex);
+	return ret;
+}
+
+/* Reacquire the lock and shelter every live child before removing NUMA.
+ * A previous restore may have left both live children and a non-empty shelter
+ * chain, so pending must not skip this step.  A failed leaf is dropped by the
+ * restore path and is not part of this chain anymore.
+ */
+int lock_memdev_descendents(struct ubmem_resource *ubmem_res)
 {
 	if (!ubmem_res->preimport)
-		return;
-
-	restore_sheltered_memdev_locked(ubmem_res);
-	mutex_unlock(&ubmem_res->mutex);
+		return 0;
+	mutex_lock(&ubmem_res->mutex);
+	return lock_save_memdev_descendents_locked(ubmem_res);
 }
 
 struct resource *setup_memdev_resource(struct ubmem_resource *ubmem_res, phys_addr_t pa,
@@ -228,14 +299,106 @@ err_free_res:
 	return ERR_PTR(ret);
 }
 
-int release_memdev_resource(struct ubmem_resource *ubmem_res, struct resource *memdev_res)
+/* Detach a backend-owned MEMID leaf from the tree without freeing it. */
+int shelter_memdev_resource(struct ubmem_resource *ubmem_res, struct resource *memdev_res)
 {
-	int ret;
+	struct resource **link;
+	int ret = 0;
 
 	mutex_lock(&ubmem_res->mutex);
-	ret = release_resource(memdev_res);
+	/* Transfer ownership out of the shared shelter before the backend-owned
+	 * leaf is detached. This also covers a leaf kept after a partial restore.
+	 */
+	link = &ubmem_res->memdev_res_shelter;
+	while (*link && *link != memdev_res)
+		link = &(*link)->sibling;
+	if (*link == memdev_res) {
+		*link = memdev_res->sibling;
+		memdev_res->sibling = NULL;
+		if (!ubmem_res->memdev_res_shelter)
+			ubmem_res->memdev_restore_pending = false;
+	}
+	if (memdev_res->parent) {
+		ret = release_resource(memdev_res);
+		if (!ret)
+			memdev_res->child = memdev_res->parent = memdev_res->sibling = NULL;
+	}
 	mutex_unlock(&ubmem_res->mutex);
+	return ret;
+}
 
+int restore_memdev_resource(struct ubmem_resource *ubmem_res, struct resource *memdev_res)
+{
+	struct resource *parent, **link;
+	int ret = 0;
+
+	mutex_lock(&ubmem_res->mutex);
+	/* A normal shelter may still contain this backend-owned leaf. Transfer
+	 * it out before reinserting it into the tree.
+	 */
+	link = &ubmem_res->memdev_res_shelter;
+	while (*link && *link != memdev_res)
+		link = &(*link)->sibling;
+	if (*link == memdev_res) {
+		*link = memdev_res->sibling;
+		memdev_res->sibling = NULL;
+		if (!ubmem_res->memdev_res_shelter)
+			ubmem_res->memdev_restore_pending = false;
+	}
+	if (memdev_res->parent) {
+		ret = 0;
+		goto out;
+	}
+	parent = &ubmem_res->res;
+	if (parent->child)
+		parent = parent->child;
+	else if (ubmem_res->preimport) {
+		/* A preimport leaf must never be attached directly under UBMEM. */
+		ret = -EBUSY;
+		goto out;
+	}
+	memdev_res->sibling = NULL;
+	ret = request_resource(parent, memdev_res);
+out:
+	mutex_unlock(&ubmem_res->mutex);
+	return ret;
+}
+
+int free_memdev_resource(struct ubmem_resource *ubmem_res, struct resource *memdev_res)
+{
+	struct resource **link;
+	int ret = 0;
+
+	if (!memdev_res)
+		return 0;
+
+	if (!ubmem_res) {
+		/* Preimport teardown cleared the backend's UBMEM pointer after a
+		 * successful uncommit; the backend-owned leaf is then no longer on
+		 * the shared shelter chain and can be freed without its mutex.
+		 */
+		if (memdev_res->parent)
+			ret = release_resource(memdev_res);
+		goto out_free;
+	}
+
+	mutex_lock(&ubmem_res->mutex);
+	/* A defensive path can still have the leaf on the shared shelter;
+	 * unlink it before freeing so the chain keeps no dangling node.
+	 */
+	link = &ubmem_res->memdev_res_shelter;
+	while (*link && *link != memdev_res)
+		link = &(*link)->sibling;
+	if (*link == memdev_res) {
+		*link = memdev_res->sibling;
+		memdev_res->sibling = NULL;
+		if (!ubmem_res->memdev_res_shelter)
+			ubmem_res->memdev_restore_pending = false;
+	}
+	if (memdev_res->parent)
+		ret = release_resource(memdev_res);
+	mutex_unlock(&ubmem_res->mutex);
+out_free:
 	if (ret)
 		return ret;
 	kfree(memdev_res->name);

@@ -31,6 +31,6 @@ bool export_covers_pa(struct obmm_backend *be, u64 pa, u64 len,
 		      struct obmm_ext_addr *out);
 
 int kernel_pgtable_set_export_invalid(const struct sg_table *sgt, unsigned long offset,
-				      unsigned long length, bool set_nc);
+				      unsigned long length, bool set_inval, bool *changed);
 
 #endif
