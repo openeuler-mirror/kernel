@@ -29,5 +29,6 @@ struct ipourma_netns_cleanup {
 int ipourma_unalloc_netdev(struct net_device *dev);
 struct net_device *ipourma_alloc_netdev(struct ubcore_device *urma_dev);
 int ipourma_create_new_eid(struct ipourma_dev_priv *priv, u32 eid_idx);
+void ipourma_route_tbl_uninit(void);
 
 #endif
