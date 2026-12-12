@@ -156,6 +156,8 @@ int ubcore_msg_discover_eid(struct ubcore_device *dev, uint32_t eid_index,
 			    struct ubcore_update_eid_ctx *ctx);
 void ubcore_free_msg_session(struct kref *kref);
 void ubcore_destroy_msg_session(struct ubcore_msg_session *s);
+bool ubcore_release_msg_session_req(struct ubcore_msg_session *s,
+				struct ubcore_req *req);
 int ubcore_update_uvs_eid_ret(struct ubcore_update_eid_ctx *ctx);
 struct ubcore_msg_session *ubcore_find_msg_session(uint32_t seq);
 bool ubcore_set_session_finish(struct ubcore_msg_session *s);
