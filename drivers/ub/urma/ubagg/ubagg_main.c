@@ -23,7 +23,6 @@
 #include "ubagg_hash_table.h"
 #include "ubagg_connect.h"
 #include "ubagg_msg.h"
-#include "ubagg_session.h"
 #include "ubagg_topo_info.h"
 
 #define UBAGG_MODULE_NAME "ubagg"
@@ -181,12 +180,6 @@ static int __init ubagg_init(void)
 		goto err_genl;
 	}
 
-	ret = ubagg_session_init();
-	if (ret != 0) {
-		ubagg_log_err("create ubagg session fail.\n");
-		goto err_session;
-	}
-
 	ret = ubagg_connect_init();
 	if (ret != 0) {
 		ubagg_log_err("register ubagg connect handlers fail.\n");
@@ -204,8 +197,6 @@ static int __init ubagg_init(void)
 err_msg:
 	ubagg_connect_uninit();
 err_connect_msg:
-	ubagg_session_uninit();
-err_session:
 	ubagg_genl_unregister_family();
 err_genl:
 	ubagg_cdev_destroy();
@@ -219,7 +210,6 @@ static void __exit ubagg_exit(void)
 	ubagg_connect_uninit();
 	ubagg_clear_dev_list();
 	ubagg_topo_clear();
-	ubagg_session_uninit();
 	ubagg_genl_unregister_family();
 	ubagg_cdev_destroy();
 }
