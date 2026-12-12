@@ -1466,7 +1466,7 @@ static int uburma_hot_unplug_notifier(struct uburma_uobj *uobj,
 	spin_unlock_irq(&jfe->lock);
 
 	if (why == UBURMA_REMOVE_DRIVER_REMOVE)
-		wake_up_interruptible(&jfe->poll_wait);
+		wake_up(&jfe->poll_wait);
 
 	uburma_uninit_jfe(jfe);
 	return 0;
