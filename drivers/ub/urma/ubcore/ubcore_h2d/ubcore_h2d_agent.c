@@ -200,6 +200,20 @@ static int ubcore_h2d_handle_response(struct ubcore_h2d_context *ctx,
 		return 0;
 	}
 
+	/*
+	 * Claim the completion before touching sd->resp: the timeout path
+	 * (or a duplicate response completing the session first) wakes the
+	 * caller, which then frees the resp buffer. Only the winner of this
+	 * race may write sd->resp while the caller is still blocked on
+	 * session_wait; the loser drops the message.
+	 */
+	if (!ubcore_session_try_complete(session)) {
+		ubcore_log_info_rl("h2d resp raced with session end, msn: %u.\n",
+				   msn);
+		ubcore_session_ref_release(session);
+		return 0;
+	}
+
 	sd = (struct ubcore_h2d_session_data *)ubcore_session_get_data(session);
 	if (sd->dev != ctx->ub_dev || sd->resp_msg_type != msg_type) {
 		/* msn collision or a misbehaving peer: fail the sender */
@@ -237,7 +251,7 @@ static int ubcore_h2d_handle_response(struct ubcore_h2d_context *ctx,
 	}
 
 complete:
-	ubcore_session_complete(session);
+	ubcore_session_finish_complete(session);
 	ubcore_session_ref_release(session);
 	return 0;
 }
@@ -317,6 +331,21 @@ static int ubcore_h2d_recv_handler(struct ubmad_agent *agent,
 		return -ENODEV;
 	}
 
+	/* Peer admission: both requests and responses are only accepted from
+	 * the remote eid of an h2d link of this device (the paired host).
+	 * Anything else on the well-known jetty is dropped here. */
+	if (recv_cr->msg_type == UBMAD_GEN_DATA ||
+	    recv_cr->msg_type == UBMAD_GEN_RESP) {
+		if (!ubcore_h2d_remote_eid_of_dev(ctx->ub_dev,
+				&recv_cr->cr->remote_id.eid)) {
+			ubcore_log_err_rl(
+				"h2d msg of unpaired eid dropped, msg_type: %u.\n",
+				recv_cr->msg_type);
+			ret = -EACCES;
+			goto put_ctx;
+		}
+	}
+
 	payload = (void *)(uintptr_t)recv_cr->payload;
 	switch (recv_cr->msg_type) {
 	case UBMAD_GEN_DATA:
@@ -337,6 +366,7 @@ static int ubcore_h2d_recv_handler(struct ubmad_agent *agent,
 		break;
 	}
 
+put_ctx:
 	ubcore_h2d_put_context(ctx);
 	return ret;
 }

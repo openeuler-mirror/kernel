@@ -121,7 +121,7 @@ static void ubcore_session_timeout(struct work_struct *work)
 	struct ubcore_session *session =
 		container_of(work, struct ubcore_session, delayed_work.work);
 
-	if (atomic_cmpxchg(&session->cb_called, 0, 1) == 1)
+	if (!ubcore_session_try_complete(session))
 		return;
 
 	ubcore_log_err_rl("Session %u timeout\n", session->session_id);
@@ -132,9 +132,17 @@ static void ubcore_session_timeout(struct work_struct *work)
 	ubcore_session_remove(session);
 }
 
-void ubcore_session_complete(struct ubcore_session *session)
+bool ubcore_session_try_complete(struct ubcore_session *session)
 {
-	if (atomic_cmpxchg(&session->cb_called, 0, 1) == 1)
+	if (session == NULL)
+		return false;
+	/* the winner of this cmpxchg owes the caller the completion */
+	return atomic_cmpxchg(&session->cb_called, 0, 1) == 0;
+}
+
+void ubcore_session_finish_complete(struct ubcore_session *session)
+{
+	if (session == NULL)
 		return;
 
 	ubcore_log_info_rl("Session %u complete\n", session->session_id);
@@ -144,6 +152,14 @@ void ubcore_session_complete(struct ubcore_session *session)
 		session->complete_cb(session->dev, session->session_data);
 	complete(&session->completion);
 	ubcore_session_remove(session);
+}
+
+void ubcore_session_complete(struct ubcore_session *session)
+{
+	if (!ubcore_session_try_complete(session))
+		return;
+
+	ubcore_session_finish_complete(session);
 }
 
 void ubcore_session_wait(struct ubcore_session *session)

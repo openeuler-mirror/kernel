@@ -31,6 +31,9 @@ struct ubcore_h2d_context *ubcore_h2d_lookup_context_by_dev_any(
 struct ubcore_h2d_context *ubcore_h2d_get_context_by_npu(uint32_t npu_id,
 							 union ubcore_eid *remote_eid);
 
+bool ubcore_h2d_remote_eid_of_dev(struct ubcore_device *ub_dev,
+				  const union ubcore_eid *eid);
+
 uint32_t ubcore_h2d_errno_to_status(int err);
 int ubcore_h2d_status_to_errno(uint32_t status);
 

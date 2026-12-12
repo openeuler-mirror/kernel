@@ -125,6 +125,38 @@ struct ubcore_h2d_context *ubcore_h2d_lookup_context_by_dev_any(
 
 static void ubcore_h2d_eid_ops_for_all_devices(int eid_pair_idx);
 
+/*
+ * Peer admission of the h2d recv path: a GEN_DATA request (and a GEN_RESP
+ * response) is only accepted when the source eid is the remote eid of an
+ * h2d link served by ctx->ub_dev, i.e. the paired host of this device.
+ * Requests / responses of any other fabric node are dropped.
+ */
+bool ubcore_h2d_remote_eid_of_dev(struct ubcore_device *ub_dev,
+				  const union ubcore_eid *eid)
+{
+	struct ubcore_h2d_route *route;
+	uint32_t i;
+	bool found = false;
+
+	if (IS_ERR_OR_NULL(ub_dev) || eid == NULL) {
+		ubcore_log_err_rl("Invalid parameter.\n");
+		return false;
+	}
+
+	spin_lock(&g_ubcore_h2d_route_lock);
+	for (i = 0; i < UBCORE_H2D_MAX_NPU_CNT; i++) {
+		route = &g_ubcore_h2d_route_table[i];
+		if (!route->valid || route->ub_dev != ub_dev)
+			continue;
+		if (memcmp(&route->remote_eid, eid, sizeof(*eid)) == 0) {
+			found = true;
+			break;
+		}
+	}
+	spin_unlock(&g_ubcore_h2d_route_lock);
+	return found;
+}
+
 struct ubcore_h2d_context *ubcore_h2d_get_context_by_npu(uint32_t npu_id,
 							 union ubcore_eid *remote_eid)
 {
