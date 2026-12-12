@@ -30,6 +30,7 @@
 #include "ubcore_tp.h"
 #include "ubcore_hash_table.h"
 #include "ubcore_connect_adapter.h"
+#include "ubcore_h2d/ubcore_h2d_query.h"
 
 #define CB_ARGS_DEV_BUF 0
 #define CB_ARGS_CMD_TYPE 1
@@ -1820,4 +1821,812 @@ int ubcore_perf_show_ops(struct sk_buff *skb, struct genl_info *info)
 	genlmsg_end(msg, hdr);
 	vfree(stat);
 	return genlmsg_reply(msg, info);
+}
+
+#define CB_ARGS_H2D_CTX 0
+
+struct ubcore_h2d_genl_ctx {
+	uint32_t npu_id;
+	char dev_name[UBCORE_MAX_DEV_NAME];
+	uint32_t type;
+	uint32_t key;
+	uint32_t key_ext;
+	uint32_t key_cnt;
+	uint64_t tpid;
+	bool query_tpid;
+	void *res_buf;
+	uint32_t res_len;
+	uint32_t res_idx;
+	bool res_count_sent;
+	bool res_finished;
+	/* H2D tpid list / reuse batch streaming */
+	struct ubcore_h2d_hdp_tpid_list_cursor list_cursor;
+	struct ubcore_h2d_hdp_tpid_reuse_cursor reuse_cursor;
+	uint32_t res_off;	/* byte offset of the current item in res_buf */
+	uint32_t res_subidx;	/* handle index inside the current list item */
+	bool item_hdr_sent;	/* LIST_HDR of the current item already sent */
+	struct ubcore_h2d_hdp_tpid_state_resp tpid_state;
+};
+
+static int ubcore_h2d_start_common(struct netlink_callback *cb, bool need_dev,
+				   bool need_key, bool allow_tpid)
+{
+	const struct genl_dumpit_info *dump_info = genl_dumpit_info(cb);
+	struct nlattr **attrs;
+	struct ubcore_h2d_genl_ctx *ctx;
+
+	if (dump_info == NULL)
+		return -EINVAL;
+
+	attrs = dump_info->info.attrs;
+	if (attrs == NULL || attrs[UBCORE_ATTR_NPU_ID] == NULL)
+		return -EINVAL;
+	if (need_dev && attrs[UBCORE_ATTR_DEV_NAME] == NULL)
+		return -EINVAL;
+	if (need_key && (attrs[UBCORE_ATTR_TOOL_QUERY_KEY] == NULL ||
+			 attrs[UBCORE_ATTR_TOOL_QUERY_KEY_TYPE] == NULL))
+		return -EINVAL;
+
+	ctx = kzalloc(sizeof(*ctx), GFP_KERNEL);
+	if (ctx == NULL)
+		return -ENOMEM;
+
+	ctx->npu_id = nla_get_u32(attrs[UBCORE_ATTR_NPU_ID]);
+	if (need_dev) {
+		(void)strscpy(ctx->dev_name,
+			      (const char *)nla_data(attrs[UBCORE_ATTR_DEV_NAME]),
+			      sizeof(ctx->dev_name));
+	}
+
+	if (need_key) {
+		ctx->key = nla_get_u32(attrs[UBCORE_ATTR_TOOL_QUERY_KEY]);
+		ctx->type = nla_get_u32(attrs[UBCORE_ATTR_TOOL_QUERY_KEY_TYPE]);
+		if (attrs[UBCORE_ATTR_TOOL_QUERY_KEY_EXT] != NULL)
+			ctx->key_ext = nla_get_u32(
+				attrs[UBCORE_ATTR_TOOL_QUERY_KEY_EXT]);
+		if (attrs[UBCORE_ATTR_TOOL_QUERY_KEY_CNT] != NULL)
+			ctx->key_cnt = nla_get_u32(
+				attrs[UBCORE_ATTR_TOOL_QUERY_KEY_CNT]);
+	}
+
+	if (allow_tpid) {
+		if (attrs[UBCORE_ATTR_TPID_QUERY_FLAG] != NULL)
+			ctx->query_tpid = nla_get_u8(
+				attrs[UBCORE_ATTR_TPID_QUERY_FLAG]) != 0;
+		if (attrs[UBCORE_ATTR_TPID] != NULL)
+			ctx->tpid = nla_get_u64(attrs[UBCORE_ATTR_TPID]);
+		if (ctx->query_tpid && attrs[UBCORE_ATTR_TPID] == NULL) {
+			kfree(ctx);
+			return -EINVAL;
+		}
+	}
+
+	cb->args[CB_ARGS_H2D_CTX] = (long)ctx;
+	return 0;
+}
+
+static bool ubcore_h2d_query_res_supported(uint32_t type)
+{
+	switch (type) {
+	case UBCORE_RES_KEY_JFC:
+	case UBCORE_RES_KEY_JFS:
+	case UBCORE_RES_KEY_JFR:
+	case UBCORE_RES_KEY_JETTY:
+	case UBCORE_RES_KEY_RC:
+		return true;
+	default:
+		return false;
+	}
+}
+
+static uint32_t ubcore_h2d_query_res_val_len(uint32_t type)
+{
+	switch (type) {
+	case UBCORE_RES_KEY_JFC:
+		return (uint32_t)sizeof(struct ubcore_res_jfc_val);
+	case UBCORE_RES_KEY_JFS:
+		return (uint32_t)sizeof(struct ubcore_res_jfs_val);
+	case UBCORE_RES_KEY_JFR:
+		return (uint32_t)sizeof(struct ubcore_res_jfr_val);
+	case UBCORE_RES_KEY_JETTY:
+		return (uint32_t)sizeof(struct ubcore_res_jetty_val);
+	case UBCORE_RES_KEY_RC:
+		return (uint32_t)sizeof(struct ubcore_res_rc_val);
+	default:
+		return 0;
+	}
+}
+
+static int ubcore_h2d_query_res_attrs(uint32_t type, bool list,
+				      int *cnt_attr, int *val_attr)
+{
+	switch (type) {
+	case UBCORE_RES_KEY_JFC:
+		*cnt_attr = UBCORE_RES_DEV_JFC_CNT;
+		*val_attr = list ? UBCORE_RES_DEV_JFC_VAL :
+				   UBCORE_RES_JFC_VAL;
+		break;
+	case UBCORE_RES_KEY_JFS:
+		*cnt_attr = UBCORE_RES_DEV_JFS_CNT;
+		*val_attr = list ? UBCORE_RES_DEV_JFS_VAL :
+				   UBCORE_RES_JFS_VAL;
+		break;
+	case UBCORE_RES_KEY_JFR:
+		*cnt_attr = UBCORE_RES_DEV_JFR_CNT;
+		*val_attr = list ? UBCORE_RES_DEV_JFR_VAL :
+				   UBCORE_RES_JFR_VAL;
+		break;
+	case UBCORE_RES_KEY_JETTY:
+		*cnt_attr = UBCORE_RES_DEV_JETTY_CNT;
+		*val_attr = list ? UBCORE_RES_DEV_JETTY_VAL :
+				   UBCORE_RES_JETTY_VAL;
+		break;
+	case UBCORE_RES_KEY_RC:
+		*cnt_attr = UBCORE_RES_DEV_RC_CNT;
+		*val_attr = list ? UBCORE_RES_DEV_RC_VAL :
+				   UBCORE_RES_RC_VAL;
+		break;
+	default:
+		return -EOPNOTSUPP;
+	}
+
+	return 0;
+}
+
+static int ubcore_h2d_query_res_prepare(struct ubcore_h2d_genl_ctx *ctx)
+{
+	struct ubcore_cmd_query_res arg = { 0 };
+	struct ubcore_res_list_val *list;
+	void *res_buf;
+	uint32_t data_len = 0;
+	uint32_t res_len;
+	int ret;
+
+	if (ctx->key_cnt > 1 || ctx->key_ext != 0)
+		return -EINVAL;
+
+	if (ctx->type < UBCORE_RES_KEY_VTP ||
+	    ctx->type > UBCORE_RES_KEY_DEV_TP)
+		return -EINVAL;
+	if (!ubcore_h2d_query_res_supported(ctx->type))
+		return -EOPNOTSUPP;
+
+	if (ctx->key_cnt == 0) {
+		res_len = (uint32_t)sizeof(struct ubcore_res_list_val);
+	} else {
+		res_len = ubcore_h2d_query_res_val_len(ctx->type);
+		if (res_len == 0)
+			return -EOPNOTSUPP;
+	}
+
+	/*
+	 * Compatibility adapter: the H2D helper still takes the command
+	 * struct.  It can switch to ubcore_h2d_query_key once that API is
+	 * frozen, without changing the netlink attributes or dump code.
+	 */
+	arg.in.type = ctx->type;
+	arg.in.key = ctx->key;
+	arg.in.key_ext = ctx->key_ext;
+	arg.in.key_cnt = ctx->key_cnt;
+	(void)strscpy(arg.in.dev_name, ctx->dev_name,
+		      sizeof(arg.in.dev_name));
+
+	res_buf = ubcore_h2d_query_npu_res(ctx->npu_id, &arg, res_len,
+					   &data_len);
+	if (IS_ERR(res_buf))
+		return (int)PTR_ERR(res_buf);
+	if (res_buf == NULL)
+		return -EIO;
+
+	if (ctx->key_cnt == 0) {
+		list = res_buf;
+		if (data_len < (uint32_t)sizeof(*list) ||
+		    list->cnt > (data_len - (uint32_t)sizeof(*list)) /
+				(uint32_t)sizeof(uint32_t)) {
+			ret = -EPROTO;
+			goto free_res;
+		}
+	} else if (data_len != res_len) {
+		ret = -EPROTO;
+		goto free_res;
+	}
+
+	ctx->res_buf = res_buf;
+	ctx->res_len = data_len;
+	ctx->res_idx = 0;
+	ctx->res_count_sent = false;
+	ctx->res_finished = false;
+	return 0;
+
+free_res:
+	kvfree(res_buf);
+	return ret;
+}
+
+int ubcore_h2d_query_res_start(struct netlink_callback *cb)
+{
+	struct ubcore_h2d_genl_ctx *ctx;
+	int ret;
+
+	ret = ubcore_h2d_start_common(cb, true, true, false);
+	if (ret != 0)
+		return ret;
+
+	ctx = (struct ubcore_h2d_genl_ctx *)cb->args[CB_ARGS_H2D_CTX];
+	ret = ubcore_h2d_query_res_prepare(ctx);
+	if (ret != 0) {
+		cb->args[CB_ARGS_H2D_CTX] = 0;
+		kfree(ctx);
+	}
+
+	return ret;
+}
+
+int ubcore_h2d_query_res_dump(struct sk_buff *skb, struct netlink_callback *cb)
+{
+	struct ubcore_h2d_genl_ctx *ctx =
+		(struct ubcore_h2d_genl_ctx *)cb->args[CB_ARGS_H2D_CTX];
+	struct ubcore_res_list_val *list;
+	uint32_t *ids;
+	bool cnt_written = false;
+	int cnt_attr;
+	int val_attr;
+	void *hdr;
+	int ret;
+
+	if (ctx == NULL || ctx->res_buf == NULL || ctx->res_finished)
+		return 0;
+
+	hdr = genlmsg_put(skb, NETLINK_CB(cb->skb).portid,
+			  cb->nlh->nlmsg_seq, &ubcore_genl_family,
+			  NLM_F_MULTI, UBCORE_CMD_H2D_QUERY_RES);
+	if (hdr == NULL)
+		return 0;
+
+	ret = ubcore_h2d_query_res_attrs(ctx->type, ctx->key_cnt == 0,
+					 &cnt_attr, &val_attr);
+	if (ret != 0)
+		goto cancel;
+
+	if (ctx->key_cnt == 0) {
+		list = ctx->res_buf;
+		ids = (uint32_t *)((uint8_t *)ctx->res_buf + sizeof(*list));
+		if (!ctx->res_count_sent) {
+			if (nla_put_u32(skb, cnt_attr, list->cnt) != 0)
+				goto cancel;
+			ctx->res_count_sent = true;
+			cnt_written = true;
+		}
+		while (ctx->res_idx < list->cnt) {
+			if (nla_put_u32(skb, val_attr, ids[ctx->res_idx]) != 0)
+				goto cancel;
+			ctx->res_idx++;
+		}
+		ctx->res_finished = true;
+	} else {
+		if (nla_put(skb, val_attr, (int)ctx->res_len,
+			    ctx->res_buf) != 0)
+			goto cancel;
+		ctx->res_finished = true;
+	}
+
+	genlmsg_end(skb, hdr);
+	return (int)skb->len;
+
+cancel:
+	if (cnt_written)
+		ctx->res_count_sent = false;
+	genlmsg_cancel(skb, hdr);
+	return (int)skb->len;
+}
+
+int ubcore_h2d_query_res_done(struct netlink_callback *cb)
+{
+	struct ubcore_h2d_genl_ctx *ctx =
+		(struct ubcore_h2d_genl_ctx *)cb->args[CB_ARGS_H2D_CTX];
+
+	if (ctx != NULL) {
+		kvfree(ctx->res_buf);
+		kfree(ctx);
+	}
+	cb->args[CB_ARGS_H2D_CTX] = 0;
+	return 0;
+}
+
+/*
+ * H2D TPID list / state / reuse dump
+ *
+ * The NPU-side ubcore serves the tpid hash tables in cursor-addressed
+ * batches over the H2D write channel: one ubcore_h2d_query_tpid_list()
+ * call returns a batch of packed tpid_list items plus the cursor of the
+ * next batch, ubcore_h2d_query_tpid_reuse() does the same for the reuse
+ * table.  Each batch is validated once on arrival and then streamed
+ * record by record, using the same netlink record format as the local
+ * device dump so one tool can parse both.
+ */
+
+static int ubcore_h2d_tpid_emit_list_hdr(struct sk_buff *skb,
+					  struct netlink_callback *cb,
+					  uint8_t cmd,
+					  const struct ubcore_h2d_hdp_tpid_list_item *item)
+{
+	const struct ubcore_h2d_hdp_tpid_list_key *key = &item->hdr.key;
+	void *hdr;
+
+	hdr = ubcore_tpid_emit_begin(skb, cb, cmd,
+				     UBCORE_TPID_SHOW_REC_LIST_HDR);
+	if (hdr == NULL)
+		return -EMSGSIZE;
+
+	if (nla_put(skb, UBCORE_TPID_SHOW_ATTR_LOCAL_EID,
+		    sizeof(key->local_eid), key->local_eid) != 0 ||
+	    nla_put(skb, UBCORE_TPID_SHOW_ATTR_PEER_EID,
+		    sizeof(key->peer_eid), key->peer_eid) != 0 ||
+	    nla_put_u32(skb, UBCORE_TPID_SHOW_ATTR_TRANS_MODE,
+			key->trans_mode) != 0 ||
+	    nla_put_u32(skb, UBCORE_TPID_SHOW_ATTR_SHARE_MODE,
+			key->share_mode) != 0 ||
+	    nla_put_u32(skb, UBCORE_TPID_SHOW_ATTR_TP_TYPE,
+			key->tp_type) != 0 ||
+	    nla_put_u32(skb, UBCORE_TPID_SHOW_ATTR_LINK_TYPE,
+			key->link_type) != 0 ||
+	    nla_put_u32(skb, UBCORE_TPID_SHOW_ATTR_TP_LIST_CNT,
+			item->tp_cnt) != 0 ||
+	    nla_put_u32(skb, UBCORE_TPID_SHOW_ATTR_REF_CNT,
+			item->hdr.ref_cnt) != 0 ||
+	    nla_put(skb, UBCORE_TPID_SHOW_ATTR_LOCAL_CNA,
+		    sizeof(key->local_cna), key->local_cna) != 0 ||
+	    nla_put(skb, UBCORE_TPID_SHOW_ATTR_PEER_CNA,
+		    sizeof(key->peer_cna), key->peer_cna) != 0) {
+		genlmsg_cancel(skb, hdr);
+		return -EMSGSIZE;
+	}
+
+	genlmsg_end(skb, hdr);
+	return 0;
+}
+
+static int ubcore_h2d_tpid_emit_node(struct sk_buff *skb,
+				     struct netlink_callback *cb,
+				     uint8_t cmd, uint64_t tp_handle)
+{
+	void *hdr;
+
+	hdr = ubcore_tpid_emit_begin(skb, cb, cmd,
+				     UBCORE_TPID_SHOW_REC_TP_LIST);
+	if (hdr == NULL)
+		return -EMSGSIZE;
+
+	if (nla_put_u64_64bit(skb, UBCORE_TPID_SHOW_ATTR_TP_HANDLE,
+			      tp_handle, UBCORE_TPID_SHOW_ATTR_UNSPEC) != 0) {
+		genlmsg_cancel(skb, hdr);
+		return -EMSGSIZE;
+	}
+
+	genlmsg_end(skb, hdr);
+	return 0;
+}
+
+static int ubcore_h2d_tpid_emit_state(struct sk_buff *skb,
+				       struct netlink_callback *cb,
+				       uint8_t cmd,
+				       const struct ubcore_h2d_hdp_tpid_state_resp *state)
+{
+	void *hdr;
+
+	hdr = ubcore_tpid_emit_begin(skb, cb, cmd,
+				     UBCORE_TPID_SHOW_REC_TPID_STATE);
+	if (hdr == NULL)
+		return -EMSGSIZE;
+
+	if (nla_put_u8(skb, UBCORE_TPID_SHOW_ATTR_FOUND, state->found) != 0 ||
+	    nla_put_u32(skb, UBCORE_TPID_SHOW_ATTR_STATUS,
+			state->status) != 0 ||
+	    nla_put_u8(skb, UBCORE_TPID_SHOW_ATTR_ALLOCED,
+		       state->alloced != 0) != 0 ||
+	    nla_put_u32(skb, UBCORE_TPID_SHOW_ATTR_REF_CNT,
+			state->ref_cnt) != 0 ||
+	    nla_put_u32(skb, UBCORE_TPID_SHOW_ATTR_TX_PSN,
+			state->tx_psn) != 0) {
+		genlmsg_cancel(skb, hdr);
+		return -EMSGSIZE;
+	}
+
+	genlmsg_end(skb, hdr);
+	return 0;
+}
+
+static int ubcore_h2d_tpid_emit_reuse(struct sk_buff *skb,
+				       struct netlink_callback *cb,
+				       uint8_t cmd,
+				       const struct ubcore_h2d_hdp_tpid_reuse_item *item)
+{
+	const struct ubcore_h2d_hdp_tpid_list_key *key = &item->key.lk;
+	void *hdr;
+
+	hdr = ubcore_tpid_emit_begin(skb, cb, cmd,
+				     UBCORE_TPID_SHOW_REC_REUSE_ENTRY);
+	if (hdr == NULL)
+		return -EMSGSIZE;
+
+	if (nla_put(skb, UBCORE_TPID_SHOW_ATTR_LOCAL_EID,
+		    sizeof(key->local_eid), key->local_eid) != 0 ||
+	    nla_put(skb, UBCORE_TPID_SHOW_ATTR_PEER_EID,
+		    sizeof(key->peer_eid), key->peer_eid) != 0 ||
+	    nla_put_u32(skb, UBCORE_TPID_SHOW_ATTR_TRANS_MODE,
+			key->trans_mode) != 0 ||
+	    nla_put_u32(skb, UBCORE_TPID_SHOW_ATTR_SHARE_MODE,
+			key->share_mode) != 0 ||
+	    nla_put_u32(skb, UBCORE_TPID_SHOW_ATTR_TP_TYPE,
+			key->tp_type) != 0 ||
+	    nla_put_u32(skb, UBCORE_TPID_SHOW_ATTR_LINK_TYPE,
+			key->link_type) != 0 ||
+	    nla_put_u64_64bit(skb, UBCORE_TPID_SHOW_ATTR_STAG, item->key.stag,
+			      UBCORE_TPID_SHOW_ATTR_UNSPEC) != 0 ||
+	    nla_put_u64_64bit(skb, UBCORE_TPID_SHOW_ATTR_DTAG, item->key.dtag,
+			      UBCORE_TPID_SHOW_ATTR_UNSPEC) != 0 ||
+	    nla_put_u64_64bit(skb, UBCORE_TPID_SHOW_ATTR_TP_HANDLE,
+			      item->tp_handle,
+			      UBCORE_TPID_SHOW_ATTR_UNSPEC) != 0 ||
+	    nla_put_u32(skb, UBCORE_TPID_SHOW_ATTR_REUSE_STATE,
+			item->reuse_state) != 0 ||
+	    nla_put_u32(skb, UBCORE_TPID_SHOW_ATTR_REF_CNT,
+			item->ref_cnt) != 0 ||
+	    nla_put_s32(skb, UBCORE_TPID_SHOW_ATTR_USE_CNT,
+			(int32_t)item->use_cnt) != 0 ||
+	    nla_put_u64_64bit(skb, UBCORE_TPID_SHOW_ATTR_PEER_TP_HANDLE,
+			      item->peer_tp_handle,
+			      UBCORE_TPID_SHOW_ATTR_UNSPEC) != 0 ||
+	    nla_put_u32(skb, UBCORE_TPID_SHOW_ATTR_TX_PSN,
+			item->tx_psn) != 0 ||
+	    nla_put_u8(skb, UBCORE_TPID_SHOW_ATTR_IS_REF, item->is_ref) != 0 ||
+	    nla_put(skb, UBCORE_TPID_SHOW_ATTR_LOCAL_CNA,
+		    sizeof(key->local_cna), key->local_cna) != 0 ||
+	    nla_put(skb, UBCORE_TPID_SHOW_ATTR_PEER_CNA,
+		    sizeof(key->peer_cna), key->peer_cna) != 0) {
+		genlmsg_cancel(skb, hdr);
+		return -EMSGSIZE;
+	}
+
+	genlmsg_end(skb, hdr);
+	return 0;
+}
+
+/* Check the packed tpid_list items of one batch against its length. */
+static int ubcore_h2d_tpid_list_batch_valid(const void *buf, uint32_t len)
+{
+	const struct ubcore_h2d_hdp_tpid_list_resp *resp = buf;
+	uint64_t item_hdr = (uint64_t)offsetof(
+		struct ubcore_h2d_hdp_tpid_list_item, tp_handles);
+	uint64_t off = (uint64_t)offsetof(
+		struct ubcore_h2d_hdp_tpid_list_resp, data);
+	uint32_t i;
+
+	if (len < (uint32_t)sizeof(*resp))
+		return -EPROTO;
+
+	for (i = 0; i < resp->cnt; i++) {
+		const struct ubcore_h2d_hdp_tpid_list_item *item;
+		uint64_t item_len;
+
+		if (off + item_hdr > (uint64_t)len)
+			return -EPROTO;
+		item = (const struct ubcore_h2d_hdp_tpid_list_item *)
+			((const uint8_t *)buf + off);
+		item_len = item_hdr +
+			(uint64_t)item->tp_cnt * (uint64_t)sizeof(uint64_t);
+		if (off + item_len > (uint64_t)len)
+			return -EPROTO;
+		off += item_len;
+	}
+	return 0;
+}
+
+/* Check the fixed-size tpid_reuse items of one batch against its length. */
+static int ubcore_h2d_tpid_reuse_batch_valid(const void *buf, uint32_t len)
+{
+	const struct ubcore_h2d_hdp_tpid_reuse_resp *resp = buf;
+	uint64_t data_len;
+
+	if (len < (uint32_t)sizeof(*resp))
+		return -EPROTO;
+
+	data_len = (uint64_t)resp->cnt *
+		(uint64_t)sizeof(struct ubcore_h2d_hdp_tpid_reuse_item);
+	if (data_len > (uint64_t)len - (uint64_t)sizeof(*resp))
+		return -EPROTO;
+	return 0;
+}
+
+/*
+ * Fetch the next tpid list batch into ctx->res_buf.  An empty batch means
+ * the device has nothing (more) to serve: mark the whole dump finished so
+ * a broken cursor can never spin the dump forever.
+ */
+static int ubcore_h2d_tpid_list_fetch(struct ubcore_h2d_genl_ctx *ctx)
+{
+	struct ubcore_h2d_hdp_tpid_list_resp *resp;
+	uint32_t data_len = 0;
+	void *buf;
+	int ret;
+
+	buf = ubcore_h2d_query_tpid_list(ctx->npu_id, ctx->dev_name,
+		&ctx->list_cursor, &data_len);
+	if (IS_ERR(buf))
+		return (int)PTR_ERR(buf);
+	if (buf == NULL)
+		return -EIO;
+
+	ret = ubcore_h2d_tpid_list_batch_valid(buf, data_len);
+	if (ret != 0) {
+		kvfree(buf);
+		return ret;
+	}
+
+	resp = buf;
+	if (resp->cnt == 0) {
+		kvfree(buf);
+		ctx->list_cursor.finished = 1;
+		ctx->res_finished = true;
+		return 0;
+	}
+
+	ctx->res_buf = buf;
+	ctx->res_len = data_len;
+	ctx->res_idx = 0;
+	ctx->res_off = (uint32_t)offsetof(
+		struct ubcore_h2d_hdp_tpid_list_resp, data);
+	ctx->res_subidx = 0;
+	ctx->item_hdr_sent = false;
+	ctx->list_cursor = resp->next_cursor;
+	return 0;
+}
+
+/* Fetch the next tpid reuse batch into ctx->res_buf. */
+static int ubcore_h2d_tpid_reuse_fetch(struct ubcore_h2d_genl_ctx *ctx)
+{
+	struct ubcore_h2d_hdp_tpid_reuse_resp *resp;
+	uint32_t data_len = 0;
+	void *buf;
+	int ret;
+
+	buf = ubcore_h2d_query_tpid_reuse(ctx->npu_id, ctx->dev_name,
+		&ctx->reuse_cursor, &data_len);
+	if (IS_ERR(buf))
+		return (int)PTR_ERR(buf);
+	if (buf == NULL)
+		return -EIO;
+
+	ret = ubcore_h2d_tpid_reuse_batch_valid(buf, data_len);
+	if (ret != 0) {
+		kvfree(buf);
+		return ret;
+	}
+
+	resp = buf;
+	if (resp->cnt == 0) {
+		kvfree(buf);
+		ctx->reuse_cursor.finished = 1;
+		ctx->res_finished = true;
+		return 0;
+	}
+
+	ctx->res_buf = buf;
+	ctx->res_len = data_len;
+	ctx->res_idx = 0;
+	ctx->res_off = (uint32_t)offsetof(
+		struct ubcore_h2d_hdp_tpid_reuse_resp, data);
+	ctx->reuse_cursor = resp->next_cursor;
+	return 0;
+}
+
+int ubcore_h2d_show_tpid_list_start(struct netlink_callback *cb)
+{
+	struct ubcore_h2d_genl_ctx *ctx;
+	int ret;
+
+	ret = ubcore_h2d_start_common(cb, true, false, true);
+	if (ret != 0)
+		return ret;
+
+	ctx = (struct ubcore_h2d_genl_ctx *)cb->args[CB_ARGS_H2D_CTX];
+	if (ctx->query_tpid) {
+		/* single tpid state query: fetch now, the dump only emits */
+		ret = ubcore_h2d_query_tpid_state(ctx->npu_id, ctx->dev_name,
+			ctx->tpid, &ctx->tpid_state);
+	} else {
+		/* fetch the first batch, the dump keeps pulling the rest */
+		ret = ubcore_h2d_tpid_list_fetch(ctx);
+	}
+
+	if (ret != 0) {
+		cb->args[CB_ARGS_H2D_CTX] = 0;
+		kfree(ctx);
+	}
+	return ret;
+}
+
+int ubcore_h2d_show_tpid_list_dump(struct sk_buff *skb,
+				   struct netlink_callback *cb)
+{
+	struct ubcore_h2d_genl_ctx *ctx =
+		(struct ubcore_h2d_genl_ctx *)cb->args[CB_ARGS_H2D_CTX];
+	const struct ubcore_h2d_hdp_tpid_list_resp *resp;
+	const struct ubcore_h2d_hdp_tpid_list_item *item;
+	int ret;
+
+	if (ctx == NULL || ctx->res_finished)
+		return 0;
+
+	if (ctx->query_tpid) {
+		if (ubcore_h2d_tpid_emit_state(skb, cb,
+			UBCORE_CMD_H2D_SHOW_TPID_LIST,
+			&ctx->tpid_state) != 0)
+			/* skb full: retry on the next call */
+			return (int)skb->len;
+		ctx->res_finished = true;
+		return (int)skb->len;
+	}
+
+	while (!ctx->res_finished) {
+		if (ctx->res_buf == NULL) {
+			ret = ubcore_h2d_tpid_list_fetch(ctx);
+			if (ret != 0)
+				return ret;
+			if (ctx->res_finished)
+				break;	/* empty tail batch */
+		}
+
+		resp = ctx->res_buf;
+		item = (const struct ubcore_h2d_hdp_tpid_list_item *)
+			((const uint8_t *)ctx->res_buf + ctx->res_off);
+
+		if (!ctx->item_hdr_sent) {
+			if (ubcore_h2d_tpid_emit_list_hdr(skb, cb,
+				UBCORE_CMD_H2D_SHOW_TPID_LIST,
+				item) != 0)
+				/* skb full: keep position, retry next call */
+				return (int)skb->len;
+			ctx->item_hdr_sent = true;
+		}
+
+		if (ctx->res_subidx < item->tp_cnt) {
+			if (ubcore_h2d_tpid_emit_node(skb, cb,
+				UBCORE_CMD_H2D_SHOW_TPID_LIST,
+				item->tp_handles[ctx->res_subidx]) != 0)
+				/* skb full: keep index, retry next call */
+				return (int)skb->len;
+			ctx->res_subidx++;
+			continue;
+		}
+
+		/* the current list is done: move to the next one */
+		ctx->res_idx++;
+		ctx->res_off += (uint32_t)offsetof(
+			struct ubcore_h2d_hdp_tpid_list_item, tp_handles) +
+			item->tp_cnt * (uint32_t)sizeof(uint64_t);
+		ctx->res_subidx = 0;
+		ctx->item_hdr_sent = false;
+
+		if (ctx->res_idx >= resp->cnt) {
+			kvfree(ctx->res_buf);
+			ctx->res_buf = NULL;
+			if (ctx->list_cursor.finished)
+				ctx->res_finished = true;
+		}
+	}
+
+	return (int)skb->len;
+}
+
+int ubcore_h2d_show_tpid_list_done(struct netlink_callback *cb)
+{
+	struct ubcore_h2d_genl_ctx *ctx =
+		(struct ubcore_h2d_genl_ctx *)cb->args[CB_ARGS_H2D_CTX];
+
+	if (ctx != NULL) {
+		kvfree(ctx->res_buf);
+		kfree(ctx);
+	}
+	cb->args[CB_ARGS_H2D_CTX] = 0;
+	return 0;
+}
+
+int ubcore_h2d_show_tpid_reuse_start(struct netlink_callback *cb)
+{
+	struct ubcore_h2d_genl_ctx *ctx;
+	int ret;
+
+	ret = ubcore_h2d_start_common(cb, true, false, false);
+	if (ret != 0)
+		return ret;
+
+	ctx = (struct ubcore_h2d_genl_ctx *)cb->args[CB_ARGS_H2D_CTX];
+	ret = ubcore_h2d_tpid_reuse_fetch(ctx);
+	if (ret != 0) {
+		cb->args[CB_ARGS_H2D_CTX] = 0;
+		kfree(ctx);
+	}
+	return ret;
+}
+
+int ubcore_h2d_show_tpid_reuse_dump(struct sk_buff *skb,
+				    struct netlink_callback *cb)
+{
+	struct ubcore_h2d_genl_ctx *ctx =
+		(struct ubcore_h2d_genl_ctx *)cb->args[CB_ARGS_H2D_CTX];
+	const struct ubcore_h2d_hdp_tpid_reuse_resp *resp;
+	const struct ubcore_h2d_hdp_tpid_reuse_item *item;
+	int ret;
+
+	if (ctx == NULL || ctx->res_finished)
+		return 0;
+
+	while (!ctx->res_finished) {
+		if (ctx->res_buf == NULL) {
+			ret = ubcore_h2d_tpid_reuse_fetch(ctx);
+			if (ret != 0)
+				return ret;
+			if (ctx->res_finished)
+				break;	/* empty tail batch */
+		}
+
+		resp = ctx->res_buf;
+		item = (const struct ubcore_h2d_hdp_tpid_reuse_item *)
+			((const uint8_t *)ctx->res_buf + ctx->res_off);
+
+		if (ubcore_h2d_tpid_emit_reuse(skb, cb,
+			UBCORE_CMD_H2D_SHOW_TPID_REUSE,
+			item) != 0)
+			/* skb full: keep position, retry next call */
+			return (int)skb->len;
+
+		ctx->res_idx++;
+		ctx->res_off += (uint32_t)sizeof(*item);
+
+		if (ctx->res_idx >= resp->cnt) {
+			kvfree(ctx->res_buf);
+			ctx->res_buf = NULL;
+			if (ctx->reuse_cursor.finished)
+				ctx->res_finished = true;
+		}
+	}
+
+	return (int)skb->len;
+}
+
+int ubcore_h2d_show_tpid_reuse_done(struct netlink_callback *cb)
+{
+	struct ubcore_h2d_genl_ctx *ctx =
+		(struct ubcore_h2d_genl_ctx *)cb->args[CB_ARGS_H2D_CTX];
+
+	if (ctx != NULL) {
+		kvfree(ctx->res_buf);
+		kfree(ctx);
+	}
+	cb->args[CB_ARGS_H2D_CTX] = 0;
+	return 0;
+}
+
+int ubcore_h2d_set_log_level_ops(struct sk_buff *skb, struct genl_info *info)
+{
+	struct nlattr **attrs;
+	uint32_t npu_id;
+	uint32_t level;
+
+	(void)skb;
+	if (info == NULL || info->attrs == NULL)
+		return -EINVAL;
+
+	attrs = info->attrs;
+	if (attrs[UBCORE_ATTR_NPU_ID] == NULL ||
+	    attrs[UBCORE_ATTR_LOG_LEVEL] == NULL)
+		return -EINVAL;
+
+	npu_id = nla_get_u32(attrs[UBCORE_ATTR_NPU_ID]);
+	level = nla_get_u32(attrs[UBCORE_ATTR_LOG_LEVEL]);
+	if (level >= UBCORE_LOG_LEVEL_MAX)
+		return -EINVAL;
+
+	return ubcore_h2d_set_log_level(npu_id, level);
 }

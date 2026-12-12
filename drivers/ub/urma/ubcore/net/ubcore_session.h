@@ -15,7 +15,11 @@
 #include <ub/urma/ubcore_types.h>
 
 #define UBCORE_DEF_CONN_TIMEOUT 16384
-#define UBCORE_CONN_MAX_TIMEOUT 30000 /* maximum timeout 30s */
+#define UBCORE_CONN_DEFAULT_TIMEOUT 30000 /* default conn timeout 30s */
+/* The h2d write-mode will unregister the resp seg,
+ * if DMA is slow, single TA timeout is 8s, max retry 7 times.
+ * now max timeout only used by h2d_huge_sync_send */
+#define UBCORE_CONN_MAX_TIMEOUT 60000 /* maximum timeout 60s */
 
 struct ubcore_session;
 
