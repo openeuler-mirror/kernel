@@ -2693,21 +2693,35 @@ static int ubcore_add_jetty_to_jetty_grp(struct ubcore_jetty *jetty,
 					 struct ubcore_jetty_group *jetty_grp)
 {
 	uint32_t max_jetty_in_grp;
+	uint32_t free_idx;
 	uint32_t i;
 
 	max_jetty_in_grp = jetty->ub_dev->attr.dev_cap.max_jetty_in_jetty_grp;
 	mutex_lock(&jetty_grp->lock);
+	/* A jetty that is already in the group (e.g. re-activated after deactivation)
+	 * keeps its single slot and is not counted again. The first free slot is only
+	 * recorded here, because the jetty may already occupy a later slot.
+	 */
+	free_idx = max_jetty_in_grp;
 	for (i = 0; i < max_jetty_in_grp; i++) {
-		if (!jetty_grp->jetty[i]) {
-			jetty_grp->jetty[i] = jetty;
-			jetty_grp->jetty_cnt++;
+		if (jetty_grp->jetty[i] == jetty) {
 			mutex_unlock(&jetty_grp->lock);
 			return 0;
 		}
+		if (!jetty_grp->jetty[i] && free_idx == max_jetty_in_grp)
+			free_idx = i;
 	}
+	if (free_idx == max_jetty_in_grp) {
+		mutex_unlock(&jetty_grp->lock);
+		ubcore_log_err_rl("failed to add jetty to jetty_grp.\n");
+		return -EINVAL;
+	}
+
+	jetty_grp->jetty[free_idx] = jetty;
+	jetty_grp->jetty_cnt++;
 	mutex_unlock(&jetty_grp->lock);
-	ubcore_log_err_rl("failed to add jetty to jetty_grp.\n");
-	return -EINVAL;
+
+	return 0;
 }
 
 static int
@@ -3047,7 +3061,8 @@ int ubcore_delete_jetty_batch(struct ubcore_jetty **jetty_arr, int jetty_num,
 
 	for (i = 0; i < jetty_num; ++i) {
 		jetty = jetty_arr[i];
-		if (ubcore_check_jetty_attr(jetty) != 0) {
+		if (ubcore_check_jetty_attr(jetty) != 0 ||
+		    !jetty->ub_dev->ops->destroy_jetty_batch) {
 			*bad_jetty_index = 0;
 			return -EINVAL;
 		}
