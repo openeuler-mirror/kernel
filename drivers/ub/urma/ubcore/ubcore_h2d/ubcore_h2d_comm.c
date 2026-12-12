@@ -125,7 +125,6 @@ static int ubcore_h2d_do_sync_send(struct ubcore_h2d_context *ctx,
 				   void *resp, uint32_t resp_cap,
 				   uint32_t *resp_len, uint32_t timeout)
 {
-	struct ubcore_h2d_session_data *session_data;
 	struct ubcore_session *session;
 	uint16_t resp_msg_type;
 	uint16_t cap;
@@ -154,40 +153,25 @@ static int ubcore_h2d_do_sync_send(struct ubcore_h2d_context *ctx,
 	resp_msg_type = (uint16_t)(hdp_msg_type | 1U);
 	cap = (uint16_t)min_t(uint32_t, resp_cap, (uint32_t)U16_MAX);
 
-	session_data = kzalloc(sizeof(*session_data), GFP_KERNEL);
-	if (session_data == NULL)
-		return -ENOMEM;
-	session_data->dev = ctx->ub_dev;
-	session_data->resp_msg_type = resp_msg_type;
-	session_data->resp = resp;
-	session_data->resp_cap = resp_cap;
-	session_data->resp_len = 0;
-	session_data->status = UBCORE_H2D_STATUS_ETIMEDOUT;
+	resp_cap = min_t(uint32_t, resp_cap, UBCORE_H2D_INLINE_RESP_DATA_LEN);
+	session = ubcore_session_create(ctx->ub_dev, dst_eid,
+					UBCORE_H2D_SESSION_TYPE(resp_msg_type),
+					resp_cap, timeout);
+	if (IS_ERR(session))
+		return PTR_ERR(session);
 
-	session = ubcore_session_create(ctx->ub_dev, session_data, timeout,
-					NULL, NULL);
-	if (session == NULL) {
-		kfree(session_data);
-		return -ENOMEM;
-	}
-	session_data->msn = ubcore_session_get_id(session);
-
-	ret = ubcore_h2d_post_hdp(ctx, dst_eid, UBMAD_GEN_DATA,
-				  hdp_msg_type, session_data->msn, cap, 0, data,
+	ret = ubcore_h2d_post_hdp(ctx, dst_eid, UBMAD_GEN_DATA, hdp_msg_type,
+				  ubcore_session_get_id(session), cap, 0, data,
 				  data_len);
-	if (ret != 0) {
-		/* no response will ever arrive: fail the session at once */
-		ubcore_session_complete(session);
-		ubcore_session_ref_release(session);
+	if (ret) {
+		ubcore_session_cancel(session);
 		return ret;
 	}
-
-	ubcore_session_wait(session);
-
-	*resp_len = session_data->resp_len;
-	ret = ubcore_h2d_status_to_errno(session_data->status);
-
-	ubcore_session_ref_release(session);
+	ret = ubcore_session_wait(session, resp, resp_len);
+	if (*resp_len > resp_cap) {
+		*resp_len = resp_cap;
+		return -EMSGSIZE;
+	}
 	return ret;
 }
 
@@ -209,6 +193,7 @@ int ubcore_h2d_write_sync_send(struct ubcore_h2d_context *ctx,
 			       void *resp, uint32_t resp_cap,
 			       uint32_t *resp_len)
 {
+	/* Allow for DMA retries before unregistering the response segment. */
 	return ubcore_h2d_do_sync_send(ctx, dst_eid, hdp_msg_type, data,
 				       data_len, resp, resp_cap, resp_len,
 				       UBCORE_CONN_MAX_TIMEOUT);

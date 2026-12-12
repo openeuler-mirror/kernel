@@ -169,91 +169,34 @@ static int ubcore_h2d_handle_request(struct ubcore_h2d_context *ctx,
 
 /* Response of an outstanding sync send: complete the session by msn */
 static int ubcore_h2d_handle_response(struct ubcore_h2d_context *ctx,
-				       const void *payload, uint32_t payload_len)
+				      const union ubcore_eid *peer,
+				      const void *payload, uint32_t payload_len)
 {
-	struct ubcore_h2d_session_data *sd;
 	const struct ubcore_h2d_hdp_resp_meta *meta;
 	const struct ubcore_h2d_hdp_base_header *hdr;
-	struct ubcore_session *session;
-	const uint8_t *data;
-	uint16_t msg_type;
-	uint32_t data_len;
-	uint32_t items_len;
-	uint32_t msn;
+	const void *data = NULL;
+	uint32_t size = 0;
+	int result = -EPROTO;
 	int ret;
 
 	ret = ubcore_h2d_hdp_check(payload, payload_len, &hdr);
-	if (ret != 0)
+	if (ret)
 		return ret;
-
-	msg_type = hdr->msg_type;
-	msn = hdr->msn;
-	if ((msg_type & 1U) == 0) {
-		ubcore_log_err_rl("Not a response hdp msg_type: %u.\n", msg_type);
+	if (!(hdr->msg_type & 1U))
 		return -EINVAL;
+
+	if (hdr->length >= sizeof(*meta)) {
+		meta = (const struct ubcore_h2d_hdp_resp_meta *)(hdr + 1);
+		result = ubcore_h2d_status_to_errno(meta->status);
+		data = meta + 1;
+		size = hdr->length - sizeof(*meta);
 	}
 
-	session = ubcore_session_find(msn);
-	if (session == NULL) {
-		/* duplicated or stale response, the session is already gone */
-		ubcore_log_info_rl("Stale h2d resp, msn: %u.\n", msn);
-		return 0;
-	}
-
-	/*
-	 * Claim the completion before touching sd->resp: the timeout path
-	 * (or a duplicate response completing the session first) wakes the
-	 * caller, which then frees the resp buffer. Only the winner of this
-	 * race may write sd->resp while the caller is still blocked on
-	 * session_wait; the loser drops the message.
-	 */
-	if (!ubcore_session_try_complete(session)) {
-		ubcore_log_info_rl("h2d resp raced with session end, msn: %u.\n",
-				   msn);
-		ubcore_session_ref_release(session);
-		return 0;
-	}
-
-	sd = (struct ubcore_h2d_session_data *)ubcore_session_get_data(session);
-	if (sd->dev != ctx->ub_dev || sd->resp_msg_type != msg_type) {
-		/* msn collision or a misbehaving peer: fail the sender */
-		ubcore_log_err_rl("h2d resp mismatch, msg_type: %u, msn: %u.\n",
-			       msg_type, msn);
-		sd->status = UBCORE_H2D_STATUS_EPROTO;
-		sd->resp_len = 0;
-		goto complete;
-	}
-
-	data_len = hdr->length;
-	if (data_len < (uint32_t)sizeof(*meta)) {
-		sd->status = UBCORE_H2D_STATUS_EPROTO;
-		sd->resp_len = 0;
-		goto complete;
-	}
-
-	meta = (const struct ubcore_h2d_hdp_resp_meta *)(hdr + 1);
-	data = (const uint8_t *)(hdr + 1) + sizeof(*meta);
-	items_len = data_len - (uint32_t)sizeof(*meta);
-	sd->status = meta->status;
-
-	if (items_len > sd->resp_cap) {
-		/* the peer sent more than the caller can take: truncate */
-		ubcore_log_err_rl("h2d resp truncated, items: %u, cap: %u.\n",
-			       items_len, sd->resp_cap);
-		if (sd->resp != NULL && sd->resp_cap != 0)
-			(void)memcpy(sd->resp, data, sd->resp_cap);
-		sd->resp_len = sd->resp_cap;
-		sd->status = UBCORE_H2D_STATUS_EMSGSIZE;
-	} else {
-		if (items_len != 0 && sd->resp != NULL)
-			(void)memcpy(sd->resp, data, items_len);
-		sd->resp_len = items_len;
-	}
-
-complete:
-	ubcore_session_finish_complete(session);
-	ubcore_session_ref_release(session);
-	return 0;
+	ret = ubcore_session_complete(ctx->ub_dev, hdr->msn, peer,
+				      UBCORE_H2D_SESSION_TYPE(hdr->msg_type),
+				      result, data, size);
+	/* Duplicate and late responses no longer have a pending sender. */
+	return ret == -ENOENT || ret == -ETIMEDOUT ? 0 : ret;
 }
 
 static const struct ubmad_jetty_cfg g_ubcore_h2d_jetty_cfg[] = {
@@ -356,8 +299,8 @@ static int ubcore_h2d_recv_handler(struct ubmad_agent *agent,
 		break;
 	case UBMAD_GEN_RESP:
 		/* response of an outstanding host sync send */
-		ret = ubcore_h2d_handle_response(ctx, payload,
-						 recv_cr->payload_len);
+		ret = ubcore_h2d_handle_response(ctx, &recv_cr->cr->remote_id.eid,
+						payload, recv_cr->payload_len);
 		break;
 	default:
 		ubcore_log_err_rl("Invalid h2d ubmad msg_type: %u.\n",

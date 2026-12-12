@@ -105,17 +105,4 @@ struct ubcore_h2d_route {
 	bool valid;			/* slot in use */
 };
 
-/* Per ubcore_session data of one sync send, freed by kfree on the last ref */
-struct ubcore_h2d_session_data {
-	struct ubcore_device *dev;	/* local dev the request was sent through */
-	uint32_t msn;			/* == ubcore_session_get_id() */
-	uint16_t resp_msg_type;		/* expected hdp msg type of the response */
-	uint16_t reserved;
-	uint32_t status;		/* UBCORE_H2D_STATUS_*, ETIMEDOUT until
-					 * a valid response arrives */
-	void *resp;			/* caller buffer for the response data area */
-	uint32_t resp_cap;		/* byte capacity of resp */
-	uint32_t resp_len;		/* copied bytes of the response data area */
-};
-
 #endif /* UBCORE_H2D_TYPES_H */
