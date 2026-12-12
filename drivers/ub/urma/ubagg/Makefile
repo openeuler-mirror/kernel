@@ -5,12 +5,10 @@
 #
 ccflags-y += -I$(src)
 
-ubagg-objs := ubagg_bitmap.o \
-ubagg_log.o \
+ubagg-objs := ubagg_log.o \
 ubagg_dfx.o \
 ubagg_msg.o \
 ubagg_seg.o \
-ubagg_hash_table.o \
 ubagg_ioctl.o \
 ubagg_topo_info.o \
 ubagg_device.o \

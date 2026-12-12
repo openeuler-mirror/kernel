@@ -21,14 +21,13 @@
 #include "ubagg_log.h"
 #include "ubagg_jetty.h"
 #include "ubagg_seg.h"
-#include "ubagg_bitmap.h"
-#include "ubagg_hash_table.h"
 #include "ubagg_device.h"
 
 #include "ubagg_ioctl.h"
 
 #define UBAGG_DEV_NAME_PREFIX "bonding_dev_"
 #define UBAGG_DEV_ID_NUM 8192
+#define UBAGG_AUTO_ID_MIN 1025
 
 struct seg_info_req {
 	struct ubcore_ubva ubva;
@@ -228,55 +227,13 @@ static int ubagg_get_topo_by_eid_user_ctl(struct ubcore_user_ctl *user_ctl)
 	return 0;
 }
 
-static int ubagg_get_jfr_id(struct ubcore_device *dev,
-			    struct ubcore_user_ctl *user_ctl)
-{
-	struct ubagg_device *ubagg_dev = to_ubagg_dev(dev);
-	uint32_t id;
-	int ret;
-
-	if ((ubagg_dev == NULL) || (ubagg_dev->jfr_bitmap == NULL)) {
-		ubagg_log_err("ubagg_dev->jfr_bitmap NULL");
-		return -1;
-	}
-	id = ubagg_bitmap_alloc_idx(ubagg_dev->jfr_bitmap);
-	ret = copy_to_user((void __user *)user_ctl->out.addr, (void *)&id,
-			   sizeof(uint32_t));
-	if (ret != 0) {
-		ubagg_log_err("copy to user fail, ret:%d", ret);
-		return -EFAULT;
-	}
-	return ret;
-}
-
-static int ubagg_get_jetty_id(struct ubcore_device *dev,
-			      struct ubcore_user_ctl *user_ctl)
-{
-	struct ubagg_device *ubagg_dev = to_ubagg_dev(dev);
-	uint32_t id;
-	int ret;
-
-	if ((ubagg_dev == NULL) || (ubagg_dev->jetty_bitmap == NULL)) {
-		ubagg_log_err("ubagg_dev->jfr_bitmap NULL");
-		return -EINVAL;
-	}
-	id = ubagg_bitmap_alloc_idx(ubagg_dev->jetty_bitmap);
-	ret = copy_to_user((void __user *)user_ctl->out.addr, (void *)&id,
-			   sizeof(uint32_t));
-	if (ret != 0) {
-		ubagg_log_err("copy to user fail, ret:%d", ret);
-		return -EFAULT;
-	}
-	return ret;
-}
-
 static int ubagg_get_rjetty(struct ubcore_device *dev,
 			    struct ubcore_user_ctl *user_ctl)
 {
 	struct ubagg_device *ubagg_dev = to_ubagg_dev(dev);
 	struct ubagg_jetty_id jetty_id;
-	struct ubagg_hash_table *ht = NULL;
-	struct ubagg_jetty_hash_node *node = NULL;
+	struct xarray *xa;
+	struct ubagg_jetty *node = NULL;
 	struct ubagg_jetty_exchange_info *jetty_info = NULL;
 	bool (*connected)[UBAGG_DEV_MAX_NUM] = NULL;
 	char *out_buf = NULL;
@@ -311,7 +268,7 @@ static int ubagg_get_rjetty(struct ubcore_device *dev,
 	out_size = sizeof(struct ubagg_jetty_exchange_info) +
 		   sizeof(bool) * UBAGG_DEV_MAX_NUM * UBAGG_DEV_MAX_NUM;
 
-	ht = &ubagg_dev->ubagg_ht[UBAGG_HT_JETTY_HT];
+	xa = &ubagg_dev->jetty_xa;
 
 	out_buf = kzalloc(out_size, GFP_KERNEL);
 	if (out_buf == NULL) {
@@ -324,21 +281,21 @@ static int ubagg_get_rjetty(struct ubcore_device *dev,
 	connected = (bool (*)[UBAGG_DEV_MAX_NUM])
 		(out_buf + sizeof(struct ubagg_jetty_exchange_info));
 
-	spin_lock(&ht->lock);
-	node = ubagg_hash_table_lookup_nolock(ht, jetty_id.id, &jetty_id.id);
+	xa_lock(xa);
+	node = xa_load(xa, jetty_id.id);
 	if (node == NULL) {
-		spin_unlock(&ht->lock);
+		xa_unlock(xa);
 		ubagg_log_err("Failed to find jetty, id:%u.\n", jetty_id.id);
 		kfree(out_buf);
 		return -ENOENT;
 	}
 	if (node->base.uctx != user_ctl->uctx) {
-		spin_unlock(&ht->lock);
+		xa_unlock(xa);
 		kfree(out_buf);
 		return -EACCES;
 	}
 	*jetty_info = node->ex_info;
-	spin_unlock(&ht->lock);
+	xa_unlock(xa);
 
 	ret = find_linked_port(&jetty_id.eid, connected);
 	if (ret != 0) {
@@ -371,8 +328,8 @@ static int ubagg_get_seg_ctx(struct ubcore_device *dev,
 {
 	struct ubagg_device *ubagg_dev = to_ubagg_dev(dev);
 	struct ubagg_seg_info seg;
-	struct ubagg_hash_table *ht = NULL;
-	struct ubagg_seg_hash_node *node = NULL;
+	struct xarray *xa;
+	struct ubagg_seg *node = NULL;
 	struct ubagg_seg_exchange_info *seg_info = NULL;
 	bool (*connected)[UBAGG_DEV_MAX_NUM] = NULL;
 	char *out_buf = NULL;
@@ -408,7 +365,7 @@ static int ubagg_get_seg_ctx(struct ubcore_device *dev,
 	out_size = sizeof(struct ubagg_seg_exchange_info) +
 		   sizeof(bool) * UBAGG_DEV_MAX_NUM * UBAGG_DEV_MAX_NUM;
 
-	ht = &ubagg_dev->ubagg_ht[UBAGG_HT_SEGMENT_HT];
+	xa = &ubagg_dev->seg_xa;
 
 	out_buf = kzalloc(out_size, GFP_KERNEL);
 	if (out_buf == NULL) {
@@ -421,18 +378,18 @@ static int ubagg_get_seg_ctx(struct ubcore_device *dev,
 	connected = (bool (*)[UBAGG_DEV_MAX_NUM])
 		(out_buf + sizeof(struct ubagg_seg_exchange_info));
 
-	spin_lock(&ht->lock);
-	node = ubagg_hash_table_lookup_nolock(ht, seg.token_id, &seg.token_id);
+	xa_lock(xa);
+	node = xa_load(xa, seg.token_id);
 	if (node != NULL) {
-		if (node->ubagg_seg.uctx != user_ctl->uctx) {
-			spin_unlock(&ht->lock);
+		if (node->base.uctx != user_ctl->uctx) {
+			xa_unlock(xa);
 			kfree(out_buf);
 			return -EACCES;
 		}
 		*seg_info = node->ex_info;
 		found = true;
 	}
-	spin_unlock(&ht->lock);
+	xa_unlock(xa);
 
 	if (!found) {
 		ubagg_log_err("Failed to find seg, token:%u.\n", seg.token_id);
@@ -525,12 +482,6 @@ static int ubagg_user_ctl(struct ubcore_device *dev, struct ubcore_user_ctl *use
 	case GET_TOPO_INFO:
 		ret = ubagg_get_topo_info(dev, user_ctl);
 		break;
-	case GET_JFR_ID:
-		ret = ubagg_get_jfr_id(dev, user_ctl);
-		break;
-	case GET_JETTY_ID:
-		ret = ubagg_get_jetty_id(dev, user_ctl);
-		break;
 	case GET_RJETTY:
 		ret = ubagg_get_rjetty(dev, user_ctl);
 		break;
@@ -564,6 +515,19 @@ static int ubagg_query_device_attr(struct ubcore_device *dev,
 	return 0;
 }
 
+/* JFR and Jetty share the same automatic range; lower IDs are explicit. */
+static int insert_jetty_id(struct xarray *xa, u32 *id, u32 *next,
+			   u32 requested, void *entry)
+{
+	if (requested) {
+		*id = requested;
+		return xa_insert(xa, requested, entry, GFP_KERNEL);
+	}
+
+	return xa_alloc_cyclic(xa, id, entry, XA_LIMIT(UBAGG_AUTO_ID_MIN, U16_MAX),
+			       next, GFP_KERNEL);
+}
+
 static struct ubcore_jfc *
 ubagg_create_jfc(struct ubcore_device *ub_dev,
 		 struct ubcore_jfc_cfg *cfg,
@@ -571,69 +535,41 @@ ubagg_create_jfc(struct ubcore_device *ub_dev,
 {
 	struct ubagg_device *ubagg_dev =
 		ubagg_container_of(ub_dev, struct ubagg_device, ub_dev);
-	struct ubagg_hash_table *ubagg_jfc_ht = NULL;
-	struct ubagg_jfc *tmp_jfc = NULL;
 	struct ubagg_jfc *jfc;
-	int id;
+	int ret;
 
 	if (ubagg_dev == NULL || ub_dev == NULL || cfg == NULL ||
 	    udata == NULL || udata->uctx == NULL)
 		return NULL;
 
-	jfc = kzalloc(sizeof(struct ubagg_jfc), GFP_KERNEL);
+	jfc = kzalloc(sizeof(*jfc), GFP_KERNEL);
 	if (jfc == NULL)
 		return NULL;
 	jfc->base.jfc_cfg.depth = cfg->depth;
-	spin_lock(&ubagg_dev->jfc_bitmap->lock);
-	id = ubagg_bitmap_alloc_idx_from_offset_nolock(
-		ubagg_dev->jfc_bitmap, ubagg_dev->jfc_bitmap->alloc_idx);
-	if (id == -1) {
-		spin_unlock(&ubagg_dev->jfc_bitmap->lock);
-		ubagg_log_err("failed to alloc jfc_id");
-		kfree(jfc);
-		return NULL;
-	}
-
-	jfc->base.id = id;
-	jfc->token_id = (uint32_t)id;
-	ubagg_dev->jfc_bitmap->alloc_idx =
-		(jfc->base.id + 1) % UBAGG_BITMAP_MAX_SIZE;
-	spin_unlock(&ubagg_dev->jfc_bitmap->lock);
-
 	if (udata != NULL && udata->udrv_data != NULL &&
 	    udata->udrv_data->in_addr != 0 &&
 	    udata->udrv_data->in_len >= sizeof(struct ubagg_jetty_id)) {
 		if (copy_from_user(jfc->slaves,
 				   (void __user *)udata->udrv_data->in_addr,
 				   min(udata->udrv_data->in_len,
-				       sizeof(jfc->slaves))) != 0)
+				       sizeof(jfc->slaves))) != 0) {
 			ubagg_log_err("ubagg jfc fail to copy from user.\n");
+			kfree(jfc);
+			return ERR_PTR(-EFAULT);
+		}
 	}
 
-	ubagg_jfc_ht = &ubagg_dev->ubagg_ht[UBAGG_HT_JFC_HT];
-	spin_lock(&ubagg_jfc_ht->lock);
-	tmp_jfc = ubagg_hash_table_lookup_nolock(ubagg_jfc_ht, (uint32_t)id, &id);
-	if (tmp_jfc != NULL) {
-
-		ubagg_hash_table_remove_nolock(ubagg_jfc_ht, &tmp_jfc->hnode);
-		spin_unlock(&ubagg_jfc_ht->lock);
-		ubagg_log_err("jfc id:%u already exists.\n", id);
-		kfree(tmp_jfc);
-		goto FREE_JFC;
+	ret = xa_alloc_cyclic(&ubagg_dev->jfc_xa, &jfc->base.id, jfc,
+			      xa_limit_16b, &ubagg_dev->next_jfc, GFP_KERNEL);
+	if (ret < 0) {
+		ubagg_log_err("failed to allocate JFC ID: %d\n", ret);
+		kfree(jfc);
+		return NULL;
 	}
-
-	ubagg_hash_table_add_nolock(ubagg_jfc_ht, &jfc->hnode, (uint32_t)id);
-	spin_unlock(&ubagg_jfc_ht->lock);
 
 	ubagg_log_info("ubagg jfc created successfully, id: %u.\n",
 		       jfc->base.id);
 	return &jfc->base;
-
-FREE_JFC:
-	kfree(jfc);
-	(void)ubagg_bitmap_free_idx(ubagg_dev->jfc_bitmap, id);
-	ubagg_log_err("ubagg fail to create jfc.\n");
-	return NULL;
 }
 
 static int ubagg_destroy_jfc(struct ubcore_jfc *jfc)
@@ -648,9 +584,7 @@ static int ubagg_destroy_jfc(struct ubcore_jfc *jfc)
 	ubagg_jfc = ubagg_container_of(jfc, struct ubagg_jfc, base);
 
 	id = jfc->id;
-	ubagg_hash_table_remove(&ubagg_dev->ubagg_ht[UBAGG_HT_JFC_HT],
-				 &ubagg_jfc->hnode);
-	(void)ubagg_bitmap_free_idx(ubagg_dev->jfc_bitmap, id);
+	xa_erase(&ubagg_dev->jfc_xa, id);
 	kfree(ubagg_jfc);
 	ubagg_log_info("ubagg jfc destroyed successfully, id: %u.\n", id);
 	return 0;
@@ -663,38 +597,22 @@ ubagg_create_jfs(struct ubcore_device *ub_dev,
 {
 	struct ubagg_device *ubagg_dev =
 		ubagg_container_of(ub_dev, struct ubagg_device, ub_dev);
-	struct ubagg_hash_table *ubagg_jfs_ht = NULL;
-	struct ubagg_jfs *tmp_jfs = NULL;
 	struct ubagg_jfs *jfs;
-	int id;
+	int ret;
 
 	if (ub_dev == NULL || cfg == NULL || udata == NULL ||
 	    udata->uctx == NULL)
 		return NULL;
-	spin_lock(&ubagg_dev->jfs_bitmap->lock);
-	id = ubagg_bitmap_alloc_idx_from_offset_nolock(
-		ubagg_dev->jfs_bitmap, ubagg_dev->jfs_bitmap->alloc_idx);
-	if (id == -1) {
-		spin_unlock(&ubagg_dev->jfs_bitmap->lock);
-		ubagg_log_err("failed to alloc jfs_id: id has been used up.\n");
-		return NULL;
-	}
-	ubagg_dev->jfs_bitmap->alloc_idx = (id + 1) % UBAGG_BITMAP_MAX_SIZE;
-	spin_unlock(&ubagg_dev->jfs_bitmap->lock);
 
-	jfs = kzalloc(sizeof(struct ubagg_jfs), GFP_KERNEL);
-	if (IS_ERR_OR_NULL(jfs)) {
-		(void)ubagg_bitmap_free_idx(ubagg_dev->jfs_bitmap, id);
+	jfs = kzalloc(sizeof(*jfs), GFP_KERNEL);
+	if (!jfs)
 		return NULL;
-	}
 
 	jfs->base.jfs_cfg.depth = cfg->depth;
 	jfs->base.jfs_cfg.max_sge = cfg->max_sge;
 	jfs->base.jfs_cfg.max_rsge = cfg->max_rsge;
 	jfs->base.jfs_cfg.max_inline_data = cfg->max_inline_data;
 	jfs->base.jfs_cfg.trans_mode = cfg->trans_mode;
-	jfs->base.jfs_id.id = id;
-	jfs->token_id = (uint32_t)id;
 
 	if (udata != NULL && udata->udrv_data != NULL &&
 	    udata->udrv_data->in_addr != 0 &&
@@ -702,33 +620,25 @@ ubagg_create_jfs(struct ubcore_device *ub_dev,
 		if (copy_from_user(jfs->slaves,
 				   (void __user *)udata->udrv_data->in_addr,
 				   min(udata->udrv_data->in_len,
-				       sizeof(jfs->slaves))) != 0)
+				       sizeof(jfs->slaves))) != 0) {
 			ubagg_log_err("ubagg jfs fail to copy from user.\n");
+			kfree(jfs);
+			return ERR_PTR(-EFAULT);
+		}
 	}
 
-	ubagg_jfs_ht = &ubagg_dev->ubagg_ht[UBAGG_HT_JFS_HT];
-	spin_lock(&ubagg_jfs_ht->lock);
-	tmp_jfs = ubagg_hash_table_lookup_nolock(ubagg_jfs_ht, (uint32_t)id, &id);
-	if (tmp_jfs != NULL) {
-		ubagg_hash_table_remove_nolock(ubagg_jfs_ht, &tmp_jfs->hnode);
-		spin_unlock(&ubagg_jfs_ht->lock);
-		ubagg_log_err("jfs id:%u already exists.\n", id);
-		kfree(tmp_jfs);
-		goto FREE_JFS;
+	ret = xa_alloc_cyclic(&ubagg_dev->jfs_xa, &jfs->base.jfs_id.id, jfs,
+			      XA_LIMIT(1, U16_MAX), &ubagg_dev->next_jfs,
+			      GFP_KERNEL);
+	if (ret < 0) {
+		ubagg_log_err("failed to allocate JFS ID: %d\n", ret);
+		kfree(jfs);
+		return NULL;
 	}
-
-	ubagg_hash_table_add_nolock(ubagg_jfs_ht, &jfs->hnode, (uint32_t)id);
-	spin_unlock(&ubagg_jfs_ht->lock);
 
 	ubagg_log_info("ubagg create jfs successfully, id: %u.\n",
 		       jfs->base.jfs_id.id);
 	return &jfs->base;
-
-FREE_JFS:
-	kfree(jfs);
-	(void)ubagg_bitmap_free_idx(ubagg_dev->jfs_bitmap, id);
-	ubagg_log_err("ubagg fail to create jfs.\n");
-	return NULL;
 }
 
 static int ubagg_destroy_jfs(struct ubcore_jfs *jfs)
@@ -742,9 +652,7 @@ static int ubagg_destroy_jfs(struct ubcore_jfs *jfs)
 	ubagg_dev = (struct ubagg_device *)jfs->ub_dev;
 	ubagg_jfs = ubagg_container_of(jfs, struct ubagg_jfs, base);
 	id = jfs->jfs_id.id;
-	ubagg_hash_table_remove(&ubagg_dev->ubagg_ht[UBAGG_HT_JFS_HT],
-				 &ubagg_jfs->hnode);
-	(void)ubagg_bitmap_free_idx(ubagg_dev->jfs_bitmap, id);
+	xa_erase(&ubagg_dev->jfs_xa, id);
 	kfree(ubagg_jfs);
 	ubagg_log_info("ubagg destroy jfs_ctx successfully, id: %u.\n", id);
 	return 0;
@@ -757,83 +665,42 @@ ubagg_create_jfr(struct ubcore_device *ub_dev,
 {
 	struct ubagg_device *ubagg_dev =
 		ubagg_container_of(ub_dev, struct ubagg_device, ub_dev);
-	struct ubagg_hash_table *ubagg_jfr_ht = NULL;
-	struct ubagg_jfr_hash_node *tmp_jfr = NULL;
-	struct ubagg_jfr_hash_node *jfr = NULL;
+	struct ubagg_jfr *jfr = NULL;
 	int ret = 0;
-	int id;
 
 	if (ub_dev == NULL || cfg == NULL || udata == NULL ||
-	    udata->uctx == NULL || cfg->id >= UBAGG_BITMAP_MAX_SIZE)
+	    !udata->uctx || !udata->udrv_data || cfg->id > U16_MAX)
 		return NULL;
 
-	id = cfg->id;
-	if (id == 0) {
-		spin_lock(&ubagg_dev->jfr_bitmap->lock);
-		id = ubagg_bitmap_alloc_idx_from_offset_nolock(
-			ubagg_dev->jfr_bitmap,
-			ubagg_dev->jfr_bitmap->alloc_idx);
-		if (id == -1) {
-			spin_unlock(&ubagg_dev->jfr_bitmap->lock);
-			ubagg_log_err(
-				"failed to alloc jfr_id: id has been used up.\n");
-			return NULL;
-		}
-		ubagg_dev->jfr_bitmap->alloc_idx =
-			(id + 1) % UBAGG_BITMAP_MAX_SIZE == 0 ?
-				      UBAGG_BITMAP_OFFSET :
-				      (id + 1) % UBAGG_BITMAP_MAX_SIZE;
-		spin_unlock(&ubagg_dev->jfr_bitmap->lock);
-	} else {
-		if (ubagg_bitmap_use_id(ubagg_dev->jfr_bitmap, id) != 0) {
-			ubagg_log_err(
-				"failed to alloc jfr_id: id has been set.\n");
-			return NULL;
-		}
-	}
-
-	if (id == -1) {
-		ubagg_log_err("failed to alloc jfr_id: id has been used up.\n");
+	jfr = kzalloc(sizeof(*jfr), GFP_KERNEL);
+	if (!jfr)
 		return NULL;
-	}
-
-	jfr = kzalloc(sizeof(struct ubagg_jfr_hash_node), GFP_KERNEL);
-	if (jfr == NULL)
-		goto FREE_ID;
 
 	jfr->base.jfr_cfg.depth = cfg->depth;
 	jfr->base.jfr_cfg.max_sge = cfg->max_sge;
-	jfr->base.jfr_id.id = id;
-	jfr->token_id = id;
 
 	if (udata->udrv_data->in_len > sizeof(jfr->ex_info) ||
 	    (udata->udrv_data->in_addr == 0 && udata->udrv_data->in_len != 0)) {
-		ubagg_log_err(
-			"invalid udrv_data in_addr or in_len.\n");
+		ubagg_log_err("Invalid JFR udrv_data address or length, ID: %u\n",
+			      cfg->id);
 		goto FREE_JFR;
 	}
 	ret = copy_from_user(&jfr->ex_info,
 			     (void __user *)udata->udrv_data->in_addr,
 			     udata->udrv_data->in_len);
 	if (ret != 0) {
-		ubagg_log_err("ubagg fail to copy from user, ret:%d.\n", ret);
+		ubagg_log_err("Failed to copy JFR data, ID: %u, uncopied bytes: %d\n",
+			      cfg->id, ret);
 		goto FREE_JFR;
 	}
 
-	ubagg_jfr_ht = &ubagg_dev->ubagg_ht[UBAGG_HT_JFR_HT];
-	spin_lock(&ubagg_jfr_ht->lock);
-	tmp_jfr = ubagg_hash_table_lookup_nolock(ubagg_jfr_ht, id, &id);
-	if (tmp_jfr != NULL) {
-		ubagg_log_err("id:%u already exists.\n", id);
-		// should remove it
-		ubagg_hash_table_remove_nolock(ubagg_jfr_ht, &tmp_jfr->hnode);
-		spin_unlock(&ubagg_jfr_ht->lock);
-		kfree(tmp_jfr);
+	ret = insert_jetty_id(&ubagg_dev->jfr_xa, &jfr->base.jfr_id.id,
+			      &ubagg_dev->next_jfr, cfg->id, jfr);
+	if (ret < 0) {
+		ubagg_log_err("Failed to allocate JFR ID, ID: %u, ret: %d\n",
+			      cfg->id, ret);
 		goto FREE_JFR;
 	}
-
-	ubagg_hash_table_add_nolock(ubagg_jfr_ht, &jfr->hnode, id);
-	spin_unlock(&ubagg_jfr_ht->lock);
 
 	ubagg_log_info("ubagg create jfr_ctx successfully, id: %u.\n",
 		       jfr->base.jfr_id.id);
@@ -841,27 +708,21 @@ ubagg_create_jfr(struct ubcore_device *ub_dev,
 
 FREE_JFR:
 	kfree(jfr);
-FREE_ID:
-	(void)ubagg_bitmap_free_idx(ubagg_dev->jfr_bitmap, id);
-
-	ubagg_log_err("ubagg fail to create jfr.\n");
 	return NULL;
 }
 
 static int ubagg_destroy_jfr(struct ubcore_jfr *jfr)
 {
 	struct ubagg_device *ubagg_dev;
-	struct ubagg_jfr_hash_node *ubagg_jfr;
+	struct ubagg_jfr *ubagg_jfr;
 	int id;
 
 	if (jfr == NULL || jfr->ub_dev == NULL || jfr->uctx == NULL)
 		return -EINVAL;
 	ubagg_dev = (struct ubagg_device *)jfr->ub_dev;
-	ubagg_jfr = ubagg_container_of(jfr, struct ubagg_jfr_hash_node, base);
+	ubagg_jfr = ubagg_container_of(jfr, struct ubagg_jfr, base);
 	id = jfr->jfr_id.id;
-	ubagg_hash_table_remove(&ubagg_dev->ubagg_ht[UBAGG_HT_JFR_HT],
-				&ubagg_jfr->hnode);
-	(void)ubagg_bitmap_free_idx(ubagg_dev->jfr_bitmap, id);
+	xa_erase(&ubagg_dev->jfr_xa, id);
 	kfree(ubagg_jfr);
 	ubagg_log_info("ubagg destroy jfr_ctx successfully, id: %u.\n", id);
 	return 0;
@@ -874,83 +735,41 @@ ubagg_create_jetty(struct ubcore_device *dev,
 {
 	struct ubagg_device *ubagg_dev =
 		ubagg_container_of(dev, struct ubagg_device, ub_dev);
-	struct ubagg_hash_table *ubagg_jetty_ht = NULL;
-	struct ubagg_jetty_hash_node *tmp_jetty = NULL;
-	struct ubagg_jetty_hash_node *jetty = NULL;
+	struct ubagg_jetty *jetty = NULL;
 	int ret;
-	int id;
 
 	if (dev == NULL || cfg == NULL || udata == NULL ||
-	    cfg->id >= UBAGG_BITMAP_MAX_SIZE)
+	    !udata->udrv_data || cfg->id > U16_MAX)
 		return NULL;
 
-	id = cfg->id;
-	if (id == 0) {
-		spin_lock(&ubagg_dev->jetty_bitmap->lock);
-		id = ubagg_bitmap_alloc_idx_from_offset_nolock(
-			ubagg_dev->jetty_bitmap,
-			ubagg_dev->jetty_bitmap->alloc_idx);
-		ubagg_log_info("jetty alloc bitmap, idx = %d\n", id);
-		if (id <= 0) {
-			spin_unlock(&ubagg_dev->jetty_bitmap->lock);
-			ubagg_log_err("failed to alloc jetty_id.\n");
-			return NULL;
-		}
-		ubagg_dev->jetty_bitmap->alloc_idx =
-			(id + 1) % UBAGG_BITMAP_MAX_SIZE == 0 ?
-				      UBAGG_BITMAP_OFFSET :
-				      (id + 1) % UBAGG_BITMAP_MAX_SIZE;
-		spin_unlock(&ubagg_dev->jetty_bitmap->lock);
-	} else {
-		if (ubagg_bitmap_use_id(ubagg_dev->jetty_bitmap, id) != 0) {
-			ubagg_log_err(
-				"failed to alloc jetty_id: id has been set.\n");
-			return NULL;
-		}
-	}
-
-	if (id == -1) {
-		ubagg_log_err(
-			"failed to alloc jetty_id: id has been used up.\n");
+	jetty = kzalloc(sizeof(*jetty), GFP_KERNEL);
+	if (!jetty)
 		return NULL;
-	}
-
-	jetty = kzalloc(sizeof(struct ubagg_jetty_hash_node), GFP_KERNEL);
-	if (jetty == NULL)
-		goto FREE_ID;
 
 	jetty->base.jetty_cfg = *cfg;
-	jetty->base.jetty_id.id = id;
-	jetty->token_id = id;
+	jetty->base.uctx = udata->uctx;
 	if (udata->udrv_data->in_len > sizeof(jetty->ex_info) ||
 	    (udata->udrv_data->in_addr == 0 && udata->udrv_data->in_len != 0)) {
-		ubagg_log_err(
-			"invalid udrv_data in_addr or in_len.\n");
+		ubagg_log_err("Invalid Jetty udrv_data address or length, ID: %u\n",
+			      cfg->id);
 		goto FREE_JETTY;
 	}
 	ret = copy_from_user(&jetty->ex_info,
 			     (void __user *)udata->udrv_data->in_addr,
 			     udata->udrv_data->in_len);
 	if (ret != 0) {
-		ubagg_log_err("ubagg fail to copy from user, ret:%d.\n", ret);
+		ubagg_log_err("Failed to copy Jetty data, ID: %u, uncopied bytes: %d\n",
+			      cfg->id, ret);
 		goto FREE_JETTY;
 	}
 
-	ubagg_jetty_ht = &ubagg_dev->ubagg_ht[UBAGG_HT_JETTY_HT];
-	spin_lock(&ubagg_jetty_ht->lock);
-	tmp_jetty = ubagg_hash_table_lookup_nolock(ubagg_jetty_ht, id, &id);
-	if (tmp_jetty != NULL) {
-		ubagg_log_err("id:%u already exists.\n", id);
-		// should remove it
-		ubagg_hash_table_remove_nolock(ubagg_jetty_ht,
-					       &tmp_jetty->hnode);
-		spin_unlock(&ubagg_jetty_ht->lock);
-		kfree(tmp_jetty);
+	ret = insert_jetty_id(&ubagg_dev->jetty_xa, &jetty->base.jetty_id.id,
+			      &ubagg_dev->next_jetty, cfg->id, jetty);
+	if (ret < 0) {
+		ubagg_log_err("Failed to allocate Jetty ID, ID: %u, ret: %d\n",
+			      cfg->id, ret);
 		goto FREE_JETTY;
 	}
-
-	ubagg_hash_table_add_nolock(ubagg_jetty_ht, &jetty->hnode, id);
-	spin_unlock(&ubagg_jetty_ht->lock);
 
 	ubagg_log_info("ubagg create jetty_ctx successfully, jetty_id: %d\n",
 		       jetty->base.jetty_id.id);
@@ -958,28 +777,22 @@ ubagg_create_jetty(struct ubcore_device *dev,
 
 FREE_JETTY:
 	kfree(jetty);
-FREE_ID:
-	(void)ubagg_bitmap_free_idx(ubagg_dev->jetty_bitmap, id);
-
-	ubagg_log_err("ubagg fail to create jetty_ctx.\n");
 	return NULL;
 }
 
 static int ubagg_destroy_jetty(struct ubcore_jetty *jetty)
 {
-	struct ubagg_jetty_hash_node *ubagg_jetty;
+	struct ubagg_jetty *ubagg_jetty;
 	struct ubagg_device *ubagg_dev;
 	int id;
 
-	if (jetty == NULL)
+	if (!jetty || !jetty->ub_dev)
 		return -EINVAL;
 	ubagg_dev = (struct ubagg_device *)jetty->ub_dev;
 	ubagg_jetty =
-		ubagg_container_of(jetty, struct ubagg_jetty_hash_node, base);
+		ubagg_container_of(jetty, struct ubagg_jetty, base);
 	id = jetty->jetty_id.id;
-	ubagg_hash_table_remove(&ubagg_dev->ubagg_ht[UBAGG_HT_JETTY_HT],
-				&ubagg_jetty->hnode);
-	(void)ubagg_bitmap_free_idx(ubagg_dev->jetty_bitmap, id);
+	xa_erase(&ubagg_dev->jetty_xa, id);
 	kfree(ubagg_jetty);
 	ubagg_log_info("ubagg destroy jetty successfully, id: %u.\n", id);
 	return 0;

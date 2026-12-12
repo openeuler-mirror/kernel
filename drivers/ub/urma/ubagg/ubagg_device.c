@@ -16,9 +16,7 @@
 #include <ub/urma/ubcore_api.h>
 #include <ub/urma/ubcore_uapi.h>
 
-#include "ubagg_bitmap.h"
 #include "ubagg_device.h"
-#include "ubagg_hash_table.h"
 #include "ubagg_ioctl.h"
 #include "ubagg_log.h"
 #include "ubagg_session.h"
@@ -30,43 +28,26 @@ static DEFINE_SPINLOCK(g_ubagg_dev_list_lock);
 /* Serialize registration and teardown; lookups take only the list lock. */
 static DEFINE_MUTEX(g_ubagg_dev_mutex);
 
-static struct ubagg_ht_param g_ubagg_ht_params[] = {
-	[UBAGG_HT_SEGMENT_HT] = { UBAGG_BITMAP_SIZE,
-				  sizeof(struct ubagg_seg_hash_node) -
-					  sizeof(struct hlist_node),
-				  sizeof(struct ubcore_target_seg),
-				  sizeof(uint32_t) },
-	[UBAGG_HT_JETTY_HT] = { UBAGG_BITMAP_SIZE,
-				sizeof(struct ubagg_jetty_hash_node) -
-					sizeof(struct hlist_node),
-				sizeof(struct ubcore_jetty), sizeof(uint32_t) },
-	[UBAGG_HT_JFR_HT] = { UBAGG_BITMAP_SIZE,
-			      sizeof(struct ubagg_jfr_hash_node) -
-				      sizeof(struct hlist_node),
-			      sizeof(struct ubcore_jfr), sizeof(uint32_t) },
-	[UBAGG_HT_JFS_HT] = { UBAGG_BITMAP_SIZE,
-			       sizeof(struct ubagg_jfs) -
-				       sizeof(struct hlist_node),
-			       sizeof(struct ubcore_jfs), sizeof(uint32_t) },
-	[UBAGG_HT_JFC_HT] = { UBAGG_BITMAP_SIZE,
-			       sizeof(struct ubagg_jfc) -
-				       sizeof(struct hlist_node),
-			       sizeof(struct ubcore_jfc), sizeof(uint32_t) },
-};
+static void destroy_resources(struct xarray *xa)
+{
+	unsigned long index;
+	void *entry;
+
+	/* Last device reference: no readers or writers remain. */
+	xa_for_each(xa, index, entry)
+		kfree(entry);
+	xa_destroy(xa);
+}
 
 static void ubagg_dev_release(struct kref *kref)
 {
 	struct ubagg_device *dev = container_of(kref, struct ubagg_device, ref);
-	int i;
 
-	/* Creation may have allocated only a subset of these resources. */
-	ubagg_bitmap_free(dev->segment_bitmap);
-	ubagg_bitmap_free(dev->jetty_bitmap);
-	ubagg_bitmap_free(dev->jfr_bitmap);
-	ubagg_bitmap_free(dev->jfs_bitmap);
-	ubagg_bitmap_free(dev->jfc_bitmap);
-	for (i = 0; i < UBAGG_HT_MAX; i++)
-		ubagg_hash_table_free(&dev->ubagg_ht[i]);
+	destroy_resources(&dev->seg_xa);
+	destroy_resources(&dev->jetty_xa);
+	destroy_resources(&dev->jfr_xa);
+	destroy_resources(&dev->jfs_xa);
+	destroy_resources(&dev->jfc_xa);
 	kfree(dev);
 }
 
@@ -149,49 +130,6 @@ static void publish_device(struct ubagg_device *dev)
 	spin_lock_irqsave(&g_ubagg_dev_list_lock, flags);
 	list_add_tail(&dev->list_node, &g_ubagg_dev_list);
 	spin_unlock_irqrestore(&g_ubagg_dev_list_lock, flags);
-}
-
-static void ubagg_reserve_jetty_id(struct ubagg_device *dev)
-{
-	if (ubagg_bitmap_alloc_idx(dev->jfs_bitmap) != 0)
-		ubagg_log_err("Failed to reserve jfs id = 0.\n");
-
-	if (ubagg_bitmap_alloc_idx(dev->jfr_bitmap) != 0)
-		ubagg_log_err("Failed to reserve jfr id = 0.\n");
-
-	if (ubagg_bitmap_alloc_idx(dev->jetty_bitmap) != 0)
-		ubagg_log_err("Failed to reserve jetty id = 0.\n");
-}
-
-static int init_ubagg_res(struct ubagg_device *dev)
-{
-	int i, ret;
-
-	dev->jfc_bitmap = ubagg_bitmap_alloc(UBAGG_BITMAP_MAX_SIZE);
-	if (!dev->jfc_bitmap)
-		return -ENOMEM;
-	dev->jfs_bitmap = ubagg_bitmap_alloc(UBAGG_BITMAP_MAX_SIZE);
-	if (!dev->jfs_bitmap)
-		return -ENOMEM;
-	dev->jfr_bitmap = ubagg_bitmap_alloc(UBAGG_BITMAP_MAX_SIZE);
-	if (!dev->jfr_bitmap)
-		return -ENOMEM;
-	dev->jetty_bitmap = ubagg_bitmap_alloc(UBAGG_BITMAP_MAX_SIZE);
-	if (!dev->jetty_bitmap)
-		return -ENOMEM;
-	dev->segment_bitmap = ubagg_bitmap_alloc(UBAGG_BITMAP_MAX_SIZE);
-	if (!dev->segment_bitmap)
-		return -ENOMEM;
-
-	dev->jfr_bitmap->alloc_idx = UBAGG_BITMAP_OFFSET;
-	dev->jetty_bitmap->alloc_idx = UBAGG_BITMAP_OFFSET;
-	ubagg_reserve_jetty_id(dev);
-	for (i = 0; i < UBAGG_HT_MAX; i++) {
-		ret = ubagg_hash_table_alloc(&dev->ubagg_ht[i], &g_ubagg_ht_params[i]);
-		if (ret)
-			return ret;
-	}
-	return 0;
 }
 
 static int add_slave(struct ubagg_device *dev, const char *raw)
@@ -294,17 +232,17 @@ int ubagg_create_device(const char *name, const struct ubagg_topo_agg_dev *topo)
 	}
 	kref_init(&dev->ref);
 	INIT_LIST_HEAD(&dev->list_node);
+	xa_init_flags(&dev->seg_xa, XA_FLAGS_ALLOC);
+	xa_init_flags(&dev->jfc_xa, XA_FLAGS_ALLOC);
+	xa_init_flags(&dev->jfs_xa, XA_FLAGS_ALLOC1);
+	xa_init_flags(&dev->jfr_xa, XA_FLAGS_ALLOC1);
+	xa_init_flags(&dev->jetty_xa, XA_FLAGS_ALLOC1);
 	strscpy(dev->master_dev_name, name, sizeof(dev->master_dev_name));
 	dev->bonding_eid = eid;
 
 	ret = init_slaves(dev, topo);
 	if (ret) {
 		ubagg_log_err("failed to initialize slaves for %s\n", name);
-		goto put_dev;
-	}
-	ret = init_ubagg_res(dev);
-	if (ret) {
-		ubagg_log_err("failed to initialize resources for %s\n", name);
 		goto put_dev;
 	}
 	ret = register_device(dev);

@@ -20,8 +20,6 @@
 #include "ubagg_ioctl.h"
 #include "ubagg_netlink.h"
 #include "ubagg_seg.h"
-#include "ubagg_bitmap.h"
-#include "ubagg_hash_table.h"
 #include "ubagg_connect.h"
 #include "ubagg_msg.h"
 #include "ubagg_topo_info.h"
