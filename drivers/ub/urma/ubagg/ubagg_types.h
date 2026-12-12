@@ -12,17 +12,24 @@
 #ifndef UBAGG_TYPE_H
 #define UBAGG_TYPE_H
 
+#include <linux/string.h>
 #include <linux/types.h>
 #include <ub/urma/ubcore_types.h>
 
 #define UBAGG_DEV_MAX_NUM (20)
 #define UBAGG_BITMAP_SIZE (10240)
+#define UBAGG_BITMAP_OFFSET 1025
 #define UBAGG_MAX_DEV_NAME_LEN (64)
 #define UBAGG_MAX_DEV_NUM (20)
 #define UBAGG_MAX_PORT_NUM (9)
 #define ubagg_container_of(ptr, type, member) \
 	(((ptr) == NULL) ? NULL : container_of(ptr, type, member))
 #define UBAGG_COMM_PROTOCOL (1)
+
+static inline bool ubagg_eid_empty(const void *eid)
+{
+	return !memchr_inv(eid, 0, UBCORE_EID_SIZE);
+}
 
 enum ubagg_ht_param_num {
 	UBAGG_HT_SEGMENT_HT,
