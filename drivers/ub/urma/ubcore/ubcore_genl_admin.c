@@ -1699,15 +1699,21 @@ int ubcore_query_res_dump(struct sk_buff *skb, struct netlink_callback *cb)
 
 static void ubcore_free_eid_ctx(struct ubcore_update_eid_ctx *ctx)
 {
+	bool free_req = true;
+
 	if (ctx->net)
 		put_net(ctx->net);
 	if (ctx->dev)
 		ubcore_put_device(ctx->dev);
-	kfree(ctx->req_msg);
 	if (ctx->s) {
 		kfree(ctx->s->resp);
+		ctx->s->resp = NULL;
+		free_req = ubcore_release_msg_session_req(ctx->s, ctx->req_msg);
 		ubcore_destroy_msg_session(ctx->s);
 	}
+	if (free_req)
+		kfree(ctx->req_msg);
+	ctx->req_msg = NULL;
 	kfree(ctx);
 	ubcore_log_info_rl("updata eid done");
 }
