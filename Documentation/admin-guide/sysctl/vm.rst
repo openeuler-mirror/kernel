@@ -80,6 +80,10 @@ Currently, these files are in /proc/sys/vm:
 - cache_reclaim_weight
 - cache_reclaim_enable
 - cache_limit_mbytes
+- allow_direct_cache_ext
+- page_cache_refill_threshold
+- refill_hardware_mq_usage_threshold
+- refill_ms_sleep_duration
 
 
 admin_reserve_kbytes
@@ -1099,3 +1103,40 @@ cache_limit_mbytes
 
 This is used to set the upper limit of page cache in megabytes.
 Page cache will be reclaimed periodically if page cache is over limit.
+
+
+allow_direct_cache_ext
+===================
+
+When CONFIG_CACHE_EXT is enabled, bpf policies for page cache reclaim might be
+implemented and loaded per memory cgroup. This file controls whether direct
+reclaim is allowed to be performed from the custom policy or not. If not,
+only kswapd will reclaim from the cache_ext policy. Noop if cache_ext=on is
+not specified in kernel cmdline. Default value is true.
+
+
+page_cache_refill_threshold
+===================
+
+When CONFIG_CACHE_EXT is enabled, it sets the allowed memory threshold for the
+refill feature. The refill mechanism will proactively read file pages that
+were evicted using the cache_ext policy. Refill will work only if the overall
+system memory usage is below this threshold. 10000 for 100% (always try to
+refill), 5000 for 50%, and 0 for 0% (default) - refill is disabled. Noop if
+cache_ext_refill=on is not specified in kernel cmdline.
+
+
+refill_hardware_mq_usage_threshold
+===================
+
+When CONFIG_CACHE_EXT is enabled and page_cache_refill_threshold is not 0,
+this entry sets a limit on block device mq usage. If usage is above the set
+value, a refill will not be performed. Noop if cache_ext_refill=on is not
+specified in the kernel cmdline. Default value is 500 (5%).
+
+
+refill_ms_sleep_duration
+===================
+
+Sleep interval for refill threads between refill attempts in ms. 100 ms is the
+minimal allowed value to prevent busy loops.

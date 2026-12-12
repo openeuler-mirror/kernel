@@ -55,9 +55,11 @@ struct ctl_dir;
 
 extern const int sysctl_vals[];
 
-#define SYSCTL_LONG_ZERO	((void *)&sysctl_long_vals[0])
-#define SYSCTL_LONG_ONE		((void *)&sysctl_long_vals[1])
-#define SYSCTL_LONG_MAX		((void *)&sysctl_long_vals[2])
+#define SYSCTL_LONG_ZERO		((void *)&sysctl_long_vals[0])
+#define SYSCTL_LONG_ONE			((void *)&sysctl_long_vals[1])
+#define SYSCTL_LONG_MAX			((void *)&sysctl_long_vals[2])
+#define SYSCTL_LONG_ONE_HUNDRED		((void *)&sysctl_long_vals[3])
+#define SYSCTL_LONG_TEN_THOUSAND	((void *)&sysctl_long_vals[4])
 
 extern const unsigned long sysctl_long_vals[];
 

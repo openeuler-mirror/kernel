@@ -433,6 +433,7 @@ static int __folio_migrate_mapping(struct address_space *mapping,
 	int dirty;
 	long nr = folio_nr_pages(folio);
 	long entries, i;
+	s64 cache_ext_cookie = 0;
 
 	if (!mapping) {
 		/* Take off deferred split queue while frozen and memcg set */
@@ -458,11 +459,18 @@ static int __folio_migrate_mapping(struct address_space *mapping,
 	oldzone = folio_zone(folio);
 	newzone = folio_zone(newfolio);
 
+	if (folio_is_file_lru(folio))
+		cache_ext_cookie = cache_ext_folio_evicted(folio);
+
 	xas_lock_irq(&xas);
 	if (!folio_ref_freeze(folio, expected_count)) {
 		xas_unlock_irq(&xas);
+		if (folio_is_file_lru(folio) && cache_ext_cookie >= 0)
+			cache_ext_folio_added(folio, true, cache_ext_cookie);
 		return -EAGAIN;
 	}
+
+	set_cookie_to_folio_page_ext(newfolio, cache_ext_cookie);
 
 	/* Take off deferred split queue while frozen and memcg set */
 	folio_unqueue_deferred_split(folio);
@@ -566,7 +574,7 @@ int folio_migrate_mapping(struct address_space *mapping,
 {
 	int expected_count = folio_expected_refs(mapping, folio) + extra_count;
 
-	if (folio_ref_count(folio) != expected_count)
+	if (folio_ref_count(folio) != expected_count + folio_test_cache_ext(folio))
 		return -EAGAIN;
 
 	return __folio_migrate_mapping(mapping, newfolio, folio, expected_count);
@@ -577,7 +585,7 @@ static int folio_migrate_mc_copy(struct folio *dst, struct folio *src,
 				 enum migrate_mode mode, int expected_count)
 {
 	/* Check whether src does not have extra refs before we do more work */
-	if (folio_ref_count(src) != expected_count)
+	if (folio_ref_count(src) != expected_count + folio_test_cache_ext(src))
 		return -EAGAIN;
 
 	if (mode == MIGRATE_SYNC_NO_COPY)
@@ -813,7 +821,7 @@ static int __buffer_migrate_folio(struct address_space *mapping,
 
 	/* Check whether page does not have extra refs before we do more work */
 	expected_count = folio_expected_refs(mapping, src);
-	if (folio_ref_count(src) != expected_count)
+	if (folio_ref_count(src) != expected_count + folio_test_cache_ext(src))
 		return -EAGAIN;
 
 	if (!buffer_migrate_lock_buffers(head, mode))
@@ -1347,6 +1355,8 @@ static int migrate_folio_move(free_folio_t put_new_folio, unsigned long private,
 	 * isolated from the unevictable LRU: but this case is the easiest.
 	 */
 	folio_add_lru(dst);
+	if (folio_is_file_lru(dst))
+		cache_ext_folio_added(dst, true, get_and_clear_cookie_from_folio_page_ext(dst));
 	if (old_page_state & PAGE_WAS_MLOCKED)
 		lru_add_drain();
 

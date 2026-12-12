@@ -20,6 +20,7 @@
 #include <linux/ratelimit.h>
 #include <linux/list_lru.h>
 #include <linux/iversion.h>
+#include <linux/cache_ext.h>
 #include <trace/events/writeback.h>
 #include "internal.h"
 
@@ -880,6 +881,18 @@ static enum lru_status inode_lru_isolate(struct list_head *item,
 	if (!spin_trylock(&inode->i_lock))
 		return LRU_SKIP;
 
+#ifdef CONFIG_CACHE_EXT
+	/*
+	 * Skip cache_ext inodes in direct or kswapd reclaim, because they are candidates
+	 * for refill.
+	 */
+	if (!static_branch_unlikely(&cache_ext_refill_disabled) &&
+			  (current->flags & PF_MEMALLOC) &&
+			   test_bit(AS_CACHE_EXT, &inode->i_mapping->flags)) {
+		spin_unlock(&inode->i_lock);
+		return LRU_SKIP;
+	}
+#endif
 	/*
 	 * Inodes can get referenced, redirtied, or repopulated while
 	 * they're already on the LRU, and this can make them

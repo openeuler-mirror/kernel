@@ -1494,6 +1494,10 @@ struct super_block {
 	spinlock_t		s_inode_wblist_lock;
 	struct list_head	s_inodes_wb;	/* writeback inodes */
 
+#ifdef CONFIG_CACHE_EXT
+	struct task_struct	*krefilld;
+#endif
+
 	KABI_USE(1, struct shrinker_v2 *s_shrink)
 	KABI_RESERVE(2)
 

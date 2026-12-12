@@ -449,6 +449,7 @@ static void folio_inc_refs(struct folio *folio)
  */
 void folio_mark_accessed(struct folio *folio)
 {
+	cache_ext_folio_accessed(folio);
 	if (lru_gen_enabled()) {
 		folio_inc_refs(folio);
 		return;

@@ -444,7 +444,7 @@ static inline int is_page_cache_freeable(struct folio *folio)
 	 * private data at folio->private.
 	 */
 	return folio_ref_count(folio) - folio_test_private(folio) ==
-		1 + folio_nr_pages(folio);
+		1 + folio_nr_pages(folio) + folio_test_cache_ext(folio);
 }
 
 /*
@@ -699,9 +699,17 @@ static int __remove_mapping(struct address_space *mapping, struct folio *folio,
 {
 	int refcount;
 	void *shadow = NULL;
+	s64 cookie = -EINVAL;
 
 	BUG_ON(!folio_test_locked(folio));
 	BUG_ON(mapping != folio_mapping(folio));
+
+	if (folio_is_file_lru(folio)) {
+		if (folio_test_cache_ext(folio) &&
+			folio_ref_count(folio) > 2 + folio_nr_pages(folio))
+			goto out;
+		cookie = cache_ext_folio_evicted(folio);
+	}
 
 	if (!folio_test_swapcache(folio))
 		spin_lock(&mapping->host->i_lock);
@@ -774,6 +782,11 @@ static int __remove_mapping(struct address_space *mapping, struct folio *folio,
 			shadow = workingset_eviction(folio, target_memcg);
 		__filemap_remove_folio(folio, shadow);
 		xa_unlock_irq(&mapping->i_pages);
+#ifdef CONFIG_CACHE_EXT
+		if (current_is_cache_ext_reclaim())
+			/* Mark inode for future refill*/
+			set_bit(AS_CACHE_EXT, &mapping->flags);
+#endif
 		if (mapping_shrinkable(mapping))
 			inode_add_lru(mapping->host);
 		spin_unlock(&mapping->host->i_lock);
@@ -788,6 +801,12 @@ cannot_free:
 	xa_unlock_irq(&mapping->i_pages);
 	if (!folio_test_swapcache(folio))
 		spin_unlock(&mapping->host->i_lock);
+	/*
+	 * If the folio was successfully evicted above - re-add back
+	 */
+	if (folio_is_file_lru(folio) && (cookie >= 0))
+		cache_ext_folio_added(folio, true, cookie);
+out:
 	return 0;
 }
 
@@ -2580,6 +2599,187 @@ static bool can_age_anon_pages(struct pglist_data *pgdat,
 	/* Also valuable if anon pages can be demoted: */
 	return can_demote(pgdat->node_id, sc);
 }
+
+#ifdef CONFIG_CACHE_EXT
+
+bool allow_direct_cache_ext = true;
+
+static unsigned int reclaim_cache_ext_folio_list(struct list_head *folio_list,
+				      struct pglist_data *pgdat,
+				      bool ignore_references)
+{
+	struct reclaim_stat dummy_stat;
+	unsigned int nr_reclaimed;
+	struct folio *folio;
+	struct scan_control sc = {
+		.gfp_mask = GFP_KERNEL,
+		.may_writepage = 0,
+		.may_unmap = 1,
+		.may_swap = 0,
+		.no_demotion = 0,
+	};
+
+	nr_reclaimed = shrink_folio_list(folio_list, pgdat, &sc, &dummy_stat, ignore_references);
+	while (!list_empty(folio_list)) {
+		folio = lru_to_folio(folio_list);
+		list_del(&folio->lru);
+
+		if (folio_is_file_lru(folio))
+			cache_ext_folio_added(folio, true,
+					get_and_clear_cookie_from_folio_page_ext(folio));
+
+		folio_putback_lru(folio);
+	}
+
+	return nr_reclaimed;
+}
+
+static bool isolate_cache_ext_folio(struct folio *folio)
+{
+	struct lruvec *lruvec;
+
+	if (WARN_ON(folio_test_anon(folio)))
+		return false;
+
+	if (folio_test_unevictable(folio))
+		return false;
+
+	if (!folio_test_clear_lru(folio))
+		return false;
+
+	folio_clear_referenced(folio);
+
+	folio_clear_reclaim(folio);
+
+	lruvec = folio_lruvec(folio);
+
+	lruvec_del_folio(lruvec, folio);
+	folio_clear_active(folio);
+
+	return true;
+}
+
+static void return_isolated_folios_to_policy(struct cache_ext_isolation_ctx *ctx)
+{
+	for (int i = 0; i < ctx->nr_folios_isolated; i++) {
+		struct folio *folio = ctx->folios[i];
+
+		if (!folio)
+			continue;
+
+		VM_BUG_ON(!pfn_valid(folio_pfn(folio)));
+
+		cache_ext_folio_added(folio, false, ctx->cookies[i]);
+	}
+}
+
+static unsigned long cache_ext_isolate_and_reclaim(struct lruvec *lruvec, int nr_to_reclaim)
+{
+	int ret = 0;
+	LIST_HEAD(free_folios);
+	unsigned long nr_reclaimed = 0;
+	struct cache_ext_isolation_ctx ctx;
+	int nr_to_reclaim_batch = min(CACHE_EXT_NR_ISOLATED, nr_to_reclaim);
+	int nid = lruvec_pgdat(lruvec)->node_id;
+
+	while (nr_to_reclaim > 0) {
+		unsigned long nr_reclaimed_batch = 0;
+
+		memset(&ctx, 0, sizeof(ctx));
+		ctx.nr_folios_to_isolate = nr_to_reclaim_batch;
+		ctx.numa_node_id = nid;
+
+		ret = cache_ext_isolate_folios(&ctx, lruvec_memcg(lruvec));
+
+		/*
+		 * If for some reason, policy return error from isolation,
+		 * but isolated something, we need to return such folios to the policy.
+		 * Only kfuncs can populate ctx.folios, so it is guranteed that they are valid
+		 */
+		if (ret < 0) {
+			return_isolated_folios_to_policy(&ctx);
+			goto out;
+		}
+
+		/*
+		 * ctx.folios is populated only via kfuncs,
+		 * policy can not perform direct writes into it.
+		 * So, we have full control over its conten and
+		 * VM_BUG_ON conditions are bugs
+		 */
+		spin_lock_irq(&lruvec->lru_lock);
+		for (int i = 0; i < ctx.nr_folios_isolated; i++) {
+			struct folio *untrusted_folio = ctx.folios[i];
+
+			VM_BUG_ON(!untrusted_folio);
+			VM_BUG_ON(!pfn_valid(folio_pfn(untrusted_folio)));
+
+			set_cookie_to_folio_page_ext(untrusted_folio, ctx.cookies[i]);
+
+			VM_BUG_ON_FOLIO(lruvec != folio_lruvec(untrusted_folio), untrusted_folio);
+
+			if (!isolate_cache_ext_folio(untrusted_folio))
+				continue;
+
+			list_add(&untrusted_folio->lru, &free_folios);
+
+			/*
+			 * Keep in this array only folios which must be re-added to cache_ext
+			 * due to isolation failure or lruvec mismatch
+			 */
+			ctx.folios[i] = NULL;
+		}
+		spin_unlock_irq(&lruvec->lru_lock);
+
+		return_isolated_folios_to_policy(&ctx);
+
+		current->flags |= PF_CACHE_EXT_RECLAIM;
+		nr_reclaimed_batch =
+			reclaim_cache_ext_folio_list(&free_folios, NODE_DATA(nid), true);
+		current->flags &= ~PF_CACHE_EXT_RECLAIM;
+
+		nr_reclaimed += nr_reclaimed_batch;
+		nr_to_reclaim -= max(CACHE_EXT_NR_ISOLATED, nr_reclaimed_batch);
+
+		cond_resched();
+	}
+out:
+	return nr_reclaimed;
+}
+
+static unsigned long
+kswapd_reclaim_from_cache_ext_memcg(struct lruvec *lruvec, unsigned long nr_to_reclaim)
+{
+	struct mem_cgroup *memcg = lruvec_memcg(lruvec);
+	unsigned long reclaimed;
+
+	if (!memcg)
+		return 0;
+
+	if (!memcg->cache_ext_ptr)
+		return 0;
+
+	if (!nr_to_reclaim)
+		return 0;
+
+	reclaimed = cache_ext_isolate_and_reclaim(lruvec, nr_to_reclaim);
+
+	mod_lruvec_state(lruvec, NR_FILE_CACHE_EXT_KSWAPD_RECLAIMED, reclaimed);
+
+	return reclaimed;
+}
+
+#else
+
+#define allow_direct_cache_ext (false)
+
+static unsigned long
+kswapd_reclaim_from_cache_ext_memcg(struct lruvec *lruvec, unsigned long nr_to_reclaim)
+{
+	return 0;
+}
+
+#endif
 
 #ifdef CONFIG_LRU_GEN
 
@@ -4554,6 +4754,44 @@ static int isolate_folios(struct lruvec *lruvec, struct scan_control *sc, int sw
 	return scanned;
 }
 
+#ifdef CONFIG_CACHE_EXT
+
+static bool should_lru_gen_reclaim_file(struct lruvec *lruvec, int swappiness)
+{
+	int type;
+	int tier = -1;
+	DEFINE_MIN_SEQ(lruvec);
+
+	/*
+	 * Try to make the obvious choice first. When anon and file are both
+	 * available from the same generation, interpret swappiness 1 as file
+	 * first and 200 as anon first.
+	 */
+	if (!swappiness)
+		type = LRU_GEN_FILE;
+	else if (min_seq[LRU_GEN_ANON] < min_seq[LRU_GEN_FILE])
+		type = LRU_GEN_ANON;
+	else if (swappiness == 1)
+		type = LRU_GEN_FILE;
+	else if (swappiness == 200)
+		type = LRU_GEN_ANON;
+	else
+		type = get_type_to_scan(lruvec, swappiness, &tier);
+
+	return type == LRU_GEN_FILE;
+}
+
+#else
+
+#define allow_direct_cache_ext (false)
+
+static bool should_lru_gen_reclaim_file(struct lruvec *lruvec, int swappiness)
+{
+	return false;
+}
+
+#endif
+
 static int evict_folios(struct lruvec *lruvec, struct scan_control *sc, int swappiness)
 {
 	int type;
@@ -4569,6 +4807,19 @@ static int evict_folios(struct lruvec *lruvec, struct scan_control *sc, int swap
 	bool skip_retry = false;
 	struct mem_cgroup *memcg = lruvec_memcg(lruvec);
 	struct pglist_data *pgdat = lruvec_pgdat(lruvec);
+
+	if (should_lru_gen_reclaim_file(lruvec, swappiness) &&
+			(allow_direct_cache_ext || current_is_kswapd())) {
+		unsigned long nr_to_reclaim = min(sc->nr_to_reclaim, MIN_LRU_BATCH);
+		unsigned long reclaimed =
+				kswapd_reclaim_from_cache_ext_memcg(lruvec, nr_to_reclaim);
+
+		sc->nr_reclaimed += reclaimed;
+
+		if (reclaimed >= nr_to_reclaim)
+			return reclaimed;
+	}
+
 
 	spin_lock_irq(&lruvec->lru_lock);
 
@@ -5719,6 +5970,20 @@ static void shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc)
 			if (nr[lru]) {
 				nr_to_scan = min(nr[lru], SWAP_CLUSTER_MAX);
 				nr[lru] -= nr_to_scan;
+
+				if (lru == LRU_INACTIVE_FILE &&
+					(allow_direct_cache_ext || current_is_kswapd())) {
+					unsigned long cache_ext_reclaimed =
+						kswapd_reclaim_from_cache_ext_memcg(lruvec,
+								     nr_to_scan);
+
+					nr_reclaimed += cache_ext_reclaimed;
+
+					if (cache_ext_reclaimed >= nr_to_scan)
+						continue;
+
+					nr_to_scan -= cache_ext_reclaimed;
+				}
 
 				nr_reclaimed += shrink_list(lru, nr_to_scan,
 							    lruvec, sc);

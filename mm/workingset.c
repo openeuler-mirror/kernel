@@ -16,6 +16,8 @@
 #include <linux/dax.h>
 #include <linux/fs.h>
 #include <linux/mm.h>
+#include <linux/cache_ext.h>
+
 #include "internal.h"
 
 /*
@@ -181,9 +183,14 @@
  */
 
 #define WORKINGSET_SHIFT 1
+#ifdef CONFIG_CACHE_EXT
+#define CACHE_EXT_RECLAIM_SHIFT 1
+#else
+#define CACHE_EXT_RECLAIM_SHIFT 0
+#endif
 #define EVICTION_SHIFT	((BITS_PER_LONG - BITS_PER_XA_VALUE) +	\
-			 WORKINGSET_SHIFT + NODES_SHIFT + \
-			 MEM_CGROUP_ID_SHIFT)
+			 CACHE_EXT_RECLAIM_SHIFT + WORKINGSET_SHIFT + \
+			 NODES_SHIFT + MEM_CGROUP_ID_SHIFT)
 #define EVICTION_MASK	(~0UL >> EVICTION_SHIFT)
 
 /*
@@ -199,20 +206,30 @@ static unsigned int bucket_order __read_mostly;
 static void *pack_shadow(int memcgid, pg_data_t *pgdat, unsigned long eviction,
 			 bool workingset)
 {
+	bool cache_ext = false;
+
+	if (current_is_cache_ext_reclaim())
+		cache_ext = true;
+
 	eviction &= EVICTION_MASK;
 	eviction = (eviction << MEM_CGROUP_ID_SHIFT) | memcgid;
 	eviction = (eviction << NODES_SHIFT) | pgdat->node_id;
 	eviction = (eviction << WORKINGSET_SHIFT) | workingset;
+	eviction = (eviction << CACHE_EXT_RECLAIM_SHIFT) | cache_ext;
 
 	return xa_mk_value(eviction);
 }
 
-static void unpack_shadow(void *shadow, int *memcgidp, pg_data_t **pgdat,
-			  unsigned long *evictionp, bool *workingsetp)
+void unpack_shadow(void *shadow, int *memcgidp, pg_data_t **pgdat,
+			  unsigned long *evictionp, bool *workingsetp, bool *cache_extp)
 {
 	unsigned long entry = xa_to_value(shadow);
 	int memcgid, nid;
 	bool workingset;
+	bool cache_ext;
+
+	cache_ext = entry & ((1UL << CACHE_EXT_RECLAIM_SHIFT) - 1);
+	entry >>= CACHE_EXT_RECLAIM_SHIFT;
 
 	workingset = entry & ((1UL << WORKINGSET_SHIFT) - 1);
 	entry >>= WORKINGSET_SHIFT;
@@ -225,7 +242,57 @@ static void unpack_shadow(void *shadow, int *memcgidp, pg_data_t **pgdat,
 	*pgdat = NODE_DATA(nid);
 	*evictionp = entry;
 	*workingsetp = workingset;
+
+	if (cache_extp)
+		*cache_extp = cache_ext;
 }
+
+#ifdef CONFIG_CACHE_EXT
+static void account_cache_ext_refault(void *shadow, long nr)
+{
+	struct mem_cgroup *eviction_memcg;
+	struct lruvec *lruvec;
+	int memcgid;
+	struct pglist_data *pgdat;
+	unsigned long eviction;
+	bool workingset;
+	bool cache_ext;
+
+	unpack_shadow(shadow, &memcgid, &pgdat, &eviction, &workingset, &cache_ext);
+
+	if (!cache_ext)
+		return;
+
+	eviction_memcg = mem_cgroup_from_id(memcgid);
+	/* We need to account this somewhere */
+	if (!mem_cgroup_disabled() && !eviction_memcg)
+		eviction_memcg = root_mem_cgroup;
+	if (!eviction_memcg->cache_ext_ptr)
+		return;
+
+	lruvec = &eviction_memcg->nodeinfo[pgdat->node_id]->lruvec;
+
+	mod_lruvec_state(lruvec, NR_FILE_CACHE_EXT_REFAULT, nr);
+}
+
+static void account_refault(struct lruvec *lruvec, int type, int nr, void *shadow)
+{
+	if (current_is_krefilld()) {
+		mod_lruvec_state(lruvec, REFILL_REFAULT_FILE, nr);
+	} else {
+		mod_lruvec_state(lruvec, WORKINGSET_REFAULT_BASE + type, nr);
+		if (type)
+			account_cache_ext_refault(shadow, nr);
+	}
+
+}
+
+#else
+static void account_refault(struct lruvec *lruvec, int type, int nr, void *shadow)
+{
+	mod_lruvec_state(lruvec, WORKINGSET_REFAULT_BASE + type, nr);
+}
+#endif
 
 #ifdef CONFIG_LRU_GEN
 
@@ -268,7 +335,7 @@ static bool lru_gen_test_recent(void *shadow, bool file, struct lruvec **lruvec,
 	struct mem_cgroup *memcg;
 	struct pglist_data *pgdat;
 
-	unpack_shadow(shadow, &memcg_id, &pgdat, token, workingset);
+	unpack_shadow(shadow, &memcg_id, &pgdat, token, workingset, NULL);
 
 	memcg = mem_cgroup_from_id(memcg_id);
 	*lruvec = mem_cgroup_lruvec(memcg, pgdat);
@@ -291,10 +358,11 @@ static void lru_gen_refault(struct folio *folio, void *shadow)
 	rcu_read_lock();
 
 	recent = lru_gen_test_recent(shadow, type, &lruvec, &token, &workingset);
+
 	if (lruvec != folio_lruvec(folio))
 		goto unlock;
 
-	mod_lruvec_state(lruvec, WORKINGSET_REFAULT_BASE + type, delta);
+	account_refault(lruvec, type, delta, shadow);
 
 	if (!recent)
 		goto unlock;
@@ -429,7 +497,7 @@ bool workingset_test_recent(void *shadow, bool file, bool *workingset)
 	if (lru_gen_enabled())
 		return lru_gen_test_recent(shadow, file, &eviction_lruvec, &eviction, workingset);
 
-	unpack_shadow(shadow, &memcgid, &pgdat, &eviction, workingset);
+	unpack_shadow(shadow, &memcgid, &pgdat, &eviction, workingset, NULL);
 	eviction <<= bucket_order;
 
 	/*
@@ -538,7 +606,7 @@ void workingset_refault(struct folio *folio, void *shadow)
 	pgdat = folio_pgdat(folio);
 	lruvec = mem_cgroup_lruvec(memcg, pgdat);
 
-	mod_lruvec_state(lruvec, WORKINGSET_REFAULT_BASE + file, nr);
+	account_refault(lruvec, file, nr, shadow);
 
 	if (!workingset_test_recent(shadow, file, &workingset))
 		goto out;
@@ -602,10 +670,10 @@ struct list_lru shadow_nodes;
 void workingset_update_node(struct xa_node *node)
 {
 	struct address_space *mapping;
-
+	bool cache_ext_node = false;
 	/*
 	 * Track non-empty nodes that contain only shadow entries;
-	 * unlink those that contain pages or are being freed.
+	 * unlink those that contain pages or are being freed or might be refilled.
 	 *
 	 * Avoid acquiring the list_lru lock when the nodes are
 	 * already where they should be. The list_empty() test is safe
@@ -614,11 +682,31 @@ void workingset_update_node(struct xa_node *node)
 	mapping = container_of(node->array, struct address_space, i_pages);
 	lockdep_assert_held(&mapping->i_pages.xa_lock);
 
+#ifdef CONFIG_CACHE_EXT
+	if (static_branch_unlikely(&cache_ext_refill_disabled))
+		cache_ext_node = false;
+	else
+		cache_ext_node = test_bit(AS_CACHE_EXT, &mapping->flags);
+#endif
+
 	if (node->count && node->count == node->nr_values) {
-		if (list_empty(&node->private_list)) {
+
+		/*
+		 * Do not add cache_ext nodes to shadow list
+		 */
+		if (list_empty(&node->private_list) && !cache_ext_node) {
 			list_lru_add(&shadow_nodes, &node->private_list);
 			__inc_lruvec_kmem_state(node, WORKINGSET_NODES);
 		}
+
+		/*
+		 * If cache_ext node in shadow list - remove it
+		 */
+		if (!list_empty(&node->private_list) && cache_ext_node) {
+			list_lru_del(&shadow_nodes, &node->private_list);
+			__dec_lruvec_kmem_state(node, WORKINGSET_NODES);
+		}
+
 	} else {
 		if (!list_empty(&node->private_list)) {
 			list_lru_del(&shadow_nodes, &node->private_list);

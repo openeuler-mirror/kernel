@@ -68,6 +68,7 @@
 #include <linux/sched/isolation.h>
 #include <linux/parser.h>
 #include <linux/dynamic_pool.h>
+#include <linux/cache_ext.h>
 
 #ifdef CONFIG_MEMCG_SWAP_QOS
 #include <linux/blkdev.h>
@@ -1625,6 +1626,13 @@ static int memcg_page_state_unit(int item)
 	case WORKINGSET_RESTORE_ANON:
 	case WORKINGSET_RESTORE_FILE:
 	case WORKINGSET_NODERECLAIM:
+#ifdef CONFIG_CACHE_EXT
+	case NR_FILE_CACHE_EXT:
+	case NR_FILE_CACHE_EXT_KSWAPD_RECLAIMED:
+	case NR_FILE_CACHE_EXT_REFAULT:
+	case NR_FILE_CACHE_EXT_REFILLED:
+	case REFILL_REFAULT_FILE:
+#endif
 		return 1;
 	case NR_KERNEL_STACK_KB:
 		return SZ_1K;
@@ -4972,6 +4980,13 @@ static const unsigned int memcg1_stats[] = {
 	MEMCG_SWAP,
 	NR_SWAPCACHE,
 #endif
+#ifdef CONFIG_CACHE_EXT
+	NR_FILE_CACHE_EXT,
+	NR_FILE_CACHE_EXT_KSWAPD_RECLAIMED,
+	NR_FILE_CACHE_EXT_REFAULT,
+	NR_FILE_CACHE_EXT_REFILLED,
+	REFILL_REFAULT_FILE,
+#endif
 };
 
 static const char *const memcg1_stat_names[] = {
@@ -4989,6 +5004,13 @@ static const char *const memcg1_stat_names[] = {
 #ifdef CONFIG_SWAP
 	"swap",
 	"swapcached",
+#endif
+#ifdef CONFIG_CACHE_EXT
+	"file_cache_ext",
+	"file_cache_ext_reclaimed_kswapd",
+	"file_cache_ext_refault",
+	"file_cache_ext_refilled",
+	"refill_refault_file",
 #endif
 };
 
@@ -6273,6 +6295,12 @@ static struct cftype mem_cgroup_legacy_files[] = {
 		.name = "stat",
 		.seq_show = memory_stat_show,
 	},
+#ifdef CONFIG_CACHE_EXT
+	{
+		.name = "cache_ext_policy_stat",
+		.seq_show = cache_ext_policy_stat_show,
+	},
+#endif
 	{
 		.name = "force_empty",
 		.write = mem_cgroup_force_empty_write,
@@ -6628,6 +6656,7 @@ static void __mem_cgroup_free(struct mem_cgroup *memcg)
 	if (memcg->orig_objcg)
 		obj_cgroup_put(memcg->orig_objcg);
 
+	cache_ext_policy_free(memcg);
 	for_each_node(node)
 		free_mem_cgroup_per_node_info(memcg, node);
 	kfree(memcg->vmstats);
@@ -6675,6 +6704,9 @@ static struct mem_cgroup *mem_cgroup_alloc(void)
 	for_each_node(node)
 		if (alloc_mem_cgroup_per_node_info(memcg, node))
 			goto fail;
+
+	if (cache_ext_policy_init(memcg))
+		goto fail;
 
 	if (memcg_wb_domain_init(memcg, GFP_KERNEL))
 		goto fail;
@@ -6783,6 +6815,16 @@ static int mem_cgroup_css_online(struct cgroup_subsys_state *css)
 		queue_delayed_work(system_unbound_wq, &stats_flush_dwork,
 				   FLUSH_TIME);
 	lru_gen_online_memcg(memcg);
+
+#ifdef CONFIG_CACHE_EXT
+	if (parent_mem_cgroup(memcg))
+		/*
+		 * cache_ext_ptr setting is protected via cgroup_lock
+		 * on policy registration. We hold the same lock here,
+		 * so there is no need in additinal synchronisation
+		 */
+		memcg->cache_ext_ptr = parent_mem_cgroup(memcg)->cache_ext_ptr;
+#endif
 
 #ifdef CONFIG_MEMCG_OOM_PRIORITY
 	memcg_oom_prio_init(memcg);
@@ -8308,6 +8350,12 @@ static struct cftype memory_files[] = {
 		.name = "stat",
 		.seq_show = memory_stat_show,
 	},
+#ifdef CONFIG_CACHE_EXT
+	{
+		.name = "cache_ext_policy_stat",
+		.seq_show = cache_ext_policy_stat_show,
+	},
+#endif
 #ifdef CONFIG_NUMA
 	{
 		.name = "numa_stat",

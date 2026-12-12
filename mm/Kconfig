@@ -1528,6 +1528,17 @@ config GMEM
 
 	  say Y here to enable gmem subsystem
 
+config CACHE_EXT
+	bool "Cache_ext framework"
+	depends on BPF_SYSCALL && MEMCG && 64BIT && BLOCK
+	select PAGE_EXTENSION
+	default n
+	help
+	  This feature provides infrastructure for implementing
+	  custom reclaim policies for page cache reclaim in BPF
+
+	  say Y here to enable
+
 source "mm/damon/Kconfig"
 
 config THP_CONTROL

@@ -36,13 +36,14 @@
 #include <linux/lockdep.h>
 #include <linux/user_namespace.h>
 #include <linux/fs_context.h>
+#include <linux/cache_ext.h>
 #include <uapi/linux/mount.h>
 #include "internal.h"
 
 static int thaw_super_locked(struct super_block *sb, enum freeze_holder who);
 
 static LIST_HEAD(super_blocks);
-static DEFINE_SPINLOCK(sb_lock);
+DEFINE_SPINLOCK(sb_lock);
 
 static char *sb_writers_name[SB_FREEZE_LEVELS] = {
 	"sb_writers",
@@ -76,7 +77,7 @@ static inline void super_unlock_excl(struct super_block *sb)
 	super_unlock(sb, true);
 }
 
-static inline void super_unlock_shared(struct super_block *sb)
+void super_unlock_shared(struct super_block *sb)
 {
 	super_unlock(sb, false);
 }
@@ -141,7 +142,7 @@ relock:
 }
 
 /* wait and acquire read-side of @sb->s_umount */
-static inline bool super_lock_shared(struct super_block *sb)
+bool super_lock_shared(struct super_block *sb)
 {
 	return super_lock(sb, false);
 }
@@ -285,6 +286,14 @@ static void destroy_super_work(struct work_struct *work)
 
 	for (i = 0; i < SB_FREEZE_LEVELS; i++)
 		percpu_free_rwsem(&s->s_writers.rw_sem[i]);
+
+#ifdef CONFIG_CACHE_EXT
+	if (s->krefilld) {
+		kthread_stop(s->krefilld);
+		s->krefilld = NULL;
+	}
+#endif
+
 	kfree(s);
 }
 
@@ -1537,6 +1546,11 @@ int setup_bdev_super(struct super_block *sb, int sb_flags,
 		bdev_release(bdev_handle);
 		return -EBUSY;
 	}
+
+	if (!bdev_nonrot(bdev))
+		if (krefilld_run(sb, bdev->bd_disk->disk_name))
+			pr_warn("Failed to start krefilld for %s\n", bdev->bd_disk->disk_name);
+
 	spin_lock(&sb_lock);
 	sb->s_bdev_handle = bdev_handle;
 	sb->s_bdev = bdev;

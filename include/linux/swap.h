@@ -39,6 +39,26 @@ static inline int current_is_kswapd(void)
 	return current->flags & PF_KSWAPD;
 }
 
+#ifdef CONFIG_CACHE_EXT
+static inline int current_is_cache_ext_reclaim(void)
+{
+	return current->flags & PF_CACHE_EXT_RECLAIM;
+}
+static inline int current_is_krefilld(void)
+{
+	return current->flags & PF_REFILL_THREAD;
+}
+#else
+static inline int current_is_cache_ext_reclaim(void)
+{
+	return 0;
+}
+static inline int current_is_krefilld(void)
+{
+	return 0;
+}
+#endif
+
 /*
  * MAX_SWAPFILES defines the maximum number of swaptypes: things which can
  * be swapped to.  The swap type and the offset into that swap type are
