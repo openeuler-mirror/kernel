@@ -397,8 +397,10 @@ int uburma_mmap(struct file *filp, struct vm_area_struct *vma)
 	if (ret != 0)
 		goto out;
 
-	if (!down_read_trylock(&file->cleanup_rwsem))
+	if (!down_read_trylock(&file->cleanup_rwsem)) {
+		ret = -EAGAIN;
 		goto out;
+	}
 	priv = kzalloc(sizeof(*priv), GFP_KERNEL);
 	if (!priv) {
 		ret = -ENOMEM;
