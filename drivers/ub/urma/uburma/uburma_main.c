@@ -315,6 +315,7 @@ static void uburma_free_ucontext(struct uburma_device *ubu_dev,
 				ubc_dev->ops->disassociate_ucontext(ucontext);
 
 			uburma_log_info_rl("Start ubcore free ucontext.\n");
+			uburma_put_ucontext_jfae(ucontext);
 			ubcore_free_ucontext(ubc_dev, ucontext);
 		}
 

@@ -22,6 +22,7 @@
 #include "uburma_cmd.h"
 #include "uburma_mmap.h"
 #include "uburma_file_ops.h"
+#include "uburma_event.h"
 
 /*
  * Clean up uobjs and ucontext synchronously in the caller's context.
@@ -52,6 +53,7 @@ static void uburma_mmu_release_sync(struct uburma_file *file)
 		uburma_log_info_rl("Start ubcore free ucontext.\n");
 		if (ubc_dev) {
 			file->ucontext = NULL;
+			uburma_put_ucontext_jfae(ucontext);
 			ubcore_free_ucontext(ubc_dev, ucontext);
 		}
 	}
@@ -137,6 +139,7 @@ static void uburma_cleanup_context_sync(struct uburma_file *file,
 	file->ucontext = NULL;
 	up_write(&file->ucontext_rwsem);
 
+	uburma_put_ucontext_jfae(ucontext);
 	ubcore_free_ucontext(ubc_dev, ucontext);
 	atomic_set(&file->release_state, UBURMA_RELEASE_DONE);
 }
@@ -566,6 +569,7 @@ int uburma_close(struct inode *inode, struct file *filp)
 		if (ucontext) {
 			uburma_log_info_rl("Start ubcore free ucontext.\n");
 			file->ucontext = NULL;
+			uburma_put_ucontext_jfae(ucontext);
 			ubcore_free_ucontext(ubc_dev, ucontext);
 		}
 		atomic_set(&file->release_state, UBURMA_RELEASE_DONE);

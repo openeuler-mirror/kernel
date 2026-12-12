@@ -44,6 +44,7 @@ void uburma_release_async_event(struct uburma_file *ufile,
 				struct list_head *event_list);
 int uburma_get_jfae(struct uburma_file *ufile);
 void uburma_put_jfae(struct uburma_file *ufile);
+void uburma_put_ucontext_jfae(struct ubcore_ucontext *ucontext);
 void uburma_set_irq_handle_threshold(uint32_t threshold);
 
 struct uburma_notifier_uobj *
