@@ -1709,12 +1709,6 @@ int ubcore_delete_jfr_batch(struct ubcore_jfr **jfr_arr, int jfr_num,
 		return -EINVAL;
 	}
 
-	jfc = kcalloc(jfr_num, sizeof(struct ubcore_jfc *), GFP_KERNEL);
-	if (!jfc) {
-		*bad_jfr_index = 0;
-		return -ENOMEM;
-	}
-
 	for (i = 0; i < jfr_num; ++i) {
 		jfr = jfr_arr[i];
 		if (!jfr || !jfr->ub_dev ||
@@ -1731,6 +1725,12 @@ int ubcore_delete_jfr_batch(struct ubcore_jfr **jfr_arr, int jfr_num,
 			*bad_jfr_index = 0;
 			return -EBUSY;
 		}
+	}
+
+	jfc = kcalloc(jfr_num, sizeof(struct ubcore_jfc *), GFP_KERNEL);
+	if (!jfc) {
+		*bad_jfr_index = 0;
+		return -ENOMEM;
 	}
 
 	/* Only set jfc after checking jfr is NULL */

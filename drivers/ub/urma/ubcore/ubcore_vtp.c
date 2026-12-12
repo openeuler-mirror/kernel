@@ -96,7 +96,15 @@ void ubcore_add_async_wait_list(struct ubcore_vtpn *vtpn,
 	}
 }
 
-void ubcore_del_async_wait_list(struct ubcore_vtpn *vtpn)
+/*
+ * Unlink and free the wait nodes on @head, which is either vtpn->list or
+ * vtpn->disconnect_list. The unimport/unbind callbacks are failed with
+ * ECONNREFUSED; import/bind waiters are only unlinked because their caller
+ * reports the failure itself. wait_work is owned by the caller and is not
+ * freed here. The caller must hold vtpn->state_lock.
+ */
+static void ubcore_del_async_wait_list(struct ubcore_vtpn *vtpn,
+				       struct list_head *head)
 {
 	struct ubcore_vtpn_wait_cb_node_imp *wait_node, *next;
 	struct ubcore_unimport_cb *unimport_cb;
@@ -107,7 +115,7 @@ void ubcore_del_async_wait_list(struct ubcore_vtpn *vtpn)
 		return;
 	}
 
-	list_for_each_entry_safe(wait_node, next, &vtpn->list, node) {
+	list_for_each_entry_safe(wait_node, next, head, node) {
 		if (wait_node->para.type == UBCORE_UNIMPORT_JETTY_VTPN) {
 			if (wait_node->para.unimport_cb != NULL) {
 				unimport_cb = wait_node->para.unimport_cb;
@@ -1780,7 +1788,7 @@ struct ubcore_vtpn *ubcore_connect_vtp_async(struct ubcore_device *dev,
 		ubcore_destroy_msg_session(s);
 
 		mutex_lock(&vtpn->state_lock);
-		ubcore_del_async_wait_list(vtpn);
+		ubcore_del_async_wait_list(vtpn, &vtpn->list);
 		goto ERR_SESSION;
 	}
 
@@ -1999,7 +2007,10 @@ int ubcore_disconnect_vtp_async(struct ubcore_vtpn *vtpn, int timeout,
 			ubcore_destroy_msg_session(s);
 
 			mutex_lock(&vtpn->state_lock);
-			ubcore_del_async_wait_list(vtpn);
+			/* the wait node points to wait_work, drop it before
+			 * ERR_SESSION frees wait_work
+			 */
+			ubcore_del_async_wait_list(vtpn, &vtpn->disconnect_list);
 			goto ERR_SESSION;
 		}
 
