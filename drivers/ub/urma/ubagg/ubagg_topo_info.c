@@ -557,34 +557,25 @@ unlock:
 	return ret;
 }
 
-bool ubagg_eid_belongs_to_agg(const union ubcore_eid *eid,
-	const union ubcore_eid *agg_eid)
+int ubagg_get_agg_eid_by_eid(const union ubcore_eid *eid,
+	union ubcore_eid *agg_eid)
 {
 	struct ubagg_topo *topo;
 	const struct ubagg_topo_agg_dev *agg_dev;
-	bool belongs = false;
-
-	if (agg_eid == NULL)
-		return false;
+	int ret;
 
 	rcu_read_lock();
 	topo = rcu_dereference(g_topo);
-	if (ubagg_find_topo_by_eid(topo, eid, NULL, &agg_dev, NULL) == 0)
-		belongs = memcmp(agg_dev->agg_eid, agg_eid->raw, EID_LEN) == 0;
+	ret = ubagg_find_topo_by_eid(topo, eid, NULL, &agg_dev, NULL);
+	if (!ret && agg_eid)
+		memcpy(agg_eid->raw, agg_dev->agg_eid, EID_LEN);
 	rcu_read_unlock();
-	return belongs;
+	return ret;
 }
 
 bool ubagg_eid_is_known(const union ubcore_eid *eid)
 {
-	struct ubagg_topo *topo;
-	bool known;
-
-	rcu_read_lock();
-	topo = rcu_dereference(g_topo);
-	known = ubagg_find_topo_by_eid(topo, eid, NULL, NULL, NULL) == 0;
-	rcu_read_unlock();
-	return known;
+	return !ubagg_get_agg_eid_by_eid(eid, NULL);
 }
 
 static int ubagg_get_path_set_primary(const struct ubagg_topo_node *dst_topo_info,

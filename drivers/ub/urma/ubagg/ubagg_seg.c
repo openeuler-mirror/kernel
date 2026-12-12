@@ -202,9 +202,10 @@ struct ubcore_target_seg *ubagg_import_seg(struct ubcore_device *dev,
 		return ERR_PTR(ret);
 	}
 
-	if (ubagg_connect_xchg_seg(cfg, ue_idx, dev, &seg_ex_info) != 0) {
-		ubagg_log_err("failed to exchange udata when import seg\n");
-		return ERR_PTR(-ENOEXEC);
+	ret = ubagg_connect_xchg_seg(cfg, ue_idx, dev, &seg_ex_info);
+	if (ret) {
+		ubagg_log_err_rl("Failed to exchange udata on seg import: %d\n", ret);
+		return ERR_PTR(ret);
 	}
 
 	ret = write_seg_udata(cfg, udata, &seg_ex_info);
