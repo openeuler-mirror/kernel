@@ -11,34 +11,17 @@
 #include <ub/urma/ubcore_types.h>
 
 struct ubagg_device;
+struct ubagg_topo_agg_dev;
 
-static inline bool is_eid_valid(const char *eid)
-{
-	int i;
+int ubagg_create_device(const char *name, const struct ubagg_topo_agg_dev *topo);
+int ubagg_delete_device(const union ubcore_eid *eid);
+void ubagg_clear_devices(void);
 
-	for (i = 0; i < UBCORE_EID_SIZE; i++) {
-		if (eid[i] != 0)
-			return true;
-	}
-	return false;
-}
-
-struct ubcore_ucontext *
-ubagg_alloc_ucontext(struct ubcore_device *dev, uint32_t eid_index,
-		     struct ubcore_udrv_priv *udrv_data);
-int ubagg_free_ucontext(struct ubcore_ucontext *uctx);
-
-void ubagg_uninit_device_res(struct ubagg_device *ubagg_dev);
-
-void ubagg_get_device(struct ubagg_device *dev);
-void ubagg_put_device(struct ubagg_device *dev);
-
+/* Each successful lookup returns a reference owned by the caller. */
 struct ubagg_device *ubagg_get_device_by_name(const char *dev_name);
 struct ubagg_device *ubagg_get_device_by_eid(const union ubcore_eid *eid);
+void ubagg_put_device(struct ubagg_device *dev);
 
 bool ubagg_device_exists(const struct ubagg_device *dev);
-int ubagg_add_dev_to_list(struct ubagg_device *ubagg_dev);
-bool ubagg_remove_dev_from_list(struct ubagg_device *ubagg_dev);
-struct ubagg_device *ubagg_pop_device_from_list(void);
 
 #endif /* UBAGG_DEVICE_H */
