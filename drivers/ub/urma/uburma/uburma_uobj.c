@@ -648,6 +648,10 @@ int __must_check uobj_remove_commit_batch(struct uburma_uobj **uobj_arr,
 		/* try Lock uobj for write with cleanup_rwsem locked */
 		ret = uobj_try_lock(uobj, true);
 		if (ret) {
+			*bad_index = i;
+			/* No objects have been removed; release only our locks. */
+			while (i-- > 0)
+				uobj_unlock(uobj_arr[i], true);
 			up_read(&ufile->cleanup_rwsem);
 			uburma_log_warn_rl("Failed to lock uobj\n");
 			return ret;

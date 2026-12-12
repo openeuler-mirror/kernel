@@ -457,7 +457,7 @@ static long uburma_jfce_ioctl(struct file *filp, unsigned int cmd,
 					  sizeof(struct uburma_cmd_hdr));
 		if ((ret != 0) || (hdr.args_len > UBURMA_CMD_MAX_ARGS_SIZE) ||
 		    (hdr.args_len == 0 || hdr.args_addr == 0 ||
-		     hdr.command >= UBURMA_EVENT_CMD_MAX)) {
+		     hdr.command != UBURMA_EVENT_CMD_WAIT_JFCE)) {
 			ret = -EINVAL;
 		} else {
 			ret = uburma_jfce_wait(jfce, filp, &hdr);
@@ -609,7 +609,7 @@ static long uburma_jfae_ioctl(struct file *filp, unsigned int cmd,
 					  sizeof(struct uburma_cmd_hdr));
 		if ((ret != 0) || (hdr.args_len > UBURMA_CMD_MAX_ARGS_SIZE) ||
 		    (hdr.args_len == 0 || hdr.args_addr == 0 ||
-		     hdr.command >= UBURMA_EVENT_CMD_MAX)) {
+		     hdr.command != UBURMA_EVENT_CMD_GET_ASYNC_EVENT)) {
 			ret = -EINVAL;
 		} else {
 			ret = uburma_get_async_event(jfae, filp, &hdr);
@@ -955,7 +955,7 @@ static long uburma_notifier_ioctl(struct file *filp, unsigned int cmd,
 					  sizeof(struct uburma_cmd_hdr));
 		if ((ret != 0) || (hdr.args_len > UBURMA_CMD_MAX_ARGS_SIZE) ||
 		    (hdr.args_len == 0 || hdr.args_addr == 0 ||
-		     hdr.command >= UBURMA_EVENT_CMD_MAX)) {
+		     hdr.command != UBURMA_EVENT_CMD_WAIT_NOTIFY)) {
 			ret = -EINVAL;
 		} else {
 			ret = uburma_wait_notify(notifier, filp, &hdr);

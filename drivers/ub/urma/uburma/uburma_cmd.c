@@ -1033,6 +1033,8 @@ static int uburma_cmd_active_jfs(struct ubcore_device *ubc_dev,
 		uburma_log_err_rl("Failed to copy jfs_opt,ret %d.\n", ret);
 		return ret;
 	}
+	if (jfs_opt.is_actived)
+		return -EINVAL;
 
 	uobj = uobj_get_write(UOBJ_CLASS_JFS, arg.in.handle, file);
 	if (IS_ERR_OR_NULL(uobj)) {
@@ -1812,6 +1814,8 @@ static int uburma_cmd_active_jfr(struct ubcore_device *ubc_dev,
 		uburma_log_err_rl("Failed to copy jfr_opt,ret %d.\n", ret);
 		return ret;
 	}
+	if (jfr_opt.is_actived)
+		return -EINVAL;
 
 	uobj = uobj_get_write(UOBJ_CLASS_JFR, arg.in.handle, file);
 	if (IS_ERR_OR_NULL(uobj)) {
@@ -2083,7 +2087,6 @@ static int uburma_cmd_delete_jfc(struct ubcore_device *ubc_dev,
 	ret = uobj_remove_commit(uobj);
 	if (ret != 0) {
 		uburma_log_err_rl("delete jfc failed, ret:%d.\n", ret);
-		uburma_cleanup_jfce_references(jfc_uobj);
 		uobj_put(uobj);
 		uobj_put_del(uobj);
 		UBCORE_PERF_TRACE_END(PERF_URMA_CMD_DELETE_JFC);
@@ -2123,6 +2126,8 @@ static int uburma_cmd_active_jfc(struct ubcore_device *ubc_dev,
 		uburma_log_err_rl("Failed to copy jfc_opt,ret is %d.\n", ret);
 		return ret;
 	}
+	if (jfc_opt.is_actived)
+		return -EINVAL;
 
 	uobj = uobj_get_write(UOBJ_CLASS_JFC, arg.in.handle, file);
 	if (IS_ERR_OR_NULL(uobj)) {
@@ -3299,6 +3304,8 @@ static int uburma_cmd_active_jetty(struct ubcore_device *ubc_dev,
 		uburma_log_err_rl("Failed to copy jetty_opt,ret is %d.\n", ret);
 		return ret;
 	}
+	if (jetty_opt.is_actived)
+		return -EINVAL;
 
 	uobj = uobj_get_write(UOBJ_CLASS_JETTY, arg.in.handle, file);
 	if (IS_ERR_OR_NULL(uobj)) {
@@ -4684,7 +4691,7 @@ static int uburma_cmd_import_jetty_async(struct ubcore_device *ubc_dev,
 					 struct uburma_file *file,
 					 struct uburma_cmd_hdr *hdr)
 {
-	struct uburma_cmd_import_jetty_async arg;
+	struct uburma_cmd_import_jetty_async arg = { 0 };
 	struct ubcore_tjetty_cfg cfg = { 0 };
 	struct ubcore_tjetty *tjetty;
 	struct ubcore_udata udata = {};
@@ -4728,6 +4735,7 @@ static int uburma_cmd_import_jetty_async(struct ubcore_device *ubc_dev,
 		return IS_ERR(tjetty) ? PTR_ERR(tjetty) : -EINVAL;
 	}
 
+	arg.out.tpn = UBURMA_INVALID_TPN;
 	arg.out.handle = (uint64_t)uobj->id;
 	ret = uburma_tlv_append(hdr, &arg);
 	if (ret != 0) {
@@ -4848,7 +4856,7 @@ static int uburma_cmd_bind_jetty_async(struct ubcore_device *ubc_dev,
 				       struct uburma_cmd_hdr *hdr)
 {
 	struct uburma_tjetty_uobj *uburma_tjetty;
-	struct uburma_cmd_bind_jetty_async arg;
+	struct uburma_cmd_bind_jetty_async arg = { 0 };
 	struct uburma_uobj *tjetty_uobj;
 	struct uburma_uobj *jetty_uobj;
 	struct ubcore_tjetty *tjetty;
@@ -4886,6 +4894,7 @@ static int uburma_cmd_bind_jetty_async(struct ubcore_device *ubc_dev,
 
 	uburma_tjetty = (struct uburma_tjetty_uobj *)(tjetty_uobj);
 	uburma_tjetty->jetty_uobj = (struct uburma_jetty_uobj *)(jetty_uobj);
+	arg.out.tpn = UBURMA_INVALID_TPN;
 	ret = uburma_tlv_append(hdr, &arg);
 	if (ret != 0) {
 		if (ubcore_unbind_jetty_async(jetty_uobj->object, 0, NULL) == 0)
