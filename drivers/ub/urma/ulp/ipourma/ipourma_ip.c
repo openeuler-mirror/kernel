@@ -87,37 +87,45 @@ static int ipourma_send_ipv6_netlink_n(struct net_device *dev, union ubcore_eid 
 }
 
 /* send ipv6 address by netlink */
-int ipourma_send_ipv6_netlink(struct net_device *dev, union ubcore_eid *eid, int msg_type)
+int ipourma_send_ipv6_netlink(struct net_device *dev, union ubcore_eid *eid, int msg_type,
+			      struct net *net)
 {
-	return ipourma_send_ipv6_netlink_n(dev, eid, msg_type, dev_net(dev), dev->ifindex);
+	return ipourma_send_ipv6_netlink_n(dev, eid, msg_type, net, dev->ifindex);
 }
 
 void ipourma_init_ipv6_addr(struct work_struct *work)
 {
 	struct ipourma_dev_priv *priv;
 	struct net_device *dev;
+	struct net *net;
 	int ret = 0;
 	int i;
 
 	priv = container_of(work, struct ipourma_dev_priv, set_ip);
 	dev = priv->dev;
 
+	net = maybe_get_net(dev_net(dev));
+	if (!net)
+		return;
+
 	for (i = 0; i < UBCORE_MAX_SIP; i++) {
 		if (eid_is_empty(&priv->eid_info[i].eid)
 				|| priv->eid_info[i].eid_index != i)
 			continue;
-		ret = ipourma_send_ipv6_netlink(dev, &(priv->eid_info[i].eid), RTM_NEWADDR);
+		ret = ipourma_send_ipv6_netlink(dev, &(priv->eid_info[i].eid), RTM_NEWADDR, net);
 		if (ret != 0)
 			goto ipv6_uninit;
 	}
 
 	pr_debug("init_ipv6_addr success\n");
+	put_net(net);
 	return;
 
 ipv6_uninit:
 	for (i--; i >= 0; i--)
-		ipourma_send_ipv6_netlink(dev, &(priv->eid_info[i].eid), RTM_DELADDR);
+		ipourma_send_ipv6_netlink(dev, &(priv->eid_info[i].eid), RTM_DELADDR, net);
 
+	put_net(net);
 	pr_err("init_ipv6_addr failed\n");
 }
 
