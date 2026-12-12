@@ -120,12 +120,14 @@ static int uburma_cmd_create_ctx(struct ubcore_device *ubc_dev,
 		goto free_jfae;
 
 	uobj_alloc_commit(uobj);
+	uobj_get(uobj);
 	up_write(&file->ucontext_rwsem);
 	uburma_log_debug_rl("uburma create context success.\n");
 	UBCORE_PERF_TRACE_END(PERF_URMA_CMD_CREATE_CTX);
 	return ret;
 
 free_jfae:
+	ucontext->jfae = NULL;
 	uobj_alloc_abort(uobj);
 free_ctx:
 	ubcore_free_ucontext(ubc_dev, ucontext);
