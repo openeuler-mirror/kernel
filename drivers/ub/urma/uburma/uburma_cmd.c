@@ -3982,6 +3982,8 @@ int uburma_unbind_jetty(struct uburma_file *file, bool async, int jetty_handle,
 			int tjetty_handle)
 {
 	struct uburma_tjetty_uobj *uburma_tjetty;
+	struct ubcore_tjetty *tjetty;
+	struct ubcore_jetty *jetty;
 	struct uburma_uobj *tjetty_uobj;
 	struct uburma_uobj *jetty_uobj;
 	int ret;
@@ -3991,18 +3993,31 @@ int uburma_unbind_jetty(struct uburma_file *file, bool async, int jetty_handle,
 	if (ret != 0)
 		return ret;
 
+	jetty = (struct ubcore_jetty *)jetty_uobj->object;
+	tjetty = (struct ubcore_tjetty *)tjetty_uobj->object;
+	if (READ_ONCE(jetty->remote_jetty) != tjetty) {
+		uburma_log_err_rl(
+			"unbind with mismatched tjetty, jetty_handle: %d, tjetty_handle: %d.\n",
+			jetty_handle, tjetty_handle);
+		uburma_put_jetty_tjetty_objs(jetty_uobj, tjetty_uobj);
+		return -EINVAL;
+	}
+
 	if (async)
-		ret = ubcore_unbind_jetty_async(jetty_uobj->object, 0, NULL);
+		ret = ubcore_unbind_jetty_async(jetty, 0, NULL);
 	else
-		ret = ubcore_unbind_jetty(jetty_uobj->object);
-	if (ret != 0)
+		ret = ubcore_unbind_jetty(jetty);
+	if (ret != 0) {
 		uburma_log_err_rl("failed to unbind jetty, ret: %d.\n", ret);
+		uburma_put_jetty_tjetty_objs(jetty_uobj, tjetty_uobj);
+		return ret;
+	}
 
 	uburma_tjetty = (struct uburma_tjetty_uobj *)(tjetty_uobj);
 	uburma_tjetty->jetty_uobj = NULL;
 
 	uburma_put_jetty_tjetty_objs(jetty_uobj, tjetty_uobj);
-	return ret;
+	return 0;
 }
 
 static int uburma_cmd_unbind_jetty(struct ubcore_device *ubc_dev,
