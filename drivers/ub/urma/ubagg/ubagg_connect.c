@@ -386,12 +386,18 @@ static void handle_jetty_req(struct ubcore_device *dev,
 			     struct ubcore_comm_msg *msg, void *conn)
 {
 	struct msg_jetty_info_req *req = (struct msg_jetty_info_req *)msg->data;
-	struct ubagg_device *ubagg_dev =
-		ubagg_get_device_by_eid(&req->jetty_id.eid);
+	struct ubagg_device *ubagg_dev = NULL;
 	struct ubagg_hash_table *ht = NULL;
 	struct msg_jetty_info_resp resp = { 0 };
 	int ret = 0;
 
+	if (conn != NULL && !ubagg_eid_is_known(conn)) {
+		ubagg_log_err_rl("Rejected jetty info request from unknown peer.\n");
+		ret = -EACCES;
+		goto send_resp_and_put_device;
+	}
+
+	ubagg_dev = ubagg_get_device_by_eid(&req->jetty_id.eid);
 	if (ubagg_dev == NULL || ubagg_dev->segment_bitmap == NULL) {
 		ubagg_log_err_rl("ubagg_dev->segment_bitmap NULL");
 		ret = -1;
@@ -443,7 +449,8 @@ send_resp_and_put_device:
 }
 
 static void handle_xchg_resp(struct ubcore_device *dev, void *conn,
-			     uint32_t session_id, int result, void *data)
+			     uint32_t session_id, int result,
+			     const void *data, uint32_t data_size)
 {
 	struct ubagg_session *session;
 	struct session_data_exchange_udata *session_data;
@@ -457,6 +464,14 @@ static void handle_xchg_resp(struct ubcore_device *dev, void *conn,
 	session_data =
 		(struct session_data_exchange_udata *)ubagg_session_get_data(
 			session);
+	/* Reject a response for the other exchange before modifying the session. */
+	if (data_size != session_data->udata_out_size) {
+		ubagg_log_err_rl("Response size mismatch for session %u.\n",
+				 session_id);
+		ubagg_session_ref_release(session);
+		return;
+	}
+
 	if (conn != NULL &&
 	    !ubagg_eid_belongs_to_agg(conn, &session_data->bonding_eid)) {
 		ubagg_log_err_rl("Unexpected response source for session %u.\n",
@@ -486,7 +501,7 @@ static void handle_seg_resp(struct ubcore_device *dev,
 	struct msg_seg_info_resp *resp = (struct msg_seg_info_resp *)msg->data;
 
 	handle_xchg_resp(dev, conn, msg->session_id, resp->result,
-			 &resp->seg_info);
+			 &resp->seg_info, sizeof(resp->seg_info));
 }
 
 static void handle_jetty_resp(struct ubcore_device *dev,
@@ -496,7 +511,7 @@ static void handle_jetty_resp(struct ubcore_device *dev,
 		(struct msg_jetty_info_resp *)msg->data;
 
 	handle_xchg_resp(dev, conn, msg->session_id, resp->result,
-			 &resp->jetty_info);
+			 &resp->jetty_info, sizeof(resp->jetty_info));
 }
 
 static const struct ubagg_msg_desc g_connect_msg_descs[] = {

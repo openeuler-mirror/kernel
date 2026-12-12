@@ -315,6 +315,8 @@ static int ubagg_get_rjetty(struct ubcore_device *dev,
 		ubagg_log_err("Invalid parameter.\n");
 		return -EINVAL;
 	}
+	if (user_ctl->uctx == NULL)
+		return -EACCES;
 
 	if (user_ctl->in.addr != 0 &&
 	    user_ctl->in.len >= sizeof(struct ubagg_jetty_id)) {
@@ -357,6 +359,11 @@ static int ubagg_get_rjetty(struct ubcore_device *dev,
 		ubagg_log_err("Failed to find jetty, id:%u.\n", jetty_id.id);
 		kfree(out_buf);
 		return -ENOENT;
+	}
+	if (node->base.uctx != user_ctl->uctx) {
+		spin_unlock(&ht->lock);
+		kfree(out_buf);
+		return -EACCES;
 	}
 	*jetty_info = node->ex_info;
 	spin_unlock(&ht->lock);
@@ -405,6 +412,8 @@ static int ubagg_get_seg_ctx(struct ubcore_device *dev,
 		ubagg_log_err("Invalid parameter.\n");
 		return -EINVAL;
 	}
+	if (user_ctl->uctx == NULL)
+		return -EACCES;
 
 	if (user_ctl->in.addr != 0 &&
 	    user_ctl->in.len >= sizeof(struct ubagg_seg_info)) {
@@ -443,6 +452,11 @@ static int ubagg_get_seg_ctx(struct ubcore_device *dev,
 	spin_lock(&ht->lock);
 	node = ubagg_hash_table_lookup_nolock(ht, seg.token_id, &seg.token_id);
 	if (node != NULL) {
+		if (node->ubagg_seg.uctx != user_ctl->uctx) {
+			spin_unlock(&ht->lock);
+			kfree(out_buf);
+			return -EACCES;
+		}
 		*seg_info = node->ex_info;
 		found = true;
 	}
@@ -817,10 +831,10 @@ struct ubcore_jfr *ubagg_create_jfr(struct ubcore_device *ub_dev,
 	jfr->base.jfr_id.id = id;
 	jfr->token_id = id;
 
-	if (udata->udrv_data->in_addr != 0 &&
-		udata->udrv_data->in_len > sizeof(struct ubagg_jetty_exchange_info)) {
+	if (udata->udrv_data->in_len > sizeof(jfr->ex_info) ||
+	    (udata->udrv_data->in_addr == 0 && udata->udrv_data->in_len != 0)) {
 		ubagg_log_err(
-			"invalid udrv_data in_len.\n");
+			"invalid udrv_data in_addr or in_len.\n");
 		goto FREE_JFR;
 	}
 	ret = copy_from_user(&jfr->ex_info,
@@ -932,10 +946,10 @@ struct ubcore_jetty *ubagg_create_jetty(struct ubcore_device *dev,
 	jetty->base.jetty_cfg = *cfg;
 	jetty->base.jetty_id.id = id;
 	jetty->token_id = id;
-	if (udata->udrv_data->in_addr != 0 &&
-		udata->udrv_data->in_len > sizeof(struct ubagg_jetty_exchange_info)) {
+	if (udata->udrv_data->in_len > sizeof(jetty->ex_info) ||
+	    (udata->udrv_data->in_addr == 0 && udata->udrv_data->in_len != 0)) {
 		ubagg_log_err(
-			"invalid udrv_data in_len.\n");
+			"invalid udrv_data in_addr or in_len.\n");
 		goto FREE_JETTY;
 	}
 	ret = copy_from_user(&jetty->ex_info,
@@ -1546,7 +1560,10 @@ static int ubagg_delete_dev(const union ubcore_eid *agg_eid)
 		return -ENODEV;
 	}
 
-	ubagg_remove_dev_from_list(dev);
+	if (!ubagg_remove_dev_from_list(dev)) {
+		ubagg_put_device(dev);
+		return -ENODEV;
+	}
 	ubagg_session_flush(dev);
 	ubcore_unregister_device(&dev->ub_dev);
 

@@ -117,6 +117,29 @@ static int ubagg_list_v2p_res(struct ubagg_device *ubagg_dev,
 	return 0;
 }
 
+static void ubagg_hide_v2p_res_va(enum ubagg_show_res_type res_type, void *data_buf)
+{
+	struct ubagg_seg_exchange_info *seg_info;
+	struct ubagg_jetty_exchange_info *jetty_info;
+	uint32_t i;
+
+	switch (res_type) {
+	case UBAGG_SHOW_RES_SEG:
+		seg_info = data_buf;
+		break;
+	case UBAGG_SHOW_RES_JETTY:
+	case UBAGG_SHOW_RES_JFR:
+		jetty_info = data_buf;
+		seg_info = &jetty_info->health_check_seg;
+		break;
+	default:
+		return;
+	}
+
+	for (i = 0; i < UBAGG_DEV_MAX_NUM; i++)
+		seg_info->slaves[i].ubva.va = 0;
+}
+
 static int ubagg_show_v2p_res(struct ubagg_device *ubagg_dev,
 			      const struct ubagg_show_res *res,
 			      struct ubagg_cmd_v2p_res *arg)
@@ -211,6 +234,9 @@ static int ubagg_show_v2p_res(struct ubagg_device *ubagg_dev,
 		return -EINVAL;
 	}
 	spin_unlock(&ht->lock);
+
+	/* Match ordinary device DFX: hide addresses only in the output snapshot. */
+	ubagg_hide_v2p_res_va(res->res_type, data_buf);
 
 	if (arg->out.addr != 0 &&
 	    copy_to_user((void __user *)(uintptr_t)arg->out.addr, data_buf,
