@@ -1401,12 +1401,14 @@ int ubcore_register_device(struct ubcore_device *dev)
 
 	down_read(&g_ubcore_net_rwsem);
 	down_write(&g_device_rwsem);
-	ubcore_clients_add(dev);
+	/* Client add callbacks may create sessions on this device. */
 	list_add_tail(&dev->list_node, &g_device_list);
+	ubcore_clients_add(dev);
 	if (g_dev_ns_shared) {
 		ret = ubcore_copy_logic_devices(dev);
 		if (ret) {
-			list_del(&dev->list_node);
+			list_del_init(&dev->list_node);
+			ubcore_session_shutdown(dev);
 			ubcore_clients_remove(dev);
 			up_write(&g_device_rwsem);
 			up_read(&g_ubcore_net_rwsem);
@@ -1447,19 +1449,19 @@ void ubcore_unregister_device(struct ubcore_device *dev)
 	down_write(&g_device_rwsem);
 
 	/* Remove device from g_device_list */
-	list_del(&dev->list_node);
+	list_del_init(&dev->list_node);
 	list_add_tail(&dying_dev.list_node, &g_dying_device_list);
 
 	/* Destroy uburma device, may be scheduled.
 	 * This should not be done within a spin_lock_irqsave
 	 */
 	up_write(&g_device_rwsem);
+	ubcore_session_shutdown(dev);
 	ubcore_clients_remove(dev);
 
 	ubcore_drain_workqueue((int)UBCORE_DISPATCH_EVENT_WQ);
 	ubcore_drain_workqueue((int)UBCORE_SIP_NOTIFY_WQ);
 	ubcore_flush_dev_vtp_work(dev);
-	ubcore_session_flush(dev);
 
 	down_read(&g_device_rwsem);
 	ubcore_cgroup_unreg_dev(dev);
