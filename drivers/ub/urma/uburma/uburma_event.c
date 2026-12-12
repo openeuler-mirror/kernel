@@ -63,7 +63,7 @@ struct uburma_jfce_uobj *uburma_get_jfce_uobj(int fd, struct uburma_file *ufile)
 	return jfce;
 }
 
-void uburma_write_event_with_free_fn(
+bool uburma_write_event_with_free_fn(
 	struct uburma_jfe *jfe, uint64_t event_data, uint32_t event_type,
 	struct list_head *obj_event_list, uint32_t *counter,
 	uburma_jfe_event_data_free_fn event_data_free_fn)
@@ -72,8 +72,11 @@ void uburma_write_event_with_free_fn(
 	unsigned long flags;
 
 	event = kzalloc(sizeof(struct uburma_jfe_event), GFP_ATOMIC);
-	if (!event)
-		return;
+	if (!event) {
+		if (event_data_free_fn)
+			event_data_free_fn(event_data);
+		return false;
+	}
 
 	event->event_data = event_data;
 	event->event_type = event_type;
@@ -86,7 +89,9 @@ void uburma_write_event_with_free_fn(
 	if (jfe->deleting) {
 		spin_unlock_irqrestore(&jfe->lock, flags);
 		kfree(event);
-		return;
+		if (event_data_free_fn)
+			event_data_free_fn(event_data);
+		return false;
 	}
 	list_add_tail(&event->node, &jfe->event_list);
 	if (obj_event_list)
@@ -95,15 +100,16 @@ void uburma_write_event_with_free_fn(
 
 	if (jfe->async_queue)
 		kill_fasync(&jfe->async_queue, SIGIO, POLL_IN);
-	wake_up_interruptible(&jfe->poll_wait);
+	wake_up(&jfe->poll_wait);
+	return true;
 }
 
 void uburma_write_event(struct uburma_jfe *jfe, uint64_t event_data,
 			uint32_t event_type, struct list_head *obj_event_list,
 			uint32_t *counter)
 {
-	uburma_write_event_with_free_fn(jfe, event_data, event_type,
-					obj_event_list, counter, NULL);
+	(void)uburma_write_event_with_free_fn(jfe, event_data, event_type,
+					      obj_event_list, counter, NULL);
 }
 
 void uburma_set_irq_handle_threshold(uint32_t threshold)
@@ -794,17 +800,22 @@ static void uburma_flush_notifier(struct uburma_uobj *uobj,
 	struct list_head event_list;
 	struct list_head *p, *next;
 	struct uburma_notify_event *notify;
-	int ret;
 
 	INIT_LIST_HEAD(&event_list);
 	while ((incomplete_cnt = atomic_read(&notifier->incomplete_cnt)) > 0) {
-		ret = uburma_wait_event(&notifier->jfe, false,
-					(uint32_t)incomplete_cnt, &event_cnt,
-					&event_list);
 		if (notifier->jfe.deleting)
 			break;
-		if (ret < 0)
+
+		event_cnt = uburma_read_jfe_event(&notifier->jfe,
+						  (uint32_t)incomplete_cnt,
+						  &event_list);
+		if (event_cnt == 0) {
+			wait_event(notifier->jfe.poll_wait,
+				   (!list_empty(&notifier->jfe.event_list) ||
+				    notifier->jfe.deleting ||
+				    atomic_read(&notifier->incomplete_cnt) == 0));
 			continue;
+		}
 		atomic_sub(event_cnt, &notifier->incomplete_cnt);
 		list_for_each_safe(p, next, &event_list) {
 			event = list_entry(p, struct uburma_jfe_event, node);
