@@ -10,6 +10,7 @@
  */
 
 #include <linux/errno.h>
+#include <linux/jiffies.h>
 #include <linux/kernel.h>
 #include <linux/list.h>
 #include <linux/mutex.h>
@@ -34,8 +35,15 @@
 
 #define UDMA_USER_CTL_GET_DEV_RES_RATIO 6
 
+/* period of the eid pair re-query of every h2d device */
+#define UBCORE_H2D_EID_OPS_INTERVAL_MS 10000
+
 static LIST_HEAD(g_ubcore_h2d_ctx_list);
 static DEFINE_SPINLOCK(g_ubcore_h2d_ctx_lock);
+
+/* periodic eid pair query, see ubcore_h2d_eid_ops_all() */
+static struct workqueue_struct *g_ubcore_h2d_wq;
+static struct delayed_work g_ubcore_h2d_eid_ops_work;
 
 /* per-npu routes, g_ubcore_h2d_route_table[npu_id] */
 static DEFINE_SPINLOCK(g_ubcore_h2d_route_lock);
@@ -68,12 +76,12 @@ void ubcore_h2d_put_context(struct ubcore_h2d_context *ctx)
 }
 
 static struct ubcore_h2d_context *ubcore_h2d_find_context_locked(
-	struct ubcore_device *dev)
+	struct ubcore_device *dev, bool agent_live)
 {
 	struct ubcore_h2d_context *ctx;
 
 	list_for_each_entry(ctx, &g_ubcore_h2d_ctx_list, node) {
-		if (ctx->ub_dev == dev)
+		if (ctx->ub_dev == dev && (!agent_live || ctx->agent != NULL))
 			return ctx;
 	}
 	return NULL;
@@ -90,11 +98,63 @@ struct ubcore_h2d_context *ubcore_h2d_lookup_context_by_dev(struct ubcore_device
 	}
 
 	spin_lock(&g_ubcore_h2d_ctx_lock);
-	ctx = ubcore_h2d_find_context_locked(dev);
+	ctx = ubcore_h2d_find_context_locked(dev, true);
 	if (ctx != NULL && !kref_get_unless_zero(&ctx->kref))
 		ctx = NULL;
 	spin_unlock(&g_ubcore_h2d_ctx_lock);
 	return ctx;
+}
+
+struct ubcore_h2d_context *ubcore_h2d_lookup_context_by_dev_any(
+	struct ubcore_device *dev)
+{
+	struct ubcore_h2d_context *ctx;
+
+	if (IS_ERR_OR_NULL(dev)) {
+		ubcore_log_err_rl("Invalid parameter.\n");
+		return NULL;
+	}
+
+	spin_lock(&g_ubcore_h2d_ctx_lock);
+	ctx = ubcore_h2d_find_context_locked(dev, false);
+	if (ctx != NULL && !kref_get_unless_zero(&ctx->kref))
+		ctx = NULL;
+	spin_unlock(&g_ubcore_h2d_ctx_lock);
+	return ctx;
+}
+
+static void ubcore_h2d_eid_ops_for_all_devices(int eid_pair_idx);
+
+/*
+ * Peer admission of the h2d recv path: a GEN_DATA request (and a GEN_RESP
+ * response) is only accepted when the source eid is the remote eid of an
+ * h2d link served by ctx->ub_dev, i.e. the paired host of this device.
+ * Requests / responses of any other fabric node are dropped.
+ */
+bool ubcore_h2d_remote_eid_of_dev(struct ubcore_device *ub_dev,
+				  const union ubcore_eid *eid)
+{
+	struct ubcore_h2d_route *route;
+	uint32_t i;
+	bool found = false;
+
+	if (IS_ERR_OR_NULL(ub_dev) || eid == NULL) {
+		ubcore_log_err_rl("Invalid parameter.\n");
+		return false;
+	}
+
+	spin_lock(&g_ubcore_h2d_route_lock);
+	for (i = 0; i < UBCORE_H2D_MAX_NPU_CNT; i++) {
+		route = &g_ubcore_h2d_route_table[i];
+		if (!route->valid || route->ub_dev != ub_dev)
+			continue;
+		if (memcmp(&route->remote_eid, eid, sizeof(*eid)) == 0) {
+			found = true;
+			break;
+		}
+	}
+	spin_unlock(&g_ubcore_h2d_route_lock);
+	return found;
 }
 
 struct ubcore_h2d_context *ubcore_h2d_get_context_by_npu(uint32_t npu_id,
@@ -113,8 +173,17 @@ struct ubcore_h2d_context *ubcore_h2d_get_context_by_npu(uint32_t npu_id,
 	route = &g_ubcore_h2d_route_table[npu_id];
 	if (!route->valid || route->ub_dev == NULL) {
 		spin_unlock(&g_ubcore_h2d_route_lock);
-		ubcore_log_err_rl("No h2d route of npu: %u.\n", npu_id);
-		return NULL;
+
+		/* route not ready, refresh it once before failing */
+		ubcore_h2d_eid_ops_for_all_devices((int)npu_id);
+
+		spin_lock(&g_ubcore_h2d_route_lock);
+		route = &g_ubcore_h2d_route_table[npu_id];
+		if (!route->valid || route->ub_dev == NULL) {
+			spin_unlock(&g_ubcore_h2d_route_lock);
+			ubcore_log_err_rl("No h2d route of npu: %u.\n", npu_id);
+			return NULL;
+		}
 	}
 	/* atomic_inc, safe under the lock; keeps dev alive past the unlock */
 	ubcore_get_device(route->ub_dev);
@@ -129,12 +198,16 @@ struct ubcore_h2d_context *ubcore_h2d_get_context_by_npu(uint32_t npu_id,
 
 
 static int ubcore_h2d_add_device(struct ubcore_device *dev);
+static void ubcore_h2d_stop_device(struct ubcore_device *dev, void *client_ctx);
 static void ubcore_h2d_remove_device(struct ubcore_device *dev, void *client_ctx);
+static void ubcore_h2d_eid_ops_all(struct work_struct *work);
+static void ubcore_h2d_flush_routes_of_rmv_dev(struct ubcore_device *dev);
 
 static struct ubcore_client g_ubcore_h2d_client = {
 	.list_node = LIST_HEAD_INIT(g_ubcore_h2d_client.list_node),
 	.client_name = UBCORE_H2D_MODULE_NAME,
 	.add = ubcore_h2d_add_device,
+	.stop = ubcore_h2d_stop_device,
 	.remove = ubcore_h2d_remove_device,
 };
 
@@ -163,8 +236,6 @@ static int ubcore_h2d_add_device(struct ubcore_device *dev)
 
 	ubcore_set_client_ctx_data(dev, &g_ubcore_h2d_client, ctx);
 
-	ubcore_h2d_eid_ops(dev);
-
 	ubcore_log_info_rl("h2d ctx created for dev.\n");
 	return 0;
 
@@ -191,6 +262,19 @@ static void ubcore_h2d_flush_routes_of_rmv_dev(struct ubcore_device *dev)
 		route->valid = false;
 	}
 	spin_unlock(&g_ubcore_h2d_route_lock);
+}
+
+static void ubcore_h2d_stop_device(struct ubcore_device *dev, void *client_ctx)
+{
+	struct ubcore_h2d_context *ctx = client_ctx;
+
+	if (ctx == NULL || ctx->ub_dev != dev) {
+		ubcore_log_err_rl("Invalid parameter in h2d stop.\n");
+		return;
+	}
+
+	ubcore_h2d_flush_routes_of_rmv_dev(dev);
+	ubcore_h2d_agent_release(ctx);
 }
 
 static void ubcore_h2d_remove_device(struct ubcore_device *dev, void *client_ctx)
@@ -267,13 +351,32 @@ int ubcore_h2d_init(void)
 	if (ret != 0)
 		return ret;
 
+	g_ubcore_h2d_wq = alloc_workqueue("%s",
+		WQ_UNBOUND | WQ_HIGHPRI | WQ_MEM_RECLAIM, 0, "ubcore-h2d-wq");
+	if (IS_ERR_OR_NULL(g_ubcore_h2d_wq)) {
+		ubcore_log_err_rl("Failed to alloc h2d workqueue.\n");
+		g_ubcore_h2d_wq = NULL;
+		ubcore_h2d_unregister_all_opts();
+		return -ENOMEM;
+	}
+	INIT_DELAYED_WORK(&g_ubcore_h2d_eid_ops_work, ubcore_h2d_eid_ops_all);
+
 	/* registers the client and creates a ctx + agent for every device */
 	ret = ubcore_register_client(&g_ubcore_h2d_client);
 	if (ret != 0) {
 		ubcore_log_err_rl("Failed to register h2d client, ret: %d.\n", ret);
+		destroy_workqueue(g_ubcore_h2d_wq);
+		g_ubcore_h2d_wq = NULL;
 		ubcore_h2d_unregister_all_opts();
 		return ret;
 	}
+
+#ifdef MIRROR_ENABLE
+	/* the work re-arms itself, see ubcore_h2d_eid_ops_all() */
+	if (!queue_delayed_work(g_ubcore_h2d_wq, &g_ubcore_h2d_eid_ops_work,
+				msecs_to_jiffies(UBCORE_H2D_EID_OPS_INTERVAL_MS)))
+		ubcore_log_warn_rl("Failed to queue h2d eid ops work.\n");
+#endif
 
 	ubcore_log_info_rl("ubcore h2d init success.\n");
 	return 0;
@@ -301,6 +404,11 @@ static void ubcore_h2d_flush_route_table(void)
 
 void ubcore_h2d_uninit(void)
 {
+	/* stop the periodic eid pair query before tearing the ctxs down */
+	cancel_delayed_work_sync(&g_ubcore_h2d_eid_ops_work);
+	destroy_workqueue(g_ubcore_h2d_wq);
+	g_ubcore_h2d_wq = NULL;
+
 	/* Unregisters the client and drops every ctx; the agents are
 	 * unregistered with the last ctx user, before ubmad_uninit() runs. */
 	ubcore_unregister_client(&g_ubcore_h2d_client);
@@ -446,12 +554,6 @@ static int ubcore_h2d_query_eid_pair(struct ubcore_h2d_context *ctx,
 		return 0;
 	}
 
-	/* each device is allowed to query a npu_id only once */
-	if (ctx->eid_pair_query_failed[npu_id]) {
-		mutex_unlock(&g_ubcore_h2d_eid_pair_lock);
-		return -EFAULT;
-	}
-
 	res_resp = kzalloc(sizeof(*res_resp), GFP_KERNEL);
 	if (res_resp == NULL) {
 		mutex_unlock(&g_ubcore_h2d_eid_pair_lock);
@@ -496,10 +598,8 @@ static int ubcore_h2d_query_eid_pair(struct ubcore_h2d_context *ctx,
 
 err:
 	kfree(res_resp);
-	ctx->eid_pair_query_failed[npu_id] = true;
-	ubcore_log_err_rl(
-		"eid pair query failed, npu_id: %d, dev: %s never retried.\n",
-		npu_id, dev->dev_name);
+	ubcore_log_err_rl("eid pair query failed, npu_id: %d, dev: %s, ret: %d.\n",
+			  npu_id, dev->dev_name, ret);
 	mutex_unlock(&g_ubcore_h2d_eid_pair_lock);
 	return ret;
 }
@@ -528,11 +628,13 @@ static bool ubcore_h2d_eid_in_dev(struct ubcore_device *dev,
 	return found;
 }
 
-void ubcore_h2d_eid_ops(struct ubcore_device *dev)
+void ubcore_h2d_eid_ops(struct ubcore_device *dev, int eid_pair_idx)
 {
 	struct ubcore_h2d_eid_pair eid_pair = {0};
 	struct ubcore_h2d_context *ctx;
 	struct ubcore_h2d_route *route;
+	int start = 0;
+	int end = (int)UBCORE_H2D_MAX_EID_PAIR_CNT;
 	int i;
 
 	if (IS_ERR_OR_NULL(dev)) {
@@ -547,7 +649,13 @@ void ubcore_h2d_eid_ops(struct ubcore_device *dev)
 		return;
 	}
 
-	for (i = 0; i < UBCORE_H2D_MAX_EID_PAIR_CNT; i++) {
+	/* a valid eid_pair_idx restricts the query to that single index */
+	if (eid_pair_idx >= 0 && eid_pair_idx < end) {
+		start = eid_pair_idx;
+		end = eid_pair_idx + 1;
+	}
+
+	for (i = start; i < end; i++) {
 		if (ubcore_h2d_query_eid_pair(ctx, i, &eid_pair) != 0)
 			continue;
 
@@ -587,4 +695,63 @@ void ubcore_h2d_eid_ops(struct ubcore_device *dev)
 
 	}
 	ubcore_h2d_put_context(ctx);
+}
+
+static void ubcore_h2d_eid_ops_for_all_devices(int eid_pair_idx)
+{
+	struct ubcore_h2d_context *ctx;
+	struct ubcore_device **dev_list;
+	uint32_t dev_cnt = 0;
+	uint32_t idx = 0;
+	uint32_t i;
+
+	spin_lock(&g_ubcore_h2d_ctx_lock);
+	list_for_each_entry(ctx, &g_ubcore_h2d_ctx_list, node)
+		dev_cnt++;
+	spin_unlock(&g_ubcore_h2d_ctx_lock);
+
+	if (dev_cnt == 0)
+		return;
+
+	dev_list = kcalloc(dev_cnt, sizeof(*dev_list), GFP_KERNEL);
+	if (dev_list == NULL) {
+		ubcore_log_err_rl("Failed to alloc h2d eid ops device list.\n");
+		return;
+	}
+
+	/* pin the devices so they can be used after the ctx lock is dropped */
+	spin_lock(&g_ubcore_h2d_ctx_lock);
+	list_for_each_entry(ctx, &g_ubcore_h2d_ctx_list, node) {
+		if (idx == dev_cnt)
+			break;
+		/* skip devices whose h2d agent has been torn down by .stop */
+		if (ctx->agent == NULL)
+			continue;
+		ubcore_get_device(ctx->ub_dev);
+		dev_list[idx++] = ctx->ub_dev;
+	}
+	spin_unlock(&g_ubcore_h2d_ctx_lock);
+
+	for (i = 0; i < idx; i++) {
+		ubcore_h2d_eid_ops(dev_list[i], eid_pair_idx);
+		ubcore_put_device(dev_list[i]);
+	}
+	kfree(dev_list);
+}
+
+static void ubcore_h2d_eid_ops_all(struct work_struct *work)
+{
+	ubcore_h2d_eid_ops_for_all_devices(UBCORE_H2D_MAX_EID_PAIR_CNT);
+
+	/* stop re-arming once the route of npu 0 has been resolved */
+	spin_lock(&g_ubcore_h2d_route_lock);
+	if (g_ubcore_h2d_route_table[0].valid) {
+		spin_unlock(&g_ubcore_h2d_route_lock);
+		return;
+	}
+	spin_unlock(&g_ubcore_h2d_route_lock);
+
+	/* the delayed work re-arms itself to run periodically */
+	queue_delayed_work(g_ubcore_h2d_wq, &g_ubcore_h2d_eid_ops_work,
+			   msecs_to_jiffies(UBCORE_H2D_EID_OPS_INTERVAL_MS));
 }

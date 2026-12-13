@@ -13,6 +13,7 @@
 #define UBCORE_H2D_H
 
 #include <linux/types.h>
+#include <linux/workqueue.h>
 
 #include "ubcore_h2d_hdp_msg.h"
 #include "ubcore_h2d_types.h"
@@ -24,9 +25,14 @@ void ubcore_h2d_uninit(void);
 
 void ubcore_h2d_put_context(struct ubcore_h2d_context *ctx);
 struct ubcore_h2d_context *ubcore_h2d_lookup_context_by_dev(struct ubcore_device *dev);
+struct ubcore_h2d_context *ubcore_h2d_lookup_context_by_dev_any(
+	struct ubcore_device *dev);
 
 struct ubcore_h2d_context *ubcore_h2d_get_context_by_npu(uint32_t npu_id,
 							 union ubcore_eid *remote_eid);
+
+bool ubcore_h2d_remote_eid_of_dev(struct ubcore_device *ub_dev,
+				  const union ubcore_eid *eid);
 
 uint32_t ubcore_h2d_errno_to_status(int err);
 int ubcore_h2d_status_to_errno(uint32_t status);
@@ -35,8 +41,10 @@ int ubcore_h2d_status_to_errno(uint32_t status);
  * Query the eid pairs of the peer npus through dev, fill the per-npu route
  * table (indexed by npu id) and register both eids of every pair in the
  * main_ue_eid map (each eid serving as its own main_ue_eid).
+ * eid_pair_idx below UBCORE_H2D_MAX_EID_PAIR_CNT queries only that index,
+ * otherwise every index in [0, UBCORE_H2D_MAX_EID_PAIR_CNT) is queried.
  */
-void ubcore_h2d_eid_ops(struct ubcore_device *dev);
+void ubcore_h2d_eid_ops(struct ubcore_device *dev, int eid_pair_idx);
 
 /* ubcore_h2d_agent.c */
 int ubcore_h2d_agent_init(struct ubcore_h2d_context *ctx);
