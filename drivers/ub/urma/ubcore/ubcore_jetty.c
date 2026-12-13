@@ -1887,6 +1887,11 @@ struct ubcore_tjetty *ubcore_import_jfr(struct ubcore_device *dev,
 		return ERR_PTR(-EINVAL);
 	}
 
+	if (ubcore_eid_valid(dev, cfg->eid_index, udata, NULL) != 0) {
+		UBCORE_PERF_TRACE_END(PERF_CORE_IMPORT_JFR);
+		return ERR_PTR(-EINVAL);
+	}
+
 	if (!ubcore_validate_order_type_for_um_ctp(cfg->trans_mode,
 						   cfg->tp_type,
 						   cfg->flag.bs.order_type)) {
@@ -2110,6 +2115,9 @@ ubcore_import_jfr_ex(struct ubcore_device *dev, struct ubcore_tjetty_cfg *cfg,
 	if (!dev || !dev->ops || !dev->ops->import_jfr_ex ||
 		!dev->ops->unimport_jfr || !cfg || !active_tp_cfg ||
 		dev->attr.dev_cap.max_eid_cnt <= cfg->eid_index)
+		return ERR_PTR(-EINVAL);
+
+	if (ubcore_eid_valid(dev, cfg->eid_index, udata, NULL) != 0)
 		return ERR_PTR(-EINVAL);
 
 	tpid_reuse = (struct ubcore_tpid_reuse *)active_tp_cfg->tpid_reuse;
@@ -3213,6 +3221,11 @@ struct ubcore_tjetty *ubcore_import_jetty(struct ubcore_device *dev,
 		return ERR_PTR(-EINVAL);
 	}
 
+	if (ubcore_eid_valid(dev, cfg->eid_index, udata, NULL) != 0) {
+		UBCORE_PERF_TRACE_END(PERF_CORE_IMPORT_JETTY);
+		return ERR_PTR(-EINVAL);
+	}
+
 	if (!ubcore_validate_order_type_for_um_ctp(cfg->trans_mode,
 						   cfg->tp_type,
 						   cfg->flag.bs.order_type)) {
@@ -3404,6 +3417,9 @@ struct ubcore_tjetty *ubcore_get_tjetty(struct ubcore_device *dev, struct ubcore
 	    !active_tp_cfg || dev->attr.dev_cap.max_eid_cnt <= cfg->eid_index)
 		return ERR_PTR(-EINVAL);
 
+	if (ubcore_eid_valid(dev, cfg->eid_index, udata, NULL) != 0)
+		return ERR_PTR(-EINVAL);
+
 	if (ubcore_is_bonding_dev(dev))
 		perf_import_jetty_type = PERF_AGG_IMPORT_JETTY;
 	else
@@ -3446,6 +3462,9 @@ ubcore_import_jetty_ex(struct ubcore_device *dev, struct ubcore_tjetty_cfg *cfg,
 	if (!dev || !dev->ops || !dev->ops->import_jetty_ex ||
 	    !dev->ops->unimport_jetty || !cfg || !active_tp_cfg ||
 	    dev->attr.dev_cap.max_eid_cnt <= cfg->eid_index)
+		return ERR_PTR(-EINVAL);
+
+	if (ubcore_eid_valid(dev, cfg->eid_index, udata, NULL) != 0)
 		return ERR_PTR(-EINVAL);
 
 	tpid_reuse = (struct ubcore_tpid_reuse *)active_tp_cfg->tpid_reuse;
@@ -4142,6 +4161,9 @@ struct ubcore_tjetty *ubcore_import_jetty_async(struct ubcore_device *dev,
 	if (!ubcore_have_ops(dev) || !dev->ops->import_jetty ||
 	    !dev->ops->unimport_jetty || !cfg ||
 	    dev->attr.dev_cap.max_eid_cnt <= cfg->eid_index || !cb)
+		return ERR_PTR(-EINVAL);
+
+	if (ubcore_eid_valid(dev, cfg->eid_index, udata, NULL) != 0)
 		return ERR_PTR(-EINVAL);
 
 	tjetty = dev->ops->import_jetty(dev, cfg, udata);
