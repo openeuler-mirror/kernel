@@ -304,10 +304,16 @@ static int ubcore_update_ueid(struct netlink_callback *cb,
 
 	if (arg.in.ns_fd >= 0) {
 		net = get_net_ns_by_fd(arg.in.ns_fd);
-		if (IS_ERR(net) || !ubcore_dev_accessible(dev, net)) {
+		if (IS_ERR(net)) {
 			ubcore_put_device(dev);
 			ubcore_log_err_rl("invalid net ns.\n");
 			return (int)PTR_ERR(net);
+		}
+		if (!ubcore_dev_accessible(dev, net)) {
+			ubcore_put_device(dev);
+			put_net(net);
+			ubcore_log_err_rl("invalid net ns.\n");
+			return -EPERM;
 		}
 	} else if (op == UBCORE_MSG_ALLOC_EID) {
 		net = read_pnet(&dev->ldev.net);
