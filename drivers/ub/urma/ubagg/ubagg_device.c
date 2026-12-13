@@ -120,24 +120,29 @@ int ubagg_add_dev_to_list(struct ubagg_device *ubagg_dev)
 	return 0;
 }
 
-void ubagg_remove_dev_from_list(struct ubagg_device *ubagg_dev)
+bool ubagg_remove_dev_from_list(struct ubagg_device *ubagg_dev)
 {
 	struct ubagg_device *cur = NULL;
 	unsigned long flags;
+	bool removed = false;
 
 	spin_lock_irqsave(&g_ubagg_dev_list_lock, flags);
 	list_for_each_entry(cur, &g_ubagg_dev_list, list_node) {
-		if (strncmp(cur->ub_dev.dev_name, ubagg_dev->ub_dev.dev_name,
-			    UBAGG_MAX_DEV_NAME_LEN) == 0) {
+		if (cur == ubagg_dev) {
 			list_del_init(&cur->list_node);
-			ubagg_put_device(cur);
-			spin_unlock_irqrestore(&g_ubagg_dev_list_lock, flags);
-			ubagg_log_info("ubagg dev %s removed from list\n",
-				       ubagg_dev->ub_dev.dev_name);
-			return;
+			removed = true;
+			break;
 		}
 	}
 	spin_unlock_irqrestore(&g_ubagg_dev_list_lock, flags);
+
+	if (removed) {
+		/* Drop the list reference; the caller still holds its own. */
+		ubagg_put_device(ubagg_dev);
+		ubagg_log_info("ubagg dev %s removed from list\n",
+			       ubagg_dev->ub_dev.dev_name);
+	}
+	return removed;
 }
 
 struct ubagg_device *ubagg_pop_device_from_list(void)
