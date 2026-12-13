@@ -2405,8 +2405,9 @@ int ubcore_set_dev_ns_mode(bool shared)
 		return -EPERM;
 	}
 
-	/* exclusive->shared: reject if any device has logic devices (exposed),
-	 * then create logic devices in all namespaces for each device
+	/* exclusive->shared: reject if any device has logic devices (exposed)
+	 * or is still bound to a non-init ns, then create logic devices in
+	 * all namespaces for each device
 	 */
 	if (!g_dev_ns_shared) {
 		down_read(&g_device_rwsem);
@@ -2414,10 +2415,25 @@ int ubcore_set_dev_ns_mode(bool shared)
 			if (dev->transport_type != UBCORE_TRANSPORT_UB)
 				continue;
 			if (!list_empty(&dev->ldev_list)) {
-				up_read(&g_device_rwsem);
-				up_write(&g_ubcore_net_rwsem);
 				ubcore_log_err_rl("Failed to switch to shared mode, device %s has logic devices\n",
 					       dev->dev_name);
+				up_read(&g_device_rwsem);
+				up_write(&g_ubcore_net_rwsem);
+				return -EPERM;
+			}
+			/*
+			 * A device moved to another ns has an empty ldev_list
+			 * but a non-init ldev.net. Once in shared mode nothing
+			 * ever reassigns it, so it would dangle after that ns
+			 * dies. Require moving the device back to init_net first.
+			 */
+			if (!net_eq(read_pnet(&dev->ldev.net), &init_net)) {
+				ubcore_log_err_rl(
+					"Failed to switch to shared mode, device %s is in ns %u\n",
+					dev->dev_name,
+					read_pnet(&dev->ldev.net)->ns.inum);
+				up_read(&g_device_rwsem);
+				up_write(&g_ubcore_net_rwsem);
 				return -EPERM;
 			}
 		}
@@ -2732,6 +2748,14 @@ void ubcore_net_exit(struct net *net)
 			if (dev->transport_type != UBCORE_TRANSPORT_UB)
 				continue;
 			ubcore_remove_one_logic_device(dev, net);
+			/*
+			 * The device may still be bound to the dying ns if it
+			 * was moved there before switching to shared mode. Reset
+			 * it before handling eid entries, so that neither
+			 * ldev.net nor eid entries keep a pointer to the freed ns.
+			 */
+			if (net_eq(read_pnet(&dev->ldev.net), net))
+				write_pnet(&dev->ldev.net, &init_net);
 			if (g_eid_ns_shared)
 				ubcore_reset_eid_ns(dev, net);
 			else
