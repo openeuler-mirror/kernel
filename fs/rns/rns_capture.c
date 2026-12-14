@@ -3314,6 +3314,7 @@ __bpf_kfunc int rns_kf_rename_prepare(struct dentry *old, struct dentry *new,
 	struct path source, target;
 	unsigned long flags;
 	unsigned int nofs;
+	bool matching;
 	int ret;
 
 	if (value__sz != sizeof(tag))
@@ -3322,13 +3323,22 @@ __bpf_kfunc int rns_kf_rename_prepare(struct dentry *old, struct dentry *new,
 	spin_lock_irqsave(&rns_metadata_lock, flags);
 	context = rns_metadata_current();
 	spin_unlock_irqrestore(&rns_metadata_lock, flags);
-	if (!context || !context->rename_data || !context->rename_view)
+	if (!context || !context->rename_data)
 		return -EAGAIN;
 	rd = context->rename_data;
-	if (context->dentry ||
-	    !((old == rd->old_dentry && new == rd->new_dentry) ||
-	      ((rd->flags & RENAME_EXCHANGE) &&
-	       old == rd->new_dentry && new == rd->old_dentry)))
+	matching = old == rd->old_dentry && new == rd->new_dentry;
+	if ((rd->flags & RENAME_EXCHANGE) &&
+	    old == rd->new_dentry && new == rd->old_dentry)
+		matching = true;
+	/* These modes have no RNS inverse; let the native filesystem handle them. */
+	if (rd->flags & (RENAME_EXCHANGE | RENAME_WHITEOUT)) {
+		if (context->dentry || !matching)
+			return context->rename_view ? -EIO : -EAGAIN;
+		return 0;
+	}
+	if (!context->rename_view)
+		return -EAGAIN;
+	if (context->dentry || !matching)
 		return -EIO;
 	source = (struct path) {
 		.mnt = context->parent_view.mnt,
@@ -3739,6 +3749,7 @@ __bpf_kfunc int rns_kf_write_candidate(struct file *file, int mask)
 	    !(file->f_mode & FMODE_WRITE) ||
 	    !(file->f_mode & FMODE_OPENED) ||
 	    !S_ISREG(file_inode(file)->i_mode) ||
+	    (file->f_path.dentry->d_flags & DCACHE_OP_REAL) ||
 	    rns_control_fs(file_inode(file)->i_sb) ||
 	    rns_write_nested() || rns_task_is_replayer())
 		return 0;

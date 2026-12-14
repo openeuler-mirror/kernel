@@ -666,6 +666,7 @@ bool rns_control_fs(const struct super_block *sb)
 		return true;
 
 	switch (sb->s_magic) {
+	case BINFMTFS_MAGIC:
 	case PROC_SUPER_MAGIC:
 	case SYSFS_MAGIC:
 	case SECURITYFS_MAGIC:
