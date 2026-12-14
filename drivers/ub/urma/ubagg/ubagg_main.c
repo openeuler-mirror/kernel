@@ -16,6 +16,7 @@
 #include <linux/limits.h>
 
 #include "ubagg_log.h"
+#include "ubagg_device.h"
 #include "ubagg_ioctl.h"
 #include "ubagg_netlink.h"
 #include "ubagg_seg.h"
@@ -208,7 +209,7 @@ static void __exit ubagg_exit(void)
 {
 	ubagg_msg_uninit();
 	ubagg_connect_uninit();
-	ubagg_clear_dev_list();
+	ubagg_clear_devices();
 	ubagg_topo_clear();
 	ubagg_genl_unregister_family();
 	ubagg_cdev_destroy();
