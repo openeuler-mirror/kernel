@@ -236,7 +236,7 @@ struct ubagg_cmd_physical_device {
 };
 
 long ubagg_ioctl(struct file *filp, unsigned int cmd, unsigned long arg);
-void ubagg_clear_dev_list(void);
+extern struct ubcore_ops g_ubagg_dev_ops;
 int query_eid_idx(struct ubcore_device *dev, union ubcore_eid *eid, uint32_t *eid_idx);
 int get_physical_device(struct ubagg_device *ubagg_dev,
 	struct ubagg_physical_device_out *out, union ubcore_eid *bonding_eid);
