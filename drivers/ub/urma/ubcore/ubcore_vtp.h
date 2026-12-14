@@ -137,7 +137,6 @@ struct ubcore_vtpn *ubcore_find_get_vtpn_ctrlplane(struct ubcore_device *dev,
 void ubcore_vtpn_kref_put(struct ubcore_vtpn *vtpn);
 void ubcore_add_async_wait_list(struct ubcore_vtpn *vtpn,
 	struct ubcore_vtpn_cb_para *para, struct ubcore_wait_vtpn_resp_work *wait_work);
-void ubcore_del_async_wait_list(struct ubcore_vtpn *vtpn);
 struct ubcore_vtpn *ubcore_connect_vtp(struct ubcore_device *dev,
 	struct ubcore_vtp_param *param);
 struct ubcore_vtpn *ubcore_connect_vtp_ctrlplane(struct ubcore_device *dev,
