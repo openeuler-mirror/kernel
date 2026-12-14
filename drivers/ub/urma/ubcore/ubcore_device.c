@@ -508,11 +508,11 @@ struct ubcore_device *ubcore_find_device(union ubcore_eid *eid,
 	return target;
 }
 
-struct ubcore_device *ubcore_find_device_with_name(const char *dev_name)
+static struct ubcore_device *
+ubcore_find_device_with_name_locked(const char *dev_name)
 {
 	struct ubcore_device *dev, *target = NULL;
 
-	down_read(&g_device_rwsem);
 	list_for_each_entry(dev, &g_device_list, list_node) {
 		if (strcmp(dev->dev_name, dev_name) == 0) {
 			target = dev;
@@ -520,6 +520,15 @@ struct ubcore_device *ubcore_find_device_with_name(const char *dev_name)
 			break;
 		}
 	}
+	return target;
+}
+
+struct ubcore_device *ubcore_find_device_with_name(const char *dev_name)
+{
+	struct ubcore_device *target;
+
+	down_read(&g_device_rwsem);
+	target = ubcore_find_device_with_name_locked(dev_name);
 	up_read(&g_device_rwsem);
 	return target;
 }
@@ -2472,15 +2481,10 @@ int ubcore_set_eid_ns_mode(bool shared)
 
 int ubcore_expose_dev_ns(char *device_name, uint32_t ns_fd)
 {
-	struct ubcore_device *dev;
+	struct ubcore_device *dev = NULL;
 	struct net *net;
 	struct net *cur;
 	int ret = 0;
-
-	if (ubcore_dev_ns_shared()) {
-		ubcore_log_err_rl("Can not expose device under shared ns mode.\n");
-		return -EPERM;
-	}
 
 	net = get_net_ns_by_fd(ns_fd);
 	if (IS_ERR(net)) {
@@ -2494,34 +2498,52 @@ int ubcore_expose_dev_ns(char *device_name, uint32_t ns_fd)
 		goto put_net;
 	}
 
-	dev = ubcore_find_device_with_name(device_name);
+	/*
+	 * Look up the device and add the logic device inside one
+	 * g_device_rwsem read section. ubcore_unregister_device() removes the
+	 * device from g_device_list under the write lock before sweeping its
+	 * logic devices, so a device that disappears here can never get a new
+	 * logic device that outlives the unregister cleanup.
+	 *
+	 * The shared-mode check must stay inside the g_ubcore_net_rwsem read
+	 * section, otherwise a concurrent mode switch can slip in between the
+	 * check and the lookup (TOCTOU).
+	 */
+	down_read(&g_ubcore_net_rwsem);
+	if (g_dev_ns_shared) {
+		ubcore_log_err_rl("Can not expose device under shared ns mode.\n");
+		ret = -EPERM;
+		goto up_net_rwsem;
+	}
+
+	down_read(&g_device_rwsem);
+	dev = ubcore_find_device_with_name_locked(device_name);
 	if (dev == NULL || dev->transport_type != UBCORE_TRANSPORT_UB) {
 		ubcore_log_err_rl("Failed to find device.\n");
 		ret = -ENODEV;
-		goto put_net;
+		goto up_device_rwsem;
 	}
 
 	cur = read_pnet(&dev->ldev.net);
 	if (net_eq(net, cur)) {
 		ubcore_log_info_rl("Device %s is already in net: %u\n",
 				device_name, net->ns.inum);
-		goto put_device;
+		goto up_device_rwsem;
 	}
 
-	down_read(&g_ubcore_net_rwsem);
 	ret = ubcore_add_one_logic_device(dev, net);
-	if (ret != 0) {
+	if (ret != 0)
 		ubcore_log_err_rl("Failed to expose device %s to %u\n",
 			       device_name, ns_fd);
-		up_read(&g_ubcore_net_rwsem);
-		goto put_device;
-	}
+	else
+		ubcore_log_info_rl("Expose device %s to %u\n", device_name, ns_fd);
+
+up_device_rwsem:
+	up_read(&g_device_rwsem);
+up_net_rwsem:
 	up_read(&g_ubcore_net_rwsem);
-
-	ubcore_log_info_rl("Expose device %s to %u\n", device_name, ns_fd);
-
-put_device:
-	ubcore_put_device(dev);
+	if (dev != NULL)
+		ubcore_put_device(dev);
 put_net:
 	put_net(net);
 	return ret;
@@ -2529,7 +2551,7 @@ put_net:
 
 int ubcore_unexpose_dev_ns(char *device_name, uint32_t ns_fd)
 {
-	struct ubcore_device *dev;
+	struct ubcore_device *dev = NULL;
 	struct net *net;
 	int ret = 0;
 
@@ -2549,7 +2571,7 @@ int ubcore_unexpose_dev_ns(char *device_name, uint32_t ns_fd)
 	if (dev == NULL || dev->transport_type != UBCORE_TRANSPORT_UB) {
 		ubcore_log_err_rl("Failed to find device.\n");
 		ret = -ENODEV;
-		goto put_net;
+		goto put_device;
 	}
 
 	down_read(&g_ubcore_net_rwsem);
@@ -2566,7 +2588,8 @@ int ubcore_unexpose_dev_ns(char *device_name, uint32_t ns_fd)
 	ubcore_log_info_rl("Unexpose device %s to %u\n", device_name, ns_fd);
 
 put_device:
-	ubcore_put_device(dev);
+	if (dev != NULL)
+		ubcore_put_device(dev);
 put_net:
 	put_net(net);
 	return ret;
