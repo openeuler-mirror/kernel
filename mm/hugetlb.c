@@ -3341,12 +3341,12 @@ struct folio *alloc_hugetlb_folio(struct vm_area_struct *vma,
 	struct hstate *h = hstate_vma(vma);
 	struct folio *folio;
 	long map_chg, map_commit, nr_pages = pages_per_huge_page(h);
-	long gbl_chg;
+	long gbl_chg, gbl_reserve;
 	int memcg_charge_ret, ret, idx;
 	struct hugetlb_cgroup *h_cg = NULL;
 	struct mem_cgroup *memcg;
 	struct hugetlb_cgroup *h_cg_rsvd = NULL;
-	bool deferred_reserve;
+	bool deferred_reserve, subpool_rsv_used = false;
 	gfp_t gfp = htlb_alloc_mask(h) | __GFP_RETRY_MAYFAIL;
 
 	memcg = get_mem_cgroup_from_current();
@@ -3390,6 +3390,8 @@ struct folio *alloc_hugetlb_folio(struct vm_area_struct *vma,
 		 * However, if avoid_reserve is specified we still avoid even
 		 * the subpool reservations.
 		 */
+		if (!gbl_chg)
+			subpool_rsv_used = true;
 		if (avoid_reserve)
 			gbl_chg = 1;
 	}
@@ -3494,8 +3496,14 @@ out_uncharge_cgroup_reservation:
 		hugetlb_cgroup_uncharge_cgroup_rsvd(idx, pages_per_huge_page(h),
 						    h_cg_rsvd);
 out_subpool_put:
-	if (map_chg || avoid_reserve)
-		hugepage_subpool_put_pages(spool, 1, info);
+	/*
+	 * put page to subpool iff the quota of subpool's rsv_hpages is used
+	 * during hugepage_subpool_get_pages.
+	 */
+	if (subpool_rsv_used) {
+		gbl_reserve = hugepage_subpool_put_pages(spool, 1, info);
+		hugetlb_acct_memory(h, -gbl_reserve, info);
+	}
 out_end_reservation:
 	vma_end_reservation(h, vma, addr);
 	if (!memcg_charge_ret)
@@ -7313,7 +7321,7 @@ bool hugetlb_reserve_pages(struct inode *inode,
 					struct vm_area_struct *vma,
 					vm_flags_t vm_flags)
 {
-	long chg = -1, add = -1;
+	long chg = -1, add = -1, spool_resv, gbl_resv;
 	struct hstate *h = hstate_inode(inode);
 	struct hugepage_subpool *spool = subpool_inode(inode);
 	struct hugetlbfs_inode_info *info = HUGETLBFS_I(inode);
@@ -7449,8 +7457,25 @@ bool hugetlb_reserve_pages(struct inode *inode,
 	return true;
 
 out_put_pages:
-	/* put back original number of pages, chg */
-	(void)hugepage_subpool_put_pages(spool, chg, info);
+	spool_resv = chg - gbl_reserve;
+	/* Restore used_hpages for pages that failed global reservation */
+	if (gbl_reserve && spool && !file_in_dynamic_pool(info)) {
+		unsigned long flags;
+
+		spin_lock_irqsave(&spool->lock, flags);
+		if (spool->max_hpages != -1)
+			spool->used_hpages -= gbl_reserve;
+		unlock_or_release_subpool(spool, flags);
+	}
+	if (spool_resv) {
+		/* put sub pool's reservation back, chg - gbl_reserve */
+		gbl_resv = hugepage_subpool_put_pages(spool, spool_resv, info);
+		/*
+		 * subpool's reserved pages can not be put back due to race,
+		 * return to hstate.
+		 */
+		hugetlb_acct_memory(h, -gbl_resv, info);
+	}
 out_uncharge_cgroup:
 	hugetlb_cgroup_uncharge_cgroup_rsvd(hstate_index(h),
 					    chg * pages_per_huge_page(h), h_cg);
