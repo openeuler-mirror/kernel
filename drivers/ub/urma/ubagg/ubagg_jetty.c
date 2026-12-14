@@ -108,10 +108,10 @@ struct ubcore_tjetty *ubagg_import_jfr(struct ubcore_device *dev,
 		return ERR_PTR(ret);
 	}
 
-	if (ubagg_connect_xchg_jetty(cfg, ue_idx, true, dev, &jetty_info) !=
-	    0) {
-		ubagg_log_err_rl("failed to exchange udata when import jfr\n");
-		return ERR_PTR(-ENOEXEC);
+	ret = ubagg_connect_xchg_jetty(cfg, ue_idx, true, dev, &jetty_info);
+	if (ret) {
+		ubagg_log_err_rl("Failed to exchange udata on JFR import: %d\n", ret);
+		return ERR_PTR(ret);
 	}
 
 	ret = write_jetty_udata(cfg, udata, &jetty_info);
@@ -161,10 +161,10 @@ struct ubcore_tjetty *ubagg_import_jetty(struct ubcore_device *dev,
 		return ERR_PTR(ret);
 	}
 
-	if (ubagg_connect_xchg_jetty(cfg, ue_idx, false, dev, &jetty_info) !=
-	    0) {
-		ubagg_log_err_rl("failed to exchange udata when import jetty\n");
-		return ERR_PTR(-ENOEXEC);
+	ret = ubagg_connect_xchg_jetty(cfg, ue_idx, false, dev, &jetty_info);
+	if (ret) {
+		ubagg_log_err_rl("Failed to exchange udata on jetty import: %d\n", ret);
+		return ERR_PTR(ret);
 	}
 
 	ret = write_jetty_udata(cfg, udata, &jetty_info);

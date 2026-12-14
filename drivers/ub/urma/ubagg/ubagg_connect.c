@@ -26,13 +26,6 @@
 #define UBAGG_NS_TO_MS 1000000
 #define UBAGG_EXC_THRESHOLD_MS 20
 
-struct session_data_exchange_udata {
-	int *result;
-	void *udata_out;
-	uint32_t udata_out_size;
-	union ubcore_eid bonding_eid;
-};
-
 struct msg_seg_info_req {
 	struct ubcore_ubva ubva;
 	uint64_t len;
@@ -81,34 +74,6 @@ static struct ubcore_device *find_phys_dev(struct ubcore_device *bonding_dev,
 
 	memcpy(primary_eid.raw, agg_dev.ues[ue_id].primary_eid, EID_LEN);
 	return ubcore_get_device_by_eid(&primary_eid, UBCORE_TRANSPORT_UB);
-}
-
-static struct ubagg_session *alloc_xchg_session(int *result, void *udata_out,
-						uint32_t udata_out_size,
-						const union ubcore_eid *bonding_eid)
-{
-	struct ubagg_session *session;
-	struct session_data_exchange_udata *session_data;
-
-	session_data = kzalloc(sizeof(*session_data), GFP_KERNEL);
-	if (!session_data) {
-		ubagg_log_err("Failed to alloc exchange seg info user arg");
-		return NULL;
-	}
-	session_data->result = result;
-	session_data->udata_out = udata_out;
-	session_data->udata_out_size = udata_out_size;
-	session_data->bonding_eid = *bonding_eid;
-
-	session = ubagg_session_create(NULL, session_data,
-				       UBAGG_CONN_MAX_TIMEOUT, NULL, NULL);
-	if (!session) {
-		ubagg_log_err("Failed to alloc session for exchange seg info");
-		kfree(session_data);
-		return NULL;
-	}
-
-	return session;
 }
 
 static int send_seg_req(struct ubcore_device *dev, uint32_t session_id,
@@ -222,7 +187,7 @@ int ubagg_connect_xchg_seg(const struct ubcore_target_seg_cfg *cfg,
 	struct msg_seg_info_req req = { 0 };
 	struct ubagg_session *session;
 	uint64_t start, duration;
-	int ret, result = -1;
+	int ret;
 
 	if (cfg == NULL)
 		return -EINVAL;
@@ -235,10 +200,10 @@ int ubagg_connect_xchg_seg(const struct ubcore_target_seg_cfg *cfg,
 		return -EINVAL;
 	}
 
-	session = alloc_xchg_session(&result, seg_info,
-				     sizeof(*seg_info), &cfg->seg.ubva.eid);
-	if (!session) {
-		ret = -ENOMEM;
+	session = ubagg_session_create(to_ubagg_dev(dev), &cfg->seg.ubva.eid,
+			UBAGG_COMM_MSG_SEG_INFO_RESP, sizeof(*seg_info));
+	if (IS_ERR(session)) {
+		ret = PTR_ERR(session);
 		goto put_device;
 	}
 
@@ -248,17 +213,12 @@ int ubagg_connect_xchg_seg(const struct ubcore_target_seg_cfg *cfg,
 	req.token_value = cfg->token_value;
 	ret = send_seg_req(physical_dev, ubagg_session_get_id(session), &req,
 			   ue_idx);
-	if (ret != 0) {
-		ubagg_session_complete(session);
-		goto release_session;
-	}
-	ubagg_session_wait(session);
-
-	if (result != 0) {
-		ubagg_log_err_rl("Failed to exchange udata, ret: %d.\n", result);
-		ret = result;
-		goto release_session;
-	}
+	if (ret)
+		ubagg_session_cancel(session);
+	else
+		ret = ubagg_session_wait(session, seg_info);
+	if (ret)
+		goto put_device;
 
 	duration = (ktime_get_ns() - start) / UBAGG_NS_TO_MS;
 	if (duration > UBAGG_EXC_THRESHOLD_MS)
@@ -266,12 +226,6 @@ int ubagg_connect_xchg_seg(const struct ubcore_target_seg_cfg *cfg,
 			"[EXC_INFO]exchange_seg_info consumes: %llu.\n",
 			duration);
 
-	ubagg_session_ref_release(session);
-	ubcore_put_device(physical_dev);
-	return 0;
-
-release_session:
-	ubagg_session_ref_release(session);
 put_device:
 	ubcore_put_device(physical_dev);
 	return ret;
@@ -285,7 +239,7 @@ int ubagg_connect_xchg_jetty(struct ubcore_tjetty_cfg *cfg, uint32_t ue_idx,
 	struct msg_jetty_info_req req = { 0 };
 	struct ubagg_session *session;
 	uint64_t start, duration;
-	int ret, result = -1;
+	int ret;
 
 	start = ktime_get_ns();
 
@@ -295,10 +249,10 @@ int ubagg_connect_xchg_jetty(struct ubcore_tjetty_cfg *cfg, uint32_t ue_idx,
 		return -EINVAL;
 	}
 
-	session = alloc_xchg_session(&result, jetty_info,
-				     sizeof(*jetty_info), &cfg->id.eid);
-	if (!session) {
-		ret = -ENOMEM;
+	session = ubagg_session_create(to_ubagg_dev(dev), &cfg->id.eid,
+			UBAGG_COMM_MSG_JETTY_INFO_RESP, sizeof(*jetty_info));
+	if (IS_ERR(session)) {
+		ret = PTR_ERR(session);
 		goto put_device;
 	}
 
@@ -306,17 +260,12 @@ int ubagg_connect_xchg_jetty(struct ubcore_tjetty_cfg *cfg, uint32_t ue_idx,
 	req.jetty_id = cfg->id;
 	ret = send_jetty_req(physical_dev, ubagg_session_get_id(session), &req,
 			     ue_idx);
-	if (ret != 0) {
-		ubagg_session_complete(session);
-		goto release_session;
-	}
-	ubagg_session_wait(session);
-
-	if (result != 0) {
-		ubagg_log_err_rl("Failed to exchange udata, ret: %d.\n", result);
-		ret = result;
-		goto release_session;
-	}
+	if (ret)
+		ubagg_session_cancel(session);
+	else
+		ret = ubagg_session_wait(session, jetty_info);
+	if (ret)
+		goto put_device;
 
 	duration = (ktime_get_ns() - start) / UBAGG_NS_TO_MS;
 	if (duration > UBAGG_EXC_THRESHOLD_MS)
@@ -324,12 +273,6 @@ int ubagg_connect_xchg_jetty(struct ubcore_tjetty_cfg *cfg, uint32_t ue_idx,
 			"[EXC_INFO]exchange_jetty_info consumes: %llu.\n",
 			duration);
 
-	ubagg_session_ref_release(session);
-	ubcore_put_device(physical_dev);
-	return 0;
-
-release_session:
-	ubagg_session_ref_release(session);
 put_device:
 	ubcore_put_device(physical_dev);
 	return ret;
@@ -400,7 +343,7 @@ static void handle_jetty_req(struct ubcore_device *dev,
 	ubagg_dev = ubagg_get_device_by_eid(&req->jetty_id.eid);
 	if (ubagg_dev == NULL || ubagg_dev->segment_bitmap == NULL) {
 		ubagg_log_err_rl("ubagg_dev->segment_bitmap NULL");
-		ret = -1;
+		ret = -ENODEV;
 		goto send_resp_and_put_device;
 	}
 
@@ -415,7 +358,7 @@ static void handle_jetty_req(struct ubcore_device *dev,
 			spin_unlock(&ht->lock);
 			ubagg_log_err_rl("Failed to find jfr, jetty_id:%u.\n",
 					 req->jetty_id.id);
-			ret = -1;
+			ret = -ENOENT;
 			goto send_resp_and_put_device;
 		}
 
@@ -432,7 +375,7 @@ static void handle_jetty_req(struct ubcore_device *dev,
 			spin_unlock(&ht->lock);
 			ubagg_log_err_rl("Failed to find jetty, jetty_id:%u.\n",
 					 req->jetty_id.id);
-			ret = -1;
+			ret = -ENOENT;
 			goto send_resp_and_put_device;
 		}
 
@@ -448,51 +391,28 @@ send_resp_and_put_device:
 		ubagg_put_device(ubagg_dev);
 }
 
-static void handle_xchg_resp(struct ubcore_device *dev, void *conn,
-			     uint32_t session_id, int result,
+static void handle_xchg_resp(const struct ubcore_comm_msg *msg, void *conn,
+			     int result,
 			     const void *data, uint32_t data_size)
 {
-	struct ubagg_session *session;
-	struct session_data_exchange_udata *session_data;
+	union ubcore_eid peer;
+	int ret;
 
-	session = ubagg_session_find(session_id);
-	if (!session) {
-		ubagg_log_err_rl("Failed to find session %u on handle bonding-seg-info-req",
-				 session_id);
-		return;
-	}
-	session_data =
-		(struct session_data_exchange_udata *)ubagg_session_get_data(
-			session);
-	/* Reject a response for the other exchange before modifying the session. */
-	if (data_size != session_data->udata_out_size) {
-		ubagg_log_err_rl("Response size mismatch for session %u.\n",
-				 session_id);
-		ubagg_session_ref_release(session);
+	if (conn && ubagg_get_agg_eid_by_eid(conn, &peer)) {
+		ubagg_log_err_rl("Unknown response source for session %u.\n",
+				 msg->session_id);
 		return;
 	}
 
-	if (conn != NULL &&
-	    !ubagg_eid_belongs_to_agg(conn, &session_data->bonding_eid)) {
-		ubagg_log_err_rl("Unexpected response source for session %u.\n",
-				 session_id);
-		ubagg_session_ref_release(session);
-		return;
-	}
+	/* Never propagate peer-supplied errno values to local callers. */
+	if (result)
+		result = -EREMOTEIO;
 
-	if (result != 0) {
-		*session_data->result = result;
-		ubagg_log_err_rl("Failed to exchange udata, ret: %d.\n", result);
-		goto complete_session;
-	}
-
-	memcpy(session_data->udata_out, data, session_data->udata_out_size);
-	*session_data->result = 0;
-	ubagg_log_info_rl("Create response result: %d.\n", result);
-
-complete_session:
-	ubagg_session_complete(session);
-	ubagg_session_ref_release(session);
+	ret = ubagg_session_complete(msg->session_id, conn ? &peer : NULL,
+				     msg->type, result, data, data_size);
+	if (ret)
+		ubagg_log_err_rl("Rejected response for session %u: %d.\n",
+				 msg->session_id, ret);
 }
 
 static void handle_seg_resp(struct ubcore_device *dev,
@@ -500,7 +420,7 @@ static void handle_seg_resp(struct ubcore_device *dev,
 {
 	struct msg_seg_info_resp *resp = (struct msg_seg_info_resp *)msg->data;
 
-	handle_xchg_resp(dev, conn, msg->session_id, resp->result,
+	handle_xchg_resp(msg, conn, resp->result,
 			 &resp->seg_info, sizeof(resp->seg_info));
 }
 
@@ -510,7 +430,7 @@ static void handle_jetty_resp(struct ubcore_device *dev,
 	struct msg_jetty_info_resp *resp =
 		(struct msg_jetty_info_resp *)msg->data;
 
-	handle_xchg_resp(dev, conn, msg->session_id, resp->result,
+	handle_xchg_resp(msg, conn, resp->result,
 			 &resp->jetty_info, sizeof(resp->jetty_info));
 }
 

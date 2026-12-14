@@ -1280,6 +1280,12 @@ static int init_ubagg_ubcore_dev(struct ubagg_device *ubagg_dev,
 	return 0;
 }
 
+static void ubagg_unregister_device(struct ubagg_device *dev)
+{
+	ubagg_session_shutdown(dev);
+	ubcore_unregister_device(&dev->ub_dev);
+}
+
 static int add_dev_from_topo(const char *master_dev_name,
 			     const struct ubagg_topo_agg_dev *agg_dev)
 {
@@ -1297,6 +1303,7 @@ static int add_dev_from_topo(const char *master_dev_name,
 	if (ubagg_dev == NULL)
 		return -ENOMEM;
 	kref_init(&ubagg_dev->ref);
+	INIT_LIST_HEAD(&ubagg_dev->list_node);
 
 	if (init_ubagg_dev(ubagg_dev, master_dev_name, agg_dev) != 0) {
 		ubagg_log_err("init ubagg dev fail, name:%s\n",
@@ -1326,7 +1333,7 @@ static int add_dev_from_topo(const char *master_dev_name,
 	return 0;
 
 UNINIT_UBCORE_DEV:
-	ubcore_unregister_device(&ubagg_dev->ub_dev);
+	ubagg_unregister_device(ubagg_dev);
 UNINIT_UBAGG_RES:
 	ubagg_uninit_device_res(ubagg_dev);
 PUT_DEV:
@@ -1564,8 +1571,7 @@ static int ubagg_delete_dev(const union ubcore_eid *agg_eid)
 		ubagg_put_device(dev);
 		return -ENODEV;
 	}
-	ubagg_session_flush(dev);
-	ubcore_unregister_device(&dev->ub_dev);
+	ubagg_unregister_device(dev);
 
 	ubagg_log_notice("Finish to delete ubagg device: %s.\n",
 		dev->master_dev_name);
@@ -1692,8 +1698,7 @@ void ubagg_clear_dev_list(void)
 	struct ubagg_device *dev = NULL;
 
 	while ((dev = ubagg_pop_device_from_list()) != NULL) {
-		ubagg_session_flush(dev);
-		ubcore_unregister_device(&dev->ub_dev);
+		ubagg_unregister_device(dev);
 		ubagg_put_device(dev);
 	}
 }

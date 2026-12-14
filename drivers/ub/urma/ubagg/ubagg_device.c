@@ -101,6 +101,17 @@ struct ubagg_device *ubagg_get_device_by_eid(const union ubcore_eid *eid)
 	return NULL;
 }
 
+bool ubagg_device_exists(const struct ubagg_device *dev)
+{
+	unsigned long flags;
+	bool listed;
+
+	spin_lock_irqsave(&g_ubagg_dev_list_lock, flags);
+	listed = !list_empty(&dev->list_node);
+	spin_unlock_irqrestore(&g_ubagg_dev_list_lock, flags);
+	return listed;
+}
+
 int ubagg_add_dev_to_list(struct ubagg_device *ubagg_dev)
 {
 	struct ubagg_device *cur = NULL;
@@ -122,18 +133,13 @@ int ubagg_add_dev_to_list(struct ubagg_device *ubagg_dev)
 
 bool ubagg_remove_dev_from_list(struct ubagg_device *ubagg_dev)
 {
-	struct ubagg_device *cur = NULL;
 	unsigned long flags;
-	bool removed = false;
+	bool removed;
 
 	spin_lock_irqsave(&g_ubagg_dev_list_lock, flags);
-	list_for_each_entry(cur, &g_ubagg_dev_list, list_node) {
-		if (cur == ubagg_dev) {
-			list_del_init(&cur->list_node);
-			removed = true;
-			break;
-		}
-	}
+	removed = !list_empty(&ubagg_dev->list_node);
+	if (removed)
+		list_del_init(&ubagg_dev->list_node);
 	spin_unlock_irqrestore(&g_ubagg_dev_list_lock, flags);
 
 	if (removed) {
@@ -158,9 +164,7 @@ struct ubagg_device *ubagg_pop_device_from_list(void)
 
 	dev = list_first_entry(&g_ubagg_dev_list, struct ubagg_device,
 			       list_node);
-	ubagg_get_device(dev);
 	list_del_init(&dev->list_node);
-	ubagg_put_device(dev);
 	spin_unlock_irqrestore(&g_ubagg_dev_list_lock, flags);
 
 	return dev;
