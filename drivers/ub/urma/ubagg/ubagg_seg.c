@@ -9,7 +9,7 @@
  * History: 2025-8-6: Create file
  */
 
-#include "ubagg_bitmap.h"
+#include <linux/slab.h>
 #include "ubagg_log.h"
 #include "ubagg_topo_info.h"
 #include "ubagg_connect.h"
@@ -91,7 +91,7 @@ static int write_seg_udata(struct ubcore_target_seg_cfg *cfg,
 
 int ubagg_unregister_seg(struct ubcore_target_seg *seg)
 {
-	struct ubagg_seg_hash_node *seg_node = NULL;
+	struct ubagg_seg *seg_node;
 	struct ubagg_device *ubagg_dev = NULL;
 
 	if (!seg || !seg->ub_dev) {
@@ -100,11 +100,8 @@ int ubagg_unregister_seg(struct ubcore_target_seg *seg)
 	}
 
 	ubagg_dev = to_ubagg_dev(seg->ub_dev);
-	seg_node = (struct ubagg_seg_hash_node *)seg;
-
-	ubagg_hash_table_remove(&ubagg_dev->ubagg_ht[UBAGG_HT_SEGMENT_HT],
-				&seg_node->hnode);
-	ubagg_bitmap_free_idx(ubagg_dev->segment_bitmap, seg_node->token_id);
+	seg_node = container_of(seg, struct ubagg_seg, base);
+	xa_erase(&ubagg_dev->seg_xa, seg->seg.token_id);
 	kfree(seg_node);
 	return 0;
 }
@@ -113,38 +110,29 @@ struct ubcore_target_seg *ubagg_register_seg(struct ubcore_device *dev,
 					     struct ubcore_seg_cfg *cfg,
 					     struct ubcore_udata *udata)
 {
-	struct ubagg_seg_hash_node *seg_node = NULL;
-	struct ubagg_seg_hash_node *tmp_seg = NULL;
-	struct ubagg_hash_table *ubagg_seg_ht = NULL;
-	struct ubagg_device *ubagg_dev = NULL;
-	int token_id = -1;
-	int ret = 0;
+	struct ubagg_device *ubagg_dev;
+	struct ubagg_seg *seg_node;
+	int ret;
 
-	if (!dev || !cfg || !udata) {
+	if (!dev || !cfg || !udata || !udata->udrv_data) {
 		ubagg_log_err("Invalid param.\n");
 		return ERR_PTR(-EINVAL);
 	}
 
 	ubagg_dev = to_ubagg_dev(dev);
-	seg_node = kzalloc(sizeof(struct ubagg_seg_hash_node), GFP_KERNEL);
+	seg_node = kzalloc(sizeof(*seg_node), GFP_KERNEL);
 	if (!seg_node)
 		return ERR_PTR(-ENOMEM);
 
-	token_id = ubagg_bitmap_alloc_idx(ubagg_dev->segment_bitmap);
-	if (token_id < 0) {
-		ubagg_log_err("Fail to alloc token id.\n");
-		goto FREE_SEG_NODE;
-	}
-
-	seg_node->ubagg_seg.seg.token_id = token_id;
-	seg_node->token_id = token_id;
 	seg_node->token_value = cfg->token_value;
 	seg_node->token_value_valid = cfg->flag.bs.token_policy != UBCORE_TOKEN_NONE;
-	seg_node->ubagg_seg.ub_dev = dev;
+	seg_node->base.ub_dev = dev;
+	seg_node->base.uctx = udata->uctx;
 	if (udata->udrv_data->in_len > sizeof(seg_node->ex_info) ||
 	    (udata->udrv_data->in_addr == 0 && udata->udrv_data->in_len != 0)) {
 		ubagg_log_err("invalid udrv_data in_addr or in_len.\n");
-		goto FREE_TOKEN_ID;
+		ret = -EINVAL;
+		goto free_seg;
 	}
 	ret = copy_from_user(&seg_node->ex_info,
 			     (void __user *)udata->udrv_data->in_addr,
@@ -152,32 +140,19 @@ struct ubcore_target_seg *ubagg_register_seg(struct ubcore_device *dev,
 	if (ret != 0) {
 		ubagg_log_err("Fail to copy data from user space, ret:%d.\n",
 			      ret);
-		goto FREE_TOKEN_ID;
+		ret = -EFAULT;
+		goto free_seg;
 	}
 
-	ubagg_seg_ht = &ubagg_dev->ubagg_ht[UBAGG_HT_SEGMENT_HT];
-	spin_lock(&ubagg_seg_ht->lock);
-	tmp_seg = ubagg_hash_table_lookup_nolock(ubagg_seg_ht, token_id,
-						 &token_id);
-	if (tmp_seg != NULL) {
-		// should remove it
-		ubagg_hash_table_remove_nolock(ubagg_seg_ht, &tmp_seg->hnode);
-		spin_unlock(&ubagg_seg_ht->lock);
-		ubagg_log_err("Token id already exists.\n");
-		kfree(tmp_seg);
-		goto FREE_TOKEN_ID;
-	}
+	ret = xa_alloc(&ubagg_dev->seg_xa, &seg_node->base.seg.token_id,
+		       seg_node, xa_limit_16b, GFP_KERNEL);
+	if (ret)
+		goto free_seg;
+	return &seg_node->base;
 
-	ubagg_hash_table_add_nolock(ubagg_seg_ht, &seg_node->hnode, token_id);
-	spin_unlock(&ubagg_seg_ht->lock);
-
-	return &seg_node->ubagg_seg;
-
-FREE_TOKEN_ID:
-	ubagg_bitmap_free_idx(ubagg_dev->segment_bitmap, token_id);
-FREE_SEG_NODE:
+free_seg:
 	kfree(seg_node);
-	return ERR_PTR(-EINVAL);
+	return ERR_PTR(ret);
 }
 
 struct ubcore_target_seg *ubagg_import_seg(struct ubcore_device *dev,

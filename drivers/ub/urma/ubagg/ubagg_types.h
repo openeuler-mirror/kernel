@@ -14,11 +14,10 @@
 
 #include <linux/string.h>
 #include <linux/types.h>
+#include <linux/xarray.h>
 #include <ub/urma/ubcore_types.h>
 
 #define UBAGG_DEV_MAX_NUM (20)
-#define UBAGG_BITMAP_SIZE (10240)
-#define UBAGG_BITMAP_OFFSET 1025
 #define UBAGG_MAX_DEV_NAME_LEN (64)
 #define UBAGG_MAX_DEV_NUM (20)
 #define UBAGG_MAX_PORT_NUM (9)
@@ -30,29 +29,6 @@ static inline bool ubagg_eid_empty(const void *eid)
 {
 	return !memchr_inv(eid, 0, UBCORE_EID_SIZE);
 }
-
-enum ubagg_ht_param_num {
-	UBAGG_HT_SEGMENT_HT,
-	UBAGG_HT_JETTY_HT,
-	UBAGG_HT_JFR_HT,
-	UBAGG_HT_JFS_HT,
-	UBAGG_HT_JFC_HT,
-	UBAGG_HT_MAX,
-};
-
-struct ubagg_ht_param {
-	uint32_t size;
-	uint32_t node_offset; /* offset of hlist node in the hash table object */
-	uint32_t key_offset;
-	uint32_t key_size;
-};
-
-struct ubagg_hash_table {
-	struct hlist_head *head;
-	struct ubagg_ht_param p;
-	spinlock_t lock;
-	struct kref kref;
-};
 
 struct ubagg_ubva {
 	union ubcore_eid eid;
@@ -72,15 +48,11 @@ struct ubagg_seg_exchange_info {
 	struct ubagg_seg_info slaves[UBAGG_DEV_MAX_NUM];
 };
 
-struct ubagg_seg_hash_node {
-	// ubagg_seg must be first!
-	struct ubcore_target_seg ubagg_seg;
-	// unaccessable for ubcore
-	uint32_t token_id; // key
+struct ubagg_seg {
+	struct ubcore_target_seg base;
 	struct ubcore_token token_value;
 	bool token_value_valid;
 	struct ubagg_seg_exchange_info ex_info;
-	struct hlist_node hnode;
 };
 
 struct ubagg_jetty_id {
@@ -98,36 +70,24 @@ struct ubagg_jetty_exchange_info {
 	struct ubagg_seg_exchange_info health_check_seg;
 };
 
-struct ubagg_jetty_hash_node {
-	// base must be first!
+struct ubagg_jetty {
 	struct ubcore_jetty base;
-	// unaccessable for ubcore
-	uint32_t token_id; // key
 	struct ubagg_jetty_exchange_info ex_info;
-	struct hlist_node hnode;
 };
 
-struct ubagg_jfr_hash_node {
-	// base must be first!
+struct ubagg_jfr {
 	struct ubcore_jfr base;
-	// unaccessable for ubcore
-	uint32_t token_id; // key
 	struct ubagg_jetty_exchange_info ex_info;
-	struct hlist_node hnode;
 };
 
 struct ubagg_jfc {
 	struct ubcore_jfc base;
-	uint32_t token_id;
 	struct ubagg_jetty_id slaves[UBAGG_DEV_MAX_NUM];
-	struct hlist_node hnode;
 };
 
 struct ubagg_jfs {
 	struct ubcore_jfs base;
-	uint32_t token_id;
 	struct ubagg_jetty_id slaves[UBAGG_DEV_MAX_NUM];
-	struct hlist_node hnode;
 };
 
 struct ubagg_physical_device {
@@ -143,12 +103,16 @@ struct ubagg_device {
 	union ubcore_eid bonding_eid;
 	int slave_dev_num;
 	char slave_dev_name[UBAGG_MAX_DEV_NUM][UBAGG_MAX_DEV_NAME_LEN];
-	struct ubagg_hash_table ubagg_ht[UBAGG_HT_MAX];
-	struct ubagg_bitmap *segment_bitmap;
-	struct ubagg_bitmap *jfs_bitmap;
-	struct ubagg_bitmap *jfr_bitmap;
-	struct ubagg_bitmap *jfc_bitmap;
-	struct ubagg_bitmap *jetty_bitmap;
+	/* Hold xa_lock across lookup and snapshot; erase before freeing. */
+	struct xarray seg_xa;
+	struct xarray jfc_xa;
+	struct xarray jfs_xa;
+	struct xarray jfr_xa;
+	struct xarray jetty_xa;
+	u32 next_jfc;
+	u32 next_jfs;
+	u32 next_jfr;
+	u32 next_jetty;
 	struct list_head list_node;
 	struct kref ref;
 };
