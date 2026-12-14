@@ -36,6 +36,7 @@ void ubagg_put_device(struct ubagg_device *dev);
 struct ubagg_device *ubagg_get_device_by_name(const char *dev_name);
 struct ubagg_device *ubagg_get_device_by_eid(const union ubcore_eid *eid);
 
+bool ubagg_device_exists(const struct ubagg_device *dev);
 int ubagg_add_dev_to_list(struct ubagg_device *ubagg_dev);
 bool ubagg_remove_dev_from_list(struct ubagg_device *ubagg_dev);
 struct ubagg_device *ubagg_pop_device_from_list(void);
