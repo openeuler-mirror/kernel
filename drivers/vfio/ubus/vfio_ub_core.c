@@ -140,11 +140,16 @@ static int vfio_ub_core_dev_mode_init(struct vfio_ub_core_device *vdev)
 {
 	struct ub_entity *uent = vdev->uent;
 	struct kvm *kvm = vdev->vdev.kvm;
+	int ret;
 
 	if (!kvm_is_realm(kvm))
 		return 0;
 
-	return kvm_rme_assign_ub_device(uent, kvm);
+	ret = kvm_rme_assign_ub_device(uent, kvm);
+	if (!ret)
+		ub_set_user_info(uent);
+
+	return ret;
 }
 #endif
 
@@ -172,8 +177,11 @@ void vfio_ub_core_close_device(struct vfio_device *core_vdev)
 					   struct vfio_ub_core_device, vdev);
 
 #ifdef CONFIG_HISI_CCA_UB
-	if (is_support_rme() && vdev->vdev.kvm)
-		(void)kvm_rme_unassign_ub_device(vdev->uent, vdev->vdev.kvm);
+	if (is_support_rme() && vdev->vdev.kvm &&
+	    kvm_is_realm(vdev->vdev.kvm)) {
+		if (!kvm_rme_unassign_ub_device(vdev->uent, vdev->vdev.kvm))
+			ub_unset_user_info(vdev->uent);
+	}
 #endif
 
 	vfio_ub_disable(vdev);
