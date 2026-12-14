@@ -556,21 +556,12 @@ static int nvme_add_ns_head_cdev(struct nvme_ns_head *head)
 	if (ret)
 		return ret;
 
-	nvme_get_ns_head(head); /* Undone in nvme_cdev_rel() */
 	ret = nvme_cdev_add(&head->cdev, &head->cdev_device,
 			    &nvme_ns_head_chr_fops, THIS_MODULE);
-	if (ret) {
+	if (ret)
 		dev_err(disk_to_dev(head->disk),
 			"Unable to create the ng%dn%d device\n",
 			head->subsys->instance, head->instance);
-		/*
-		 * nvme_cdev_add() already drops the reference through
-		 * nvme_cdev_rel() once the cdev_device was initialized; only
-		 * an early ida_alloc() failure leaves it undone.
-		 */
-		if (!head->cdev_device.release)
-			nvme_put_ns_head(head);
-	}
 
 	return ret;
 }
