@@ -3807,7 +3807,7 @@ static int uburma_get_jetty_tjetty_objs(struct uburma_file *file,
 					struct uburma_uobj **jetty_uobj,
 					struct uburma_uobj **tjetty_uobj)
 {
-	*jetty_uobj = uobj_get_read(UOBJ_CLASS_JETTY, jetty_handle, file);
+	*jetty_uobj = uobj_get_write(UOBJ_CLASS_JETTY, jetty_handle, file);
 	if (IS_ERR_OR_NULL(*jetty_uobj)) {
 		uburma_log_err_rl("failed to find jetty with handle %llu",
 			       jetty_handle);
@@ -3815,9 +3815,9 @@ static int uburma_get_jetty_tjetty_objs(struct uburma_file *file,
 	}
 
 	*tjetty_uobj =
-		uobj_get_read(UOBJ_CLASS_TARGET_JETTY, tjetty_handle, file);
+		uobj_get_write(UOBJ_CLASS_TARGET_JETTY, tjetty_handle, file);
 	if (IS_ERR_OR_NULL(*tjetty_uobj)) {
-		uobj_put_read(*jetty_uobj);
+		uobj_put_write(*jetty_uobj);
 		uburma_log_err_rl("failed to find target jetty with handle %llu",
 			       tjetty_handle);
 		return IS_ERR(*tjetty_uobj) ? PTR_ERR(*tjetty_uobj) : -EINVAL;
@@ -3828,8 +3828,8 @@ static int uburma_get_jetty_tjetty_objs(struct uburma_file *file,
 static inline void uburma_put_jetty_tjetty_objs(struct uburma_uobj *jetty_uobj,
 						struct uburma_uobj *tjetty_uobj)
 {
-	uobj_put_read(jetty_uobj);
-	uobj_put_read(tjetty_uobj);
+	uobj_put_write(jetty_uobj);
+	uobj_put_write(tjetty_uobj);
 }
 
 static inline void uburma_put_jfs_tjfr_objs(struct uburma_uobj *jetty_uobj,
