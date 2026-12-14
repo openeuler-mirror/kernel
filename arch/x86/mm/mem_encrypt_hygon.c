@@ -241,7 +241,7 @@ static unsigned int smr_entry_shift;
 #ifdef CONFIG_SYSFS
 
 /**
- * Global counters exposed via /sys/kernel/mm/csv3_cma/mem_info. Update
+ * Global counters exposed via /sys/kernel/csv3/meminfo. Updated
  * atomically during VM creation/destruction.
  *
  * csv3_npt_size: total size of NPT tables allocated.
@@ -1137,10 +1137,11 @@ EXPORT_SYMBOL_GPL(get_csv_smr_source);
 #ifdef CONFIG_SYSFS
 
 /**
- * The "mem_info" file where the free size of csv cma is read from.
+ * The meminfo file provides statistics for CSV3 CMA, shared memory, NPT
+ * memory, and metadata usage at both the per-NUMA and overall levels.
  */
-static ssize_t mem_info_show(struct kobject *kobj,
-					struct kobj_attribute *attr, char *buf)
+static ssize_t meminfo_show(struct kobject *kobj,
+			    struct kobj_attribute *attr, char *buf)
 {
 	int node;
 	int offset = 0;
@@ -1199,7 +1200,7 @@ static ssize_t mem_info_show(struct kobject *kobj,
 	return offset;
 }
 
-static struct kobj_attribute csv_mem_attr = __ATTR(free_size, 0444, mem_info_show, NULL);
+static struct kobj_attribute csv_mem_attr = __ATTR(meminfo, 0444, meminfo_show, NULL);
 
 static ssize_t smr_size_show(struct kobject *kobj, struct kobj_attribute *attr,
 				char *buf)
@@ -1237,7 +1238,7 @@ static int __init csv_sysfs_init(void)
 	if (!is_x86_vendor_hygon() || !boot_cpu_has(X86_FEATURE_CSV3))
 		return 0;
 
-	csv_kobj_root = kobject_create_and_add("csv3", mm_kobj);
+	csv_kobj_root = kobject_create_and_add("csv3", kernel_kobj);
 	if (!csv_kobj_root)
 		return -ENOMEM;
 
