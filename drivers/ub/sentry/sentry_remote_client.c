@@ -305,6 +305,24 @@ check_ack_and_sleep:
 				goto check_reboot_ack_msg;
 			}
 		}
+
+		/*
+		 * This round already consumed the full 1s budget (send + ack
+		 * polling took >= 1s, e.g. under reboot when remote nodes are
+		 * slow to respond). Without an explicit yield here the for-loop
+		 * would immediately start the next round and busy-loop for the
+		 * whole timeout window, pinning the CPU and tripping the
+		 * watchdog (soft lockup / hung task / RCU stall).
+		 *
+		 * Only the reboot path needs this: it runs in process context
+		 * via the blocking reboot notifier and the scheduler is alive,
+		 * so msleep() actually drops the CPU. The panic path runs on
+		 * the single surviving CPU after smp_send_stop(), there is
+		 * nothing to yield to and panic is a terminal state, so it
+		 * deliberately keeps busy-waiting into the next round.
+		 */
+		if (!sentry_client_ctx.is_in_panic_status)
+			msleep(MSLEEP_TIME_EACH_ROUND_OF_ACK_CHECK);
 	}
 
 	return 0;
