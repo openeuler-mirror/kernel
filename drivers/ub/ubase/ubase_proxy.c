@@ -45,6 +45,33 @@ int ubase_handle_ue_isolated_notify_event(void *dev, void *data, u32 len)
 	return -ENXIO;
 }
 
+int ubase_handle_self_isolated_notify_event(void *dev, void *data, u32 len)
+{
+	struct ubase_self_isolated_notify_cmd *cmd = data;
+	struct ubase_dev *udev = dev;
+	struct ub_entity *ue;
+
+	if (len != sizeof(*cmd)) {
+		ubase_err(udev,
+			  "ue isolated notify len error, len = %u, expect = %lu.\n",
+			  len, sizeof(*cmd));
+		return -EINVAL;
+	}
+
+	ue = container_of(udev->dev, struct ub_entity, dev);
+	if (cmd->status) {
+		set_bit(UBASE_STATE_CMD_ISOLATED_B, &udev->state_bits);
+		ubase_info(udev, "ue%u's cmdq enters the isolated state.\n",
+			   ue->entity_idx);
+	} else {
+		clear_bit(UBASE_STATE_CMD_ISOLATED_B, &udev->state_bits);
+		ubase_info(udev, "ue%u's cmdq exits the isolated state.\n",
+			   ue->entity_idx);
+	}
+
+	return 0;
+}
+
 int ubase_init_ue_isolated_state(struct ubase_dev *udev)
 {
 	ubase_update_ue_isolated_state(udev);

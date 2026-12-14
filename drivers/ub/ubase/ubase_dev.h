@@ -219,6 +219,7 @@ enum ubase_dev_state_bit {
 
 	/* cmd channel state */
 	UBASE_STATE_CMD_DISABLE_B	= 32,
+	UBASE_STATE_CMD_ISOLATED_B	= 33,
 
 	/* ctrlq state */
 	UBASE_STATE_CTRLQ_ENABLE_B	= 40,
