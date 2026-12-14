@@ -10,6 +10,7 @@
 
 #include <linux/netdevice.h>
 #include <linux/mutex.h>
+#include <linux/completion.h>
 #include <linux/refcount.h>
 #include <linux/skbuff.h>
 #include <linux/jhash.h>
@@ -348,6 +349,7 @@ struct ipourma_dev_priv {
 	bool netdev_registered;
 	/* Set while unregistering, so a late set_dev_up will not re-open the device. */
 	bool unregistering;
+	struct completion todo_done;
 	/* guard ndo_uninit: only tear down what was actually set up */
 	bool eid_handler_registered;
 	bool sysfs_registered;

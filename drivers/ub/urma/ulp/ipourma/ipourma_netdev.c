@@ -629,6 +629,13 @@ static const struct net_device_ops ipourma_netdev_ops = {
 	.ndo_eth_ioctl		 = ipourma_ioctl,
 };
 
+static void ipourma_netdev_destructor(struct net_device *dev)
+{
+	struct ipourma_dev_priv *priv = netdev_priv(dev);
+
+	complete(&priv->todo_done);
+}
+
 static void ipourma_netdev_setup(struct net_device *dev)
 {
 	dev->netdev_ops        = &ipourma_netdev_ops;
@@ -643,6 +650,7 @@ static void ipourma_netdev_setup(struct net_device *dev)
 	dev->addr_len          = 0;
 	dev->tx_queue_len      = DEFAULT_TX_QUEUE_LEN;
 	dev->needs_free_netdev = false;
+	dev->priv_destructor   = ipourma_netdev_destructor;
 	dev->mtu               = IPOURMA_DEFAULT_MTU;
 	dev->flags            |= IFF_NOARP;
 	dev->features         |= NETIF_F_HIGHDMA |
@@ -715,6 +723,7 @@ static int ipourma_priv_base_init(struct net_device *dev,
 	struct ipourma_dev_priv *priv = netdev_priv(dev);
 
 	mutex_init(&priv->evt_lock);
+	init_completion(&priv->todo_done);
 	priv->urma_dev = urma_dev;
 	priv->dev = dev;
 	priv->urma_mtu = ipourma_mtu_to_bytes(urma_dev->attr.port_attr[0].max_mtu);
