@@ -81,8 +81,10 @@
 #define IDR5_VAX_52_BIT			1
 
 #define ARM_SMMU_IIDR			0x18
+#define IIDR_PRODUCTID			GENMASK(31, 20)
 #define IIDR_VARIANT			GENMASK(19, 16)
 #define IIDR_REVISON			GENMASK(15, 12)
+#define IIDR_IMPLEMENTER		GENMASK(11, 0)
 
 #define ARM_SMMU_CR0			0x20
 #define CR0_ATSCHK			(1 << 4)
@@ -724,6 +726,11 @@ struct arm_smmu_device {
 #define ARM_SMMU_OPT_MSIPOLL		(1 << 2)
 #define ARM_SMMU_OPT_SYNC_MAP		(1 << 3)
 #define ARM_SMMU_OPT_SYNC_BATCH		(1 << 4)
+/*
+ * Range invalidation is mandatory and one range invalidation must fully span an
+ * invalidated CONT
+ */
+#define ARM_SMMU_OPT_FULL_CONT_RANGE_INV (1 << 6)
 	u32				options;
 
 	union {
