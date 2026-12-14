@@ -17,7 +17,6 @@
 #include "ubcore_device.h"
 #include "ubcore_priv.h"
 #include "net/ubcore_comm.h"
-#include "net/ubcore_session.h"
 #include "ubcore_connect_adapter.h"
 #include "ubcore_genl.h"
 #include "ubcm/ub_cm.h"
@@ -103,11 +102,6 @@ static int __init ubcore_init(void)
 		goto create_wq;
 	}
 
-	if (ubcore_session_init() != 0) {
-		ubcore_log_err_rl("Failed init connect alpha");
-		goto session;
-	}
-
 	ret = ubcm_init();
 	if (ret != 0) {
 		ubcore_log_err_rl("Failed to init ubcm, ret: %d.\n", ret);
@@ -136,8 +130,6 @@ ubmgr:
 h2d:
 	ubcm_uninit();
 ubcm:
-	ubcore_session_uninit();
-session:
 	ubcore_destroy_workqueues();
 create_wq:
 	ubcore_unregister_pnet_ops();
@@ -160,7 +152,6 @@ static void __exit ubcore_exit(void)
 	ubcm_uninit();
 	ubcore_unregister_comm_msg_handler(1);
 	ubcore_comm_uninit();
-	ubcore_session_uninit();
 	ubcore_destroy_workqueues();
 	ubcore_unregister_pnet_ops();
 	ubcore_genl_exit();
