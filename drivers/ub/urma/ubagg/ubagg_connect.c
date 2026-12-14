@@ -12,7 +12,6 @@
 #include <linux/module.h>
 #include <ub/urma/ubcore_uapi.h>
 
-#include "ubagg_hash_table.h"
 #include "ubagg_ioctl.h"
 #include "ubagg_session.h"
 #include "ubagg_topo_info.h"
@@ -283,8 +282,8 @@ static void handle_seg_req(struct ubcore_device *dev,
 {
 	struct msg_seg_info_req *req = (struct msg_seg_info_req *)msg->data;
 	struct ubagg_device *ubagg_dev = NULL;
-	struct ubagg_hash_table *ubagg_seg_ht;
-	struct ubagg_seg_hash_node *tmp_seg = NULL;
+	struct xarray *xa;
+	struct ubagg_seg *tmp_seg;
 	struct msg_seg_info_resp resp = { 0 };
 	int ret = 0;
 
@@ -295,27 +294,26 @@ static void handle_seg_req(struct ubcore_device *dev,
 	}
 
 	ubagg_dev = ubagg_get_device_by_eid(&req->ubva.eid);
-	if (ubagg_dev == NULL || ubagg_dev->segment_bitmap == NULL) {
-		ubagg_log_err_rl("ubagg_dev->segment_bitmap NULL");
+	if (!ubagg_dev) {
+		ubagg_log_err_rl("ubagg device not found.\n");
 		ret = -EACCES;
 		goto send_resp_and_put_device;
 	}
 
-	ubagg_seg_ht = &ubagg_dev->ubagg_ht[UBAGG_HT_SEGMENT_HT];
-	spin_lock(&ubagg_seg_ht->lock);
-	tmp_seg = ubagg_hash_table_lookup_nolock(ubagg_seg_ht, req->token_id,
-						 &req->token_id);
+	xa = &ubagg_dev->seg_xa;
+	xa_lock(xa);
+	tmp_seg = xa_load(xa, req->token_id);
 	if (tmp_seg == NULL ||
 	    (tmp_seg->token_value_valid &&
 	     tmp_seg->token_value.token != req->token_value.token)) {
-		spin_unlock(&ubagg_seg_ht->lock);
+		xa_unlock(xa);
 		ubagg_log_err_rl("Failed to authenticate seg info request.\n");
 		ret = -EACCES;
 		goto send_resp_and_put_device;
 	}
 
 	resp.seg_info = tmp_seg->ex_info;
-	spin_unlock(&ubagg_seg_ht->lock);
+	xa_unlock(xa);
 
 send_resp_and_put_device:
 	resp.result = ret;
@@ -330,7 +328,8 @@ static void handle_jetty_req(struct ubcore_device *dev,
 {
 	struct msg_jetty_info_req *req = (struct msg_jetty_info_req *)msg->data;
 	struct ubagg_device *ubagg_dev = NULL;
-	struct ubagg_hash_table *ht = NULL;
+	struct xarray *xa;
+	void *entry;
 	struct msg_jetty_info_resp resp = { 0 };
 	int ret = 0;
 
@@ -341,47 +340,22 @@ static void handle_jetty_req(struct ubcore_device *dev,
 	}
 
 	ubagg_dev = ubagg_get_device_by_eid(&req->jetty_id.eid);
-	if (ubagg_dev == NULL || ubagg_dev->segment_bitmap == NULL) {
-		ubagg_log_err_rl("ubagg_dev->segment_bitmap NULL");
+	if (!ubagg_dev) {
+		ubagg_log_err_rl("ubagg device not found.\n");
 		ret = -ENODEV;
 		goto send_resp_and_put_device;
 	}
 
-	if (req->is_jfr) {
-		struct ubagg_jfr_hash_node *tmp_jfr = NULL;
-
-		ht = &ubagg_dev->ubagg_ht[UBAGG_HT_JFR_HT];
-		spin_lock(&ht->lock);
-		tmp_jfr = ubagg_hash_table_lookup_nolock(ht, req->jetty_id.id,
-							 &req->jetty_id.id);
-		if (tmp_jfr == NULL) {
-			spin_unlock(&ht->lock);
-			ubagg_log_err_rl("Failed to find jfr, jetty_id:%u.\n",
-					 req->jetty_id.id);
-			ret = -ENOENT;
-			goto send_resp_and_put_device;
-		}
-
-		resp.jetty_info = tmp_jfr->ex_info;
-		spin_unlock(&ht->lock);
-	} else {
-		struct ubagg_jetty_hash_node *tmp_jetty = NULL;
-
-		ht = &ubagg_dev->ubagg_ht[UBAGG_HT_JETTY_HT];
-		spin_lock(&ht->lock);
-		tmp_jetty = ubagg_hash_table_lookup_nolock(ht, req->jetty_id.id,
-							   &req->jetty_id.id);
-		if (tmp_jetty == NULL) {
-			spin_unlock(&ht->lock);
-			ubagg_log_err_rl("Failed to find jetty, jetty_id:%u.\n",
-					 req->jetty_id.id);
-			ret = -ENOENT;
-			goto send_resp_and_put_device;
-		}
-
-		resp.jetty_info = tmp_jetty->ex_info;
-		spin_unlock(&ht->lock);
-	}
+	xa = req->is_jfr ? &ubagg_dev->jfr_xa : &ubagg_dev->jetty_xa;
+	xa_lock(xa);
+	entry = xa_load(xa, req->jetty_id.id);
+	if (!entry)
+		ret = -ENOENT;
+	else if (req->is_jfr)
+		resp.jetty_info = ((struct ubagg_jfr *)entry)->ex_info;
+	else
+		resp.jetty_info = ((struct ubagg_jetty *)entry)->ex_info;
+	xa_unlock(xa);
 
 send_resp_and_put_device:
 	resp.result = ret;
