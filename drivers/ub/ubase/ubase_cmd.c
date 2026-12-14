@@ -513,6 +513,12 @@ int ubase_send_cmd(struct ubase_dev *udev,
 		return -EBUSY;
 	}
 
+	if (test_bit(UBASE_STATE_CMD_ISOLATED_B, &udev->state_bits)) {
+		atomic_dec(&udev->hw.cmdq.csq_cnt);
+		spin_unlock_bh(&csq->lock);
+		return -ECONNABORTED;
+	}
+
 	free_num = ubase_remain_cmdq_space(csq);
 	if (num > free_num) {
 		csq->ci = ubase_read_dev(&udev->hw, UBASE_CSQ_HEAD_REG);
@@ -627,6 +633,8 @@ static int ubase_cmd_query_version(struct ubase_dev *udev)
 	ret = ubase_send_cmd_query_fw_ver(udev, &desc, retry_cnt);
 	if (ret)
 		goto out;
+
+	clear_bit(UBASE_STATE_CMD_ISOLATED_B, &udev->state_bits);
 
 	resp = (struct ubase_query_version_cmd *)desc.data;
 	udev->caps.dev_caps.fw_version = le32_to_cpu(resp->fw_version);
