@@ -388,7 +388,6 @@ struct ubase_prealloc_mem_info {
 struct ubase_mbox_over_cmdq_info {
 	atomic_t seq_num;
 	struct xarray seq_tbl;
-	wait_queue_head_t queue;
 };
 
 struct ubase_dtu_info {
