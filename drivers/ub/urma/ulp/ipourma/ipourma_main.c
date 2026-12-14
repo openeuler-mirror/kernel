@@ -394,15 +394,29 @@ static void ipourma_unregister_netdev(struct ipourma_dev_priv *priv)
 	/* ubcore detach (eid handler, sysfs) and set_ip stop run in ndo_uninit
 	 * during unregister_netdev. Skip unregister if `ip link del` already did
 	 * it, to avoid a double unregister; heavy teardown and free need no rtnl. */
+	bool wait_todo = false;
+
 	ipourma_flush_register_wq(priv);
 	/* Drain a pending set_dev_up: a late ndo_open would hang the unregister. */
 	priv->unregistering = true;
 	if (!IS_ERR_OR_NULL(priv->net_config_wq))
 		flush_workqueue(priv->net_config_wq);
 	rtnl_lock();
-	if (priv->dev->reg_state == NETREG_REGISTERED)
+	switch (priv->dev->reg_state) {
+	case NETREG_REGISTERED:
 		unregister_netdevice(priv->dev);
+		wait_todo = true;
+		break;
+	case NETREG_UNREGISTERING:
+	case NETREG_UNREGISTERED:
+		wait_todo = true;
+		break;
+	default:
+		break;
+	}
 	rtnl_unlock();
+	if (wait_todo)
+		wait_for_completion(&priv->todo_done);
 	ipourma_cleanup_res(priv->dev);
 	ipourma_unalloc_netdev(priv->dev);
 }
