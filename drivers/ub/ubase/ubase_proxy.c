@@ -148,7 +148,7 @@ int ubase_ue_req_ctx_buf(struct ubase_dev *udev)
 		}
 
 		if (!wait_for_completion_timeout(&udev->ctx_status.ctx_va_done,
-						 msecs_to_jiffies(UBASE_UE2UE_MSG_WAIT_TIME))) {
+						 msecs_to_jiffies(UBASE_WAIT_PROXY_RESP_TIME))) {
 			ubase_err(udev,
 				  "wait ctx va resp timeout, ctx_type = %u.\n",
 				  i);

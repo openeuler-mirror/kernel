@@ -26,7 +26,6 @@ static int ubase_mbox_over_cmdq_init(struct ubase_dev *udev)
 		return -ENOMEM;
 
 	xa_init(&info->seq_tbl);
-	init_waitqueue_head(&info->queue);
 	udev->moc_info = info;
 	atomic_set(&info->seq_num, (int)jiffies);
 
@@ -99,56 +98,37 @@ static u16 ubase_get_resp_len_by_opc(u16 opc)
 	return 0;
 }
 
-static int ubase_wait_resp_from_proxy(struct ubase_dev *udev,
-				      struct ubase_proxy_req_msg *req,
-				      struct ubase_mbox_over_cmdq_completion *completion)
-{
-	struct ubase_mbox_over_cmdq_info *info = udev->moc_info;
-	int ret;
-
-	ret = wait_event_timeout(info->queue, completion->get_resp,
-				 msecs_to_jiffies(UBASE_WAIT_PROXY_RESP_TIME));
-	if (!ret && !completion->get_resp)
-		ubase_err(udev, "wait proxy resp timeout, seq = %u.\n",
-			  req->seq_num);
-
-	xa_erase(&info->seq_tbl, req->seq_num);
-	return completion->ret;
-}
-
-int ubase_hw_upgrade_ctx_over_cmdq(struct ubase_dev *udev,
-				   struct ubase_mbx_attr *attr,
-				   struct ubase_cmd_mailbox *mailbox)
+static int __ubase_mbox_over_cmdq(struct ubase_dev *udev,
+				  struct ubase_mbx_attr *attr,
+				  struct ubase_cmd_mailbox *mailbox,
+				  u16 trans_len, u16 resp_len)
 {
 	struct ubase_mbox_over_cmdq_info *info = udev->moc_info;
 	struct ubase_mbox_over_cmdq_completion completion;
 	struct ubase_proxy_req_msg *req;
 	struct ubase_cmd_buf in;
-	ssize_t data_len;
 	int ret;
 
 	if (udev->reset_stage == UBASE_RESET_STAGE_UNINIT)
 		return 0;
 
-	data_len = ubase_get_trans_len_by_opc(attr->op);
-	req = kzalloc(sizeof(*req) + data_len, GFP_KERNEL);
+	req = kzalloc(sizeof(*req) + trans_len, GFP_KERNEL);
 	if (!req) {
 		ubase_err(udev, "failed to alloc mbox over cmdq req msg.\n");
 		return -ENOMEM;
 	}
 
-	req->module = UBASE_MODULE_UBASE_TO_PROXY;
 	req->opcode = attr->op;
 	req->tag = attr->tag;
 	req->seq_num = ubase_get_seq_for_cmdq(udev);
-	req->data_len = data_len;
+	req->data_len = trans_len;
 	if (req->data_len)
 		memcpy(req->data, mailbox->buf, req->data_len);
 
 	completion.mbox = mailbox;
-	completion.mbox_resp_len = ubase_get_resp_len_by_opc(req->opcode);
-	completion.get_resp = false;
+	completion.mbox_resp_len = resp_len;
 	completion.ret = -ETIME;
+	init_completion(&completion.done);
 
 	ret = xa_err(xa_store(&info->seq_tbl, req->seq_num, &completion,
 			      GFP_KERNEL));
@@ -161,7 +141,7 @@ int ubase_hw_upgrade_ctx_over_cmdq(struct ubase_dev *udev,
 	}
 
 	__ubase_fill_inout_buf(&in, UBASE_OPC_UE_TO_PROXY, false,
-			       sizeof(*req) + data_len, req);
+			       sizeof(*req) + trans_len, req);
 	ret = __ubase_cmd_send_in(udev, &in);
 	if (ret) {
 		ubase_err(udev,
@@ -172,15 +152,75 @@ int ubase_hw_upgrade_ctx_over_cmdq(struct ubase_dev *udev,
 		return ret;
 	}
 
-	ret = ubase_wait_resp_from_proxy(udev, req, &completion);
-	if (ret)
-		ubase_err(udev,
-			  "failed to wait mbox over cmdq resp, opc = 0x%x, seq = %u, ret = %d.\n",
-			  req->opcode, req->seq_num, ret);
+	if (!wait_for_completion_timeout(&completion.done,
+					 msecs_to_jiffies(UBASE_WAIT_PROXY_RESP_TIME)))
+		ubase_err(udev, "wait proxy resp timeout, opc = 0x%x, seq = %u.\n",
+			  req->opcode, req->seq_num);
 
+	xa_erase(&info->seq_tbl, req->seq_num);
 	kfree(req);
-	return ret;
+
+	return completion.ret;
 }
+
+int ubase_hw_upgrade_ctx_over_cmdq(struct ubase_dev *udev,
+				   struct ubase_mbx_attr *attr,
+				   struct ubase_cmd_mailbox *mailbox)
+{
+	return __ubase_mbox_over_cmdq(udev, attr, mailbox,
+				      ubase_get_trans_len_by_opc(attr->op),
+				      ubase_get_resp_len_by_opc(attr->op));
+}
+
+/**
+ * ubase_post_mbox_over_cmdq() - post mailbox message over cmdq
+ * @aux_dev: auxiliary device
+ * @attr: the mailbox attribute pointer
+ * @mailbox: mailbox command address
+ * @trans_len: length of the ctx data carried in the request message. The
+ *             total request message size (header included) must not exceed
+ *             UBASE_CMDQ_MAX_DATA_SIZE
+ * @resp_len: expected length of the ctx data carried in the response message.
+ *            The total response message size (header included) must not
+ *            exceed UBASE_CMDQ_MAX_DATA_SIZE
+ *
+ * The function is used to send a mailbox request message to ubaseproxy over
+ * cmdq when the hardware mailbox is not supported, and wait for the response
+ * from ubaseproxy.
+ *
+ * The ctx data length conventions for different MBX types:
+ *
+ * - Create/modify MBX: resp_len is 0, as no ctx data is returned.
+ * - Query MBX: trans_len is 0, as no ctx data is sent.
+ * - Delete MBX: both trans_len and resp_len are 0.
+ *
+ * Context: Process context. May sleep.
+ * Return: 0 on success, negative error code otherwise
+ */
+int ubase_post_mbox_over_cmdq(struct auxiliary_device *aux_dev,
+			      struct ubase_mbx_attr *attr,
+			      struct ubase_cmd_mailbox *mailbox,
+			      u16 trans_len, u16 resp_len)
+{
+	struct ubase_dev *udev;
+
+	if (!aux_dev || !attr || !mailbox)
+		return -EINVAL;
+
+	if (sizeof(struct ubase_proxy_req_msg) + trans_len >
+	    UBASE_CMDQ_MAX_DATA_SIZE ||
+	    sizeof(struct ubase_proxy_resp_msg) + resp_len >
+	    UBASE_CMDQ_MAX_DATA_SIZE)
+		return -EINVAL;
+
+	udev = ubase_get_udev_by_adev(aux_dev);
+	if (!udev->moc_info)
+		return -EOPNOTSUPP;
+
+	return __ubase_mbox_over_cmdq(udev, attr, mailbox,
+				      trans_len, resp_len);
+}
+EXPORT_SYMBOL(ubase_post_mbox_over_cmdq);
 
 int ubase_handle_mbx_over_cmdq_resp(void *dev, void *data, u32 len)
 {
@@ -190,6 +230,11 @@ int ubase_handle_mbx_over_cmdq_resp(void *dev, void *data, u32 len)
 	struct ubase_dev *udev = dev;
 
 	info = udev->moc_info;
+	if (!info) {
+		dev_err_ratelimited(udev->dev,
+				    "mbox over cmdq is not supported.\n");
+		return -EINVAL;
+	}
 
 	if (len < sizeof(*resp)) {
 		dev_err_ratelimited(udev->dev,
@@ -222,10 +267,8 @@ int ubase_handle_mbx_over_cmdq_resp(void *dev, void *data, u32 len)
 	if (!resp->ret && resp->data_len)
 		memcpy(completion->mbox->buf, resp->data, resp->data_len);
 
-	completion->get_resp = true;
+	complete(&completion->done);
 	xa_unlock(&info->seq_tbl);
-
-	wake_up(&info->queue);
 
 	return 0;
 }
