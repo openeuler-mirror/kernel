@@ -2410,7 +2410,7 @@ static void arm_smmu_tlb_inv_context(void *cookie)
 
 static void __arm_smmu_tlb_inv_range(struct arm_smmu_cmdq_ent *cmd,
 				     unsigned long iova, size_t size,
-				     size_t granule,
+				     size_t granule, bool single_range_inv,
 				     struct arm_smmu_domain *smmu_domain)
 {
 	struct arm_smmu_device *smmu = smmu_domain->smmu;
@@ -2445,6 +2445,45 @@ static void __arm_smmu_tlb_inv_range(struct arm_smmu_cmdq_ent *cmd,
 	}
 
 	arm_smmu_cmdq_batch_init(smmu, &cmds);
+
+	/*
+	 * Generate a range invalidation for ARM_SMMU_OPT_FULL_CONT_RANGE_INV by
+	 * ensuring the entire SVA requested range is covered with a single range
+	 * invalidation command. The scale is adjusted so that the range
+	 * invalidation may extend past the end of the requested range. This
+	 * ensures that any CONT the MM is invalidating is covered by a single
+	 * range invalidation. TTL and LEAF are always 0 because this is only
+	 * used by SVA.
+	 */
+	if (single_range_inv && size > granule) {
+		u8 tgsz_lg2 = __ffs(smmu_domain->domain.pgsize_bitmap);
+		u64 cur_tg = iova >> tgsz_lg2;
+		u64 num_tg = ((iova + size - 1) >> tgsz_lg2) - cur_tg + 1;
+		unsigned int scale = fls64((num_tg - 1) / 32);
+
+		if (scale <= 31) {
+			cmd->tlbi.num = DIV_ROUND_UP_ULL(num_tg,
+							 1ULL << scale) - 1;
+			cmd->tlbi.scale = scale;
+			cmd->tlbi.tg = (tgsz_lg2 - 10) / 2;
+			cmd->tlbi.ttl = 0;
+			cmd->tlbi.leaf = 0;
+			cmd->tlbi.addr = cur_tg << tgsz_lg2;
+			cmds.num = 0;
+			arm_smmu_preempt_disable(smmu);
+			arm_smmu_cmdq_batch_add(smmu, &cmds, cmd);
+			arm_smmu_cmdq_batch_submit(smmu, &cmds);
+			arm_smmu_preempt_enable(smmu);
+			return;
+		}
+
+		/*
+		 * Too big for a single range, fall back to an ASID invalidation
+		 * which is guaranteed to cover every CONT.
+		 */
+		if (cmd->tlbi.asid)
+			return arm_smmu_tlb_inv_asid(smmu, cmd->tlbi.asid);
+	}
 
 	arm_smmu_preempt_disable(smmu);
 	while (iova < end) {
@@ -2499,7 +2538,7 @@ static void arm_smmu_tlb_inv_range_domain(unsigned long iova, size_t size,
 		cmd.opcode	= CMDQ_OP_TLBI_S2_IPA;
 		cmd.tlbi.vmid	= smmu_domain->s2_cfg.vmid;
 	}
-	__arm_smmu_tlb_inv_range(&cmd, iova, size, granule, smmu_domain);
+	__arm_smmu_tlb_inv_range(&cmd, iova, size, granule, false, smmu_domain);
 
 	if (smmu_domain->nest_parent) {
 		/*
@@ -2521,6 +2560,8 @@ void arm_smmu_tlb_inv_range_asid(unsigned long iova, size_t size, int asid,
 				 size_t granule, bool leaf,
 				 struct arm_smmu_domain *smmu_domain)
 {
+	bool single_range_inv =
+		smmu_domain->smmu->options & ARM_SMMU_OPT_FULL_CONT_RANGE_INV;
 	struct arm_smmu_cmdq_ent cmd = {
 		.opcode	= smmu_domain->smmu->features & ARM_SMMU_FEAT_E2H ?
 			  CMDQ_OP_TLBI_EL2_VA : CMDQ_OP_TLBI_NH_VA,
@@ -2530,7 +2571,8 @@ void arm_smmu_tlb_inv_range_asid(unsigned long iova, size_t size, int asid,
 		},
 	};
 
-	__arm_smmu_tlb_inv_range(&cmd, iova, size, granule, smmu_domain);
+	__arm_smmu_tlb_inv_range(&cmd, iova, size, granule, single_range_inv,
+				 smmu_domain);
 }
 
 static void arm_smmu_tlb_inv_page_nosync(struct iommu_iotlb_gather *gather,
@@ -5165,6 +5207,8 @@ static int arm_smmu_ecmdq_probe(struct arm_smmu_device *smmu)
 #define IIDR_IMPLEMENTER_ARM		0x43b
 #define IIDR_PRODUCTID_ARM_MMU_600	0x483
 #define IIDR_PRODUCTID_ARM_MMU_700	0x487
+#define IIDR_PRODUCTID_ARM_MMU_L1	0x48a
+#define IIDR_PRODUCTID_ARM_MMU_S3	0x498
 
 static void arm_smmu_device_iidr_probe(struct arm_smmu_device *smmu)
 {
@@ -5194,6 +5238,20 @@ static void arm_smmu_device_iidr_probe(struct arm_smmu_device *smmu)
 			smmu->options |= ARM_SMMU_OPT_CMDQ_FORCE_SYNC;
 			/* Arm errata 2268618, 2812531 */
 			smmu->features &= ~ARM_SMMU_FEAT_NESTING;
+			/* Arm errata 3777127 */
+			smmu->options |= ARM_SMMU_OPT_FULL_CONT_RANGE_INV;
+			break;
+		case IIDR_PRODUCTID_ARM_MMU_L1:
+			/* Arm errata 3878312 */
+			smmu->features &= ~ARM_SMMU_FEAT_BTM;
+			break;
+		case IIDR_PRODUCTID_ARM_MMU_S3:
+			/* Arm errata 3995052 */
+			smmu->features &= ~ARM_SMMU_FEAT_BTM;
+			/* Arm errata 3673557 */
+			if (variant < 1 || (variant == 1 && revision < 1))
+				smmu->options |=
+					ARM_SMMU_OPT_FULL_CONT_RANGE_INV;
 			break;
 		}
 		break;
