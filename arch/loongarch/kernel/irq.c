@@ -89,8 +89,7 @@ static void __init init_vec_parent_group(void)
 
 int __init arch_probe_nr_irqs(void)
 {
-	int nr_io_pics = bitmap_weight(&loongson_sysconf.cores_io_master,
-				sizeof(loongson_sysconf.cores_io_master)*8);
+	int nr_io_pics = bitmap_weight(loongson_sysconf.cores_io_master, NR_CPUS);
 
 	if (!cpu_has_avecint)
 		nr_irqs = (64 + NR_VECTORS * nr_io_pics);
