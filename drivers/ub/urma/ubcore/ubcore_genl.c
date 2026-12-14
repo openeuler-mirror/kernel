@@ -186,12 +186,14 @@ static const struct genl_ops ubcore_genl_ops[] = {
 		.cmd = UBCORE_CMD_PERF_START,
 		.policy = ubcore_policy,
 		.maxattr = ARRAY_SIZE(ubcore_policy) - 1,
+		.flags = GENL_ADMIN_PERM,
 		.doit = ubcore_perf_start_ops,
 	},
 	{
 		.cmd = UBCORE_CMD_PERF_STOP,
 		.policy = ubcore_policy,
 		.maxattr = ARRAY_SIZE(ubcore_policy) - 1,
+		.flags = GENL_ADMIN_PERM,
 		.doit = ubcore_perf_stop_ops,
 	},
 	{
