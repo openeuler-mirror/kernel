@@ -336,6 +336,7 @@ struct device *ummu_core_alloc_separate_tdev(struct tdev_opt *opt, u32 *ptid)
 		tdev, GFP_KERNEL));
 	mutex_unlock(&mm_tid_xa_lock);
 	if (ret) {
+		tdev->mm = NULL;
 		ummu_core_free_tdev(dev);
 		return NULL;
 	}
@@ -374,8 +375,14 @@ EXPORT_SYMBOL_GPL(ummu_core_free_tdev);
 
 int tdev_init(void)
 {
+	int ret;
+
 	device_set_pm_not_required(&tid_bus);
-	return device_register(&tid_bus);
+	ret = device_register(&tid_bus);
+	if (ret)
+		put_device(&tid_bus);
+
+	return ret;
 }
 
 void tdev_exit(void)
