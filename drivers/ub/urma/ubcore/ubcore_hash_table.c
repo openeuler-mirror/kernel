@@ -37,33 +37,40 @@ void ubcore_hash_table_free_with_cb(struct ubcore_hash_table *ht,
 				    void (*free_cb)(void *))
 {
 	struct hlist_node *pos = NULL, *next = NULL;
+	struct hlist_head tmp_list;
 	struct hlist_head *head;
 	uint32_t i;
 	void *obj;
+
+	INIT_HLIST_HEAD(&tmp_list);
 
 	spin_lock(&ht->lock);
 	if (!ht->head) {
 		spin_unlock(&ht->lock);
 		return;
 	}
+
 	for (i = 0; i < ht->p.size; i++) {
 		hlist_for_each_safe(pos, next, &ht->head[i]) {
-			obj = ubcore_ht_obj(ht, pos);
-			hlist_del(pos);
-			spin_unlock(&ht->lock);
-			if (free_cb)
-				free_cb(obj);
-			else if (ht->p.free_f)
-				ht->p.free_f(obj);
-			else
-				kfree(obj);
-			spin_lock(&ht->lock);
+			hlist_del_init(pos);
+			hlist_add_head(pos, &tmp_list);
 		}
 	}
 	head = ht->head;
 	ht->head = NULL;
 	spin_unlock(&ht->lock);
 	kvfree(head);
+
+	hlist_for_each_safe(pos, next, &tmp_list) {
+		obj = ubcore_ht_obj(ht, pos);
+		hlist_del_init(pos);
+		if (free_cb)
+			free_cb(obj);
+		else if (ht->p.free_f)
+			ht->p.free_f(obj);
+		else
+			kfree(obj);
+	}
 }
 
 void ubcore_hash_table_free(struct ubcore_hash_table *ht)
