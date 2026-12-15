@@ -102,9 +102,6 @@ struct aa_dfa {
 	struct table_header *tables[YYTD_ID_TSIZE];
 };
 
-extern struct aa_dfa *nulldfa;
-extern struct aa_dfa *stacksplitdfa;
-
 #define UNPACK_ARRAY(TABLE, BLOB, LEN, TTYPE, BTYPE, NTOHX)	\
 	do { \
 		typeof(LEN) __i; \
@@ -123,9 +120,6 @@ static inline size_t table_size(size_t len, size_t el_size)
 {
 	return ALIGN(sizeof(struct table_header) + len * el_size, 8);
 }
-
-int aa_setup_dfa_engine(void);
-void aa_teardown_dfa_engine(void);
 
 #define aa_state_t unsigned int
 
