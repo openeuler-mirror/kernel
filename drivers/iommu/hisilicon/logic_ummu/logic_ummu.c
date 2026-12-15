@@ -69,7 +69,9 @@ struct logic_ummu_identity_device {
 static DEFINE_SPINLOCK(eid_list_lock);
 static LIST_HEAD(cached_eid_list);
 static DEFINE_XARRAY(logic_ummu_ops_info);
+#if IS_ENABLED(CONFIG_UB_UMMU_SVA)
 static DEFINE_XARRAY(mmu_notifier_xa);
+#endif /* CONFIG_UB_UMMU_SVA */
 static u32 global_ummu_cnt;
 static struct logic_ummu_device logic_ummu;
 static struct platform_device *logic_ummu_dev;
@@ -448,7 +450,7 @@ static void logic_ummu_remove_dev_pasid(struct device *dev, ioasid_t pasid,
 	iommu_flush_iotlb_all(domain);
 	logic_domain_sva_free_tid(logic_domain->base_domain.tid);
 }
-#endif
+#endif /* CONFIG_UB_UMMU_SVA */
 
 static int logic_ummu_map_pages(struct iommu_domain *domain, unsigned long iova,
 				phys_addr_t paddr, size_t pgsize,
@@ -667,6 +669,7 @@ static void logic_nested_domain_free(struct logic_ummu_domain *logic_domain,
 	}
 }
 
+#if IS_ENABLED(CONFIG_UB_UMMU_SVA)
 static void logic_ummu_mmu_notifier_list_del(struct logic_ummu_domain *logic_domain)
 {
 	struct iommu_domain *domain = &logic_domain->base_domain.domain;
@@ -683,6 +686,7 @@ static void logic_ummu_mmu_notifier_list_del(struct logic_ummu_domain *logic_dom
 		up_write(&logic_mn->rwsem);
 	}
 }
+#endif /* CONFIG_UB_UMMU_SVA */
 
 static void logic_ummu_free(struct iommu_domain *domain)
 {
@@ -698,8 +702,10 @@ static void logic_ummu_free(struct iommu_domain *domain)
 		return;
 	}
 
+#if IS_ENABLED(CONFIG_UB_UMMU_SVA)
 	if ((domain->type == IOMMU_DOMAIN_SVA) && !iommu_is_ksva_domain(domain))
 		logic_ummu_mmu_notifier_list_del(logic_domain);
+#endif /* CONFIG_UB_UMMU_SVA */
 
 	ops = agent_domain->domain.ops;
 	if (!ops || !ops->free) {
@@ -1007,6 +1013,25 @@ static int logic_domain_set_ops(struct logic_ummu_domain *logic_domain)
 	return ret;
 }
 
+static void logic_ummu_sync_iommu_domain(struct iommu_domain *domain)
+{
+	const struct ummu_device_helper *helper = get_agent_helper();
+	struct ummu_base_domain *base_domain;
+	struct logic_ummu_domain *logic_domain;
+
+	if (!domain)
+		return;
+
+	logic_domain = iommu_to_logic_domain(domain);
+	if (!logic_domain)
+		return;
+
+	if (helper && helper->sync_iommu_domain)
+		list_for_each_entry(base_domain, &logic_domain->base_domain.list, list)
+			helper->sync_iommu_domain(base_domain, domain);
+}
+
+#if IS_ENABLED(CONFIG_UB_UMMU_SVA)
 static void logic_ummu_mm_arch_invalidate_secondary_tlbs(struct mmu_notifier *mn,
 						struct mm_struct *mm,
 						unsigned long start,
@@ -1087,24 +1112,6 @@ mn_error:
 	return ret;
 }
 
-static void logic_ummu_sync_iommu_domain(struct iommu_domain *domain)
-{
-	const struct ummu_device_helper *helper = get_agent_helper();
-	struct ummu_base_domain *base_domain;
-	struct logic_ummu_domain *logic_domain;
-
-	if (!domain)
-		return;
-
-	logic_domain = iommu_to_logic_domain(domain);
-	if (!logic_domain)
-		return;
-
-	if (helper && helper->sync_iommu_domain)
-		list_for_each_entry(base_domain, &logic_domain->base_domain.list, list)
-			helper->sync_iommu_domain(base_domain, domain);
-}
-
 static struct iommu_domain *logic_ummu_domain_alloc_sva(struct device *dev,
 							struct mm_struct *mm)
 {
@@ -1168,6 +1175,7 @@ error_handle:
 	kfree(logic_domain);
 	return ERR_PTR(ret);
 }
+#endif /* CONFIG_UB_UMMU_SVA */
 
 static struct iommu_domain *logic_ummu_domain_alloc(unsigned int domain_type)
 {
@@ -1947,7 +1955,9 @@ static void gen_iommu_ops(const struct iommu_ops *src, struct iommu_ops *dst)
 	__GEN_OPS(hw_info, src, dst);
 	__GEN_OPS(domain_alloc, src, dst);
 	__GEN_OPS(domain_alloc_user_v2, src, dst);
+#if IS_ENABLED(CONFIG_UB_UMMU_SVA)
 	__GEN_OPS(domain_alloc_sva, src, dst);
+#endif /* CONFIG_UB_UMMU_SVA */
 	__GEN_OPS(probe_device, src, dst);
 	__GEN_OPS(release_device, src, dst);
 	__GEN_OPS(probe_finalize, src, dst);
