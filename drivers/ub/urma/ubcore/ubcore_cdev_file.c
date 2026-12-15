@@ -1345,8 +1345,11 @@ int ubcore_create_priority_grp_attr_files(struct ubcore_logic_device *ldev,
 
 	ret = kobject_init_and_add(&p->kobj, &ubcore_priority_grp_type, &ldev->dev->kobj,
 		"priority");
-	if (ret != 0)
+	if (ret != 0) {
+		/* init_and_add failed after kobject_init: drop the init ref */
+		kobject_put(&p->kobj);
 		return ret;
+	}
 
 	for (p1 = 0; p1 < UBCORE_MAX_PRIORITY_CNT; p1++) {
 		ret = ubcore_create_priority_attr_files(ldev, dev, p1);
@@ -1355,7 +1358,9 @@ int ubcore_create_priority_grp_attr_files(struct ubcore_logic_device *ldev,
 	}
 	return 0;
 err_attr:
-	for (p2 = 0; p2 < p1; p2++)
+	/* p1 is the failed one (its kobj was initialized but not added);
+	 * release it as well as the successfully added ones. */
+	for (p2 = 0; p2 <= p1; p2++)
 		ubcore_remove_priority_attr_files(ldev, p2);
 	kobject_put(&ldev->prioritys.kobj);
 	return ret;
@@ -1374,12 +1379,16 @@ int ubcore_fill_logic_device_attr(struct ubcore_logic_device *ldev,
 
 	/* create /sys/class/ubcore/<dev->dev_name>/port* */
 	for (p1 = 0; p1 < dev->attr.port_cnt; p1++) {
-		if (ubcore_create_port_attr_files(ldev, dev, p1) != 0)
+		if (ubcore_create_port_attr_files(ldev, dev, p1) != 0) {
+			/* init_and_add failed after kobject_init:
+			 * drop the init ref of the failed one */
+			kobject_put(&ldev->port[p1].kobj);
 			goto err_port_attr;
+		}
 	}
 
 	if (ubcore_create_priority_grp_attr_files(ldev, dev) != 0)
-		return -EPERM;
+		goto err_port_attr;
 
 	return 0;
 
@@ -1395,6 +1404,13 @@ void ubcore_unfill_logic_device_attr(struct ubcore_logic_device *ldev,
 				     struct ubcore_device *dev)
 {
 	uint8_t p;
+
+	/* remove priorityN kobjects, then the "priority" group kobject,
+	 * so that the references they hold on ldev->dev->kobj are dropped
+	 * and the device can be released when it is unregistered. */
+	for (p = 0; p < UBCORE_MAX_PRIORITY_CNT; p++)
+		ubcore_remove_priority_attr_files(ldev, p);
+	kobject_put(&ldev->prioritys.kobj);
 
 	for (p = 0; p < dev->attr.port_cnt; p++)
 		ubcore_remove_port_attr_files(ldev, p);
