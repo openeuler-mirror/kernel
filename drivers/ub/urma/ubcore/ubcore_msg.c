@@ -72,6 +72,24 @@ void ubcore_destroy_msg_session(struct ubcore_msg_session *s)
 	(void)kref_put(&s->kref, ubcore_free_msg_session);
 }
 
+bool ubcore_release_msg_session_req(struct ubcore_msg_session *s,
+									struct ubcore_req *req)
+{
+	unsigned long flags;
+	bool owned = false;
+
+	if (s == NULL)
+		return false;
+
+	spin_lock_irqsave(&g_msg_session_lock, flags);
+	if (s->req == req) {
+		s->req = NULL;
+		owned = true;
+	}
+	spin_unlock_irqrestore(&g_msg_session_lock, flags);
+	return owned;
+}
+
 static struct ubcore_msg_session *
 ubcore_create_msg_session(struct ubcore_req *req)
 {
