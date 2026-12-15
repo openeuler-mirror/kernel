@@ -165,12 +165,13 @@ int ubaseproxy_ctrlq_handle_query_sl_resp(struct auxiliary_device *adev,
 	resp = (struct ubaseproxy_ctrlq_query_sl_resp *)((u8 *)data + hdr_len);
 	ue_ctx_qos = ubaseproxy_get_ue_ctx_qos(udev, msg_info.mbx_ue_id);
 
-	ue_ctx_qos->um_sl_bitmap = le16_to_cpu(resp->um_sl_bitmap);
 	ue_ctx_qos->tp_sl_bitmap = le16_to_cpu(resp->tp_sl_bitmap);
 	ue_ctx_qos->ctp_sl_bitmap = le16_to_cpu(resp->ctp_sl_bitmap);
-	ue_ctx_qos->total_sl_bitmap = ue_ctx_qos->um_sl_bitmap |
-				      ue_ctx_qos->tp_sl_bitmap |
-				      ue_ctx_qos->ctp_sl_bitmap;
+	ue_ctx_qos->utp_sl_bitmap = resp->utp_sl_valid ? le16_to_cpu(resp->utp_sl_bitmap) :
+				    le16_to_cpu(resp->unic_sl_bitmap);
+	ue_ctx_qos->total_sl_bitmap = ue_ctx_qos->tp_sl_bitmap |
+				      ue_ctx_qos->ctp_sl_bitmap |
+				      ue_ctx_qos->utp_sl_bitmap;
 
 	ctx_buf = ubaseproxy_get_ue_ctx_buf(udev, msg_info.mbx_ue_id);
 	ctx_buf->rc.entry_cnt = le16_to_cpu(resp->rc_max_cnt);
@@ -178,12 +179,12 @@ int ubaseproxy_ctrlq_handle_query_sl_resp(struct auxiliary_device *adev,
 		ubaseproxy_err(udev, "rc max cnt is zero.\n");
 
 	ubaseproxy_dbg(udev,
-		       "ue_id = %u, um_sl_bitmap = 0x%lx, tp_sl_bitmap = 0x%lx.",
-		       msg_info.mbx_ue_id, ue_ctx_qos->um_sl_bitmap,
+		       "ue_id = %u, tp_sl_bitmap = 0x%lx, ctp_sl_bitmap = 0x%lx.\n",
+		       msg_info.mbx_ue_id, ue_ctx_qos->ctp_sl_bitmap,
 		       ue_ctx_qos->tp_sl_bitmap);
 	ubaseproxy_dbg(udev,
-		       "ctp_sl_bitmap = 0x%lx, total_sl_bitmap = 0x%lx, rc_max_cnt = %u.\n",
-		       ue_ctx_qos->ctp_sl_bitmap, ue_ctx_qos->total_sl_bitmap,
+		       "utp_sl_bitmap = 0x%lx, total_sl_bitmap = 0x%lx, rc_max_cnt = %u.\n",
+		       ue_ctx_qos->utp_sl_bitmap, ue_ctx_qos->total_sl_bitmap,
 		       ctx_buf->rc.entry_cnt);
 
 	return 0;

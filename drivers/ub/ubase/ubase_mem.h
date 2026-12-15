@@ -9,6 +9,7 @@
 
 #include "ubase_dev.h"
 
+void ubase_mem_ops_prealloc_init(struct ubase_dev *udev);
 int ubase_mem_ops_init(struct ubase_dev *udev);
 
 #endif /* UBASE_MEM_H */

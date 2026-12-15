@@ -784,7 +784,7 @@ int ubaseproxy_handle_create_jfs_ctx_req(struct ubaseproxy_dev *udev,
 	}
 
 out:
-	ubaseproxy_fill_ctx_result(&ctx_res, UBASE_OPC_PROXY_TO_UDMA, 0, ret);
+	ubaseproxy_fill_ctx_result(&ctx_res, UBASE_OPC_PROXY_TO_UBASE, 0, ret);
 	ret = ubaseproxy_send_resp_to_ue(udev, req, NULL, &ctx_res);
 	if (ret)
 		ubaseproxy_err(udev,
@@ -834,7 +834,7 @@ int ubaseproxy_handle_destroy_jfs_ctx_req(struct ubaseproxy_dev *udev,
 		ubaseproxy_destroy_jetty_res(udev, ue_ctx_xa, jetty, jettyn,
 					     mbx_ue_id);
 
-	ubaseproxy_fill_ctx_result(&ctx_res, UBASE_OPC_PROXY_TO_UDMA, 0, ret);
+	ubaseproxy_fill_ctx_result(&ctx_res, UBASE_OPC_PROXY_TO_UBASE, 0, ret);
 	ret = ubaseproxy_send_resp_to_ue(udev, req, NULL, &ctx_res);
 	if (ret)
 		ubaseproxy_err(udev,
@@ -884,7 +884,7 @@ int ubaseproxy_handle_modify_jfs_ctx_req(struct ubaseproxy_dev *udev,
 	else
 		ubaseproxy_update_jetty_ctx_res(req, jetty);
 
-	ubaseproxy_fill_ctx_result(&ctx_res, UBASE_OPC_PROXY_TO_UDMA, 0, ret);
+	ubaseproxy_fill_ctx_result(&ctx_res, UBASE_OPC_PROXY_TO_UBASE, 0, ret);
 	ret = ubaseproxy_send_resp_to_ue(udev, req, NULL, &ctx_res);
 	if (ret)
 		ubaseproxy_err(udev,
@@ -935,7 +935,7 @@ int ubaseproxy_handle_query_jfs_ctx_req(struct ubaseproxy_dev *udev,
 			       jettyn, ret);
 
 out:
-	ubaseproxy_fill_ctx_result(&ctx_res, UBASE_OPC_PROXY_TO_UDMA,
+	ubaseproxy_fill_ctx_result(&ctx_res, UBASE_OPC_PROXY_TO_UBASE,
 				   ret ? 0 : UBASEPROXY_JETTY_CTX_BYTES,
 				   ret);
 	ret =  ubaseproxy_send_resp_to_ue(udev, req, mailbox, &ctx_res);

@@ -22,7 +22,6 @@ static int ubaseproxy_handle_crq_msg(void *dev, void *data, u32 len)
 	u16 bus_ue_id = le16_to_cpu(req->bus_ue_id);
 	u16 mbx_ue_id = le16_to_cpu(req->mbx_ue_id);
 	u32 data_len;
-	int ret;
 
 	if (!test_bit(bus_ue_id, udev->bus_ue_id_bitmap))
 		return 0;
@@ -45,21 +44,7 @@ static int ubaseproxy_handle_crq_msg(void *dev, void *data, u32 len)
 		return -EINVAL;
 	}
 
-	switch (req->module) {
-	case UBASE_MODULE_UDMA_TO_PROXY:
-	case UBASE_MODULE_UBASE_TO_PROXY:
-		ret = ubaseproxy_handle_mbox_req(udev, req);
-		break;
-	default:
-		ubaseproxy_risk_rl(udev, mbx_ue_id,
-				   crq_req_module,
-				   "unsupported module is %u.\n",
-				   req->module);
-		ret = -EINVAL;
-		break;
-	}
-
-	return ret;
+	return ubaseproxy_handle_mbox_req(udev, req);
 }
 
 static struct ubase_crq_event_nb ubaseproxy_crq_events[] = {

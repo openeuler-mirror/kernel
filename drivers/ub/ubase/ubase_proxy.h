@@ -27,9 +27,15 @@ struct ubase_cmdq_ratelimit_cmd {
 	u8	resv[21];
 };
 
+struct ubase_self_isolated_notify_cmd {
+	u8	status;
+	u8	resv[23];
+};
+
 int ubase_ue_req_ctx_buf(struct ubase_dev *udev);
 int ubase_handle_ue_ctx_va_resp(void *dev, void *data, u32 len);
 int ubase_handle_ue_isolated_notify_event(void *dev, void *data, u32 len);
+int ubase_handle_self_isolated_notify_event(void *dev, void *data, u32 len);
 int ubase_init_ue_isolated_state(struct ubase_dev *udev);
 int ubase_update_ue_isolated_state(struct ubase_dev *udev);
 int ubase_handle_ue_cmdq_ratelimit_notify(void *dev, void *data, u32 len);
