@@ -86,11 +86,11 @@ enfs_lb_find_next_entry_roundrobin(struct rpc_xprt_switch *xps,
 			found = true;
 
 		if (found && (optimal_xprt == NULL ||
-			      optimal_queuelen < min_xprt_queuelen)) {
+			      pos_xprt_queuelen < optimal_queuelen)) {
 			/* From the subsequent linked list where the xprt has been selected,
 			 * select the xprt for minimum IO
 			 */
-			if (min_xprt_queuelen == 0) {
+			if (pos_xprt_queuelen == 0) {
 				/* Minimum xprt, there is no need to traverse subsequent queues. */
 				return pos;
 			}
