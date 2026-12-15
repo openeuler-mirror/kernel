@@ -707,3 +707,74 @@ out:
 	kfree(batch);
 	return success;
 }
+
+/**
+ * kvm_pvm_rmap_age() - Test and optionally clear the access flag of the
+ *			shadow aliases of a guest frame range.
+ * @kvm:	The PVM VM owning the reverse index.
+ * @start:	First guest frame of the range.
+ * @end:	Guest frame following the range.
+ * @mkold:	Clear the access flag of every young alias.
+ *
+ * A complete index lists every published leaf, so a range without young
+ * aliases is old, except in two cases where the range counts as young:
+ *
+ * - The index is untrusted. Only a complete index can prove a range old.
+ *   If the index is not complete, nothing is aged. If the walk reaches an
+ *   alias whose shadow context has lost its page table, it stops there:
+ *   the aliases before it have been tested, and cleared if @mkold, and the
+ *   rest have not.
+ * - The range holds a guest page table. Invalidating a guest page table
+ *   tears down every shadow leaf that depends on it, so such a range
+ *   counts as young even when all its aliases are old. The aliases are
+ *   aged first, so every frame of a huge range is aged even when one of
+ *   them is a page table.
+ *
+ * The caller is responsible for any TLB maintenance.
+ *
+ * Context: Called with @kvm->mmu_lock held for writing; must not sleep.
+ * Return:
+ * * %PVM_AGE_OLD       - The index is complete, no alias is young and no
+ *                        shadow leaf depends on a page table in the range.
+ * * %PVM_AGE_YOUNG     - At least one alias was young. Without @mkold the
+ *                        walk stops at the first young alias.
+ * * %PVM_AGE_UNTRUSTED - The index is untrusted, as described above. This
+ *                        takes precedence over young aliases already seen.
+ * * %PVM_AGE_PGTABLE   - No alias is young, but shadow leaves depend on a
+ *                        guest page table in the range.
+ *
+ * Callers that only need old or young treat any value other than
+ * %PVM_AGE_OLD as young.
+ */
+enum kvm_pvm_age_result kvm_pvm_rmap_age(struct kvm *kvm, gfn_t start,
+					 gfn_t end, bool mkold)
+{
+	struct kvm_pvm_rmap *rmap = &kvm_to_pvm(kvm)->rmap;
+	enum kvm_pvm_age_result ret = PVM_AGE_OLD;
+	struct pvm_rmap_entry *entry;
+	struct rb_node *node;
+
+	lockdep_assert_held_write(&kvm->mmu_lock);
+	/* Recovery may block; aging runs under the primary MMU's PTL. */
+	if (rmap->state != PVM_RMAP_COMPLETE)
+		return PVM_AGE_UNTRUSTED;
+
+	entry = pvm_rmap_find_gfn(rmap, start, end);
+	for (node = entry ? &entry->gfn_node : NULL; node; node = rb_next(node)) {
+		entry = rb_entry(node, struct pvm_rmap_entry, gfn_node);
+		if (entry->gfn >= end)
+			break;
+		if (!entry->mmu->pgt)
+			return PVM_AGE_UNTRUSTED;
+		if (!kvm_pgtable_stage2_test_clear_young(entry->mmu->pgt,
+							 entry->addr, PAGE_SIZE,
+							 mkold))
+			continue;
+		ret = PVM_AGE_YOUNG;
+		if (!mkold)
+			break;
+	}
+	if (ret == PVM_AGE_OLD && pvm_rmap_find_bucket(rmap, start, end))
+		ret = PVM_AGE_PGTABLE;
+	return ret;
+}
