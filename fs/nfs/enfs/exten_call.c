@@ -91,7 +91,7 @@ NfsExtendProcInfoExtendEncode(
 		start = xdr_reserve_space(&xdrStream, sizeof(struct enfs_file_uuid));
 		if (unlikely(!start))
 			return -EMSGSIZE;
-		len = sizeof(struct enfs_file_uuid) - sizeof(uint32_t);
+		len = sizeof(pObj->extend_args_u.Uuid.data);
 		quadlen = XDR_QUADLEN(len);
 		padding = (quadlen << 2) - len;
 		memcpy(start, pObj->extend_args_u.Uuid.data, len);
