@@ -1003,12 +1003,17 @@ void shard_set_transport(struct rpc_task *task, struct rpc_clnt *clnt)
 	int ret;
 	struct enfs_file_uuid file_uuid;
 	struct rpc_xprt_switch *xps;
+	bool roundrobin;
+
+	if (clnt->cl_vers != 3)
+		return;
 
 	rcu_read_lock();
 	xps = rcu_dereference(clnt->cl_xpi.xpi_xpswitch);
+	roundrobin = xps && READ_ONCE(xps->xps_iter_ops) == enfs_xprt_rr_ops();
 	rcu_read_unlock();
 
-	if (clnt->cl_vers != 3 || xps->xps_iter_ops != enfs_xprt_rr_ops())
+	if (!roundrobin)
 		return;
 	memset(&file_uuid, 0, sizeof(struct enfs_file_uuid));
 	ret = get_uuid_from_task(clnt, task, &file_uuid);
