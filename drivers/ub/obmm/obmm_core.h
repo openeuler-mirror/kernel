@@ -131,11 +131,6 @@ struct obmm_region {
 	/* open fds holding cacheability entitlements */
 	atomic_t fd_count;
 
-	/* MEMID_{regionid} iomem leaf of the CURRENT import backend;
-	 * attach/detach-managed (obmm_backend.c); NULL for export backends.
-	 */
-	struct resource *memdev_res;
-
 	/* current backend: written under state_mutex; read under state_mutex,
 	 * the fault gate's switch_lock(read) or rcu_read_lock (lockless sysfs
 	 * views), and unlocked at region free; RCU-published on swap and freed

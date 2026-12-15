@@ -3,6 +3,7 @@
  * Copyright (c) Huawei Technologies Co., Ltd. 2023-2025. All rights reserved.
  */
 
+#include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/spinlock.h>
 #include <linux/memory.h>
@@ -17,7 +18,9 @@ struct prefilled_preimport_range {
 	unsigned long nbits;
 	unsigned long *bitmap;
 	struct ubmem_resource *ubmem_res;
+	bool pa_range_removed;
 };
+
 static DEFINE_MUTEX(preimport_mutex);
 
 static int create_prefilled_preimport_range(const struct obmm_cmd_preimport *cmd,
@@ -59,16 +62,19 @@ static int create_prefilled_preimport_range(const struct obmm_cmd_preimport *cmd
 	return 0;
 }
 
-static void destroy_prefilled_preimport_range(const struct prefilled_preimport_range *ppr)
+static int destroy_prefilled_preimport_range(struct prefilled_preimport_range *ppr)
 {
 	int ret = release_ubmem_resource(ppr->ubmem_res);
 
-	if (ret)
-		pr_warn("failed to release ubmem resource [%#llx-%#llx]: %pe; resource leaked.\n",
-			(unsigned long long)ppr->pr.start, (unsigned long long)ppr->pr.end,
-			ERR_PTR(ret));
+	if (ret) {
+		pr_err("failed to release ubmem resource [%#llx-%#llx]: %pe; keeping the range unresolved.\n",
+		       (unsigned long long)ppr->pr.start, (unsigned long long)ppr->pr.end,
+		       ERR_PTR(ret));
+		return ret;
+	}
 	kfree(ppr->bitmap);
 	kfree(ppr);
+	return 0;
 }
 
 static int get_pa_mapping(phys_addr_t addr, struct prefilled_preimport_range **p_ppr)
@@ -119,21 +125,34 @@ int preimport_prepare_prefilled(struct obmm_cmd_preimport *cmd)
 	if (ret)
 		return ret;
 
+	/* The module stays loaded for the lifetime of the declared range. */
+	if (!try_module_get(THIS_MODULE)) {
+		pr_err("Module is dying. Reject all preimport requests\n");
+		return -EPERM;
+	}
+
 	pa_range.start = cmd->pa;
 	pa_range.end = cmd->pa + cmd->length - 1;
 	pa_range.info.user = OBMM_ADDR_USER_PREIMPORT;
 	pa_range.info.data = not_ready_ptr;
 	ret = occupy_pa_range(&pa_range);
 	if (ret)
-		return ret;
+		goto err_put_module;
 
 	ret = create_prefilled_preimport_range(cmd, &ppr);
 	if (ret)
-		goto err_free_pa_range;
+		goto err_free_pa_only;
 
 	ret = preimport_prepare_common(&ppr->pr, cmd->base_dist);
-	if (ret)
-		goto err_destroy_ppr;
+	if (ret) {
+		if (ppr->pr.numa_ready) {
+			/* Rollback failed: stop immediately. The ppr, PA reservation
+			 * and module reference are deliberately left unresolved.
+			 */
+			return -ENOTRECOVERABLE;
+		}
+		goto err_free_pa_range;
+	}
 	cmd->numa_id = ppr->pr.numa_id;
 
 	/* make ppr accessible to others, no more access! (ppr might be freed by racers.) */
@@ -141,18 +160,42 @@ int preimport_prepare_prefilled(struct obmm_cmd_preimport *cmd)
 	ret = update_pa_range(pa_range.start, &pa_range.info);
 	if (ret) {
 		cmd->numa_id = NUMA_NO_NODE;
+		/* update_pa_range() fails only when the entry is already gone. */
+		ppr->pa_range_removed = true;
 		goto err_unprepare_common;
 	}
 
 	return 0;
 
 err_unprepare_common:
-	WARN_ON(preimport_release_common(&ppr->pr, true));
-err_destroy_ppr:
-	destroy_prefilled_preimport_range(ppr);
+	if (preimport_release_common(&ppr->pr, true)) {
+		/* Rollback failed: no retry or secondary cleanup. */
+		return -ENOTRECOVERABLE;
+	}
 err_free_pa_range:
-	WARN_ON(free_pa_range(&pa_range));
+	if (!ppr->pa_range_removed) {
+		int free_ret = free_pa_range(&pa_range);
+
+		ppr->pa_range_removed = true;
+		if (free_ret)
+			return -ENOTRECOVERABLE;
+	}
+	if (destroy_prefilled_preimport_range(ppr))
+		return -ENOTRECOVERABLE;
+	goto err_put_module;
+
+err_free_pa_only:
+	{
+		int free_ret = free_pa_range(&pa_range);
+
+		if (free_ret)
+			pr_warn("failed to remove PA range after preimport create failure: %pe\n",
+				ERR_PTR(free_ret));
+	}
+err_put_module:
+	module_put(THIS_MODULE);
 	return ret;
+
 }
 
 int preimport_release_prefilled(phys_addr_t start, phys_addr_t end)
@@ -187,12 +230,20 @@ int preimport_release_prefilled(phys_addr_t start, phys_addr_t end)
 	pa_range.end = ppr->pr.end;
 	pa_range.info.user = OBMM_ADDR_USER_PREIMPORT;
 	pa_range.info.data = (void *)ppr;
-	WARN_ON(free_pa_range(&pa_range));
+	ret = free_pa_range(&pa_range);
+	ppr->pa_range_removed = true;
+	if (ret) {
+		mutex_unlock(&preimport_mutex);
+		return -ENOTRECOVERABLE;
+	}
 
 	mutex_unlock(&preimport_mutex);
 
-	destroy_prefilled_preimport_range(ppr);
-	return ret;
+	ret = destroy_prefilled_preimport_range(ppr);
+	if (ret)
+		return ret;
+	module_put(THIS_MODULE);
+	return 0;
 
 err_unlock:
 	mutex_unlock(&preimport_mutex);
@@ -326,11 +377,16 @@ int preimport_uncommit_prefilled(void *handle, phys_addr_t start, phys_addr_t en
 
 	ppr = (struct prefilled_preimport_range *)handle;
 	ret = free_ppr_blocks(handle, start, end);
-	if (ret)
-		return ret;
-
+	if (ret) {
+		/* Rollback failed: leave the ppr reference and module pin in
+		 * place. No retry or secondary cleanup is attempted.
+		 */
+		pr_err("failed to free preimport blocks: %pe; range reference retained\n",
+		       ERR_PTR(ret));
+		return -ENOTRECOVERABLE;
+	}
 	put_ppr(ppr);
-	return ret;
+	return 0;
 }
 
 struct ubmem_resource *preimport_get_resource_prefilled(void *handle)

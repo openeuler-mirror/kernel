@@ -429,7 +429,7 @@ const struct attribute_group *obmm_region_identity_group(const struct obmm_regio
  * create-before-remove keeps one group attached; a STRANDED region keeps
  * its last one. Sleepable context only (takes state_mutex).
  */
-void obmm_region_sysfs_update_identity(struct obmm_region *region)
+int obmm_region_sysfs_update_identity(struct obmm_region *region)
 {
 	const struct attribute_group *target;
 	struct obmm_backend *be;
@@ -446,13 +446,14 @@ void obmm_region_sysfs_update_identity(struct obmm_region *region)
 	mutex_unlock(&region->state_mutex);
 
 	if (!target || target == region->sysfs_identity_group)
-		return;
+		return 0;
 
 	if (sysfs_create_group(&region->device.kobj, target)) {
 		pr_err("region %d: failed to attach %s sysfs group after switch\n",
 		       region->regionid, target->name);
-		return;
+		return -ENOMEM;
 	}
 	sysfs_remove_group(&region->device.kobj, region->sysfs_identity_group);
 	region->sysfs_identity_group = target;
+	return 0;
 }

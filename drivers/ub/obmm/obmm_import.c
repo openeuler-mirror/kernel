@@ -94,47 +94,191 @@ static int setup_pa(struct obmm_import_backend *imp)
 /* NOTE: do not clear PA in the teardown process. Error rollback procedure may rely on it. */
 static int teardown_pa(struct obmm_import_backend *imp)
 {
-	if (!imp->preimport)
-		return release_ubmem_resource(imp->ubmem_res);
-	/* prefilled and preimport */
-	return preimport_uncommit_prefilled(imp->preimport_handle, imp->pa,
-					    imp->pa + imp->base.mem_size - 1);
-}
+	int ret;
 
-static int teardown_remote_numa(struct obmm_import_backend *imp, bool force)
-{
-	int ret, this_ret;
-
-	ret = lock_save_memdev_descendents(imp->ubmem_res);
-	if (ret)
+	if (!imp->preimport) {
+		if (!imp->ubmem_res)
+			return 0;
+		ret = release_ubmem_resource(imp->ubmem_res);
+		if (!ret)
+			imp->ubmem_res = NULL;
 		return ret;
-
-	pr_debug("call external: remove_memory_remote(nid=%d, size=%#llx)\n",
-		imp->numa_id, imp->base.mem_size);
-	ret = remove_memory_remote(imp->numa_id, imp->pa, imp->base.mem_size);
-	pr_debug("external called: remove_memory_remote, ret=%pe\n", ERR_PTR(ret));
-	/* a full rollback is still possible: check whether this is a full teardown */
-	if (ret != 0 && !force) {
-		pr_err("remove_memory_remote(nid=%d, size=%#llx) failed: ret=%pe.\n",
-		       imp->numa_id, imp->base.mem_size, ERR_PTR(ret));
-		goto out_recover_resource;
 	}
 
-	if (imp->preimport) {
+	/* prefilled and preimport */
+	ret = preimport_uncommit_prefilled(imp->preimport_handle, imp->pa,
+					    imp->pa + imp->base.mem_size - 1);
+	if (!ret) {
+		/* Success dropped the ppr reference. On failure keep the handle and
+		 * UBMEM resource as the leak owner; no second rollback is attempted.
+		 */
+		imp->pa_ready = false;
+		imp->preimport_handle = NULL;
+		imp->ubmem_res = NULL;
+	}
+	return ret;
+}
+
+static int teardown_remote_numa(struct obmm_import_backend *imp)
+{
+	int ret = 0, this_ret;
+
+	if (imp->ubmem_res) {
+		/* This locks and either keeps an existing shelter or saves the
+		 * current children if another teardown restored them while we
+		 * waited. If our range was already removed/re-isolated, only the
+		 * MEMID restore remains.
+		 */
+		ret = lock_memdev_descendents(imp->ubmem_res);
+		if (ret)
+			return ret;
+		if (imp->numa_isolated) {
+			ret = restore_unlock_memdev_descendents(imp->ubmem_res);
+			if (ret)
+				return ret;
+			imp->numa_ready = false;
+			return 0;
+		}
+	}
+
+	if (!imp->numa_removed) {
+		pr_debug("call external: remove_memory_remote(nid=%d, size=%#llx)\n",
+			imp->numa_id, imp->base.mem_size);
+		ret = remove_memory_remote(imp->numa_id, imp->pa, imp->base.mem_size);
+		pr_debug("external called: remove_memory_remote, ret=%pe\n", ERR_PTR(ret));
+		if (ret) {
+			pr_err("remove_memory_remote(nid=%d, size=%#llx) failed: ret=%pe.\n",
+			       imp->numa_id, imp->base.mem_size, ERR_PTR(ret));
+			goto out_recover_resource;
+		}
+		if (!ret) {
+			imp->numa_removed = true;
+			if (!imp->preimport)
+				imp->numa_isolated = true;
+		}
+	}
+
+	if (imp->preimport && !imp->numa_isolated) {
 		pr_debug("call external: add_memory_remote(nid=%d, size=0x%llx, flags=MEMORY_KEEP_ISOLATED)\n",
 			imp->numa_id, imp->base.mem_size);
 		this_ret = add_memory_remote(imp->numa_id, imp->pa, imp->base.mem_size,
 					     MEMORY_KEEP_ISOLATED);
 		pr_debug("external called: add_memory_remote() returned %d\n", this_ret);
-		if (this_ret == NUMA_NO_NODE) {
+		if (this_ret < 0) {
 			pr_err("failed to reset preimport memory.\n");
 			ret = -ENOTRECOVERABLE;
+		} else {
+			imp->numa_isolated = true;
 		}
 	}
 
 out_recover_resource:
-	restore_unlock_memdev_descendents(imp->ubmem_res);
+	/* remove_memory_remote() failures are clean by contract: the whole range
+	 * keeps its pre-call online/isolated state. Restore the shared and
+	 * backend-owned MEMID leaves; only a restore failure is terminal.
+	 */
+	this_ret = imp->ubmem_res ? restore_unlock_memdev_descendents(imp->ubmem_res) : 0;
+	if (this_ret) {
+		pr_err("failed to restore shared MEMID resources, ret=%pe.\n", ERR_PTR(this_ret));
+		return -ENOTRECOVERABLE;
+	}
+
+	if (!imp->numa_removed) {
+		if (!imp->ubmem_res || !imp->memdev_res)
+			return -ENOTRECOVERABLE;
+		this_ret = restore_memdev_resource(imp->ubmem_res, imp->memdev_res);
+		if (this_ret) {
+			pr_err("failed to restore backend MEMID resource, ret=%pe.\n",
+			       ERR_PTR(this_ret));
+			return -ENOTRECOVERABLE;
+		}
+		/* The range is still in its pre-call state. Let the caller
+		 * re-attach the backend and return a retryable error.
+		 */
+		return -EAGAIN;
+	}
+	if (!ret)
+		imp->numa_ready = false;
 	return ret;
+}
+
+static inline int occupy_addr_range(const struct obmm_import_backend *imp)
+{
+	struct obmm_pa_range pa;
+
+	if (!imp->preimport) {
+		pa.start = imp->pa;
+		pa.end = imp->pa + imp->base.mem_size - 1;
+		pa.info.user = OBMM_ADDR_USER_DIRECT_IMPORT;
+		/* the occupancy points at the backend object, not at a region */
+		pa.info.data = (void *)imp;
+		return occupy_pa_range(&pa);
+	}
+
+	/* preimport + decoder_prefilled: address conflicts managed by its perimport range */
+	return 0;
+}
+
+/* Undo the first teardown step after a later destroy step fails.  The
+ * remote NUMA range is rebuilt last, after the PA/UBMEM bookkeeping that does
+ * not depend on the NUMA resource.  MEMID is restored after the NUMA resource
+ * exists again.  Any failure here leaks the detached backend.
+ */
+static int restore_remote_numa(struct obmm_import_backend *imp)
+{
+	int ret, flags;
+
+	if (!imp->numa_removed)
+		return 0;
+
+	flags = imp->preimport ? 0 : MEMORY_DIRECT_ONLINE;
+	ret = add_memory_remote(imp->numa_id, imp->pa, imp->base.mem_size, flags);
+	if (ret < 0)
+		return ret;
+	WARN_ON(imp->numa_id != NUMA_NO_NODE && imp->numa_id != ret);
+	imp->numa_id = ret;
+	imp->numa_ready = true;
+	imp->numa_removed = false;
+	imp->numa_isolated = false;
+
+	if (!imp->preimport) {
+		ret = obmm_set_numa_distance(imp->scna, imp->numa_id, imp->base_dist);
+		if (ret)
+			return ret;
+	}
+	return 0;
+}
+
+static int import_restore_after_teardown(struct obmm_import_backend *imp)
+{
+	int ret;
+
+	/* PA/UBMEM is independent of the NUMA resource.  Restore it first so a
+	 * failure here does not touch the remote NUMA state.
+	 */
+	if (!imp->ubmem_res) {
+		ret = setup_pa(imp);
+		if (ret)
+			return ret;
+		imp->pa_ready = true;
+	}
+	if (!imp->preimport && imp->pa_range_removed) {
+		ret = occupy_addr_range(imp);
+		if (ret)
+			return ret;
+		imp->pa_range_removed = false;
+	}
+
+	ret = restore_remote_numa(imp);
+	if (ret)
+		return ret;
+
+	if (imp->memdev_res) {
+		ret = restore_memdev_resource(imp->ubmem_res, imp->memdev_res);
+		if (ret)
+			return ret;
+	}
+	return 0;
 }
 
 static int setup_remote_numa(struct obmm_import_backend *imp)
@@ -161,6 +305,7 @@ static int setup_remote_numa(struct obmm_import_backend *imp)
 	}
 	WARN_ON(imp->numa_id != NUMA_NO_NODE && imp->numa_id != ret);
 	imp->numa_id = ret;
+	imp->numa_ready = true;
 
 	if (!imp->preimport) {
 		ret = obmm_set_numa_distance(imp->scna, imp->numa_id, imp->base_dist);
@@ -172,25 +317,13 @@ static int setup_remote_numa(struct obmm_import_backend *imp)
 
 	return 0;
 out_teardown_remote_numa:
-	WARN_ON(teardown_remote_numa(imp, true));
-	return ret;
-}
+	{
+		int teardown_ret = teardown_remote_numa(imp);
 
-static inline int occupy_addr_range(const struct obmm_import_backend *imp)
-{
-	struct obmm_pa_range pa;
-
-	if (!imp->preimport) {
-		pa.start = imp->pa;
-		pa.end = imp->pa + imp->base.mem_size - 1;
-		pa.info.user = OBMM_ADDR_USER_DIRECT_IMPORT;
-		/* the occupancy points at the backend object, not at a region */
-		pa.info.data = (void *)imp;
-		return occupy_pa_range(&pa);
+		if (teardown_ret)
+			return -ENOTRECOVERABLE;
 	}
-
-	/* preimport + decoder_prefilled: address conflicts managed by its perimport range */
-	return 0;
+	return ret;
 }
 
 static int free_addr_range(const struct obmm_import_backend *imp)
@@ -417,61 +550,74 @@ static bool import_covers_pa(struct obmm_backend *be, u64 pa, u64 len,
 	return true;
 }
 
-/* ops->destroy keeps the flush-failure ladder; MEMID leaf is attach/detach-managed */
+/* ops->destroy performs one teardown ladder and one reverse restore on a
+ * later failure. A fully restored backend returns -EAGAIN; a failed reverse
+ * restore leaks the detached backend without a third attempt.
+ */
 static int obmm_import_backend_destroy(struct obmm_backend *be)
 {
-	int ret, rollback_ret, old_numa_id;
 	struct obmm_import_backend *imp = obmm_backend_to_import(be);
+	int ret;
 
-	if (imp->numa_remote) {
-		old_numa_id = imp->numa_id;
-		ret = teardown_remote_numa(imp, false);
+	/* Normal detach already did this. Repeat it defensively so a leaf left
+	 * on a shared shelter/leaked list is transferred to this backend before
+	 * teardown_pa() can clear the UBMEM pointer.
+	 */
+	if (imp->memdev_res && imp->ubmem_res) {
+		ret = shelter_memdev_resource(imp->ubmem_res, imp->memdev_res);
 		if (ret)
-			goto err_teardown_numa;
+			return ret;
 	}
 
-	/* A non-cacheable import never placed dirty lines in the cache. */
-	if (imp->base.mem_cap & OBMM_MEM_ALLOW_CACHEABLE_MMAP) {
-		ret = import_flush_range(be, 0, be->mem_size, OBMM_SHM_CACHE_INVAL);
+	if (imp->numa_ready) {
+		ret = teardown_remote_numa(imp);
+		if (ret)
+			return ret;
+		imp->numa_ready = false;
+	}
+
+	/* A non-cacheable import never placed dirty lines in the cache.
+	 * Cacheable import must write back before the remote range is released:
+	 * a rollback failure has no terminal state left to select the stronger op.
+	 */
+	if (imp->pa_ready && (imp->base.mem_cap & OBMM_MEM_ALLOW_CACHEABLE_MMAP)) {
+		ret = import_flush_range(be, 0, be->mem_size, OBMM_SHM_CACHE_WB_INVAL);
 		if (ret) {
-			pr_err("failed to flush import region, ret=%pe.\n", ERR_PTR(ret));
-			goto err_flush;
+			if (import_restore_after_teardown(imp))
+				return -ENOTRECOVERABLE;
+			return -EAGAIN;
 		}
 	}
 
-	/* unplug memory */
-	ret = teardown_pa(imp);
+	if (imp->pa_ready) {
+		ret = teardown_pa(imp);
+		if (ret) {
+			if (import_restore_after_teardown(imp))
+				return -ENOTRECOVERABLE;
+			return -EAGAIN;
+		}
+
+		if (!imp->preimport && !imp->pa_range_removed) {
+			ret = free_addr_range(imp);
+			/* free_pa_range() erases before reporting a mismatch. */
+			imp->pa_range_removed = true;
+			if (ret) {
+				if (import_restore_after_teardown(imp))
+					return -ENOTRECOVERABLE;
+				return -EAGAIN;
+			}
+		}
+		imp->pa_ready = false;
+	}
+
+	ret = free_memdev_resource(imp->ubmem_res, imp->memdev_res);
 	if (ret) {
-		pr_err("failed to release PA level mapping (pa=%#llx, size=%#llx), ret=%pe.\n",
-		       imp->pa, be->mem_size, ERR_PTR(ret));
-		goto err_flush;
+		if (import_restore_after_teardown(imp))
+			return -ENOTRECOVERABLE;
+		return -EAGAIN;
 	}
-
-	ret = free_addr_range(imp);
-	if (ret)
-		goto err_free_addr_range;
-
+	imp->memdev_res = NULL;
 	return 0;
-
-err_free_addr_range:
-	rollback_ret = setup_pa(imp);
-	if (rollback_ret) {
-		pr_err("failed to restore PA level mapping, ret=%pe.\n", ERR_PTR(rollback_ret));
-		return -ENOTRECOVERABLE; /* rollback cannot proceed */
-	}
-err_flush:
-	if (imp->numa_remote) {
-		imp->numa_id = old_numa_id;
-
-		rollback_ret = setup_remote_numa(imp);
-		if (rollback_ret) {
-			pr_err("failed to restore remote NUMA, ret=%pe.\n", ERR_PTR(rollback_ret));
-			return -ENOTRECOVERABLE; /* rollback cannot proceed */
-		}
-	}
-err_teardown_numa:
-	/* the iomem leaf belongs to the shell's detach path, not this rollback */
-	return ret;
 }
 
 static const struct obmm_backend_ops obmm_import_backend_ops = {
@@ -525,10 +671,13 @@ obmm_import_backend_create(const struct obmm_import_spec *spec, u64 mem_size, bo
 	ret = occupy_addr_range(imp);
 	if (ret)
 		goto out_free_backend;
+	if (!imp->preimport)
+		imp->pa_ready = true;
 
 	ret = setup_pa(imp);
 	if (ret)
 		goto out_free_addr_range;
+	imp->pa_ready = true;
 
 	/* register numa node */
 	if (imp->numa_remote) {
@@ -540,19 +689,27 @@ obmm_import_backend_create(const struct obmm_import_spec *spec, u64 mem_size, bo
 	return &imp->base;
 
 out_teardown_pa:
+	if (imp->numa_ready)
+		return ERR_PTR(-ENOTRECOVERABLE);
 	rollback_ret = teardown_pa(imp);
 	if (rollback_ret) {
 		pr_err("failed to teardown PA level mapping on rollback, ret=%pe.\n",
 		       ERR_PTR(rollback_ret));
-		ret = -ENOTRECOVERABLE;
+		return ERR_PTR(-ENOTRECOVERABLE);
 	}
 out_free_addr_range:
-	rollback_ret = free_addr_range(imp);
+	if (!imp->preimport) {
+		rollback_ret = free_addr_range(imp);
+		imp->pa_range_removed = true;
+	} else {
+		rollback_ret = 0;
+	}
 	if (rollback_ret) {
 		pr_err("failed to free address range on rollback, ret=%pe.\n",
 		       ERR_PTR(rollback_ret));
-		ret = -ENOTRECOVERABLE;
+		return ERR_PTR(-ENOTRECOVERABLE);
 	}
+	imp->pa_ready = false;
 out_free_backend:
 	kfree(imp);
 	return ERR_PTR(ret);

@@ -185,7 +185,13 @@ int allocate_memory_contiguous(uint64_t size[], int length, struct mem_descripti
 		}
 		allocated = conti_alloc_memory(&mem_allocators[i].allocator, size[i], &head, zero,
 					       allow_slow);
-		list_replace(&head, &desc->head[i]);
+		/* Splice, not list_replace: on a partial allocation @head may
+		 * still be empty, and list_replace would leave desc->head[i]
+		 * pointing back at the local list head -- free_memory_contiguous()
+		 * then walks stack memory as a memseg. list_splice handles empty
+		 * input by leaving the destination empty.
+		 */
+		list_splice_tail_init(&head, &desc->head[i]);
 		if (allocated < size[i]) {
 			pr_err("%s: failed to alloc %#llx bytes for node %d\n", __func__, size[i],
 			       i);
