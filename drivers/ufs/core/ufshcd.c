@@ -9626,7 +9626,9 @@ static int ufshcd_set_dev_pwr_mode(struct ufs_hba *hba,
 	 * we are functional while we are here, skip host resume in error
 	 * handling context.
 	 */
+	spin_lock_irqsave(hba->host->host_lock, flags);
 	hba->host->eh_noresume = 1;
+	spin_unlock_irqrestore(hba->host->host_lock, flags);
 
 	/*
 	 * Current function would be generally called from the power management
@@ -9656,7 +9658,9 @@ static int ufshcd_set_dev_pwr_mode(struct ufs_hba *hba,
 	}
 
 	scsi_device_put(sdp);
+	spin_lock_irqsave(hba->host->host_lock, flags);
 	hba->host->eh_noresume = 0;
+	spin_unlock_irqrestore(hba->host->host_lock, flags);
 	return ret;
 }
 
