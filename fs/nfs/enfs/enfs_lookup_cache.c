@@ -424,11 +424,11 @@ void enfs_lookupcache_update_switch(void)
 int lookupcache_routine(void *data)
 {
 	ktime_t start = ktime_get();
-	int32_t interval_ms;
+	s64 interval_ms;
 
 	while (!kthread_should_stop()) {
 		enfs_lookupcache_update_switch();
-		interval_ms = enfs_get_config_lookupcache_interval() * 1000;
+		interval_ms = (s64)enfs_get_config_lookupcache_interval() * MSEC_PER_SEC;
 		if ((g_lookupcache_switch == ENFS_LOOKUPCACHE_ENABLE) &&
 		    enfs_timeout_ms(&start, interval_ms) &&
 		    (enfs_get_config_multipath_state() ==

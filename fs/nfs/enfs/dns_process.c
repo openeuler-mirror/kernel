@@ -863,7 +863,7 @@ static int requery_clnt_dns(struct nfs_client *clp, void *data)
 
 static int dns_update_loop(void *data)
 {
-	int32_t interval_ms;
+	s64 interval_ms;
 	ktime_t start = ktime_get();
 	const int query_times = 5; /* Update after multiple queries */
 	int times = 0;
@@ -874,8 +874,8 @@ static int dns_update_loop(void *data)
 		 * Ensure the domain name is queried more
 		 * than 5 times before being remount.
 		 */
-		interval_ms =
-			enfs_get_config_dns_update_interval() * 60 * 1000 / 5;
+		interval_ms = (s64)enfs_get_config_dns_update_interval() *
+			      60 * MSEC_PER_SEC / 5;
 		if (interval_ms != 0 && enfs_timeout_ms(&start, interval_ms) &&
 		    enfs_get_config_multipath_state() ==
 			    ENFS_MULTIPATH_ENABLE) {
