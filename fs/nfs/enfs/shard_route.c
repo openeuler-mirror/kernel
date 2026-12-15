@@ -1441,7 +1441,6 @@ static int EnfsChooseNewNlmXprt(struct rpc_clnt *clnt, struct rpc_xprt *xprt,
 
 static int enfs_traverse_nlm_xprt(struct nfs_server *server)
 {
-	char remoteip[IP_ADDRESS_LEN_MAX] = { "*" };
 	struct rpc_xprt *xprt = server->nlm_host->h_rpcclnt->cl_xprt;
 	struct enfs_xprt_context *ctx = NULL;
 
@@ -1449,11 +1448,6 @@ static int enfs_traverse_nlm_xprt(struct nfs_server *server)
 	rpc_clnt_iterate_for_each_xprt(server->nfs_client->cl_rpcclient,
 						EnfsChooseNewNlmXprt,
 						(void *)xprt);
-
-	sockaddr_ip_to_str((struct sockaddr *)&xprt->addr, remoteip,
-				sizeof(remoteip));
-	strscpy(server->nlm_host->h_name, remoteip, IP_ADDRESS_LEN_MAX);
-	strscpy(server->nlm_host->h_addrbuf, remoteip, NSM_ADDRBUF);
 
 	ctx =
 		(struct enfs_xprt_context *)xprt_get_reserve_context(xprt);
