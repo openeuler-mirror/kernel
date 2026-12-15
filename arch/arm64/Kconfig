@@ -2328,7 +2328,7 @@ config ARM64_TLB_RANGE
 config ARM64_TLBID
 	bool "Enable support for TLBID (TLBI Domains)"
 	default y
-	depends on AS_HAS_TLBIP
+	depends on AS_HAS_TLBIP && ACPI
 	help
 	  TLBI broadcasting all PEs introduces performance noise. By
 	  combining hardware and software, TLBID (TLBI Domain) limit TLBI

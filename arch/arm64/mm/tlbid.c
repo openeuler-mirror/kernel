@@ -85,7 +85,7 @@ static int __init tlbid_data_init(void)
 	u64 tlbididr = read_sanitised_ftr_reg(SYS_TLBIDIDR_EL1);
 	u8 nvos, nos, nvis, nis;
 	int type, cpu;
-	u16 max_id;
+	s32 max_id;
 
 	nvos = FIELD_GET(TLBIDIDR_EL1_NVOS, tlbididr);
 	nos = FIELD_GET(TLBIDIDR_EL1_NOS, tlbididr);
@@ -141,7 +141,8 @@ void __init tlbid_data_reset(void)
 		}
 	}
 
-	for_each_possible_cpu(cpu) {
+	/* cpu_domain[] rows are numbered by CPU count, not by CPU id. */
+	for (cpu = 0; cpu < num_possible_cpus(); cpu++) {
 		kfree(tlbid_data.cpu_domain[cpu]);
 		tlbid_data.cpu_domain[cpu] = NULL;
 	}
@@ -254,7 +255,7 @@ domain0:
  */
 int __init parse_tlbid_topology(void)
 {
-	struct tlbi_domain *src, *dst;
+	struct tlbi_domain *src, *dst, *keep;
 	struct tlbi_target *target;
 	int cpu, err = 0;
 	s32 i;
@@ -265,14 +266,15 @@ int __init parse_tlbid_topology(void)
 	pr_info("ACPI report %d TLBI Domain(s).\n", tlbid_data.nr_acpi_domain);
 
 	/*
-	 * Allocate a sparse table to map the CPU count to domain list sharing
+	 * Allocate a dense table to map the CPU count to domain list sharing
 	 * the same CPU count.
 	 *
 	 * NOTICE: Each domain is assumed to contain all system-wide SMMUs,
 	 * Any broadcast in a specific domain must wait replies from all SMMUs
 	 * before it complete.
 	 */
-	for_each_possible_cpu(cpu) {
+	/* cpu_domain[] rows are numbered by CPU count, not by CPU id. */
+	for (cpu = 0; cpu < num_possible_cpus(); cpu++) {
 		tlbid_data.cpu_domain[cpu] =
 			kcalloc(tlbid_data.nr_acpi_domain,
 				sizeof(struct tlbi_domain), GFP_KERNEL);
@@ -302,12 +304,20 @@ int __init parse_tlbid_topology(void)
 	}
 
 	/* Move each domain data onto the right position in sparse table */
+	keep = &tlbid_data.cpu_domain[0][0];
 	for (i = 0; i < tlbid_data.nr_acpi_domain; i++) {
 		src = &tlbid_data.cpu_domain[0][i];
 		cpu = cpumask_weight(&(src->cpumask));
 
-		if (cpu == 1)
+		if (cpu == 1) {
+			if (src != keep) {
+				*keep = *src;
+				cpumask_clear(&src->cpumask);
+				src->id = TLBI_INV_DOMAIN;
+			}
+			keep++;
 			continue;
+		}
 
 		if (cpu == 0) {
 			pr_err("TLBI Domain %d has no CPU\n", i);
