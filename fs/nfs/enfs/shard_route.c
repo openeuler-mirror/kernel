@@ -1022,12 +1022,6 @@ void shard_set_transport(struct rpc_task *task, struct rpc_clnt *clnt)
 		return;
 	}
 
-	ret = get_uuid_from_task(clnt, task, &file_uuid);
-	if (ret != 0) {
-		enfs_log_debug("get uuid failed.\n");
-		return;
-	}
-
 	ret = enfs_query_lif_info(clnt, &file_uuid, &lsid, &cpuId);
 	if (ret != 0 || lsid == 0) {
 		// trigger query shard from storage
