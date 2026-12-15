@@ -707,6 +707,14 @@ int rns_path_excluded_capture(const struct rns_exclusions *rules,
 		*excluded = true;
 		return 0;
 	}
+	/* A memfd has no directory entry to replay. Keep unlinked files and O_TMPFILE. */
+	if (path->dentry->d_sb->s_magic == TMPFS_MAGIC &&
+	    (READ_ONCE(path->mnt->mnt_flags) & MNT_INTERNAL) &&
+	    (READ_ONCE(path->dentry->d_flags) & DCACHE_NORCU) &&
+	    str_has_prefix(path->dentry->d_name.name, "memfd:")) {
+		*excluded = true;
+		return 0;
+	}
 	if (rns_path_nameless(path))
 		return 0;
 	root = rns_exclusions_root(rules);
