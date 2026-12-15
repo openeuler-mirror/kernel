@@ -4933,6 +4933,47 @@ static int uburma_cmd_create_notifier(struct ubcore_device *ubc_dev,
 	return uburma_tlv_append(hdr, (void *)&arg);
 }
 
+static int uburma_validate_local_eid(struct ubcore_device *dev,
+				     struct uburma_file *file,
+				     const union ubcore_eid *local_eid)
+{
+	struct ubcore_eid_entry *entry;
+	u32 eid_index;
+	struct net *net;
+
+	if (!dev || !file || !file->ucontext || !local_eid)
+		return -EINVAL;
+
+	eid_index = file->ucontext->eid_index;
+	net = current->nsproxy->net_ns;
+
+	spin_lock(&dev->eid_table.lock);
+	if (IS_ERR_OR_NULL(dev->eid_table.eid_entries) ||
+	    eid_index >= dev->eid_table.eid_cnt) {
+		spin_unlock(&dev->eid_table.lock);
+		return -EINVAL;
+	}
+
+	entry = &dev->eid_table.eid_entries[eid_index];
+	if (!entry->valid) {
+		spin_unlock(&dev->eid_table.lock);
+		return -EINVAL;
+	}
+
+	if (!ubcore_eid_ns_shared() && !net_eq(entry->net, net)) {
+		spin_unlock(&dev->eid_table.lock);
+		return -EPERM;
+	}
+
+	if (memcmp(&entry->eid, local_eid, sizeof(entry->eid)) != 0) {
+		spin_unlock(&dev->eid_table.lock);
+		return -EPERM;
+	}
+	spin_unlock(&dev->eid_table.lock);
+
+	return 0;
+}
+
 static int uburma_cmd_get_tp_list(struct ubcore_device *ubc_dev,
 				  struct uburma_file *file,
 				  struct uburma_cmd_hdr *hdr)
@@ -4969,6 +5010,12 @@ static int uburma_cmd_get_tp_list(struct ubcore_device *ubc_dev,
 	(void)memcpy(&cfg.peer_eid, arg->in.peer_eid, sizeof(union ubcore_eid));
 	tp_cnt = arg->in.tp_cnt;
 	fill_udata(&udata, file->ucontext, &arg->udata);
+
+	ret = uburma_validate_local_eid(ubc_dev, file, &cfg.local_eid);
+	if (ret != 0) {
+		uburma_log_err_rl("Failed to validate local eid, ret: %d.\n", ret);
+		goto free_arg;
+	}
 
 	tp_list = kcalloc(tp_cnt, sizeof(struct ubcore_tp_info), GFP_KERNEL);
 	if (IS_ERR_OR_NULL(tp_list)) {
@@ -5133,6 +5180,14 @@ static int uburma_cmd_exchange_tp_info(struct ubcore_device *ubc_dev,
 	ret = uburma_tlv_parse(hdr, &arg);
 	if (ret != 0)
 		return ret;
+
+	ret = uburma_validate_local_eid(ubc_dev, file,
+					&arg.in.get_tp_cfg.local_eid);
+	if (ret != 0) {
+		uburma_log_err_rl("Failed to validate local eid, ret: %d.\n", ret);
+		return ret;
+	}
+
 	get_tcp_cfg = arg.in.get_tp_cfg;
 	active_tp_cfg.tp_handle.value = arg.in.tp_handle;
 	active_tp_cfg.tp_attr.tx_psn = arg.in.tx_psn;
