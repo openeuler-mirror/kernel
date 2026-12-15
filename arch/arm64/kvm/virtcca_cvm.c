@@ -999,10 +999,14 @@ static ssize_t cvm_wfx_trap_config_store(struct kobject *kobj,
 								struct kobj_attribute *attr,
 								const char *buf, size_t count)
 {
+	int ret;
+
 	spin_lock(&cvm_wfx_config_lock);
-	if (cpumask_parse(buf, &cvm_wfx_no_trap_mask) < 0)
-		return -EINVAL;
+	ret = cpumask_parse(buf, &cvm_wfx_no_trap_mask);
 	spin_unlock(&cvm_wfx_config_lock);
+
+	if (ret < 0)
+		return -EINVAL;
 
 	return count;
 }
