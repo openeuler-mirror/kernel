@@ -590,10 +590,11 @@ static int rns_trash_device(const struct path *path, dev_t *device)
  * rns_trash_mount_prepare_at - prepare the mounted hardlink domain's root
  * @mount: held view on the original filesystem
  * @held_parent: native caller's locked parent and write guard, or NULL
+ * @registering: only discovering a mount, no backup has been requested
  * Return: Zero or errno before any caller-owned destructive operation.
  */
 static int rns_trash_mount_prepare_at(const struct path *mount,
-				      struct inode *held_parent)
+				      struct inode *held_parent, bool registering)
 {
 	struct rns_trash_dir *entry, *candidate;
 	struct rns_native_write native;
@@ -652,6 +653,9 @@ static int rns_trash_mount_prepare_at(const struct path *mount,
 	child = lookup_one_len(".rns-trash", root.dentry, 10);
 	ret = PTR_ERR_OR_ZERO(child);
 	if (!IS_ERR(child)) {
+		/* A mirrored tmpfs may publish a symlink. Never use it for a backup. */
+		if (registering && inode->i_sb->s_magic == TMPFS_MAGIC && d_is_symlink(child))
+			goto put_child;
 		trash = (struct path) { .mnt = root.mnt, .dentry = child };
 		if (d_is_negative(child)) {
 			ret = vfs_mkdir(mnt_idmap(root.mnt), inode, child, 0700);
@@ -664,6 +668,7 @@ static int rns_trash_mount_prepare_at(const struct path *mount,
 			candidate->path = trash;
 			path_get(&candidate->path);
 		}
+put_child:
 		dput(child);
 	}
 	if (locked)
@@ -674,7 +679,7 @@ drop_write:
 revert:
 	revert_creds(old);
 	rns_capture_internal_leave(&native);
-	if (!ret) {
+	if (!ret && candidate->path.mnt) {
 		mutex_lock(&rns_trash_lock);
 		list_for_each_entry(entry, &rns_trash_dirs, node)
 			if (entry->path.mnt == candidate->path.mnt &&
@@ -700,7 +705,7 @@ put_root:
 
 int rns_trash_mount_prepare(const struct path *mount)
 {
-	return rns_trash_mount_prepare_at(mount, NULL);
+	return rns_trash_mount_prepare_at(mount, NULL, true);
 }
 
 void rns_trash_mount_clear(void)
@@ -824,7 +829,7 @@ static struct rns_trash_ref *rns_trash_link_prepare_at(const struct path *victim
 		return reference;
 	ret = rns_trash_select(victim, reference, !name);
 	if (ret == -ENODEV) {
-		ret = rns_trash_mount_prepare_at(victim, held_parent);
+		ret = rns_trash_mount_prepare_at(victim, held_parent, false);
 		if (!ret)
 			ret = rns_trash_select(victim, reference, !name);
 	}
