@@ -759,11 +759,14 @@ int uburma_get_jfae(struct uburma_file *ufile)
 		return -ENODEV;
 	}
 
-	jfae = ufile->ucontext->jfae;
+	jfae = READ_ONCE(ufile->ucontext->jfae);
 	if (IS_ERR_OR_NULL(jfae)) {
 		uburma_log_err_rl("Failed to get jfae");
 		return -EINVAL;
 	}
+
+	if (READ_ONCE(jfae->jfe.deleting))
+		return -ENODEV;
 
 	uobj_get(&jfae->uobj);
 	return 0;
@@ -776,11 +779,24 @@ void uburma_put_jfae(struct uburma_file *ufile)
 	if (!ufile->ucontext)
 		return;
 
-	jfae = ufile->ucontext->jfae;
+	jfae = READ_ONCE(ufile->ucontext->jfae);
 	if (IS_ERR_OR_NULL(jfae))
 		return;
 
 	uobj_put(&jfae->uobj);
+}
+
+void uburma_put_ucontext_jfae(struct ubcore_ucontext *ucontext)
+{
+	struct uburma_uobj *jfae;
+
+	if (!ucontext)
+		return;
+
+	jfae = ucontext->jfae;
+	ucontext->jfae = NULL;
+	if (!IS_ERR_OR_NULL(jfae))
+		uobj_put(jfae);
 }
 
 static void uburma_flush_notifier(struct uburma_uobj *uobj,
