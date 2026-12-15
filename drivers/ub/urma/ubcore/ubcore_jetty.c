@@ -1418,6 +1418,12 @@ int ubcore_active_jfs(struct ubcore_jfs *jfs, struct ubcore_udata *udata)
 		return -EINVAL;
 
 	dev = jfs->ub_dev;
+	if (ubcore_eid_valid(dev, jfs->jfs_cfg.eid_index, udata, NULL) != 0) {
+		ubcore_log_err_rl("Failed to check eid, jfs_id: %u, eid_idx: %u.\n",
+				  jfs->jfs_id.id, jfs->jfs_cfg.eid_index);
+		return -EINVAL;
+	}
+
 	if (((uint16_t)jfs->jfs_cfg.trans_mode & dev->attr.dev_cap.trans_mode) == 0) {
 		ubcore_log_err_rl("jfs cfg is not supported.\n");
 		return -EINVAL;
@@ -2541,6 +2547,12 @@ int ubcore_active_jfr(struct ubcore_jfr *jfr, struct ubcore_udata *udata)
 		return -EINVAL;
 
 	dev = jfr->ub_dev;
+	if (ubcore_eid_valid(dev, jfr->jfr_cfg.eid_index, udata, NULL) != 0) {
+		ubcore_log_err_rl("Failed to check eid, jfr_id: %u, eid_idx: %u.\n",
+				  jfr->jfr_id.id, jfr->jfr_cfg.eid_index);
+		return -EINVAL;
+	}
+
 	if (ubcore_check_jfr_cfg(&jfr->jfr_cfg) != 0)
 		return -EINVAL;
 
@@ -4852,6 +4864,12 @@ int ubcore_active_jetty(struct ubcore_jetty *jetty, struct ubcore_udata *udata)
 		return -EINVAL;
 
 	dev = jetty->ub_dev;
+	if (ubcore_eid_valid(dev, cfg->eid_index, udata, NULL) != 0) {
+		ubcore_log_err_rl("Failed to check eid, jetty_id: %u, eid_idx: %u.\n",
+				  jetty->jetty_id.id, cfg->eid_index);
+		return -EINVAL;
+	}
+
 	if (ubcore_jetty_pre_check(dev, cfg) != 0)
 		return -EINVAL;
 
