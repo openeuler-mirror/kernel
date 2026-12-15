@@ -86,10 +86,10 @@ static struct task_struct *thread;
 
 static int enfs_check_config_value(char *value, int min_value, int max_value)
 {
-	unsigned long num_value;
+	int num_value;
 	int ret;
 
-	ret = kstrtol(value, 10, &num_value);
+	ret = kstrtoint(value, 10, &num_value);
 	if (ret != 0) {
 		enfs_log_error("Failed to convert string to int\n");
 		return -EINVAL;
