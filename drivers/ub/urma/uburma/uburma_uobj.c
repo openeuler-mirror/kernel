@@ -752,8 +752,7 @@ void uburma_cleanup_uobjs(struct uburma_file *ufile,
 	ufile->cleanup_reason = why;
 	down_write(&ufile->cleanup_rwsem);
 
-	if (why == UBURMA_REMOVE_DRIVER_REMOVE)
-		uburma_unmap_vma_pages(ufile);
+	/* Driver removal defers VMA unmap until all uobjects are removed. */
 
 	if (ubu_dev->batch_attr.is_batch) {
 		mutex_lock(&ufile->uobjects_lock);
@@ -844,6 +843,9 @@ void uburma_cleanup_uobjs(struct uburma_file *ufile,
 		if (ubu_dev->batch_attr.enable_batch_class[i] && obj_arr[i] != NULL)
 			kfree(obj_arr[i]);
 	}
+
+	if (why == UBURMA_REMOVE_DRIVER_REMOVE)
+		uburma_unmap_vma_pages(ufile);
 
 	/* put_unused_fd for fd = 0 is delete here, since fd = 0 is treated just as other fd. */
 	up_write(&ufile->cleanup_rwsem);

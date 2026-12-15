@@ -398,7 +398,7 @@ static void uburma_stop_device(struct ubcore_device *ubc_dev, void *client_ctx)
 				 &ubu_dev->uburma_file_list, list) {
 		mutex_unlock(&ubu_dev->uburma_file_list_mutex);
 		down_write(&cur_file->ucontext_rwsem);
-		uburma_unmap_vma_pages(cur_file);
+		uburma_unmap_vma_pages_on_stop(cur_file);
 		up_write(&cur_file->ucontext_rwsem);
 		mutex_lock(&ubu_dev->uburma_file_list_mutex);
 	}

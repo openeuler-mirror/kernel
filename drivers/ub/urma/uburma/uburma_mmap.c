@@ -18,6 +18,9 @@
 #include "uburma_types.h"
 #include "uburma_file_ops.h"
 
+#define UBURMA_MMAP_CMD_MASK 0xf
+#define UBURMA_MMAP_CMD_JETTY_DSQE 2
+
 void uburma_umap_priv_init(struct uburma_umap_priv *priv,
 			   struct vm_area_struct *vma)
 {
@@ -32,11 +35,19 @@ void uburma_umap_priv_init(struct uburma_umap_priv *priv,
 	mutex_unlock(&ufile->umap_mutex);
 }
 
-void uburma_unmap_vma_pages(struct uburma_file *ufile)
+static bool uburma_need_unmap_on_stop(const struct vm_area_struct *vma)
+{
+	return (vma->vm_pgoff & UBURMA_MMAP_CMD_MASK) ==
+	       UBURMA_MMAP_CMD_JETTY_DSQE;
+}
+
+static void uburma_unmap_vma_pages_internal(struct uburma_file *ufile,
+					    bool check_on_stop)
 {
 	struct uburma_umap_priv *priv, *next_priv;
 	struct mm_struct *mm = NULL;
 	struct vm_area_struct *vma;
+	LIST_HEAD(skipped);
 	int ret;
 
 	if (list_empty(&ufile->umaps_list))
@@ -58,7 +69,7 @@ void uburma_unmap_vma_pages(struct uburma_file *ufile)
 		}
 		mutex_unlock(&ufile->umap_mutex);
 		if (!mm)
-			return;
+			break;
 
 		mmap_read_lock(mm);
 		mutex_lock(&ufile->umap_mutex);
@@ -66,6 +77,15 @@ void uburma_unmap_vma_pages(struct uburma_file *ufile)
 			vma = priv->vma;
 			if (vma->vm_mm != mm)
 				continue;
+			if (check_on_stop &&
+			    !uburma_need_unmap_on_stop(vma)) {
+				/*
+				 * Keep the node for the driver-remove path, but
+				 * move it aside so this traversal does not revisit it.
+				 */
+				list_move_tail(&priv->node, &skipped);
+				continue;
+			}
 			list_del_init(&priv->node);
 			zap_vma_ptes(vma, vma->vm_start, vma->vm_end - vma->vm_start);
 		}
@@ -74,6 +94,22 @@ void uburma_unmap_vma_pages(struct uburma_file *ufile)
 
 		mmput(mm);
 	}
+
+	if (check_on_stop) {
+		mutex_lock(&ufile->umap_mutex);
+		list_splice_tail_init(&skipped, &ufile->umaps_list);
+		mutex_unlock(&ufile->umap_mutex);
+	}
+}
+
+void uburma_unmap_vma_pages(struct uburma_file *ufile)
+{
+	uburma_unmap_vma_pages_internal(ufile, false);
+}
+
+void uburma_unmap_vma_pages_on_stop(struct uburma_file *ufile)
+{
+	uburma_unmap_vma_pages_internal(ufile, true);
 }
 
 static void uburma_umap_open(struct vm_area_struct *vma)
