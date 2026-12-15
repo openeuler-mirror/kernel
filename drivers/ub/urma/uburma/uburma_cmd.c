@@ -4628,9 +4628,13 @@ static void uburma_cmd_import_jetty_async_callback(struct ubcore_tjetty *tjetty,
 	notify->status = status;
 	if (tjetty->vtpn)
 		notify->vtpn = tjetty->vtpn->vtpn;
-	uburma_write_event_with_free_fn(&notifier->jfe,
-					(uint64_t)(uintptr_t)notify_event, 0,
-					NULL, NULL, uburma_free_notify_event);
+	if (!uburma_write_event_with_free_fn(&notifier->jfe,
+					     (uint64_t)(uintptr_t)notify_event,
+					     0, NULL, NULL,
+					     uburma_free_notify_event)) {
+		atomic_dec(&notifier->incomplete_cnt);
+		wake_up(&notifier->jfe.poll_wait);
+	}
 	uobj_put(&notifier->uobj);
 	kfree(user_arg);
 }
@@ -4793,9 +4797,13 @@ static void uburma_cmd_bind_jetty_async_callback(struct ubcore_jetty *jetty,
 	notify->status = status;
 	if (status == 0 && tjetty->vtpn)
 		notify->vtpn = tjetty->vtpn->vtpn;
-	uburma_write_event_with_free_fn(&notifier->jfe,
-					(uint64_t)(uintptr_t)notify_event, 0,
-					NULL, NULL, uburma_free_notify_event);
+	if (!uburma_write_event_with_free_fn(&notifier->jfe,
+					     (uint64_t)(uintptr_t)notify_event,
+					     0, NULL, NULL,
+					     uburma_free_notify_event)) {
+		atomic_dec(&notifier->incomplete_cnt);
+		wake_up(&notifier->jfe.poll_wait);
+	}
 	uobj_put(&notifier->uobj);
 	kfree(user_arg);
 }
