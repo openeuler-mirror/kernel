@@ -3504,6 +3504,9 @@ static int smart_grid_level_show(struct seq_file *m, void *v)
 	struct inode *inode = m->private;
 	struct task_struct *p;
 
+	if (!smart_grid_enabled())
+		return -EPERM;
+
 	p = get_proc_task(inode);
 	if (!p)
 		return -ESRCH;
@@ -3530,6 +3533,9 @@ static ssize_t smart_grid_level_write(struct file *file, const char __user *buf,
 	const size_t maxlen = sizeof(buffer) - 1;
 	unsigned int level = SCHED_GRID_QOS_TASK_LEVEL_MAX;
 	int ret = 0;
+
+	if (!smart_grid_enabled())
+		return -EPERM;
 
 	memset(buffer, 0, sizeof(buffer));
 	if (copy_from_user(buffer, buf, count > maxlen ? maxlen : count))
@@ -3975,15 +3981,17 @@ static ssize_t pid_tag_write(struct file *file, const char __user *buf,
 	sched_settag(tsk, tag);
 
 #ifdef CONFIG_QOS_SCHED_SMART_GRID
-	tag = tag < SCHED_GRID_QOS_TASK_LEVEL_HIGHEST ?
-		SCHED_GRID_QOS_TASK_LEVEL_HIGHEST : tag;
-	tag = tag >= SCHED_GRID_QOS_TASK_LEVEL_MAX ?
-		SCHED_GRID_QOS_TASK_LEVEL_DEFAULT : tag;
+	if (smart_grid_enabled()) {
+		tag = tag < SCHED_GRID_QOS_TASK_LEVEL_HIGHEST ?
+			SCHED_GRID_QOS_TASK_LEVEL_HIGHEST : tag;
+		tag = tag >= SCHED_GRID_QOS_TASK_LEVEL_MAX ?
+			SCHED_GRID_QOS_TASK_LEVEL_DEFAULT : tag;
 
-	if (tsk->grid_qos != NULL &&
-	    tsk->grid_qos->stat.set_class_lvl != NULL)
-		err = tsk->grid_qos->stat.set_class_lvl(&tsk->grid_qos->stat,
-							(unsigned int)tag);
+		if (tsk->grid_qos != NULL &&
+		    tsk->grid_qos->stat.set_class_lvl != NULL)
+			err = tsk->grid_qos->stat.set_class_lvl(&tsk->grid_qos->stat,
+								(unsigned int)tag);
+	}
 #endif
 
 out:

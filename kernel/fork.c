@@ -478,7 +478,8 @@ void free_task(struct task_struct *tsk)
 	sched_prefer_cpus_free(tsk);
 #endif
 #ifdef CONFIG_QOS_SCHED_SMART_GRID
-	sched_grid_qos_free(tsk);
+	if (smart_grid_enabled())
+		sched_grid_qos_free(tsk);
 #endif
 	if (task_relationship_used())
 		sched_relationship_free(tsk);
@@ -2128,9 +2129,11 @@ static __latent_entropy struct task_struct *copy_process(
 		goto bad_fork_free;
 
 #ifdef CONFIG_QOS_SCHED_SMART_GRID
-	retval = sched_grid_qos_fork(p, current);
-	if (retval)
-		goto bad_fork_cleanup_count;
+	if (smart_grid_enabled()) {
+		retval = sched_grid_qos_fork(p, current);
+		if (retval)
+			goto bad_fork_cleanup_count;
+	}
 #endif
 
 	if (task_relationship_used()) {
