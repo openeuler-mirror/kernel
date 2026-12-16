@@ -22,7 +22,37 @@ using ext4 or XFS on x86-64 or arm64. Btrfs is outside this delivery's scope.
 RNS maintains file history; it does not checkpoint process memory, registers,
 application conversations, remote services or external databases.
 
-Supported operations include synchronous writes, appends, truncation including `O_TRUNC`,
+For NFS workspaces, RNS captures `unlink` and `rmdir` on a fixed
+NFSv4.1 or newer client mount view that remains
+available for replay. RNS keeps `.rns-trash` inside that mounted view. Use TCP
+over IPv4 in the initial network namespace, a nonzero export FSID, and
+persistent file handles that fit the existing RNS handle slot. Keep the server
+endpoint fixed and do not migrate the export. The export must allow RNS to
+maintain a root-owned `.rns-trash` directory at the mounted view root and
+preserve removed inodes with hard links.
+
+For regular files, RNS also records creation, synchronous writes, appends
+and truncation. It uses only resident, up-to-date client pages for the old
+bytes. It does not issue an extra OPEN or READ to fill a cache miss. If
+old data is missing or known to be stale, the native operation proceeds,
+but the turn is incomplete and restore returns `EIO`. This also applies
+when an atomic OPEN may have truncated an existing file on the server
+before the client could observe its previous size and contents.
+
+Ordinary NFS rename uses the same inverse as ext4 and XFS. When replacing a
+non-directory, RNS retains the old target with a hard link. If NFS skipped
+the target lookup, preserving it may require a metadata LOOKUP first. RNS
+does not hold an extra reference to the live file name across rename.
+
+NFS may rename an open file to `.nfs*` on unlink or replacement. A writable descriptor alone
+does not invalidate the deletion. RNS uses a retained link to the same inode
+to undo captured writes by attributed tasks through the old descriptor,
+leaving temporary name cleanup to NFS. Other NFS operations run natively
+without rollback coverage. Recovery is not guaranteed if an unattributed
+process, another client or the server modifies the same inode. Offline
+discard of corrupt NFS history is not supported.
+
+Supported ext4 and XFS operations include synchronous writes, appends, truncation including `O_TRUNC`,
 file and directory creation, named FIFO creation, unlink, rmdir, ordinary
 rename and replacement through rename. Native permissions remain effective.
 Linux AIO and io_uring execute normally. RNS does not capture or roll back their

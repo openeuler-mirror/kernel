@@ -72,7 +72,7 @@ struct rns_mount_entry;
 
 /**
  * struct rns_file_identity - owned native file view for capture and replay
- * @path: held native path; persisted missing directories retain only the mount
+ * @path: held native path; missing directories and NFS files may omit the dentry
  * @inode: held native inode, NULL for empty output or a missing directory
  * @ino: original inode number, never sufficient to resolve a missing object
  * @generation: native inode generation recorded with its identity
@@ -204,7 +204,8 @@ int rns_path_file_decode(struct vfsmount *mount,
  *
  * Private preservation directories may be above a bind mount's visible root.
  * Context: Sleepable. Checks the original filesystem and native directory
- * identity under its superblock root; the caller must check private ownership.
+ * identity under its superblock root, or the mounted view root on NFS. The
+ * caller must check private ownership.
  * Return: Zero or the decode error; never creates a directory.
  */
 int rns_path_directory_decode_native(struct vfsmount *mount,
@@ -623,6 +624,7 @@ struct rns_unlink_record *rns_cr_unlink_prepare(struct rns_chain *chain,
  * rns_cr_unlink_finish - consume one exact native unlink attempt
  * @record: owned reservation and hardlink, consumed on every call
  * @victim: held original inode, not a fresh pathname lookup
+ * @original: borrowed native target, or NULL if it may have been put
  * @result: actual vfs_unlink return value, including delegation retry
  *
  * Context: Atomic fexit with gate/event held and parent still locked. Publish
@@ -634,7 +636,7 @@ struct rns_unlink_record *rns_cr_unlink_prepare(struct rns_chain *chain,
  * retry prepares a new independent record. Borrowed references expire on return.
  */
 void rns_cr_unlink_finish(struct rns_unlink_record *record,
-			  struct inode *victim, int result);
+			  struct inode *victim, struct dentry *original, int result);
 
 struct rns_rmdir_record;
 
@@ -1198,6 +1200,9 @@ void rns_cr_log_view(struct rns_log_item *item, struct rns_log_view *view);
  * writeback error. Capture continues, but restore must not undo the event.
  */
 void rns_cr_log_unrestorable(struct rns_log_item *item);
+
+/* A pinned event lost preimage data. Reject replay, not subsequent I/O. */
+void rns_cr_event_unrestorable(struct rns_event *event);
 
 /**
  * rns_cr_log_read - stream a held record's independent before-image

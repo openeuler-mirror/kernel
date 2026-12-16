@@ -25,6 +25,7 @@
 #include <linux/math64.h>
 #include <linux/module.h>
 #include <linux/mount.h>
+#include <linux/nfs_fs.h>
 #include <linux/overflow.h>
 #include <linux/pagemap.h>
 #include <linux/pid.h>
@@ -1164,6 +1165,7 @@ rns_write_prepare_once(struct kiocb *iocb, loff_t position, size_t length,
 	struct rns_write_record *record;
 	struct inode *inode;
 	loff_t capture;
+	bool nfs = file_inode(iocb->ki_filp)->i_sb->s_magic == NFS_SUPER_MAGIC;
 	bool nowait = iocb->ki_flags & IOCB_NOWAIT;
 	gfp_t gfp = nowait ? GFP_NOWAIT : GFP_NOFS;
 	ssize_t ret;
@@ -1196,10 +1198,14 @@ rns_write_prepare_once(struct kiocb *iocb, loff_t position, size_t length,
 		if (!scope.chain)
 			return NULL;
 	}
-	ret = -ENOMEM;
 	state = rns_budget_kzalloc(sizeof(*state), gfp);
-	if (!state)
-		goto leave;
+	if (!state) {
+		rns_cr_capture_alloc_failed();
+		if (nfs)
+			rns_cr_event_unrestorable(borrowed ? borrowed->event : scope.event);
+		rns_capture_scope_leave(&scope);
+		return nfs ? NULL : ERR_PTR(-ENOMEM);
+	}
 	state->scope = scope;
 	state->range = !!range;
 	held = borrowed ? borrowed : &state->scope;
@@ -1210,6 +1216,10 @@ rns_write_prepare_once(struct kiocb *iocb, loff_t position, size_t length,
 					      gfp);
 	if (IS_ERR_OR_NULL(record)) {
 		ret = PTR_ERR_OR_ZERO(record);
+		if (nfs && ret) {
+			rns_cr_event_unrestorable(held->event);
+			return state;
+		}
 		rns_write_finish(state, iocb, ret);
 		return ret ? ERR_PTR(ret) : NULL;
 	}
@@ -1233,16 +1243,17 @@ rns_write_prepare_once(struct kiocb *iocb, loff_t position, size_t length,
 	ret = rns_preimage_capture(inode, nowait ? NULL : iocb->ki_filp,
 				   record->position, capture, &record->before,
 				   nowait, ticket, required);
-	if (ret)
-		goto cancel;
-	return state;
+	if (!ret)
+		return state;
 cancel:
+	/* Once admitted, lost history must not replace the NFS write result. */
+	if (nfs) {
+		rns_cr_event_unrestorable(held->event);
+		rns_cr_write_finish(record, false, ret, 0, 0);
+		state->record = NULL;
+		return state;
+	}
 	rns_write_finish(state, iocb, ret);
-	return ERR_PTR(ret);
-leave:
-	if (ret == -ENOMEM)
-		rns_cr_capture_alloc_failed();
-	rns_capture_scope_leave(&scope);
 	return ERR_PTR(ret);
 }
 
@@ -1309,6 +1320,9 @@ rns_write_prepare(struct kiocb *iocb, loff_t position, size_t length,
 	bool excluded, resume = false, revalidate = false, may_wait;
 	int ret;
 
+	/* Only ordinary synchronous write paths have a passive NFS inverse. */
+	if (inode->i_sb->s_magic == NFS_SUPER_MAGIC && (tagged || range))
+		return NULL;
 	if (tagged) {
 		tag = *tagged;
 		ret = 0;
@@ -1317,6 +1331,9 @@ rns_write_prepare(struct kiocb *iocb, loff_t position, size_t length,
 	}
 	if (ret || !tag.handle)
 		return ret ? ERR_PTR(ret) : NULL;
+	if (inode->i_sb->s_magic == NFS_SUPER_MAGIC)
+		return rns_write_prepare_once(iocb, position, length, &tag,
+					      NULL, NULL, NULL);
 	if (rns_pwrite_window_failed() ||
 	    (rns_pwrite_window_current() &&
 	     rns_pwrite_window_current()->early_error == -ENOMEM))
@@ -1558,7 +1575,8 @@ long rns_capture_fallocate(struct file *file, int mode, loff_t offset,
 	bool executed = false;
 	long result;
 
-	if (current->flags & PF_IO_WORKER || rns_write_nested() || rns_task_is_replayer())
+	if (current->flags & PF_IO_WORKER || rns_write_nested() || rns_task_is_replayer() ||
+	    file_inode(file)->i_sb->s_magic == NFS_SUPER_MAGIC)
 		return original->fallocate(file, mode, offset, length);
 	result = rns_capture_task_tag(current, &tag);
 	if (result)
@@ -2090,6 +2108,20 @@ out:
 	return ret;
 }
 
+/* Check only the client's local state. Revalidation here could issue an RPC. */
+static bool rns_nfs_cache_invalid(struct inode *inode)
+{
+	struct nfs_inode *nfsi = NFS_I(inode);
+	bool invalid;
+
+	spin_lock(&inode->i_lock);
+	invalid = NFS_STALE(inode) || test_bit(NFS_INO_INVALIDATING, &nfsi->flags) ||
+		  (nfsi->cache_validity & (NFS_INO_INVALID_DATA | NFS_INO_INVALID_CHANGE |
+					  NFS_INO_INVALID_SIZE));
+	spin_unlock(&inode->i_lock);
+	return invalid;
+}
+
 /**
  * rns_preimage_capture - capture with one explicit blocking policy
  * @source: held, caller-serialized backing inode
@@ -2110,6 +2142,7 @@ static int rns_preimage_capture(struct inode *source, struct file *file,
 	struct rns_budget_ticket local = {};
 	struct rns_budget_ticket *ticket = reserved ? reserved : &local;
 	struct address_space *mapping;
+	bool nfs;
 	unsigned int nofs;
 	u64 end, bytes;
 	int ret;
@@ -2121,6 +2154,9 @@ static int rns_preimage_capture(struct inode *source, struct file *file,
 		return -EINVAL;
 	if (check_add_overflow((u64)position, length, &end) || end > S64_MAX)
 		return -EOVERFLOW;
+	/* Never open a reader or populate a missing page on behalf of NFS. */
+	nfs = source->i_sb->s_magic == NFS_SUPER_MAGIC;
+	nowait |= nfs;
 	mapping = source->i_mapping;
 	nofs = memalloc_nofs_save();
 	if (nowait) {
@@ -2130,6 +2166,10 @@ static int rns_preimage_capture(struct inode *source, struct file *file,
 		}
 	} else {
 		filemap_invalidate_lock_shared(mapping);
+	}
+	if (nfs && rns_nfs_cache_invalid(source)) {
+		ret = -ESTALE;
+		goto out;
 	}
 	image->position = position;
 	image->old_size = i_size_read(source);
@@ -2153,6 +2193,8 @@ static int rns_preimage_capture(struct inode *source, struct file *file,
 	ret = rns_preimage_allocate(image, nowait, ticket);
 	if (!ret)
 		ret = rns_preimage_read(mapping, file, image, nowait);
+	if (!ret && nfs && rns_nfs_cache_invalid(source))
+		ret = -ESTALE;
 out:
 	filemap_invalidate_unlock_shared(mapping);
 restore:
@@ -2318,7 +2360,7 @@ static struct rns_file_wrapper *rns_closing_current(void)
  * struct rns_metadata_context - one admitted native metadata operation and nested calls
  * @node: current-task index, present until the matching outer VFS exit
  * @task: borrowed native executing task
- * @dentry: owned original target, retained even if native lookup drops it
+ * @dentry: original target; owned except when children_borrowed is set
  * @file: borrowed open instance, NULL for direct VFS creation
  * @parent_lock: exact native parent inode lock, borrowed during creation
  * @cleanup: preallocated sleepable final dentry release
@@ -2330,14 +2372,15 @@ static struct rns_file_wrapper *rns_closing_current(void)
  * @rename_data: borrowed native rename arguments through the matching exit
  * @truncate_path: borrowed vfs_truncate path through its exact native exit
  * @parent_view: owned native directory view, obtained before the inode hook
- * @view_child: separately held original native path-hook target
+ * @view_child: original path-hook target, held unless children_borrowed
  * @removal_view: this view belongs to native removal rather than creation
+ * @children_borrowed: borrow NFS unlink/rename children only until native exit
  * @unlink_prepared: path-hook admission succeeded, including explicit exclusion
  * @unlink_started: matching original vfs_unlink entry has been observed
  * @unlink_wrapper: frame must survive the sleepable wrapper's return
  * @unlink_tag: coherent attribution supplied by the existing BPF tag responder
  * @rename_target_view: owned original destination parent mount/view
- * @rename_target_child: owned original destination child
+ * @rename_target_child: original destination child, held unless children_borrowed
  * @rename_view: both native paths were observed before vfs_rename
  * @rename_flags: exact flags from the original native path hook
  * @serial: owned serialization entry; unlock precedes deferred reference release
@@ -2345,6 +2388,7 @@ static struct rns_file_wrapper *rns_closing_current(void)
  * @rmdir: owned directory removal reservation, NULL for other operations
  * @victim: owned original removal inode until deferred cleanup
  * @type: original native creation type
+ * @nfs_trunc: NFS atomic open requested truncation before flags were consumed
  * @create_framed: creation has a matching native completion hook
  * @depth: nested observed VFS creations, including failures before their LSM
  */
@@ -2367,6 +2411,7 @@ struct rns_metadata_context {
 	struct path parent_view;
 	struct dentry *view_child;
 	bool removal_view;
+	bool children_borrowed;
 	bool unlink_prepared, unlink_started;
 	bool unlink_wrapper;
 	struct rns_seed_value unlink_tag;
@@ -2377,6 +2422,7 @@ struct rns_metadata_context {
 	struct rns_inode_serial *serial;
 	struct inode *victim;
 	umode_t type;
+	bool nfs_trunc;
 	bool create_framed;
 	unsigned int depth;
 };
@@ -2476,9 +2522,11 @@ static void rns_metadata_cleanup(struct work_struct *work)
 	context = container_of(work, struct rns_metadata_context, cleanup);
 	if (context->serial)
 		rns_serial_put(context->serial);
-	dput(context->dentry);
-	dput(context->view_child);
-	dput(context->rename_target_child);
+	if (!context->children_borrowed) {
+		dput(context->dentry);
+		dput(context->view_child);
+		dput(context->rename_target_child);
+	}
 	iput(context->victim);
 	if (context->super)
 		deactivate_super(context->super);
@@ -2552,11 +2600,17 @@ static int rns_create_prepare(struct dentry *dentry, umode_t mode,
 		goto free_context;
 	if (!context->scope.chain)
 		return 0;
+	if (context->file && dentry->d_sb->s_magic == NFS_SUPER_MAGIC)
+		context->nfs_trunc = context->file->f_flags & O_TRUNC;
 	context->record = rns_cr_create_prepare(context->scope.chain,
 						context->scope.event, &target,
 						mode, GFP_ATOMIC);
 	if (IS_ERR_OR_NULL(context->record)) {
 		ret = PTR_ERR_OR_ZERO(context->record);
+		if (ret && dentry->d_sb->s_magic == NFS_SUPER_MAGIC) {
+			rns_cr_event_unrestorable(context->scope.event);
+			ret = 0;
+		}
 		rns_capture_scope_leave(&context->scope);
 		goto free_context;
 	}
@@ -2714,7 +2768,10 @@ static int rns_metadata_view(const struct path *parent, struct dentry *child,
 	}
 	context->parent_view = *parent;
 	path_get(&context->parent_view);
-	context->view_child = dget(child);
+	/* Holding the NFS unlink dentry would force a client sillyrename. */
+	context->children_borrowed = removal && !mode &&
+		dir->i_sb->s_magic == NFS_SUPER_MAGIC;
+	context->view_child = context->children_borrowed ? child : dget(child);
 	context->parent_lock = &dir->i_rwsem;
 	if (!existing) {
 		if (!rns_metadata_publish(context)) {
@@ -2759,7 +2816,7 @@ __bpf_kfunc void rns_kf_path_rejected(struct dentry *child, int result)
 	hash_del(&context->node);
 	spin_unlock_irqrestore(&rns_metadata_lock, flags);
 	if (context->unlink_prepared) {
-		rns_cr_unlink_finish(context->unlink, context->victim, result);
+		rns_cr_unlink_finish(context->unlink, context->victim, child, result);
 		rns_capture_scope_leave(&context->scope);
 	}
 	queue_work(rns_completion_wq, &context->cleanup);
@@ -2808,7 +2865,8 @@ __bpf_kfunc void rns_kf_open_unlock(struct rw_semaphore *lock)
 	    context->parent_lock == lock) {
 		hash_del(&context->node);
 		spin_unlock_irqrestore(&rns_metadata_lock, flags);
-		rns_cr_unlink_finish(context->unlink, context->victim, -ECANCELED);
+		/* The native lookup may already have put the borrowed NFS target. */
+		rns_cr_unlink_finish(context->unlink, context->victim, NULL, -ECANCELED);
 		rns_capture_scope_leave(&context->scope);
 		queue_work(rns_completion_wq, &context->cleanup);
 		return;
@@ -2844,6 +2902,12 @@ __bpf_kfunc void rns_kf_open_unlock(struct rw_semaphore *lock)
 		if (context->file->f_mode & FMODE_OPENED)
 			dentry = context->file->f_path.dentry;
 		state = d_inode(dentry) ? RNS_CREATE_PRESENT : RNS_CREATE_UNKNOWN;
+		if (context->dentry->d_sb->s_magic == NFS_SUPER_MAGIC &&
+		    (!(context->file->f_mode & FMODE_OPENED) || dentry != context->dentry))
+			state = RNS_CREATE_UNKNOWN;
+	} else if (context->nfs_trunc && (context->file->f_mode & FMODE_OPENED)) {
+		/* The server may already have truncated the file inside OPEN. */
+		rns_cr_event_unrestorable(context->scope.event);
 	}
 	rns_cr_create_finish(record, dentry, 0, state, false);
 	rns_capture_scope_leave(&context->scope);
@@ -2926,7 +2990,7 @@ static int rns_remove_prepare(struct dentry *dentry, const void *value,
 	context->task = current;
 	context->super = dentry->d_sb;
 	atomic_inc(&context->super->s_active);
-	context->dentry = dget(dentry);
+	context->dentry = context->children_borrowed ? dentry : dget(dentry);
 	context->parent_lock = &d_inode(dentry->d_parent)->i_rwsem;
 	context->victim = d_inode(dentry);
 	ihold(context->victim);
@@ -3012,7 +3076,7 @@ __bpf_kfunc void rns_kf_unlink_finish(struct dentry *dentry, int result)
 		goto unlock;
 	hash_del(&context->node);
 	spin_unlock_irqrestore(&rns_metadata_lock, flags);
-	rns_cr_unlink_finish(context->unlink, context->victim, result);
+	rns_cr_unlink_finish(context->unlink, context->victim, dentry, result);
 	rns_capture_scope_leave(&context->scope);
 	queue_work(rns_completion_wq, &context->cleanup);
 	return;
@@ -3242,15 +3306,17 @@ __bpf_kfunc int rns_kf_rename_path(const struct path *source, struct dentry *old
 		return -EAGAIN;
 	context = rns_budget_kzalloc(sizeof(*context), GFP_ATOMIC);
 	if (!context)
-		return -ENOMEM;
+		return source_dir->i_sb->s_magic == NFS_SUPER_MAGIC ? 0 : -ENOMEM;
 	context->task = current;
 	context->parent_view = *source;
 	path_get(&context->parent_view);
-	context->view_child = dget(old);
+	/* An extra target reference makes NFS rename an idle victim to .nfs*. */
+	context->children_borrowed = source_dir->i_sb->s_magic == NFS_SUPER_MAGIC;
+	context->view_child = context->children_borrowed ? old : dget(old);
 	context->parent_lock = &source_dir->i_rwsem;
 	context->rename_target_view = *target;
 	path_get(&context->rename_target_view);
-	context->rename_target_child = dget(new);
+	context->rename_target_child = context->children_borrowed ? new : dget(new);
 	context->rename_view = true;
 	context->rename_flags = flags;
 	INIT_WORK(&context->cleanup, rns_metadata_cleanup);
@@ -3323,6 +3389,17 @@ __bpf_kfunc int rns_kf_rename_prepare(struct dentry *old, struct dentry *new,
 	spin_lock_irqsave(&rns_metadata_lock, flags);
 	context = rns_metadata_current();
 	spin_unlock_irqrestore(&rns_metadata_lock, flags);
+	if ((!context || !context->rename_view) && old->d_sb->s_magic == NFS_SUPER_MAGIC) {
+		struct rns_capture_scope scope;
+
+		/* Missing path frame: preserve admission rules, not a partial history. */
+		ret = rns_capture_scope_enter(&tag, &scope);
+		if (scope.chain) {
+			rns_cr_event_unrestorable(scope.event);
+			rns_capture_scope_leave(&scope);
+		}
+		return ret;
+	}
 	if (!context || !context->rename_data)
 		return -EAGAIN;
 	rd = context->rename_data;
@@ -3352,7 +3429,7 @@ __bpf_kfunc int rns_kf_rename_prepare(struct dentry *old, struct dentry *new,
 	if (ret || !context->scope.chain)
 		return ret;
 	/* Mark preparation before M4 work and the second EXCHANGE LSM call. */
-	context->dentry = dget(rd->old_dentry);
+	context->dentry = context->children_borrowed ? old : dget(old);
 	context->super = rd->old_dentry->d_sb;
 	atomic_inc(&context->super->s_active);
 	nofs = memalloc_nofs_save();
@@ -3360,8 +3437,13 @@ __bpf_kfunc int rns_kf_rename_prepare(struct dentry *old, struct dentry *new,
 				       rd, &source, &target, GFP_KERNEL);
 	memalloc_nofs_restore(nofs);
 	if (IS_ERR_OR_NULL(record)) {
+		ret = PTR_ERR_OR_ZERO(record);
+		if (ret && context->children_borrowed) {
+			rns_cr_event_unrestorable(context->scope.event);
+			return 0;
+		}
 		rns_capture_scope_leave(&context->scope);
-		return PTR_ERR_OR_ZERO(record);
+		return ret;
 	}
 	context->rename = record;
 	return 0;
@@ -3423,7 +3505,8 @@ static int rns_truncate_wait(struct mnt_idmap *idmap, struct dentry *dentry,
 	bool excluded;
 	int ret;
 
-	if (size < 0 || !inode || !S_ISREG(inode->i_mode))
+	if (size < 0 || !inode || !S_ISREG(inode->i_mode) ||
+	    inode->i_sb->s_magic == NFS_SUPER_MAGIC)
 		return rns_truncate_invoke(window, idmap, dentry, size, attrs, file);
 	if (window->early_error)
 		return window->early_error;
@@ -3673,6 +3756,10 @@ __bpf_kfunc int rns_kf_truncate_prepare(struct dentry *dentry, struct iattr *att
 	if (!ret)
 		goto restore;
 cancel:
+	if (ret && dentry->d_sb->s_magic == NFS_SUPER_MAGIC) {
+		rns_cr_event_unrestorable(context->scope.event);
+		ret = 0;
+	}
 	if (!framed) {
 		spin_lock_irqsave(&rns_metadata_lock, flags);
 		hash_del(&context->node);

@@ -60,7 +60,7 @@ struct rns_restore_request;
  * @label_len: bytes in label excluding its terminating NUL
  * @label: initialized immutable checkpoint label after sealing
  * @incomplete: known history loss that cannot be cleared by querying it
- * @unrestorable: a preserved victim lost content; blocks restore, not capture
+ * @unrestorable: original data is unavailable; blocks restore, not capture
  * @discarding: deletion owns this event; new users must not acquire it
  * @request: borrowed retained request, including the pre-replay drain phase
  * @closed: empty stopped identity retained only for an existing request
@@ -514,7 +514,7 @@ static int rns_trash_mode_fix(const struct path *path)
  * share the superblock root. Start at the object's parent or directory view,
  * and stop at the highest ancestor with that same native device identity.
  * Context: Sleepable, with trash credentials; no rename lock is held over I/O.
- * Return: Owned root dentry or an attribute/rename-race error.
+ * Return: Owned root dentry or errno.
  */
 static struct dentry *rns_trash_native_root(const struct path *mount)
 {
@@ -524,6 +524,9 @@ static struct dentry *rns_trash_native_root(const struct path *mount)
 	unsigned int sequence;
 	int ret;
 
+	/* NFS's s_root can be a dummy root; use this mount's actual root. */
+	if (mount->mnt->mnt_sb->s_magic == NFS_SUPER_MAGIC)
+		return dget(mount->mnt->mnt_root);
 	if (mount->mnt->mnt_sb->s_magic != BTRFS_SUPER_MAGIC)
 		return dget(mount->mnt->mnt_sb->s_root);
 	sequence = read_seqbegin(&rename_lock);
@@ -1315,6 +1318,7 @@ rns_record_prepare(struct rns_chain *chain, struct rns_event *event,
 		   const struct path *path, gfp_t gfp,
 		   enum rns_record_kind kind)
 {
+	bool nfs = path->mnt->mnt_sb->s_magic == NFS_SUPER_MAGIC;
 	struct rns_record *entry;
 	bool excluded;
 	int ret;
@@ -1335,12 +1339,37 @@ rns_record_prepare(struct rns_chain *chain, struct rns_event *event,
 	INIT_WORK(&entry->release, rns_record_release);
 	if (kind == RNS_RECORD_CREATE) {
 		ret = d_is_negative(path->dentry) ? 0 : -EEXIST;
-		if (!ret) {
+		if (!ret && nfs)
+			entry->identity.path.mnt = mntget(path->mnt);
+		else if (!ret) {
 			entry->identity.path = *path;
 			path_get(&entry->identity.path);
 		}
+	} else if (nfs && (kind == RNS_RECORD_WRITE || kind == RNS_RECORD_TRUNCATE) &&
+		   (READ_ONCE(path->dentry->d_flags) & DCACHE_NFSFS_RENAMED)) {
+		struct path retained = {
+			.mnt = path->mnt,
+			.dentry = d_find_alias(d_inode(path->dentry)),
+		};
+
+		/* Pin a live link to the same inode, never the temporary .nfs name. */
+		if (!retained.dentry ||
+		    (READ_ONCE(retained.dentry->d_flags) & DCACHE_NFSFS_RENAMED) ||
+		    !is_subdir(retained.dentry, retained.mnt->mnt_root)) {
+			dput(retained.dentry);
+			rns_cr_queue_release(&entry->release);
+			return ERR_PTR(-ESTALE);
+		}
+		ret = rns_path_identity_get(&retained, &entry->identity);
+		dput(retained.dentry);
 	} else {
 		ret = rns_path_identity_get(path, &entry->identity);
+		/* Never pin a live NFS file name across a later unlink or replacement. */
+		if (!ret && nfs && (kind == RNS_RECORD_WRITE || kind == RNS_RECORD_TRUNCATE ||
+				    (kind == RNS_RECORD_RENAME && !d_is_dir(path->dentry)))) {
+			dput(entry->identity.path.dentry);
+			entry->identity.path.dentry = NULL;
+		}
 	}
 	if (ret) {
 		queue_work(rns_cr_release_wq, &entry->release);
@@ -1474,6 +1503,8 @@ rns_cr_create_prepare(struct rns_chain *chain, struct rns_event *event,
 {
 	struct rns_record *entry;
 
+	if (path->mnt->mnt_sb->s_magic == NFS_SUPER_MAGIC && !S_ISREG(mode))
+		return NULL;
 	entry = rns_structure_prepare(chain, event, path, mode, gfp, RNS_RECORD_CREATE);
 	return (struct rns_create_record *)entry;
 }
@@ -1488,12 +1519,40 @@ rns_cr_rmdir_prepare(struct rns_chain *chain, struct rns_event *event,
 	return (struct rns_rmdir_record *)entry;
 }
 
+/* Unlink and replacement both preserve the victim on its original mount. */
+static int rns_preserve_victim(struct rns_record *entry, const struct path *path,
+			       struct rns_file_identity *identity)
+{
+	struct inode *inode = d_inode(path->dentry);
+	struct rns_trash_ref *trash;
+
+	trash = rns_trash_link_prepare_at(path, d_inode(path->dentry->d_parent), NULL);
+	if (IS_ERR(trash))
+		return PTR_ERR(trash);
+	entry->trash = trash;
+	if (inode->i_sb->s_magic == NFS_SUPER_MAGIC) {
+		int ret;
+
+		/* Only the private link may stay pinned during the native operation. */
+		rns_path_file_put(identity);
+		ret = rns_path_identity_get(rns_trash_path(trash), identity);
+		if (ret)
+			return ret;
+		if (identity->inode != inode)
+			return -ESTALE;
+	}
+	identity->wb_since = filemap_sample_wb_err(inode->i_mapping);
+	identity->wb_sampled = true;
+	return 0;
+}
+
 struct rns_unlink_record *
 rns_cr_unlink_prepare(struct rns_chain *chain, struct rns_event *event,
 		      const struct path *path, gfp_t gfp)
 {
 	struct rns_record *entry;
 	struct inode *inode = d_inode(path->dentry);
+	int ret;
 
 	/* Metadata is captured before the preservation link changes ctime. */
 	inode_lock(inode);
@@ -1501,35 +1560,29 @@ rns_cr_unlink_prepare(struct rns_chain *chain, struct rns_event *event,
 	inode_unlock(inode);
 	if (IS_ERR_OR_NULL(entry))
 		return (struct rns_unlink_record *)entry;
-	entry->trash = rns_trash_link_prepare_at(path, d_inode(path->dentry->d_parent), NULL);
-	if (IS_ERR(entry->trash)) {
-		int ret = PTR_ERR(entry->trash);
-
-		entry->trash = NULL;
+	ret = rns_preserve_victim(entry, path, &entry->identity);
+	if (ret) {
 		rns_cr_queue_release(&entry->release);
 		return ERR_PTR(ret);
 	}
-	/* The victim's content is its backup; M5 checks later writeback errors. */
-	entry->identity.wb_since = filemap_sample_wb_err(inode->i_mapping);
-	entry->identity.wb_sampled = true;
 	return (struct rns_unlink_record *)entry;
 }
 
 /**
  * rns_rename_snapshot - capture one slot's metadata without holding both victims
  * @state: zero-initialized exclusive slot
- * @identity: independently owned native view and optional inode
+ * @path: original child borrowed until the native call returns
  * Return: Zero or preparation error; original parents remain locked.
  */
 static int rns_rename_snapshot(struct rns_structural_state *state,
-			       const struct rns_file_identity *identity)
+			       const struct path *path)
 {
-	struct inode *inode = identity->inode;
+	struct inode *inode = d_inode(path->dentry);
 	int ret;
 
 	if (inode)
 		inode_lock_nested(inode, S_ISDIR(inode->i_mode) ? I_MUTEX_CHILD : I_MUTEX_NORMAL);
-	ret = rns_state_snapshot(state, &identity->path, inode, 0);
+	ret = rns_state_snapshot(state, path, inode, 0);
 	if (inode)
 		inode_unlock(inode);
 	return ret;
@@ -1542,8 +1595,9 @@ rns_cr_rename_prepare(struct rns_chain *chain, struct rns_event *event,
 {
 	struct rns_record *entry;
 	struct rns_rename_state *state;
+	struct path checked = {};
 	struct inode *victim;
-	bool excluded;
+	bool excluded, nfs;
 	int ret;
 
 	if (!rd || !source || !target || !source->mnt || !target->mnt ||
@@ -1559,6 +1613,9 @@ rns_cr_rename_prepare(struct rns_chain *chain, struct rns_event *event,
 		return ERR_PTR(-EINVAL);
 	if (source->mnt != target->mnt)
 		return ERR_PTR(-EXDEV);
+	nfs = source->mnt->mnt_sb->s_magic == NFS_SUPER_MAGIC;
+	if (nfs && rd->flags)
+		return NULL;
 	ret = rns_record_admit(chain, event);
 	if (ret)
 		return ERR_PTR(ret);
@@ -1570,10 +1627,34 @@ rns_cr_rename_prepare(struct rns_chain *chain, struct rns_event *event,
 		return (struct rns_rename_record *)entry;
 	state = &entry->rename;
 	state->flags = rd->flags;
+	/*
+	 * LOOKUP_RENAME_TARGET lets NFS skip a server lookup. An empty
+	 * dentry may hide an existing victim. Check before preserving it,
+	 * without replacing the VFS target or leaving a second cached name.
+	 */
+	if (nfs && d_is_negative(target->dentry)) {
+		struct dentry *new = target->dentry;
+
+		checked.mnt = target->mnt;
+		checked.dentry = lookup_one_qstr_excl(&new->d_name, new->d_parent, 0);
+		if (IS_ERR(checked.dentry)) {
+			ret = PTR_ERR(checked.dentry);
+			checked.dentry = NULL;
+			goto cancel;
+		}
+		if (checked.dentry != new)
+			d_drop(checked.dentry);
+		target = &checked;
+	}
 	victim = d_inode(target->dentry);
-	if (victim) {
-		rns_path_identity_get(target, &state->identity);
-	} else {
+	/* Two hard links to one inode are a successful no-op on the server. */
+	if (victim == entry->identity.inode)
+		goto cancel;
+	if (victim && (!nfs || S_ISDIR(victim->i_mode))) {
+		ret = rns_path_identity_get(target, &state->identity);
+		if (ret)
+			goto cancel;
+	} else if (!victim && !nfs) {
 		state->identity.path = *target;
 		path_get(&state->identity.path);
 	}
@@ -1586,24 +1667,17 @@ rns_cr_rename_prepare(struct rns_chain *chain, struct rns_event *event,
 		ret = -EOPNOTSUPP;
 		goto cancel;
 	}
-	ret = rns_rename_snapshot(&state->source, &entry->identity);
+	ret = rns_rename_snapshot(&state->source, source);
 	if (!ret)
-		ret = rns_rename_snapshot(&state->target, &state->identity);
+		ret = rns_rename_snapshot(&state->target, target);
+	if (!ret && victim && !S_ISDIR(victim->i_mode))
+		ret = rns_preserve_victim(entry, target, &state->identity);
 	if (ret)
 		goto cancel;
-	if (victim && !S_ISDIR(victim->i_mode)) {
-		entry->trash =
-			rns_trash_link_prepare_at(target, d_inode(target->dentry->d_parent), NULL);
-		if (IS_ERR(entry->trash)) {
-			ret = PTR_ERR(entry->trash);
-			entry->trash = NULL;
-			goto cancel;
-		}
-		state->identity.wb_since = filemap_sample_wb_err(victim->i_mapping);
-		state->identity.wb_sampled = true;
-	}
+	dput(checked.dentry);
 	return (struct rns_rename_record *)entry;
 cancel:
+	dput(checked.dentry);
 	rns_cr_queue_release(&entry->release);
 	return ret ? ERR_PTR(ret) : NULL;
 }
@@ -1768,6 +1842,14 @@ static void rns_record_commit(struct rns_record *entry, bool invalid,
 	unsigned long flags;
 	u64 bytes;
 
+	/* A failed NFS capture must not block the next operation on this event. */
+	if (invalid && entry->identity.path.mnt->mnt_sb->s_magic == NFS_SUPER_MAGIC &&
+	    (entry->kind == RNS_RECORD_CREATE || entry->kind == RNS_RECORD_RENAME ||
+	     rns_record_image(entry))) {
+		rns_cr_event_unrestorable(event);
+		rns_cr_queue_release(&entry->release);
+		return;
+	}
 	spin_lock_irqsave(&rns_cr_lock, flags);
 	if (rns_order_highwater == U64_MAX ||
 	    event->stats.ops_captured == U64_MAX ||
@@ -1797,6 +1879,10 @@ static void rns_record_commit(struct rns_record *entry, bool invalid,
 	rns_cr_reclaim_kick();
 }
 
+static bool rns_namespace_matches(struct dentry *dentry,
+				  const struct rns_structural_state *state,
+				  struct inode *inode);
+
 void rns_cr_create_finish(struct rns_create_record *record,
 			  struct dentry *dentry, int result,
 			  enum rns_create_state state, bool result_known)
@@ -1810,7 +1896,8 @@ void rns_cr_create_finish(struct rns_create_record *record,
 	entry->result = result;
 	entry->structure.state = state;
 	entry->structure.result_known = result_known;
-	invalid = entry->identity.path.dentry != dentry;
+	invalid = !dentry || (entry->identity.path.dentry &&
+			      entry->identity.path.dentry != dentry);
 	/*
 	 * ABSENT means this operation did not create an object. The lookup may
 	 * still leave a positive dentry, as with O_CREAT opening an existing file.
@@ -1828,6 +1915,8 @@ void rns_cr_create_finish(struct rns_create_record *record,
 			inode->i_sb != entry->identity.path.mnt->mnt_sb ||
 			(inode->i_mode & S_IFMT) != (entry->structure.mode & S_IFMT) ||
 			READ_ONCE(dentry->d_parent) != entry->structure.parent.dentry;
+		if (!invalid && !entry->identity.path.dentry)
+			invalid = !rns_namespace_matches(dentry, &entry->structure, inode);
 		if (!invalid) {
 			entry->identity.inode = igrab(inode);
 			invalid = !entry->identity.inode;
@@ -1902,21 +1991,27 @@ void rns_cr_rmdir_finish(struct rns_rmdir_record *record,
 }
 
 void rns_cr_unlink_finish(struct rns_unlink_record *record,
-			  struct inode *victim, int result)
+			  struct inode *victim, struct dentry *original, int result)
 {
 	struct rns_record *entry = (struct rns_record *)record;
-	bool invalid;
+	bool invalid, nfs;
 
 	if (!entry)
 		return;
+	nfs = victim && victim->i_sb->s_magic == NFS_SUPER_MAGIC;
 	invalid = entry->kind != RNS_RECORD_UNLINK || !entry->trash || !victim ||
 		victim != entry->identity.inode || victim->i_ino != entry->identity.ino ||
 		victim->i_generation != entry->identity.generation ||
 		victim->i_sb != entry->identity.path.mnt->mnt_sb || result > 0;
-	if (result < 0 && !invalid && !d_unhashed(entry->identity.path.dentry) &&
-	    d_inode(entry->identity.path.dentry) == victim &&
-	    READ_ONCE(entry->identity.path.dentry->d_parent) ==
-	    entry->structure.parent.dentry) {
+	if (!nfs)
+		original = entry->identity.path.dentry;
+	else if (!result && (!original ||
+		 ((READ_ONCE(original->d_flags) & DCACHE_NFSFS_RENAMED) &&
+		  d_inode(original) != victim)))
+		invalid = true;
+	if (result < 0 && !invalid && original && !d_unhashed(original) &&
+	    d_inode(original) == victim &&
+	    READ_ONCE(original->d_parent) == entry->structure.parent.dentry) {
 		/* The original still exists; defer only this attempt's extra hardlink. */
 		rns_cr_queue_release(&entry->release);
 		return;
@@ -1933,23 +2028,31 @@ void rns_cr_rename_finish(struct rns_rename_record *record,
 	struct rns_record *entry = (struct rns_record *)record;
 	struct rns_rename_state *state;
 	struct inode *source, *target;
-	bool invalid;
+	bool invalid, nfs, hidden;
 
 	if (!entry)
 		return;
 	state = &entry->rename;
 	source = entry->identity.inode;
 	target = state->identity.inode;
+	nfs = source->i_sb->s_magic == NFS_SUPER_MAGIC;
+	/* VFS cannot mark a directory dead if NFS skipped the target lookup. */
+	hidden = nfs && rd && target && d_is_negative(rd->new_dentry);
 	invalid = !rd || result > 0 || rd->flags != state->flags ||
-		rd->old_dentry != entry->identity.path.dentry ||
-		rd->new_dentry != state->identity.path.dentry ||
+		(entry->identity.path.dentry && rd->old_dentry != entry->identity.path.dentry) ||
+		(!hidden && !(nfs && entry->trash) && state->identity.path.dentry &&
+		 rd->new_dentry != state->identity.path.dentry) ||
 		rd->old_dir != state->source.parent_inode ||
 		rd->new_dir != state->target.parent_inode ||
 		!rns_path_file_valid(&entry->identity) ||
 		(target && !rns_path_file_valid(&state->identity));
+	/* An interrupted RPC can complete after the local call has returned. */
+	if (nfs && (result == -ERESTARTSYS || result == -EINTR ||
+		    result == -ETIMEDOUT || result == -EIO))
+		invalid = true;
 	if (result < 0 && !invalid &&
-	    rns_namespace_matches(entry->identity.path.dentry, &state->source, source) &&
-	    rns_namespace_matches(state->identity.path.dentry, &state->target, target) &&
+	    rns_namespace_matches(rd->old_dentry, &state->source, source) &&
+	    rns_namespace_matches(rd->new_dentry, &state->target, target) &&
 	    source->i_nlink == state->source.links &&
 	    (!target || (!IS_DEADDIR(target) &&
 			(u64)target->i_nlink == (u64)state->target.links + !!entry->trash))) {
@@ -1957,9 +2060,11 @@ void rns_cr_rename_finish(struct rns_rename_record *record,
 		return;
 	}
 	if (!invalid && !result) {
-		invalid = !rns_namespace_matches(entry->identity.path.dentry,
-						&state->target, source);
-		if (target)
+		invalid = !rns_namespace_matches(rd->old_dentry, &state->target, source);
+		if (hidden && S_ISDIR(target->i_mode))
+			invalid |= !rns_namespace_matches(state->identity.path.dentry,
+							  &state->target, target);
+		else if (target)
 			invalid |= S_ISDIR(target->i_mode) ? !IS_DEADDIR(target) : !entry->trash;
 	}
 	entry->result = result;
@@ -2883,7 +2988,7 @@ bool rns_cr_chain_empty(struct rns_chain *chain)
 	if (history)
 		list_for_each_entry(event, &history->events, node)
 			if (event->seal_order || event->stats.ops_captured ||
-			    event->incomplete || event->discarding ||
+			    rns_event_unsafe(event) || event->discarding ||
 			    refcount_read(&event->refs) != 1) {
 				empty = false;
 				break;
@@ -2910,7 +3015,7 @@ bool rns_cr_chain_cold(struct rns_chain *chain)
 		 */
 		cold = list_is_singular(&history->events) &&
 			list_first_entry(&history->events, struct rns_event, node) == open &&
-			!open->seal_order && !open->stats.ops_captured && !open->incomplete &&
+			!open->seal_order && !open->stats.ops_captured && !rns_event_unsafe(open) &&
 			list_empty(&open->records) && refcount_read(&open->refs) == 1 &&
 			!open->exports && !open->request &&
 			!open->discarding;
@@ -2965,6 +3070,7 @@ static bool rns_cold_event_unindex(void *context)
 	    event->exports != 1 || refcount_read(&event->refs) != 2 ||
 	    !list_empty(&event->records) || event->request ||
 	    event->discarding ||
+	    rns_event_unsafe(event) != !!(cold->view.state & RNS_TURN_INCOMPLETE) ||
 	    memcmp(&event->stats, &cold->view.stats, sizeof(event->stats)))
 		goto out;
 	list_del_init(&event->node);
@@ -3520,7 +3626,7 @@ int rns_cr_stop_seal(struct rns_area *area)
 		event = history->open;
 		release = false;
 		spin_lock_irqsave(&rns_cr_lock, flags);
-		if (event->stats.ops_captured || event->incomplete) {
+		if (event->stats.ops_captured || rns_event_unsafe(event)) {
 			if (rns_order_highwater == U64_MAX) {
 				ret = -EOVERFLOW;
 			} else {
@@ -5161,6 +5267,12 @@ static int rns_replay_identity(struct rns_area *area,
 			       const struct rns_file_identity *original,
 			       struct rns_file_identity *identity)
 {
+	/* The caller must verify an unpinned name by lookup under the parent lock. */
+	if (!original->path.dentry && rns_path_file_valid(original)) {
+		*identity = *original;
+		rns_path_file_hold(identity);
+		return 0;
+	}
 	return rns_replay_resolve(area, original, identity, false);
 }
 
@@ -5439,7 +5551,8 @@ static int rns_replay_path(const struct rns_file_identity *identity, struct path
 	};
 	resolved = *identity;
 	resolved.path = *path;
-	if (!rns_path_file_valid(&resolved)) {
+	if (!rns_path_file_valid(&resolved) ||
+	    (!identity->path.dentry && !is_subdir(alias, path->mnt->mnt_root))) {
 		path_put(path);
 		return -ESTALE;
 	}
@@ -5601,6 +5714,22 @@ static int rns_replay_rename(struct rns_area *area, struct rns_replay_item *item
 	}
 	if (item->stage == 3) {
 		ret = rns_replay_identity(area, &record->identity, &identity);
+		if (!ret && !identity.path.dentry) {
+			struct rns_file_identity parent = {};
+			struct dentry *child;
+
+			ret = rns_replay_parent(area, &state->source, &parent);
+			if (!ret) {
+				inode_lock(parent.inode);
+				child = rns_replay_lookup(&parent, state->source.name);
+				inode_unlock(parent.inode);
+				if (IS_ERR(child))
+					ret = PTR_ERR(child);
+				else
+					identity.path.dentry = child;
+				rns_path_file_put(&parent);
+			}
+		}
 		if (!ret)
 			ret = rns_replay_times(&identity, &identity.path,
 					       state->source.atime, state->source.mtime);
@@ -5746,6 +5875,10 @@ static int rns_replay_bytes(struct rns_replay_item *item, u8 *buffer)
 			       record->identity.inode, MAY_WRITE);
 	if (ret)
 		goto put_path;
+	/* An empty writeback open can force sillyrename on the next CREATE undo. */
+	if (!item->stage && !image->length && record->kind == RNS_RECORD_WRITE &&
+	    record->identity.inode->i_sb->s_magic == NFS_SUPER_MAGIC)
+		item->stage = 1;
 	if (!item->stage) {
 		file = dentry_open(&path, O_WRONLY | O_LARGEFILE, current_cred());
 		if (IS_ERR(file)) {
@@ -7257,27 +7390,27 @@ out:
 	return ret;
 }
 
-static void rns_log_unrestorable(struct rns_log_item *item)
+void rns_cr_event_unrestorable(struct rns_event *event)
 {
 	unsigned long flags;
 
 	spin_lock_irqsave(&rns_cr_lock, flags);
-	if (!rns_event_unsafe(item->event))
-		rns_area_history_changed(item->event->area);
-	item->event->unrestorable = true;
+	if (!rns_event_unsafe(event))
+		rns_area_history_changed(event->area);
+	event->unrestorable = true;
 	spin_unlock_irqrestore(&rns_cr_lock, flags);
 }
 
 void rns_cr_log_unrestorable(struct rns_log_item *item)
 {
 	if (item && item->event)
-		rns_log_unrestorable(item);
+		rns_cr_event_unrestorable(item->event);
 }
 
 void rns_cr_catalog_unrestorable(struct rns_catalog *catalog)
 {
 	if (rns_catalog_owned(catalog) && catalog->item.event)
-		rns_log_unrestorable(&catalog->item);
+		rns_cr_event_unrestorable(catalog->item.event);
 }
 
 int rns_cr_catalog_read(struct rns_catalog *catalog, void *buffer,
