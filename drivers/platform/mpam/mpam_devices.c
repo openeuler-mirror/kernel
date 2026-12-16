@@ -1199,7 +1199,8 @@ static void __ris_msmon_read(void *arg)
 		now += mbwu_state->correction;
 		break;
 	default:
-		return;
+		m->err = -EINVAL;
+		break;
 	}
 	spin_unlock_irqrestore(&msc->mon_sel_lock, flags);
 
@@ -1208,15 +1209,16 @@ static void __ris_msmon_read(void *arg)
 		return;
 	}
 
+	if (m->err)
+		return;
+
 	*(m->val) += now;
 	m->err = 0;
 }
 
 static int _msmon_read(struct mpam_component *comp, struct mon_read *arg)
 {
-	int err = 0, idx;
-	bool read_again;
-	u64 wait_jiffies;
+	int err, any_err = 0, idx;
 	struct mpam_msc *msc;
 	struct mpam_msc_ris *ris;
 
@@ -1225,38 +1227,34 @@ static int _msmon_read(struct mpam_component *comp, struct mon_read *arg)
 		arg->ris = ris;
 
 		msc = ris->msc;
-		read_again = false;
-again:
 		mutex_lock(&msc->lock);
 		err = smp_call_function_any(&msc->accessibility,
 					    __ris_msmon_read, arg, true);
 		mutex_unlock(&msc->lock);
 
-		if (arg->err == -EBUSY && !read_again) {
-			read_again = true;
-
-			wait_jiffies = usecs_to_jiffies(comp->class->nrdy_usec);
-			while (wait_jiffies)
-				wait_jiffies = schedule_timeout_uninterruptible(wait_jiffies);
-
-			goto again;
-		}
-
 		if (!err && arg->err)
 			err = arg->err;
+
+		/*
+		 * Save one error to be returned to the caller, but
+		 * keep reading counters so that get reprogrammed. On
+		 * platforms with NRDY this lets us wait once.
+		 */
 		if (err)
-			break;
+			any_err = err;
 	}
 	srcu_read_unlock(&mpam_srcu, idx);
 
-	return err;
+	return any_err;
 }
 
 int mpam_msmon_read(struct mpam_component *comp, struct mon_cfg *ctx,
 		    enum mpam_device_features type, u64 *val)
 {
 	struct mon_read arg;
+	u64 wait_jiffies = 0;
 	struct mpam_props *cprops = &comp->class->props;
+	int err = 0;
 
 	might_sleep();
 
@@ -1273,7 +1271,25 @@ int mpam_msmon_read(struct mpam_component *comp, struct mon_cfg *ctx,
 	arg.err = 0;
 	*val = 0;
 
-	return _msmon_read(comp, &arg);
+	err = _msmon_read(comp, &arg);
+	if (err == -EBUSY && comp->class->nrdy_usec)
+		wait_jiffies = usecs_to_jiffies(comp->class->nrdy_usec);
+
+	while (wait_jiffies)
+		wait_jiffies = schedule_timeout_uninterruptible(wait_jiffies);
+
+	if (err == -EBUSY) {
+		arg = (struct mon_read) {
+			.ctx = ctx,
+			.type = type,
+			.val = val,
+		};
+		*val = 0;
+
+		err = _msmon_read(comp, &arg);
+	}
+
+	return err;
 }
 
 void mpam_msmon_reset_all_mbwu(struct mpam_component *comp)
