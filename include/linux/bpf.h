@@ -1676,7 +1676,6 @@ struct bpf_prog_aux {
 	union {
 		struct work_struct work;
 		struct rcu_head	rcu;
-		struct rcu_work rwork;
 	};
 
 	KABI_USE(1, u64 prog_array_member_cnt) /* counts how many times as member of prog_array */
