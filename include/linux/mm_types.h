@@ -874,9 +874,6 @@ struct mm_struct {
 		 */
 		int mm_lock_seq;
 #endif
-#ifdef CONFIG_FUTEX
-		atomic64_t futex_unique_id;
-#endif
 
 
 		unsigned long hiwater_rss; /* High-watermark of RSS usage */
@@ -1038,7 +1035,11 @@ struct mm_struct {
 #else
 	KABI_RESERVE(3)
 #endif
+#if defined(CONFIG_FUTEX) && !defined(__GENKSYMS__)
+	atomic64_t futex_unique_id;
+#else
 	KABI_RESERVE(4)
+#endif
 	KABI_RESERVE(5)
 	/*
 	 * The mm_cpumask needs to be at the end of mm_struct, because it
