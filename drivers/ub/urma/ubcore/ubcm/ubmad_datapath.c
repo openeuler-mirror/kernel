@@ -14,6 +14,7 @@
 #include <ub/urma/ubcore_uapi.h>
 #include "ubcore_main_ue_eid.h"
 #include "net/ubcore_cm.h"
+#include "net/ubcore_protocol.h"
 #include "ubcore_log.h"
 #include "ubcore_priv.h"
 #include "ub_mad_priv.h"
@@ -1637,6 +1638,13 @@ static int ubmad_process_conn_data(struct ubcore_cr *cr,
 	struct ubmad_msg *msg = (struct ubmad_msg *)cr->user_ctx;
 	union ubcore_eid *seid = &cr->remote_id.eid;
 	int ret = 0;
+
+	ret = ubcore_net_validate_conn_req(msg->payload, msg->payload_len);
+	if (ret != 0) {
+		ubcore_log_err_rl("Invalid conn request, msn %llu, seid " EID_FMT "\n",
+				  msg->msn, EID_ARGS(*seid));
+		return ret;
+	}
 
 	ubcore_log_info_rl(
 		"Finish to recv request. msn %llu, seid " EID_FMT
