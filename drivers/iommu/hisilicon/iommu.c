@@ -412,6 +412,9 @@ static int ummu_attach_dev(struct iommu_domain *domain, struct device *dev)
 
 	guard(mutex)(&u_domain->init_mutex);
 	if (!u_domain->has_cfged) {
+		/* marked by ummu-core on the tdev of a local tid */
+		u_domain->no_cont_hint =
+			device_property_read_bool(dev, "no-cont-hint");
 		ret = ummu_domain_context_prepare(u_domain);
 		if (ret) {
 			pr_err("prepare domain ctx failed, ret = %d\n", ret);

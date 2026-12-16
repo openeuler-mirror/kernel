@@ -114,10 +114,10 @@ static const struct attribute_group *ummu_vdev_groups[] = {
 };
 
 static int alloc_software_node(struct device *dev, u32 *ptid,
-				struct tdev_attr *attr,
+				struct tdev_attr *attr, u32 tdev_flags,
 				const struct software_node *parent)
 {
-	struct property_entry props[5] = {0};
+	struct property_entry props[6] = {0};
 
 	props[0] = PROPERTY_ENTRY_U32("assign-pasid", *ptid);
 	props[1] = PROPERTY_ENTRY_U32("pasid-num-bits", UB_MAX_TID_BITS);
@@ -126,12 +126,15 @@ static int alloc_software_node(struct device *dev, u32 *ptid,
 	if (attr->usva)
 		props[3] = PROPERTY_ENTRY_BOOL("usva-used");
 
+	if (tdev_flags & TDEV_F_NO_CONT_HINT)
+		props[4] = PROPERTY_ENTRY_BOOL("no-cont-hint");
+
 	return device_create_managed_software_node(dev, props, parent);
 }
 
 /* tdev device creation */
 static int init_tdev(struct tid_dev *tdev, struct tdev_attr *attr, u32 *ptid,
-		     struct ummu_core_device *ummu_core)
+		     u32 tdev_flags, struct ummu_core_device *ummu_core)
 {
 	int ret;
 
@@ -142,7 +145,7 @@ static int init_tdev(struct tid_dev *tdev, struct tdev_attr *attr, u32 *ptid,
 	if (!tdev->pdev.name)
 		return -EINVAL;
 
-	ret = alloc_software_node(&tdev->pdev.dev, ptid, attr, NULL);
+	ret = alloc_software_node(&tdev->pdev.dev, ptid, attr, tdev_flags, NULL);
 	if (ret) {
 		pr_err("tdev create software node ERR!:%d\n", ret);
 		kfree(tdev->pdev.name);
@@ -189,7 +192,7 @@ static void set_dma_configure(struct device *dev, enum dev_dma_attr attr)
 	setup_tdev_dma_ops(dev, attr == DEV_DMA_COHERENT);
 }
 
-struct device *ummu_alloc_tdev(struct tdev_attr *attr, u32 *ptid)
+struct device *ummu_alloc_tdev(struct tdev_attr *attr, u32 *ptid, u32 tdev_flags)
 {
 	struct iommu_device *iommu_dev;
 	struct tid_dev *tdev;
@@ -210,7 +213,7 @@ struct device *ummu_alloc_tdev(struct tdev_attr *attr, u32 *ptid)
 	if (ret)
 		goto dev_free;
 
-	ret = init_tdev(tdev, attr, ptid, to_ummu_core(iommu_dev));
+	ret = init_tdev(tdev, attr, ptid, tdev_flags, to_ummu_core(iommu_dev));
 	if (ret)
 		goto fwspec_free;
 
@@ -238,7 +241,8 @@ dev_free:
 	return NULL;
 }
 
-struct device *ummu_core_alloc_tdev(struct tdev_attr *attr, u32 *ptid)
+static struct device *ummu_core_alloc_tdev_flags(struct tdev_attr *attr,
+						 u32 *ptid, u32 tdev_flags)
 {
 	u32 temp_tid = UMMU_INVALID_TID;
 	struct device *dev;
@@ -252,7 +256,7 @@ struct device *ummu_core_alloc_tdev(struct tdev_attr *attr, u32 *ptid)
 	if (*ptid != UMMU_INVALID_TID)
 		temp_tid = *ptid;
 
-	dev = ummu_alloc_tdev(attr, ptid);
+	dev = ummu_alloc_tdev(attr, ptid, tdev_flags);
 	if (!dev)
 		return NULL;
 
@@ -263,6 +267,11 @@ struct device *ummu_core_alloc_tdev(struct tdev_attr *attr, u32 *ptid)
 	}
 
 	return dev;
+}
+
+struct device *ummu_core_alloc_tdev(struct tdev_attr *attr, u32 *ptid)
+{
+	return ummu_core_alloc_tdev_flags(attr, ptid, 0);
 }
 EXPORT_SYMBOL_GPL(ummu_core_alloc_tdev);
 
@@ -296,8 +305,15 @@ struct device *ummu_core_alloc_separate_tdev(struct tdev_opt *opt, u32 *ptid)
 	tdev_attr_init(&attr);
 	attr.usva = true;
 
+	/*
+	 * The tid allocated here is only used as the local tid of a matt
+	 * domain, whose mappings are split into sub-ranges by the segment tree
+	 * of the caller. A CONT block cannot be unmapped partially, so ask the
+	 * ummu driver not to build the page table with contiguous hint.
+	 */
 	if (!opt->share_by_mm)
-		return ummu_core_alloc_tdev(&attr, ptid);
+		return ummu_core_alloc_tdev_flags(&attr, ptid,
+						  TDEV_F_NO_CONT_HINT);
 
 	mutex_lock(&mm_tid_xa_lock);
 	tdev = xa_load(&mm_tid_xa, (unsigned long)(uintptr_t)opt->mm);
@@ -311,7 +327,7 @@ struct device *ummu_core_alloc_separate_tdev(struct tdev_opt *opt, u32 *ptid)
 	}
 	mutex_unlock(&mm_tid_xa_lock);
 
-	dev = ummu_core_alloc_tdev(&attr, ptid);
+	dev = ummu_core_alloc_tdev_flags(&attr, ptid, TDEV_F_NO_CONT_HINT);
 	if (!dev)
 		return NULL;
 

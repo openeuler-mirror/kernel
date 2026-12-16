@@ -590,7 +590,7 @@ static int user_mode_device_init(struct ktid_info *entry)
 
 	tdev_attr_init(&attr);
 	attr.dma_attr = DEV_DMA_NOT_SUPPORTED;
-	entry->dev = ummu_alloc_tdev(&attr, &entry->tid);
+	entry->dev = ummu_alloc_tdev(&attr, &entry->tid, 0);
 	if (!entry->dev)
 		return -ENODEV;
 
@@ -662,7 +662,7 @@ static int sva_separated_mode_dev_init(struct ktid_info *entry)
 	tdev_attr_init(&attr);
 	attr.mode = entry->mode;
 	attr.usva = true;
-	entry->dev = ummu_alloc_tdev(&attr, &entry->tid);
+	entry->dev = ummu_alloc_tdev(&attr, &entry->tid, 0);
 	if (!entry->dev)
 		return -ENODEV;
 
