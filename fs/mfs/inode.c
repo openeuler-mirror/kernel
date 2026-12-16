@@ -293,6 +293,7 @@ struct inode *mfs_iget(struct super_block *sb, struct inode *lower_inode,
 	vi->lower = lower_inode;
 	vi->cache = cache_inode;
 	fsstack_copy_attr_all(inode, lower_inode);
+	inode->i_flags &= ~S_IMA;
 	fsstack_copy_inode_size(inode, lower_inode);
 	unlock_new_inode(inode);
 	return inode;
