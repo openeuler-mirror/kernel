@@ -180,8 +180,12 @@ static void bpf_local_storage_free(struct bpf_local_storage *local_storage,
 static void __bpf_selem_free_trace_rcu(struct rcu_head *rcu)
 {
 	struct bpf_local_storage_elem *selem;
+	struct bpf_local_storage_map *smap;
 
 	selem = container_of(rcu, struct bpf_local_storage_elem, rcu);
+	smap = rcu_dereference_protected(SDATA(selem)->smap, 1);
+	bpf_obj_free_fields(smap->map.record, SDATA(selem)->data);
+
 	if (rcu_trace_implies_rcu_gp())
 		kfree(selem);
 	else
@@ -208,6 +212,13 @@ static void bpf_selem_free_rcu(struct rcu_head *rcu)
 
 static void bpf_selem_free_trace_rcu(struct rcu_head *rcu)
 {
+	struct bpf_local_storage_elem *selem;
+	struct bpf_local_storage_map *smap;
+
+	selem = container_of(rcu, struct bpf_local_storage_elem, rcu);
+	smap = rcu_dereference_protected(SDATA(selem)->smap, 1);
+	bpf_obj_free_fields(smap->map.record, SDATA(selem)->data);
+
 	if (rcu_trace_implies_rcu_gp())
 		bpf_selem_free_rcu(rcu);
 	else
@@ -221,7 +232,13 @@ void bpf_selem_free(struct bpf_local_storage_elem *selem,
 
 	smap = rcu_dereference_check(SDATA(selem)->smap, bpf_rcu_lock_held());
 
-	bpf_obj_free_fields(smap->map.record, SDATA(selem)->data);
+	/*
+	 * A sleepable program can still use, and fill, the fields of a value
+	 * that it got before it let go of the owner. Defer freeing special
+	 * fields to the trace RCU callback when not reusing immediately.
+	 */
+	if (reuse_now)
+		bpf_obj_free_fields(smap->map.record, SDATA(selem)->data);
 
 	if (!smap->bpf_ma) {
 		__bpf_selem_free(selem, reuse_now);
@@ -781,6 +798,13 @@ void bpf_local_storage_destroy(struct bpf_local_storage *local_storage)
 	 */
 	raw_spin_lock_irqsave(&local_storage->lock, flags);
 	hlist_for_each_entry_safe(selem, n, &local_storage->list, snode) {
+		struct bpf_local_storage_map *smap;
+		bool sleepable_users;
+
+		smap = rcu_dereference_check(SDATA(selem)->smap,
+					     bpf_rcu_lock_held());
+		sleepable_users = atomic64_read(&smap->map.sleepable_refcnt) ||
+				  READ_ONCE(smap->map.was_inner_map);
 		/* Always unlink from map before unlinking from
 		 * local_storage.
 		 */
@@ -792,7 +816,7 @@ void bpf_local_storage_destroy(struct bpf_local_storage *local_storage)
 		 * of the loop will set the free_cgroup_storage to true.
 		 */
 		free_storage = bpf_selem_unlink_storage_nolock(
-			local_storage, selem, true, true);
+			local_storage, selem, true, !sleepable_users);
 	}
 	raw_spin_unlock_irqrestore(&local_storage->lock, flags);
 
@@ -947,6 +971,11 @@ void bpf_local_storage_map_free(struct bpf_map *map,
 	 * Hence, wait another rcu grace period for the storage to be freed.
 	 */
 	synchronize_rcu();
+	/*
+	 * Wait for any pending trace RCU callbacks that still need smap to
+	 * free special fields.
+	 */
+	rcu_barrier_tasks_trace();
 
 	if (smap->bpf_ma) {
 		bpf_mem_alloc_destroy(&smap->selem_ma);
