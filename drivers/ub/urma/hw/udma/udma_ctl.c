@@ -206,7 +206,7 @@ static struct ubcore_jfs *udma_create_jfs_ex(struct ubcore_device *ub_dev,
 
 	ret = udma_alloc_jetty_id(dev, &jfs->sq.id, &dev->caps.jetty);
 	if (ret) {
-		dev_err(dev->dev, "alloc JFS id failed, ret = %d.\n", ret);
+		udma_err_rl(dev->dev, "alloc JFS id failed, ret = %d.\n", ret);
 		goto err_alloc_jfsn;
 	}
 	jfs->ubcore_jfs.jfs_id.id = jfs->sq.id;
@@ -218,8 +218,8 @@ static struct ubcore_jfs *udma_create_jfs_ex(struct ubcore_device *ub_dev,
 
 	ret = xa_err(xa_store(&dev->jetty_table.xa, jfs->sq.id, &jfs->sq, GFP_KERNEL));
 	if (ret) {
-		dev_err(dev->dev, "store JFS SQ(%u) failed, ret = %d.\n",
-			jfs->sq.id, ret);
+		udma_err_rl(dev->dev, "store JFS SQ(%u) failed, ret = %d.\n",
+			    jfs->sq.id, ret);
 		goto err_store_jfs_sq;
 	}
 
@@ -374,9 +374,8 @@ static struct ubcore_jfc *udma_create_jfc_ex(struct ubcore_device *ubcore_dev,
 	ret = xa_err(__xa_store(&dev->jfc_table.xa, jfc->jfcn, jfc, GFP_ATOMIC));
 	xa_unlock_irqrestore(&dev->jfc_table.xa, flags_store);
 	if (ret) {
-		dev_err(dev->dev,
-			"failed to stored JFC id to JFC table, jfcn: %u.\n",
-			jfc->jfcn);
+		udma_err_rl(dev->dev, "failed to stored JFC id to JFC table, jfcn: %u.\n",
+			    jfc->jfcn);
 		goto err_store_jfcn;
 	}
 

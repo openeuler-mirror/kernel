@@ -44,7 +44,7 @@ int udma_pin_sw_db(struct udma_context *ctx, struct udma_sw_db *db)
 	page->umem = udma_umem_get(&param);
 	if (IS_ERR(page->umem)) {
 		ret = PTR_ERR(page->umem);
-		dev_err(ctx->dev->dev, "failed to get user memory, ret: %d.\n", ret);
+		udma_err_rl(ctx->dev->dev, "failed to get user memory, ret: %d.\n", ret);
 		kfree(page);
 		goto out;
 	}
@@ -93,7 +93,7 @@ struct udma_page_priv *udma_get_sw_db(struct udma_context *ctx, uint64_t db_addr
 
 	priv = udma_get_map_page_priv(ctx, page_addr, PAGE_SIZE);
 	if (!priv) {
-		dev_err(ctx->dev->dev, "failed to get page private.\n");
+		udma_err_rl(ctx->dev->dev, "failed to get page private.\n");
 		mutex_unlock(&ctx->page_lock);
 		return NULL;
 	}
@@ -142,7 +142,7 @@ static int udma_alloc_db_from_page(struct udma_k_sw_db_page *page,
 
 	index = find_first_bit(page->bitmap, page->num_db);
 	if (index >= page->num_db)
-		return -ENOMEM;
+		return -ENOSR;
 
 	clear_bit(index, page->bitmap);
 
@@ -170,7 +170,7 @@ static struct udma_k_sw_db_page *udma_alloc_db_page(struct udma_dev *dev,
 
 	page->bitmap = bitmap_alloc(page->num_db, GFP_KERNEL);
 	if (!page->bitmap) {
-		dev_err(dev->dev, "failed to alloc doorbell bitmap, DB type is %u.\n", type);
+		udma_err_rl(dev->dev, "failed to alloc doorbell bitmap, DB type is %u.\n", type);
 		goto err_bitmap;
 	}
 
@@ -178,7 +178,7 @@ static struct udma_k_sw_db_page *udma_alloc_db_page(struct udma_dev *dev,
 
 	ret = udma_alloc_normal_buf(dev, PAGE_SIZE, &page->db_buf);
 	if (ret) {
-		dev_err(dev->dev, "failed to alloc doorbell page buffer, ret is %d.\n", ret);
+		udma_err_rl(dev->dev, "failed to alloc doorbell page buffer, ret is %d.\n", ret);
 		goto err_kva;
 	}
 
@@ -206,7 +206,7 @@ int udma_alloc_sw_db(struct udma_dev *dev, struct udma_sw_db *db,
 	page = udma_alloc_db_page(dev, type);
 	if (!page) {
 		ret = -ENOMEM;
-		dev_err(dev->dev, "failed to alloc SW DB page db_type = %u\n", type);
+		udma_err_rl(dev->dev, "failed to alloc SW DB page db_type = %u\n", type);
 		goto out;
 	}
 

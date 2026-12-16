@@ -9,6 +9,9 @@
 #include "udma_ctrlq_tp.h"
 
 #define EDRVNO 255
+#define SRC_CNA_MASK GENMASK(23, 0)
+#define SRC_JETTY_H_MASK GENMASK(4, 0)
+#define SRC_JETTY_H_OFFSET 4
 
 int udma_register_ae_event(struct auxiliary_device *adev);
 void udma_unregister_ae_event(struct auxiliary_device *adev);
@@ -31,6 +34,14 @@ struct udma_flush_work {
 	uint32_t tp_num;
 	bool check_ta_flush;
 	struct work_struct	work;
+};
+
+union src_jetty {
+	struct {
+		uint32_t src_jetty_l : 15;
+		uint32_t src_jetty_h : 5;
+	} id;
+	uint32_t value : 20;
 };
 
 #endif /* __UDMA_EQ_H__ */

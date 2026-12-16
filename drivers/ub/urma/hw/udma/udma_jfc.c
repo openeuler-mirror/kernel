@@ -1005,6 +1005,7 @@ static int udma_get_jfc_ci(struct ubcore_jfc *jfc, void *buf)
 
 static int udma_get_jfc_full_ctx(struct ubcore_jfc *jfc, void *buf, uint32_t len)
 {
+	struct udma_jfc_ctx *full_ctx = (struct udma_jfc_ctx *)buf;
 	struct udma_dev *dev = to_udma_dev(jfc->ub_dev);
 	struct udma_jfc *udma_jfc = to_udma_jfc(jfc);
 	int ret;
@@ -1015,12 +1016,19 @@ static int udma_get_jfc_full_ctx(struct ubcore_jfc *jfc, void *buf, uint32_t len
 		return -EINVAL;
 	}
 
-	ret = udma_query_jfc_ctx(dev, (struct udma_jfc_ctx *)buf, udma_jfc->jfcn);
+	ret = udma_query_jfc_ctx(dev, full_ctx, udma_jfc->jfcn);
 	if (ret) {
 		udma_err_rl(dev->dev, "failed to query JFC ctx, id = %u, ret = %d.\n",
 			udma_jfc->jfcn, ret);
 		return ret;
 	}
+
+	full_ctx->cqe_va_l = 0;
+	full_ctx->cqe_va_h = 0;
+	full_ctx->cqe_token_value = 0;
+	full_ctx->record_db_addr_l = 0;
+	full_ctx->record_db_addr_h = 0;
+	full_ctx->remote_token_value = 0;
 
 	return 0;
 }
