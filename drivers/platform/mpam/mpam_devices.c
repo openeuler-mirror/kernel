@@ -635,6 +635,19 @@ static int mpam_enable_quirk_hisi_cpbm_wd(struct mpam_msc *msc, const struct mpa
 	return -EINVAL;
 }
 
+static int mpam_enable_quirk_hisi_min_cbm(struct mpam_msc *msc, const struct mpam_quirk *quirk)
+{
+	struct mpam_msc_ris *ris;
+
+	list_for_each_entry(ris, &msc->ris, msc_list) {
+		struct mpam_class *class = ris->comp->class;
+
+		if (class->type == MPAM_CLASS_CACHE && class->level == 2)
+			return 0;
+	}
+	return -EINVAL;
+}
+
 static const struct mpam_quirk mpam_quirks[] = {
 	{
 	.iidr_mask  = MPAM_IIDR_MATCH_ONE,
@@ -654,6 +667,14 @@ static const struct mpam_quirk mpam_quirks[] = {
 		HIP13_ACPI_PLAT,
 		{} },
 	.workaround = HISI_EXPAND_CPBM_WD,
+	},
+	{
+	.init       = mpam_enable_quirk_hisi_min_cbm,
+	.iidr_mask  = MPAM_IIDR_MATCH_ONE,
+	.plat       = (struct acpi_platform_list[]) {
+		HIP13_ACPI_PLAT,
+		{} },
+	.workaround = HISI_SHRINK_MIN_CBM,
 	},
 	{ NULL } /* Sentinel */
 };
@@ -1111,16 +1132,6 @@ static u64 mpam_csu_hisi_need_halved(struct mpam_msc_ris *ris, u64 now)
 		return now;
 
 	return now >> 1;
-}
-
-u32 mpam_min_cbm_bits(enum resctrl_res_level rid)
-{
-	if (rid == RDT_RESOURCE_L2) {
-		if (is_midr_in_range_list(hip13_cpus))
-			return 0;
-	}
-
-	return 1;
 }
 
 static bool read_msmon_mbwu_is_overflow(struct mpam_msc *msc)
