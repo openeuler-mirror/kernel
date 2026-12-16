@@ -867,6 +867,7 @@ struct platform_driver ummu_driver = {
 		.suppress_bind_attrs = true,
 		.of_match_table = of_match_ptr(hisi_ummu_of_match),
 		.acpi_match_table = ACPI_PTR(hisi_ummu_acpi_match),
+		.probe_type = PROBE_FORCE_SYNCHRONOUS,
 	},
 	.probe = ummu_device_probe,
 	.remove = ummu_device_remove,

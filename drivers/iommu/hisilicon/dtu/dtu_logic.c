@@ -15,7 +15,7 @@
 #include <linux/sizes.h>
 #include <linux/slab.h>
 #include <linux/ummu_core.h>
-#include <linux/hisi_ummu.h>
+#include <uapi/linux/hisi_ummu.h>
 
 #include "dtu_internal.h"
 

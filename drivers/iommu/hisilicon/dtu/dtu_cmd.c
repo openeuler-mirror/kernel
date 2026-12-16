@@ -208,7 +208,6 @@ static int ub_dtu_csq_clean(struct ub_dtu_device *dtu)
 	int clean;
 
 	head = ub_dtu_read_reg(dtu->cmdq_base, UMMU_CSQ_HEAD_REG);
-
 	if (head >= csq->desc_num) {
 		dtu_err(dtu, "csq head out of range (%u, desc_num=%u).\n",
 			head, csq->desc_num);
