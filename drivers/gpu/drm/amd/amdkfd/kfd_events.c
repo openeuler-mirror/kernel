@@ -1055,3 +1055,26 @@ void kfd_signal_reset_event(struct kfd_dev *dev)
 	}
 	srcu_read_unlock(&kfd_processes_srcu, idx);
 }
+
+/* Signal KFD_EVENT_TYPE_SIGNAL events from process p and send SIGBUS to
+ * the corresponding user space process.
+ */
+void kfd_signal_process_terminate_event(struct kfd_process *p)
+{
+	struct kfd_event *ev;
+	uint32_t id;
+
+	mutex_lock(&p->event_mutex);
+
+	/* signal events are allocated with IDs starting from 0 */
+	id = 0;
+	idr_for_each_entry_continue(&p->event_idr, ev, id)
+		if (ev->type == KFD_EVENT_TYPE_SIGNAL)
+			set_event(ev);
+
+	mutex_unlock(&p->event_mutex);
+
+	dev_notice(kfd_device, "Sending SIGBUS to process %d\n",
+		   p->lead_thread->pid);
+	send_sig(SIGBUS, p->lead_thread, 0);
+}

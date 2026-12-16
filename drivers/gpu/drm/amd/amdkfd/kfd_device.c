@@ -556,6 +556,8 @@ struct kfd_dev *kgd2kfd_probe(struct kgd_dev *kgd,
 	if (!kfd)
 		return NULL;
 
+	atomic_set(&kfd->kfd_processes_count, 0);
+
 	/* Allow BIF to recode atomics to PCIe 3.0 AtomicOps.
 	 * 32 and 64-bit requests are possible and must be
 	 * supported.
@@ -809,6 +811,43 @@ void kgd2kfd_device_exit(struct kfd_dev *kfd)
 	}
 
 	kfree(kfd);
+}
+
+/** kgd2kfd_teardown_processes - gracefully tear down existing
+ *  kfd processes that use kfd
+ *
+ * @kfd: kfd device whose processes will be torn down
+ *
+ */
+void kgd2kfd_teardown_processes(struct kfd_dev *kfd)
+{
+	struct kfd_process *p;
+	struct kfd_process_device *pdd;
+	unsigned int temp;
+
+	/* kfd may already be freed on surprise removal */
+	if (!kfd)
+		return;
+
+	mutex_lock(&kfd_processes_mutex);
+
+	hash_for_each(kfd_processes_table, temp, p, kfd_processes) {
+		list_for_each_entry(pdd, &p->per_device_data, per_device_list) {
+			if (pdd->dev == kfd) {
+				kfd_signal_process_terminate_event(p);
+				break;
+			}
+		}
+	}
+
+	mutex_unlock(&kfd_processes_mutex);
+
+	/*
+	 * Wait for all KFD processes using kfd to terminate. Must be
+	 * unbounded: device state is freed once they are gone.
+	 */
+	while (atomic_read(&kfd->kfd_processes_count))
+		cond_resched();
 }
 
 int kgd2kfd_pre_reset(struct kfd_dev *kfd)
