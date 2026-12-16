@@ -5183,6 +5183,35 @@ static int uburma_cmd_exchange_tp_info(struct ubcore_device *ubc_dev,
 	return ret;
 }
 
+static bool uburma_eid_accessible(struct ubcore_device *dev,
+				  const union ubcore_eid *eid)
+{
+	struct ubcore_eid_entry *entry;
+	bool accessible = false;
+	u32 i;
+
+	if (ubcore_eid_ns_shared())
+		return true;
+
+	spin_lock(&dev->eid_table.lock);
+	if (!dev->eid_table.eid_entries)
+		goto out;
+
+	for (i = 0; i < dev->eid_table.eid_cnt; i++) {
+		entry = &dev->eid_table.eid_entries[i];
+		if (entry->valid &&
+		    memcmp(entry->eid.raw, eid->raw, UBCORE_EID_SIZE) == 0 &&
+		    net_eq(entry->net, current->nsproxy->net_ns)) {
+			accessible = true;
+			break;
+		}
+	}
+
+out:
+	spin_unlock(&dev->eid_table.lock);
+	return accessible;
+}
+
 static int uburma_cmd_get_eid_by_ip(struct ubcore_device *ubc_dev,
 	struct uburma_file *file, struct uburma_cmd_hdr *hdr)
 {
@@ -5208,6 +5237,8 @@ static int uburma_cmd_get_eid_by_ip(struct ubcore_device *ubc_dev,
 		uburma_log_err_rl("Failed to get eid by ip, ret: %d.\n", ret);
 		return ret;
 	}
+	if (!uburma_eid_accessible(ubc_dev, &eid))
+		return -EPERM;
 	arg.out.eid = eid;
 
 	ret = uburma_tlv_append(hdr, &arg);
@@ -5226,6 +5257,8 @@ static int uburma_cmd_get_ip_by_eid(struct ubcore_device *ubc_dev,
 	if (ret != 0)
 		return ret;
 	eid = arg.in.eid;
+	if (!uburma_eid_accessible(ubc_dev, &eid))
+		return -EPERM;
 	ret = ubcore_get_ip_by_eid(ubc_dev, &eid, &net_addr);
 	if (ret != 0) {
 		uburma_log_err_rl("Failed to get eid by ip, ret: %d.\n", ret);
