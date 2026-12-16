@@ -6086,6 +6086,16 @@ static inline void unthrottle_offline_cfs_rqs(struct rq *rq) {}
 #endif /* CONFIG_CFS_BANDWIDTH */
 
 #ifdef CONFIG_QOS_SCHED_SMART_GRID
+
+DEFINE_STATIC_KEY_FALSE(__smart_grid_switch);
+
+static int __init smart_grid_switch_setup(char *__unused)
+{
+	static_branch_enable(&__smart_grid_switch);
+	return 1;
+}
+__setup("smart_grid", smart_grid_switch_setup);
+
 #define AUTO_AFFINITY_DEFAULT_PERIOD_MS 2000
 #define IS_DOMAIN_SET(level, mask)	((1 << (level)) & (mask))
 
@@ -6248,6 +6258,10 @@ static int tg_update_affinity_domain_down(struct task_group *tg, void *data)
 void tg_update_affinity_domains(int cpu, int online)
 {
 	int cpu_state[2];
+
+	/* No need update when smart grid disabled */
+	if (!smart_grid_enabled())
+		return;
 
 	cpu_state[0] = cpu;
 	cpu_state[1] = online;
@@ -6478,6 +6492,10 @@ int init_auto_affinity(struct task_group *tg)
 	struct auto_affinity *auto_affi;
 	int ret;
 
+	/* No need init auto affinity when smart grid disabled */
+	if (!smart_grid_enabled())
+		return 0;
+
 	auto_affi = kzalloc(sizeof(*auto_affi), GFP_KERNEL);
 	if (!auto_affi)
 		return -ENOMEM;
@@ -6509,6 +6527,10 @@ void offline_auto_affinity(struct task_group *tg)
 {
 	struct auto_affinity *auto_affi = tg->auto_affinity;
 
+	/* No need offline auto affinity when smart grid disabled */
+	if (!smart_grid_enabled())
+		return;
+
 	if (unlikely(!auto_affi))
 		return;
 
@@ -6519,6 +6541,9 @@ void offline_auto_affinity(struct task_group *tg)
 static void destroy_auto_affinity(struct task_group *tg)
 {
 	struct auto_affinity *auto_affi = tg->auto_affinity;
+
+	if (!smart_grid_enabled())
+		return;
 
 	if (unlikely(!auto_affi))
 		return;

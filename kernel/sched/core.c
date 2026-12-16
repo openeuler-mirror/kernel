@@ -9665,6 +9665,9 @@ static u64 cpu_affinity_mode_read_u64(struct cgroup_subsys_state *css,
 {
 	struct task_group *tg = css_tg(css);
 
+	if (!smart_grid_enabled())
+		return -EPERM;
+
 	if (unlikely(!tg->auto_affinity))
 		return -EPERM;
 
@@ -9674,6 +9677,9 @@ static u64 cpu_affinity_mode_read_u64(struct cgroup_subsys_state *css,
 static int cpu_affinity_mode_write_u64(struct cgroup_subsys_state *css,
 				   struct cftype *cftype, u64 mode)
 {
+	if (!smart_grid_enabled())
+		return -EPERM;
+
 	return tg_set_dynamic_affinity_mode(css_tg(css), mode);
 }
 
@@ -9702,12 +9708,18 @@ u64 tg_get_affinity_period(struct task_group *tg)
 static int cpu_affinity_period_write_uint(struct cgroup_subsys_state *css,
 					  struct cftype *cftype, u64 period)
 {
+	if (!smart_grid_enabled())
+		return -EPERM;
+
 	return tg_set_affinity_period(css_tg(css), period);
 }
 
 static u64 cpu_affinity_period_read_uint(struct cgroup_subsys_state *css,
 					 struct cftype *cft)
 {
+	if (!smart_grid_enabled())
+		return -EPERM;
+
 	return tg_get_affinity_period(css_tg(css));
 }
 
@@ -9718,6 +9730,9 @@ static int cpu_affinity_domain_mask_write_u64(struct cgroup_subsys_state *css,
 	struct task_group *tg = css_tg(css);
 	struct affinity_domain *ad;
 	u16 full;
+
+	if (!smart_grid_enabled())
+		return -EPERM;
 
 	if (unlikely(!tg->auto_affinity))
 		return -EPERM;
@@ -9738,6 +9753,9 @@ static u64 cpu_affinity_domain_mask_read_u64(struct cgroup_subsys_state *css,
 {
 	struct task_group *tg = css_tg(css);
 
+	if (!smart_grid_enabled())
+		return -EPERM;
+
 	if (unlikely(!tg->auto_affinity))
 		return -EPERM;
 
@@ -9750,6 +9768,10 @@ static int cpu_affinity_stat_show(struct seq_file *sf, void *v)
 	struct auto_affinity *auto_affi = tg->auto_affinity;
 	struct affinity_domain *ad;
 	int i;
+
+	/* No stat when smart grid disabled */
+	if (!smart_grid_enabled())
+		return -EPERM;
 
 	if (unlikely(!auto_affi))
 		return -EPERM;
