@@ -880,7 +880,7 @@ static u16 percent_to_mbw_max(u32 pc, u8 wd)
 	return value;
 }
 
-static u16 percent_to_ca_max(u32 pc, u8 wd)
+static u16 percent_to_ca_max(u32 pc, u8 wd, struct mpam_class *class)
 {
 	struct rdt_resource *l3 = resctrl_arch_get_resource(RDT_RESOURCE_L3);
 	u32 valid_max, ca_max;
@@ -888,9 +888,10 @@ static u16 percent_to_ca_max(u32 pc, u8 wd)
 	if (read_cpuid_implementor() != ARM_CPU_IMP_HISI)
 		return percent_to_mbw_max(pc, wd);
 
-	valid_max = mpam_cpbm_wd_hisi_workaround(l3->cache.cbm_len,
-						 mpam_feat_ccap_part,
-						 l3->cache_level);
+	valid_max = l3->cache.cbm_len;
+
+	if (mpam_has_quirk(HISI_EXPAND_CPBM_WD, class))
+		valid_max = hisi_hardware_cpbm_wd;
 
 	if (pc >= MAX_MBA_BW)
 		return valid_max << (16 - wd);
@@ -899,7 +900,7 @@ static u16 percent_to_ca_max(u32 pc, u8 wd)
 	return ca_max << (16 - wd);
 }
 
-static u16 ca_max_to_percent(u16 ca_max, u8 wd)
+static u16 ca_max_to_percent(u16 ca_max, u8 wd, struct mpam_class *class)
 {
 	struct rdt_resource *l3 = resctrl_arch_get_resource(RDT_RESOURCE_L3);
 	u32 valid_max;
@@ -907,9 +908,10 @@ static u16 ca_max_to_percent(u16 ca_max, u8 wd)
 	if (read_cpuid_implementor() != ARM_CPU_IMP_HISI)
 		return mbw_max_to_percent(ca_max, wd);
 
-	valid_max = mpam_cpbm_wd_hisi_workaround(l3->cache.cbm_len,
-						 mpam_feat_ccap_part,
-						 l3->cache_level);
+	valid_max = l3->cache.cbm_len;
+
+	if (mpam_has_quirk(HISI_EXPAND_CPBM_WD, class))
+		valid_max = hisi_hardware_cpbm_wd;
 
 	ca_max = ca_max >> (16 - wd);
 	if (ca_max >= valid_max)
@@ -1157,13 +1159,17 @@ static int mpam_resctrl_resource_init(struct mpam_resctrl_res *res)
 	struct rdt_resource *r = &res->resctrl_res;
 	bool has_mbwu = class_has_usable_mbwu(class);
 	bool has_csu = cache_has_usable_csu(class);
+	u16 cpbm_wd;
 
 	/* Is this one of the two well-known caches? */
 	switch (res->resctrl_res.rid) {
 	case RDT_RESOURCE_L2:
 	case RDT_RESOURCE_L3:
+		cpbm_wd = class->props.cpbm_wd;
+		if (mpam_has_quirk(HISI_EXPAND_CPBM_WD, class))
+			cpbm_wd = hisi_config_cpbm_wd;
 		/* TODO: Scaling is not yet supported */
-		r->cache.cbm_len = class->props.cpbm_wd;
+		r->cache.cbm_len = cpbm_wd;
 		r->cache.arch_has_sparse_bitmasks = true;
 
 		/* mpam_devices will reject empty bitmaps */
@@ -1173,8 +1179,8 @@ static int mpam_resctrl_resource_init(struct mpam_resctrl_res *res)
 		r->format_str = "%d=%0*x";
 		r->schema_fmt = RESCTRL_SCHEMA_BITMAP;
 		r->fflags = RFTYPE_RES_CACHE;
-		r->default_ctrl = BIT_MASK(class->props.cpbm_wd) - 1;
-		r->data_width = (class->props.cpbm_wd + 3) / 4;
+		r->default_ctrl = BIT_MASK(cpbm_wd) - 1;
+		r->data_width = (cpbm_wd + 3) / 4;
 		r->cache_level = class->level;
 
 		/*
@@ -1653,9 +1659,9 @@ u32 resctrl_arch_get_config(struct rdt_resource *r, struct rdt_domain *d,
 		/* TODO: Scaling is not yet supported */
 		return cfg->cpbm;
 	case mpam_feat_ccap_part:
-		return ca_max_to_percent(cfg->cmax, cprops->cmax_wd);
+		return ca_max_to_percent(cfg->cmax, cprops->cmax_wd, res->class);
 	case mpam_feat_cmin:
-		return ca_max_to_percent(cfg->cmin, cprops->cmax_wd);
+		return ca_max_to_percent(cfg->cmin, cprops->cmax_wd, res->class);
 	case mpam_feat_intpri_part:
 		return cfg->intpri;
 	case mpam_feat_mbw_part:
@@ -1709,7 +1715,8 @@ int resctrl_arch_update_one(struct rdt_resource *r, struct rdt_domain *d,
 	switch (r->rid) {
 	case RDT_RESOURCE_L2:
 	case RDT_RESOURCE_L3:
-		if (mpam_cpbm_hisi_check_invalid(r, cfg_val))
+		if (mpam_has_quirk(HISI_EXPAND_CPBM_WD, res->class) &&
+		    !(cfg_val & hisi_valid_cpbm_mask))
 			return -EINVAL;
 
 		/* TODO: Scaling is not yet supported */
@@ -1718,12 +1725,12 @@ int resctrl_arch_update_one(struct rdt_resource *r, struct rdt_domain *d,
 		break;
 	case RDT_RESOURCE_L2_MAX:
 	case RDT_RESOURCE_L3_MAX:
-		cfg.cmax = percent_to_ca_max(cfg_val, cprops->cmax_wd);
+		cfg.cmax = percent_to_ca_max(cfg_val, cprops->cmax_wd, res->class);
 		mpam_set_feature(mpam_feat_ccap_part, &cfg);
 		break;
 	case RDT_RESOURCE_L2_MIN:
 	case RDT_RESOURCE_L3_MIN:
-		cfg.cmin = percent_to_ca_max(cfg_val, cprops->cmax_wd);
+		cfg.cmin = percent_to_ca_max(cfg_val, cprops->cmax_wd, res->class);
 		mpam_set_feature(mpam_feat_cmin, &cfg);
 		break;
 	case RDT_RESOURCE_L2_PRI:

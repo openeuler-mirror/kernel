@@ -27,6 +27,11 @@ DECLARE_STATIC_KEY_FALSE(mpam_enabled);
  */
 #define MPAM_RESTRL_EVT_CONFIG_VALID	(READS_TO_LOCAL_MEM | NON_TEMP_WRITE_TO_LOCAL_MEM)
 
+/* Values for the HISI workaround */
+extern u16 hisi_config_cpbm_wd;
+extern u16 hisi_hardware_cpbm_wd;
+extern u32 hisi_valid_cpbm_mask;
+
 static inline bool mpam_is_enabled(void)
 {
 	return static_branch_likely(&mpam_enabled);
@@ -149,6 +154,7 @@ static inline void mpam_clear_feature(enum mpam_device_features feat,
 /* Workaround bits for msc->quirks */
 enum mpam_device_quirks {
 	HISI_SHRINK_PMG_MAX,
+	HISI_EXPAND_CPBM_WD,
 	MPAM_QUIRK_LAST
 };
 
@@ -367,8 +373,6 @@ int mpam_resctrl_offline_cpu(unsigned int cpu);
 int mpam_resctrl_setup(void);
 void mpam_resctrl_exit(void);
 
-u16 mpam_cpbm_wd_hisi_workaround(u16 cpbm_wd, enum mpam_device_features feat, u8 cache_level);
-bool mpam_cpbm_hisi_check_invalid(struct rdt_resource *r, unsigned long val);
 u32 mpam_min_cbm_bits(enum resctrl_res_level rid);
 
 /*

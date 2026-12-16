@@ -113,6 +113,9 @@ static const struct midr_range hisi_cpus[] = {
 #define HIP12_ACPI_PLAT  { "HISI  ", "HIP12   ", 0, ACPI_SIG_MPAM, all_versions }
 #define HIP12B_ACPI_PLAT { "HISI  ", "HIP12B  ", 0, ACPI_SIG_MPAM, all_versions }
 #define HIP13_ACPI_PLAT  { "HISI  ", "HIP13   ", 0, ACPI_SIG_MPAM, all_versions }
+u16 hisi_config_cpbm_wd;
+u16 hisi_hardware_cpbm_wd;
+u32 hisi_valid_cpbm_mask;
 
 static u32 __mpam_read_reg(struct mpam_msc *msc, u16 reg)
 {
@@ -619,6 +622,19 @@ static struct mpam_msc_ris *mpam_get_or_create_ris(struct mpam_msc *msc,
 	return found;
 }
 
+static int mpam_enable_quirk_hisi_cpbm_wd(struct mpam_msc *msc, const struct mpam_quirk *quirk)
+{
+	struct mpam_msc_ris *ris;
+
+	list_for_each_entry(ris, &msc->ris, msc_list) {
+		struct mpam_class *class = ris->comp->class;
+
+		if (class->type == MPAM_CLASS_CACHE && class->level == 3)
+			return 0;
+	}
+	return -EINVAL;
+}
+
 static const struct mpam_quirk mpam_quirks[] = {
 	{
 	.iidr_mask  = MPAM_IIDR_MATCH_ONE,
@@ -628,6 +644,16 @@ static const struct mpam_quirk mpam_quirks[] = {
 		HIP13_ACPI_PLAT,
 		{} },
 	.workaround = HISI_SHRINK_PMG_MAX,
+	},
+	{
+	.init       = mpam_enable_quirk_hisi_cpbm_wd,
+	.iidr_mask  = MPAM_IIDR_MATCH_ONE,
+	.plat       = (struct acpi_platform_list[]) {
+		HIP12_ACPI_PLAT,
+		HIP12B_ACPI_PLAT,
+		HIP13_ACPI_PLAT,
+		{} },
+	.workaround = HISI_EXPAND_CPBM_WD,
 	},
 	{ NULL } /* Sentinel */
 };
@@ -653,21 +679,11 @@ static void mpam_enable_quirks(struct mpam_msc *msc)
 	}
 }
 
-u16 mpam_cpbm_wd_hisi_workaround(u16 cpbm_wd, enum mpam_device_features feat,
-				 u8 cache_level)
+static void mpam_cpbm_wd_hisi_workaround(u16 cpbm_wd)
 {
-	if (cache_level != 3)
-		return cpbm_wd;
-
-	if (is_midr_in_range_list(hip12_cpus)) {
-		if (feat == mpam_feat_cpor_part)
-			return 19;
-		else if (feat == mpam_feat_ccap_part ||
-			 feat == mpam_feat_cmin)
-			return 21;
-	}
-
-	return cpbm_wd;
+	hisi_config_cpbm_wd = cpbm_wd + 2;
+	hisi_hardware_cpbm_wd = cpbm_wd + 4;
+	hisi_valid_cpbm_mask = BIT_MASK(cpbm_wd) - 1;
 }
 
 static struct dentry *mpam_debugfs;
@@ -700,9 +716,11 @@ static void mpam_ris_hw_probe(struct mpam_msc_ris *ris)
 	if (FIELD_GET(MPAMF_IDR_HAS_CPOR_PART, ris->idr)) {
 		ris->cpor_idr = mpam_read_partsel_reg(msc, CPOR_IDR);
 
-		props->cpbm_wd = mpam_cpbm_wd_hisi_workaround(
-				 FIELD_GET(MPAMF_CPOR_IDR_CPBM_WD, ris->cpor_idr),
-				 mpam_feat_cpor_part, class->level);
+		props->cpbm_wd = FIELD_GET(MPAMF_CPOR_IDR_CPBM_WD, ris->cpor_idr);
+
+		if (mpam_has_quirk(HISI_EXPAND_CPBM_WD, msc))
+			mpam_cpbm_wd_hisi_workaround(props->cpbm_wd);
+
 		if (props->cpbm_wd)
 			mpam_set_feature(mpam_feat_cpor_part, props);
 	}
@@ -1403,35 +1421,23 @@ static void mpam_reset_msc_bitmap(struct mpam_msc *msc, u16 reg, u16 wd)
 		__mpam_write_reg(msc, reg, bm);
 }
 
-static u32 mpam_cpbm_hisi_workaround(u32 cpbm, u8 cache_level)
+/*
+ * Hardware restriction: cpor_idr_cpbm_wd to hisi_hardware_cpbm_wd
+ * only have half the normal capacity.
+ */
+static u32 mpam_cpbm_hisi_workaround(u32 cpbm, struct mpam_class *class)
 {
-	if (cache_level != 3 || !is_midr_in_range_list(hip12_cpus))
-		return cpbm;
+	u16 cpor_idr_cpbm_wd, shift, i;
 
-	if (cpbm & BIT(18))
-		cpbm |= (BIT(19) | BIT(20));
-
-	if (cpbm & BIT(17))
-		cpbm |= BIT(18);
-	else
-		cpbm &= ~BIT(18);
-
+	cpor_idr_cpbm_wd = class->props.cpbm_wd;
+	for (i = hisi_config_cpbm_wd - 1; i >= cpor_idr_cpbm_wd; i--) {
+		shift = i * 2 - cpor_idr_cpbm_wd;
+		if (cpbm & BIT(i))
+			cpbm |= GENMASK(shift + 1, shift);
+		else
+			cpbm &= ~GENMASK(shift + 1, shift);
+	}
 	return cpbm;
-}
-
-bool mpam_cpbm_hisi_check_invalid(struct rdt_resource *r,
-				  unsigned long val)
-{
-	if (!is_midr_in_range_list(hip12_cpus))
-		return false;
-
-	if (r->cache_level != 3)
-		return false;
-
-	if (val & ~(BIT(18) | BIT(17)))
-		return false;
-
-	return true;
 }
 
 static u16 mpam_intpri_default_val(struct mpam_msc_ris *ris)
@@ -1490,16 +1496,21 @@ static void mpam_reprogram_ris_partid(struct mpam_msc_ris *ris, u16 partid,
 	}
 
 	if (mpam_has_feature(mpam_feat_cpor_part, rprops)) {
-		if (mpam_has_feature(mpam_feat_cpor_part, cfg))
-			mpam_write_partsel_reg(msc, CPBM,
-				mpam_cpbm_hisi_workaround(cfg->cpbm,
-						ris->comp->class->level));
-		else
-			mpam_reset_msc_bitmap(msc, MPAMCFG_CPBM,
-				mpam_cpbm_wd_hisi_workaround(
-						rprops->cpbm_wd,
-						mpam_feat_cpor_part,
-						ris->comp->class->level));
+		if (mpam_has_feature(mpam_feat_cpor_part, cfg)) {
+			u32 cpbm = cfg->cpbm;
+
+			if (mpam_has_quirk(HISI_EXPAND_CPBM_WD, msc))
+				cpbm = mpam_cpbm_hisi_workaround(cpbm, ris->comp->class);
+
+			mpam_write_partsel_reg(msc, CPBM, cpbm);
+		} else {
+			u16 cpbm_wd = rprops->cpbm_wd;
+
+			if (mpam_has_quirk(HISI_EXPAND_CPBM_WD, msc))
+				cpbm_wd = hisi_hardware_cpbm_wd;
+
+			mpam_reset_msc_bitmap(msc, MPAMCFG_CPBM, cpbm_wd);
+		}
 	}
 
 	if (mpam_has_feature(mpam_feat_ccap_part, rprops)) {
