@@ -12,7 +12,7 @@
 #include <linux/list.h>
 #include <linux/types.h>
 
-#define UMMU_RSV_LEN 26
+#define UMMU_RSV_LEN 25
 #define UMMU_VEND_LEN 10
 
 enum ubrt_node_type {
@@ -59,6 +59,9 @@ struct ubrt_fwnode {
  * @pmu_intr_id: Interrupt ID for the PMU associated with the UMMU device.
  * @min_tid: Minimum Token ID that can be allocated.
  * @max_tid: Maximum Token ID that can be allocated.
+ * @unique_id: Unique ID of the UMMU node, reported by UMMU sub tables of
+ *             version 2 and later. The _UID of the UMMU and UMMU-PMU
+ *             devices matches this value.
  * @reserved: Reserved bytes.
  * @vendor_id: Vendor ID, reused from the Vendor ID definition in GUID, see
  *             "UB Base Specification 2.0".
@@ -75,6 +78,7 @@ struct ummu_node {
 	u32 pmu_intr_id;
 	u32 min_tid;
 	u32 max_tid;
+	u8 unique_id;
 	u8 reserved[UMMU_RSV_LEN];
 	u16 vendor_id;
 	u64 vendor_info[UMMU_VEND_LEN];
