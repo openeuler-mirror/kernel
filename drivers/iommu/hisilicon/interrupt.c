@@ -266,7 +266,7 @@ void ummu_page_response(struct device *dev, struct iopf_fault *evt,
 	default:
 		return;
 	}
-	ummu_mcmdq_issue_cmd(ummu, &cmd);
+	ummu_mcmdq_issue_cmd_with_sync(ummu, &cmd);
 }
 
 static inline void ummu_abort_page_fault(struct ummu_device *ummu,
@@ -279,7 +279,7 @@ static inline void ummu_abort_page_fault(struct ummu_device *ummu,
 	cmd.stall_resume.tect_tag = tect_tag;
 	cmd.stall_resume.abort = true;
 
-	ummu_mcmdq_issue_cmd(ummu, &cmd);
+	ummu_mcmdq_issue_cmd_with_sync(ummu, &cmd);
 }
 
 static bool ummu_report_iommu_fault(struct device *evt_src, u32 tid)
