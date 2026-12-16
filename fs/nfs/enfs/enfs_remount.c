@@ -219,9 +219,8 @@ int enfs_remount_iplist(struct nfs_client *nfs_client, void *enfs_option)
 					->address[0],
 				sizeof(struct sockaddr_storage));
 			if (errno == 0) {
-				enfs_log_error("get clnt dstaddr errno:%d\n",
-					       errno);
-				return errno;
+				enfs_log_error("Missing RPC peer address.\n");
+				return -EADDRNOTAVAIL;
 			}
 			remount_opt->remote_ip_list->count = 1;
 		} else {

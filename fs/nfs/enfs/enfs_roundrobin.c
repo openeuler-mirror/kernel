@@ -326,8 +326,9 @@ int enfs_lb_revert_policy(struct rpc_clnt *clnt, void *data)
 	if (clnt->cl_enfs == 1) {
 		rcu_read_lock();
 		xps = rcu_dereference(clnt->cl_xpi.xpi_xpswitch);
+		if (xps)
+			rpc_xprt_switch_set_singular(xps);
 		rcu_read_unlock();
-		rpc_xprt_switch_set_singular(xps);
 	}
 
 	return 0;

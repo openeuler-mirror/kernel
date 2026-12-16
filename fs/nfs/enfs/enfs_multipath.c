@@ -784,9 +784,8 @@ static int enfs_fill_empty_iplist(struct xprts_options_and_clnt *args,
 				   (struct sockaddr *)&remote->address[0],
 				   sizeof(struct sockaddr_storage));
 		if (ret == 0) {
-			enfs_log_error("enfs: get clnt dstaddr errno:%d\n",
-				       ret);
-			return ret;
+			enfs_log_error("Missing RPC peer address.\n");
+			return -EADDRNOTAVAIL;
 		}
 		remote->count = 1;
 	}

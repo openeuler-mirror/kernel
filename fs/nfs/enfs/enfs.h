@@ -86,7 +86,7 @@ static inline bool enfs_is_main_xprt(struct rpc_xprt *xprt)
 	return ctx->main;
 }
 
-static inline bool enfs_timeout_ms(ktime_t *start, int ms)
+static inline bool enfs_timeout_ms(ktime_t *start, s64 ms)
 {
 	ktime_t stop = ktime_get();
 
