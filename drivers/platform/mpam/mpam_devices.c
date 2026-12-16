@@ -625,7 +625,8 @@ static void mpam_enable_quirks(struct mpam_msc *msc)
 	for (quirk = &mpam_quirks[0]; quirk->iidr_mask; quirk++) {
 		int err = 0;
 
-		if (quirk->iidr != (msc->iidr & quirk->iidr_mask))
+		if ((!quirk->iidr || quirk->iidr != (msc->iidr & quirk->iidr_mask)) &&
+		    (!quirk->plat || acpi_match_platform_list(quirk->plat) < 0))
 			continue;
 
 		if (quirk->init)
