@@ -2589,6 +2589,7 @@ static void mpam_debugfs_setup(void)
 		debugfs_create_x32("nrdy_usec", 0400, d, &class->nrdy_usec);
 		debugfs_create_x8("level", 0400, d, &class->level);
 		debugfs_create_cpumask("affinity", 0400, d, &class->affinity);
+		debugfs_create_u16("quirks", 0400, d, &class->quirks);
 		class->debugfs = d;
 
 		list_for_each_entry_rcu(comp, &class->components, class_list)
