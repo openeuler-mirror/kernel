@@ -1,13 +1,17 @@
 // SPDX-License-Identifier: GPL-2.0
+#include <crypto/blake2s.h>
 #include <linux/errno.h>
 #include <linux/exportfs.h>
 #include <linux/fs.h>
+#include <linux/in.h>
 #include <linux/limits.h>
 #include <linux/lockref.h>
 #include <linux/magic.h>
 #include <linux/mount.h>
 #include <linux/mutex.h>
 #include <linux/namei.h>
+#include <linux/nfs4.h>
+#include <linux/nfs_fs.h>
 #include <linux/path.h>
 #include <linux/rculist.h>
 #include <linux/refcount.h>
@@ -15,6 +19,7 @@
 #include <linux/slab.h>
 #include <linux/string.h>
 #include <linux/workqueue.h>
+#include <net/net_namespace.h>
 
 #include "mount.h"
 #include "rns_budget.h"
@@ -143,15 +148,16 @@ bool rns_path_file_valid(const struct rns_file_identity *identity)
 {
 	struct inode *inode;
 
-	if (!identity || !identity->inode || !identity->path.mnt ||
-	    !identity->path.dentry)
+	if (!identity || !identity->inode || !identity->path.mnt)
 		return false;
 	inode = identity->inode;
+	if (inode->i_sb != identity->path.mnt->mnt_sb ||
+	    inode->i_ino != identity->ino || inode->i_generation != identity->generation)
+		return false;
+	if (!identity->path.dentry)
+		return inode->i_sb->s_magic == NFS_SUPER_MAGIC && !S_ISDIR(inode->i_mode);
 	return !(identity->path.dentry->d_flags & DCACHE_OP_REAL) &&
-		d_inode(identity->path.dentry) == inode &&
-		inode->i_sb == identity->path.mnt->mnt_sb &&
-		inode->i_ino == identity->ino &&
-		inode->i_generation == identity->generation;
+		d_inode(identity->path.dentry) == inode;
 }
 
 void rns_path_file_put(struct rns_file_identity *identity)
@@ -701,6 +707,14 @@ int rns_path_excluded_capture(const struct rns_exclusions *rules,
 		*excluded = true;
 		return 0;
 	}
+	/* A memfd has no directory entry to replay. Keep unlinked files and O_TMPFILE. */
+	if (path->dentry->d_sb->s_magic == TMPFS_MAGIC &&
+	    (READ_ONCE(path->mnt->mnt_flags) & MNT_INTERNAL) &&
+	    (READ_ONCE(path->dentry->d_flags) & DCACHE_NORCU) &&
+	    str_has_prefix(path->dentry->d_name.name, "memfd:")) {
+		*excluded = true;
+		return 0;
+	}
 	if (rns_path_nameless(path))
 		return 0;
 	root = rns_exclusions_root(rules);
@@ -784,13 +798,71 @@ void rns_path_exclusion_prepare(const struct path *root, const char *prefix,
 	path_get(view);
 }
 
+#if IS_ENABLED(CONFIG_NFS_V4_1)
+/*
+ * NFS has no s_uuid. Qualify its persistent FSID with the configured
+ * endpoint. A server address change or transparent migration is not a
+ * stable identity, nor may equal addresses in different netns alias.
+ */
+static int rns_nfs_identity_volume(const struct super_block *sb, u8 *uuid)
+{
+	const struct nfs_server *server = NFS_SB(sb);
+	const struct nfs_client *client;
+	const struct sockaddr_in *addr;
+	struct {
+		__be64 domain, fsid_major, fsid_minor;
+		__be32 addr;
+		__be16 port, reserved;
+	} key = { .domain = cpu_to_be64(0x524e532d4e465332ULL) }; /* RNS-NFS2 */
+
+	if (!server || !server->nfs_client)
+		return -EOPNOTSUPP;
+	client = server->nfs_client;
+	if (!client->rpc_ops || client->rpc_ops->version != 4 ||
+	    client->cl_minorversion < 1 || client->cl_proto != IPPROTO_TCP ||
+	    !net_eq(client->cl_net, &init_net) ||
+	    client->cl_addr.ss_family != AF_INET ||
+	    client->cl_addrlen < sizeof(*addr) ||
+	    !(server->attr_bitmask[0] & FATTR4_WORD0_FH_EXPIRE_TYPE) ||
+	    server->fh_expire_type != NFS4_FH_PERSISTENT ||
+	    !(server->fsid.major || server->fsid.minor))
+		return -EOPNOTSUPP;
+	addr = (const struct sockaddr_in *)&client->cl_addr;
+	if (!addr->sin_port || !addr->sin_addr.s_addr)
+		return -EOPNOTSUPP;
+	key.fsid_major = cpu_to_be64(server->fsid.major);
+	key.fsid_minor = cpu_to_be64(server->fsid.minor);
+	key.addr = addr->sin_addr.s_addr;
+	key.port = addr->sin_port;
+	blake2s(uuid, (const u8 *)&key, NULL, sizeof(sb->s_uuid), sizeof(key), 0);
+	return 0;
+}
+#endif
+
+/* A usable file handle must also have an identifiable durable namespace. */
+static int rns_identity_volume(struct super_block *sb, u8 *uuid)
+{
+	if (sb->s_magic == NFS_SUPER_MAGIC) {
+#if IS_ENABLED(CONFIG_NFS_V4_1)
+		return rns_nfs_identity_volume(sb, uuid);
+#else
+		return -EOPNOTSUPP;
+#endif
+	}
+	if (!memchr_inv(&sb->s_uuid, 0, sizeof(sb->s_uuid)))
+		return -EOPNOTSUPP;
+	memcpy(uuid, &sb->s_uuid, sizeof(sb->s_uuid));
+	return 0;
+}
+
 int rns_path_identity_encode(const struct rns_file_identity *identity,
 			     struct rns_saved_identity *saved)
 {
 	struct rns_saved_identity value = {};
 	const struct export_operations *operations;
+	u8 uuid[sizeof(value.uuid)];
 	int words = RNS_IDENTITY_HANDLE_WORDS;
-	int type;
+	int type, ret;
 
 	*saved = (struct rns_saved_identity) {};
 	if (identity && !identity->inode && !identity->path.dentry &&
@@ -801,8 +873,8 @@ int rns_path_identity_encode(const struct rns_file_identity *identity,
 		    !value.handle_words || value.handle_words > RNS_IDENTITY_HANDLE_WORDS ||
 		    value.handle_type >= FILEID_INVALID ||
 		    value.magic != identity->path.mnt->mnt_sb->s_magic ||
-		    !memchr_inv(value.uuid, 0, sizeof(value.uuid)) ||
-		    memcmp(value.uuid, &identity->path.mnt->mnt_sb->s_uuid, sizeof(value.uuid)))
+		    rns_identity_volume(identity->path.mnt->mnt_sb, uuid) ||
+		    memcmp(value.uuid, uuid, sizeof(value.uuid)))
 			return -ESTALE;
 		*saved = value;
 		return 0;
@@ -810,15 +882,17 @@ int rns_path_identity_encode(const struct rns_file_identity *identity,
 	if (!rns_path_file_valid(identity))
 		return -ESTALE;
 	operations = identity->inode->i_sb->s_export_op;
-	if (!operations || !operations->fh_to_dentry ||
-	    !memchr_inv(&identity->inode->i_sb->s_uuid, 0, sizeof(value.uuid)))
+	if (!operations || !operations->fh_to_dentry)
 		return -EOPNOTSUPP;
-	type = exportfs_encode_fh(identity->path.dentry, (struct fid *)value.handle, &words, 0);
+	ret = rns_identity_volume(identity->inode->i_sb, value.uuid);
+	if (ret)
+		return ret;
+	type = exportfs_encode_inode_fh(identity->inode, (struct fid *)value.handle,
+					&words, NULL, 0);
 	if (type < 0)
 		return type;
 	if (words <= 0 || words > RNS_IDENTITY_HANDLE_WORDS || type == FILEID_INVALID)
 		return -EOVERFLOW;
-	memcpy(value.uuid, &identity->inode->i_sb->s_uuid, sizeof(value.uuid));
 	value.magic = identity->inode->i_sb->s_magic;
 	value.ino = identity->ino;
 	value.generation = identity->generation;
@@ -865,6 +939,7 @@ static int rns_identity_decode_at(struct vfsmount *mount,
 {
 	struct rns_identity_decode decode;
 	u32 handle[RNS_IDENTITY_HANDLE_WORDS];
+	u8 uuid[sizeof(saved->uuid)];
 	struct path path;
 	int ret;
 
@@ -875,8 +950,8 @@ static int rns_identity_decode_at(struct vfsmount *mount,
 	    (saved->mode & ~S_IFMT))
 		return -EINVAL;
 	if (saved->magic != mount->mnt_sb->s_magic ||
-	    !memchr_inv(saved->uuid, 0, sizeof(saved->uuid)) ||
-	    memcmp(saved->uuid, &mount->mnt_sb->s_uuid, sizeof(saved->uuid)))
+	    rns_identity_volume(mount->mnt_sb, uuid) ||
+	    memcmp(saved->uuid, uuid, sizeof(saved->uuid)))
 		return -ESTALE;
 	memcpy(handle, saved->handle, sizeof(handle));
 	decode = (struct rns_identity_decode) {
@@ -928,6 +1003,9 @@ int rns_path_directory_decode_native(struct vfsmount *mount,
 		*identity = (struct rns_file_identity) {};
 	if (!saved || saved->mode != S_IFDIR)
 		return -EINVAL;
+	/* NFS history is contained by the view where its trash directory lives. */
+	if (mount && mount->mnt_sb->s_magic == NFS_SUPER_MAGIC)
+		return rns_path_identity_decode(mount, saved, identity);
 	return rns_identity_decode_at(mount, saved, identity,
 				      mount ? mount->mnt_sb->s_root : NULL);
 }
