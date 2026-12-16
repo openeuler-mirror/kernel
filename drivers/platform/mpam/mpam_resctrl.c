@@ -1980,8 +1980,10 @@ int mpam_resctrl_offline_cpu(unsigned int cpu)
 		if (!cpumask_empty(&d->cpu_mask))
 			continue;
 
+		list_del_rcu(&d->list);
+		synchronize_rcu();
 		resctrl_offline_domain(&res->resctrl_res, &dom->resctrl_dom);
-		list_del(&d->list);
+
 		kfree(dom);
 	}
 
