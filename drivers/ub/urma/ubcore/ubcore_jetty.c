@@ -2597,6 +2597,12 @@ int ubcore_deactive_jfr(struct ubcore_jfr *jfr, struct ubcore_udata *udata)
 		return -EINVAL;
 	}
 
+	if (atomic_read(&jfr->use_cnt) > 0) {
+		ubcore_log_err_rl("jfr is in use by jetty, use_cnt: %d.\n",
+				  atomic_read(&jfr->use_cnt));
+		return -EBUSY;
+	}
+
 	dev = jfr->ub_dev;
 	ubcore_hash_table_remove(&dev->ht[UBCORE_HT_JFR], &jfr->hnode);
 	ret = dev->ops->deactive_jfr(jfr, udata);
@@ -4920,6 +4926,15 @@ int ubcore_deactive_jetty(struct ubcore_jetty *jetty, struct ubcore_udata *udata
 	if (!jetty->jetty_opt.is_actived) {
 		ubcore_log_err_rl("jetty has deactived.\n");
 		return -EINVAL;
+	}
+
+	if ((jetty->ub_dev->transport_type == UBCORE_TRANSPORT_UB &&
+	     jetty->jetty_cfg.trans_mode == UBCORE_TP_RC &&
+	     jetty->remote_jetty != NULL) ||
+	    atomic_read(&jetty->use_cnt) > 0) {
+		ubcore_log_err_rl("jetty is still bound, use_cnt: %d.\n",
+				  atomic_read(&jetty->use_cnt));
+		return -EBUSY;
 	}
 
 	dev = jetty->ub_dev;
