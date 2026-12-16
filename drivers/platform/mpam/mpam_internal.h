@@ -63,6 +63,8 @@ struct mpam_msc
 	u8			pmg_max;
 	unsigned long		ris_idxs[128 / BITS_PER_LONG];
 	u32			ris_max;
+	u32			iidr;
+	u16			quirks;
 
 	/* mpam_msc_ris of this component */
 	struct list_head	ris;
@@ -144,6 +146,28 @@ static inline void mpam_clear_feature(enum mpam_device_features feat,
 	*supported &= ~(1<<feat);
 }
 
+/* Workaround bits for msc->quirks */
+enum mpam_device_quirks {
+	MPAM_QUIRK_LAST
+};
+
+#define mpam_has_quirk(_quirk, x)	(1 << (_quirk) & (x)->quirks)
+#define mpam_set_quirk(_quirk, x)	((x)->quirks |= (1 << (_quirk)))
+
+struct mpam_quirk {
+	int (*init)(struct mpam_msc *msc, const struct mpam_quirk *quirk);
+
+	u32 iidr;
+	u32 iidr_mask;
+
+	enum mpam_device_quirks workaround;
+};
+
+#define MPAM_IIDR_MATCH_ONE	(FIELD_PREP_CONST(MPAMF_IIDR_PRODUCTID,   0xfff) | \
+				 FIELD_PREP_CONST(MPAMF_IIDR_VARIANT,     0xf)	 | \
+				 FIELD_PREP_CONST(MPAMF_IIDR_REVISION,    0xf)	 | \
+				 FIELD_PREP_CONST(MPAMF_IIDR_IMPLEMENTER, 0xfff))
+
 struct mpam_class
 {
 	/* mpam_components in this class */
@@ -153,6 +177,7 @@ struct mpam_class
 
 	struct mpam_props	props;
 	u32			nrdy_usec;
+	u16			quirks;
 	u8			level;
 	enum mpam_class_types	type;
 
@@ -462,8 +487,8 @@ u32 mpam_min_cbm_bits(enum resctrl_res_level rid);
 #define MPAMF_IIDR_PRODUCTID_SHIFT	20
 #define MPAMF_IIDR_VARIANT      GENMASK(19, 16)
 #define MPAMF_IIDR_VARIANT_SHIFT	16
-#define MPAMF_IIDR_REVISON      GENMASK(15, 12)
-#define MPAMF_IIDR_REVISON_SHIFT	12
+#define MPAMF_IIDR_REVISION      GENMASK(15, 12)
+#define MPAMF_IIDR_REVISION_SHIFT	12
 #define MPAMF_IIDR_IMPLEMENTER  GENMASK(11, 0)
 #define MPAMF_IIDR_IMPLEMENTER_SHIFT	0
 
