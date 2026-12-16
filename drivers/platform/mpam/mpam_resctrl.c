@@ -553,6 +553,15 @@ static bool mpam_skip_check_l2_overflow(struct mpam_component *comp,
 	return ret;
 }
 
+bool resctrl_arch_would_mbm_overflow(struct rdt_resource *r)
+{
+	struct mpam_resctrl_res *res;
+
+	res = container_of(r, struct mpam_resctrl_res, resctrl_res);
+
+	return !mpam_has_quirk(HISI_SKIP_MBM_OVERFLOW, res->class);
+}
+
 int resctrl_arch_rmid_read(struct rdt_resource	*r, struct rdt_domain *d,
 			   u32 closid, u32 rmid, enum resctrl_event_id eventid,
 			   u64 *val, void *arch_mon_ctx)

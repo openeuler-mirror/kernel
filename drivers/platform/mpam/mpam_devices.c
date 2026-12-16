@@ -93,16 +93,6 @@ static DECLARE_WORK(mpam_broken_work, &mpam_disable);
  */
 LIST_HEAD(mpam_classes);
 
-static const struct midr_range hip12_cpus[] = {
-	MIDR_ALL_VERSIONS(MIDR_HISI_HIP12),
-	{ /* sentinel */ }
-};
-
-static const struct midr_range hip13_cpus[] = {
-	MIDR_ALL_VERSIONS(MIDR_HISI_HIP13),
-	{ /* sentinel */ }
-};
-
 /* Values for the HISI workaround */
 #define HIP09_ACPI_PLAT  { "HISI  ", "HIP09   ", 0, ACPI_SIG_MPAM, all_versions }
 #define HIP09A_ACPI_PLAT { "HISI  ", "HIP09A  ", 0, ACPI_SIG_MPAM, all_versions }
@@ -730,6 +720,22 @@ static const struct mpam_quirk mpam_quirks[] = {
 		{} },
 	.workaround = HISI_EXPAND_LLC_GRAN,
 	},
+	{
+	.iidr_mask  = MPAM_IIDR_MATCH_ONE,
+	.plat       = (struct acpi_platform_list[]) {
+	/* Non-HiSilicon CPUs and HIP13 need overflow handling */
+		HIP09_ACPI_PLAT,
+		HIP09A_ACPI_PLAT,
+		HIP10_ACPI_PLAT,
+		HIP10A_ACPI_PLAT,
+		HIP10B_ACPI_PLAT,
+		HIP10C_ACPI_PLAT,
+		HIP10D_ACPI_PLAT,
+		HIP12_ACPI_PLAT,
+		HIP12B_ACPI_PLAT,
+		{} },
+	.workaround = HISI_SKIP_MBM_OVERFLOW,
+	},
 	{ NULL } /* Sentinel */
 };
 
@@ -1142,16 +1148,6 @@ static u64 mpam_msmon_overflow_val(struct mpam_msc_ris *ris)
 		return GENMASK_ULL(30, 0) << ris->props.mbwu_scale;
 }
 
-bool resctrl_arch_would_mbm_overflow(void)
-{
-	/* Non-HiSilicon CPUs and HIP13 need overflow handling */
-	if (read_cpuid_implementor() != ARM_CPU_IMP_HISI)
-		return true;
-
-	/* HIP13 is the exception among HiSilicon CPUs */
-	return is_midr_in_range_list(hip13_cpus);
-}
-
 static bool mpam_ris_has_nrdy_bit(struct mpam_msc_ris *ris)
 {
 	if (ris->comp->class->type == MPAM_CLASS_MEMORY)
@@ -1290,10 +1286,8 @@ static void __ris_msmon_read(void *arg)
 		 * instead the scaled count of bytes transferred since the monitor
 		 * was last reset in the latest version (DDI0598D_b).
 		 */
-		if (ris->comp->class->type == MPAM_CLASS_MEMORY) {
-			if (!resctrl_arch_would_mbm_overflow())
-				break;
-		}
+		if (mpam_has_quirk(HISI_SKIP_MBM_OVERFLOW, msc))
+			break;
 
 		/* Add any pre-overflow value to the mbwu_state->val */
 		if (mbwu_overflow)
