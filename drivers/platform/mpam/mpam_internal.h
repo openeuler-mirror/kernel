@@ -148,6 +148,7 @@ static inline void mpam_clear_feature(enum mpam_device_features feat,
 
 /* Workaround bits for msc->quirks */
 enum mpam_device_quirks {
+	HISI_SHRINK_PMG_MAX,
 	MPAM_QUIRK_LAST
 };
 
