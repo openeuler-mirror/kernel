@@ -492,6 +492,20 @@ enum hctx_type {
 	HCTX_MAX_TYPES,
 };
 
+/*
+ * Tag set quiesce state.
+ *
+ * @lock:  Serializes blk_mq_[un]quiesce_tagset() against each other and
+ *	   against a request queue being added to or removed from
+ *	   blk_mq_tag_set.tag_list.
+ * @depth: How often blk_mq_quiesce_tagset() has been called without
+ *	   blk_mq_unquiesce_tagset().
+ */
+struct blk_mq_quiesce {
+	spinlock_t		lock;
+	unsigned int		depth;
+};
+
 /**
  * struct blk_mq_tag_set - tag set that can be shared between request queues
  * @ops:	   Pointers to functions that implement block driver behavior.
@@ -522,6 +536,7 @@ enum hctx_type {
  * @tag_list_lock: Serializes tag_list accesses.
  * @tag_list:	   List of the request queues that use this tag set. See also
  *		   request_queue.tag_set_list.
+ * @quiesce:	   Quiesce state for this tag set, see struct blk_mq_quiesce.
  * @srcu:	   Use as lock when type of the request queue is blocking
  *		   (BLK_MQ_F_BLOCKING).
  */
@@ -546,7 +561,7 @@ struct blk_mq_tag_set {
 	struct list_head	tag_list;
 	struct srcu_struct	*srcu;
 
-	KABI_RESERVE(1)
+	KABI_USE(1, struct blk_mq_quiesce *quiesce)
 	KABI_RESERVE(2)
 	KABI_RESERVE(3)
 	KABI_RESERVE(4)
