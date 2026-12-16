@@ -613,6 +613,7 @@ static int tcp_comp_decompress(struct sock *sk, struct sk_buff *skb, int flags)
 		inbuf.size = plen;
 
 		outbuf.dst = ctx->rx.plaintext_data;
+		to = outbuf.dst;
 		outbuf.pos = 0;
 		outbuf.size = MAX_SKB_FRAGS * TCP_COMP_DATA_SIZE;
 		outbuf.size -= skb_shinfo(nskb)->nr_frags * TCP_COMP_DATA_SIZE;
