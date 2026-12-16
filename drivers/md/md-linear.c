@@ -125,6 +125,16 @@ static struct linear_conf *linear_conf(struct mddev *mddev, int raid_disks)
 	 */
 	conf->raid_disks = raid_disks;
 
+	if (!mddev_is_dm(mddev)) {
+		struct md_rdev *rdev;
+		bool nowait = true;
+
+		rdev_for_each(rdev, mddev)
+			nowait = nowait && bdev_nowait(rdev->bdev);
+		if (nowait)
+			blk_queue_flag_set(QUEUE_FLAG_NOWAIT, mddev->queue);
+	}
+
 	return conf;
 
 out:

@@ -396,6 +396,7 @@ static int raid0_run(struct mddev *mddev)
 	conf = mddev->private;
 	if (!mddev_is_dm(mddev)) {
 		struct md_rdev *rdev;
+		bool nowait = true;
 
 		blk_queue_max_hw_sectors(mddev->queue, mddev->chunk_sectors);
 		blk_queue_max_write_zeroes_sectors(mddev->queue, mddev->chunk_sectors);
@@ -409,7 +410,11 @@ static int raid0_run(struct mddev *mddev)
 		rdev_for_each(rdev, mddev) {
 			disk_stack_limits(mddev->gendisk, rdev->bdev,
 					  rdev->data_offset << 9);
+			nowait = nowait && bdev_nowait(rdev->bdev);
 		}
+
+		if (nowait)
+			blk_queue_flag_set(QUEUE_FLAG_NOWAIT, mddev->queue);
 	}
 
 	/* calculate array device size */
