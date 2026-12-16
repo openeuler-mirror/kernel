@@ -306,6 +306,7 @@ struct bpf_map {
 #endif
 	char name[BPF_OBJ_NAME_LEN];
 	KABI_FILL_HOLE(u64 cookie)
+	KABI_FILL_HOLE(bool was_inner_map)
 	/* The 3rd and 4th cacheline with misc members to avoid false sharing
 	 * particularly with refcounting.
 	 */
@@ -331,7 +332,6 @@ struct bpf_map {
 	bool frozen; /* write-once; write-protected by freeze_mutex */
 	bool free_after_mult_rcu_gp;
 	KABI_FILL_HOLE(bool free_after_rcu_gp)
-	bool was_inner_map;
 	s64 __percpu *elem_count;
 
 	KABI_USE(1, atomic64_t sleepable_refcnt)
