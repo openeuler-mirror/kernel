@@ -1063,3 +1063,8 @@ On same-directory ->rename() the (tautological) update of .. is not protected
 by any locks; just don't do it if the old parent is the same as the new one.
 We really can't lock two subdirectories in same-directory rename - not without
 deadlocks.
+
+---
+
+** mandatory **
+invalidate_inodes() is gone use evict_inodes() instead.
