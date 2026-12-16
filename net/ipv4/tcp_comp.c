@@ -825,7 +825,7 @@ void tcp_init_compression(struct sock *sk)
 	struct sk_msg *msg = NULL;
 	struct tcp_sock *tp = tcp_sk(sk);
 
-	if (!tp->rx_opt.comp_ok)
+	if (!tp->rx_opt.comp_ok || icsk->icsk_ulp_ops)
 		return;
 
 	ctx = kzalloc(sizeof(*ctx), GFP_ATOMIC);
