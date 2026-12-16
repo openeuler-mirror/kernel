@@ -2184,6 +2184,8 @@ static const char *get_domain_type_str(u32 domain_type)
 	switch (domain_type) {
 	case IOMMU_DOMAIN_DMA:
 		return "IOMMU_DOMAIN_DMA";
+	case IOMMU_DOMAIN_DMA_FQ:
+		return "IOMMU_DOMAIN_DMA_FQ";
 	case IOMMU_DOMAIN_IDENTITY:
 		return "IOMMU_DOMAIN_IDENTITY";
 	case IOMMU_DOMAIN_SVA:
@@ -2228,7 +2230,7 @@ static struct attribute_group logic_ummu_group = {
 	.attrs = logic_ummu_attrs,
 };
 
-const struct attribute_group *logic_ummu_groups[] = {
+static const struct attribute_group *logic_ummu_groups[] = {
 	&logic_ummu_group,
 	NULL,
 };
