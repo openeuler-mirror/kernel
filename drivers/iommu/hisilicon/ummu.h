@@ -390,6 +390,7 @@ struct ummu_domain {
 	u32 qid;
 	bool has_cfged;
 	bool dirty_tracking;
+	bool no_cont_hint;
 	struct ummu_domain_cfgs cfgs;
 	u16 vmid;
 	bool tlbi_asid;
