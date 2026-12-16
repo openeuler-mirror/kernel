@@ -929,7 +929,9 @@ void enfs_create_multi_xprt(struct rpc_create_args *args, struct rpc_clnt *clnt)
 	if (thargs == NULL)
 		goto cleanup_cargs;
 
-	alloc_main_xprt_multicontext(args, clnt);
+	err = alloc_main_xprt_multicontext(args, clnt);
+	if (err)
+		goto cleanup_thargs;
 
 	thargs->args = cargs;
 	thargs->clnt = clnt;
