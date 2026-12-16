@@ -156,6 +156,7 @@ enum mpam_device_quirks {
 	HISI_SHRINK_PMG_MAX,
 	HISI_EXPAND_CPBM_WD,
 	HISI_SHRINK_MIN_CBM,
+	HISI_CSU_WORKAROUND,
 	MPAM_QUIRK_LAST
 };
 
@@ -275,6 +276,10 @@ struct msmon_mbwu_state {
 	u64		correction;
 };
 
+struct msmon_csu_state {
+	bool		reset_on_next_read;
+};
+
 struct mpam_msc_ris {
 	u8			ris_idx;
 	u64			idr;
@@ -297,6 +302,7 @@ struct mpam_msc_ris {
 
 	/* msmon mbwu configuration is preserved over reset */
 	struct msmon_mbwu_state	*mbwu_state;
+	struct msmon_csu_state	*csu_state;
 
 	struct dentry		*debugfs;
 };
