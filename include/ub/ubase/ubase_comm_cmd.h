@@ -140,17 +140,11 @@ enum ubase_opcode_type {
 	UBASE_OPC_UPDATE_CTX_VA_STATUS	= 0xF014,
 	UBASE_OPC_UE_RESET_NOTIFY	= 0xF015,
 	UBASE_OPC_PROXY_TO_UBASE	= 0xF017,
-	UBASE_OPC_PROXY_TO_UDMA		= 0xF018,
 	UBASE_OPC_UE_TO_PROXY		= 0xF019,
 	UBASE_OPC_SET_CTX_VA_RESP	= 0xF01A,
 	UBASE_OPC_MUE_FORCE_UE_RESET	= 0xF01B,
 	UBASE_OPC_UE_CMDQ_RATELIMIT	= 0xF01C,
 	UBASE_OPC_UE_SELF_ISOLATED_NOTIFY = 0xF01D,
-};
-
-enum ubase_ue_to_proxy_module {
-	UBASE_MODULE_UDMA_TO_PROXY = 0x01,
-	UBASE_MODULE_UBASE_TO_PROXY = 0x02,
 };
 
 /**
@@ -193,7 +187,7 @@ struct ubase_crq_event_nb {
  * struct ubase_proxy_req_msg - ubase proxy request message structure
  * @bus_ue_id: bus ub entity id
  * @mbx_ue_id: mailbox ub entity id
- * @module: module that sends this request message
+ * @rsv: reserved bits
  * @opcode: mailbox opcode
  * @seq_num: message sequence number
  * @tag: mailbox queue id
@@ -203,7 +197,7 @@ struct ubase_crq_event_nb {
 struct ubase_proxy_req_msg {
 	__le16 bus_ue_id;
 	__le16 mbx_ue_id;
-	u16 module;
+	u16 rsv;
 	u16 opcode;
 	u32 seq_num;
 	u16 tag;
