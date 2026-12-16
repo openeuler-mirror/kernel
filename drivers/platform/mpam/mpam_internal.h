@@ -155,6 +155,7 @@ static inline void mpam_clear_feature(enum mpam_device_features feat,
 enum mpam_device_quirks {
 	HISI_SHRINK_PMG_MAX,
 	HISI_EXPAND_CPBM_WD,
+	HISI_SHRINK_MIN_CBM,
 	MPAM_QUIRK_LAST
 };
 
@@ -372,8 +373,6 @@ int mpam_resctrl_offline_cpu(unsigned int cpu);
 
 int mpam_resctrl_setup(void);
 void mpam_resctrl_exit(void);
-
-u32 mpam_min_cbm_bits(enum resctrl_res_level rid);
 
 /*
  * MPAM MSCs have the following register layout. See:
