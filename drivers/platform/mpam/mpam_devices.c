@@ -104,6 +104,13 @@ static const struct midr_range hip13_cpus[] = {
 };
 
 /* Values for the HISI workaround */
+#define HIP09_ACPI_PLAT  { "HISI  ", "HIP09   ", 0, ACPI_SIG_MPAM, all_versions }
+#define HIP09A_ACPI_PLAT { "HISI  ", "HIP09A  ", 0, ACPI_SIG_MPAM, all_versions }
+#define HIP10_ACPI_PLAT  { "HISI  ", "HIP10   ", 0, ACPI_SIG_MPAM, all_versions }
+#define HIP10A_ACPI_PLAT { "HISI  ", "HIP10A  ", 0, ACPI_SIG_MPAM, all_versions }
+#define HIP10B_ACPI_PLAT { "HISI  ", "HIP10B  ", 0, ACPI_SIG_MPAM, all_versions }
+#define HIP10C_ACPI_PLAT { "HISI  ", "HIP10C  ", 0, ACPI_SIG_MPAM, all_versions }
+#define HIP10D_ACPI_PLAT { "HISI  ", "HIP10D  ", 0, ACPI_SIG_MPAM, all_versions }
 #define HIP12_ACPI_PLAT  { "HISI  ", "HIP12   ", 0, ACPI_SIG_MPAM, all_versions }
 #define HIP12B_ACPI_PLAT { "HISI  ", "HIP12B  ", 0, ACPI_SIG_MPAM, all_versions }
 #define HIP13_ACPI_PLAT  { "HISI  ", "HIP13   ", 0, ACPI_SIG_MPAM, all_versions }
@@ -655,6 +662,19 @@ static int mpam_enable_quirk_hisi_csu(struct mpam_msc *msc, const struct mpam_qu
 	return -EINVAL;
 }
 
+static int mpam_enable_quirk_hisi_llc_gran(struct mpam_msc *msc, const struct mpam_quirk *quirk)
+{
+	struct mpam_msc_ris *ris;
+
+	list_for_each_entry(ris, &msc->ris, msc_list) {
+		struct mpam_class *class = ris->comp->class;
+
+		if (class->type == MPAM_CLASS_CACHE && class->level == 3)
+			return 0;
+	}
+	return -EINVAL;
+}
+
 static const struct mpam_quirk mpam_quirks[] = {
 	{
 	.iidr_mask  = MPAM_IIDR_MATCH_ONE,
@@ -692,6 +712,23 @@ static const struct mpam_quirk mpam_quirks[] = {
 		HIP13_ACPI_PLAT,
 		{} },
 	.workaround = HISI_CSU_WORKAROUND,
+	},
+	{
+	.init       = mpam_enable_quirk_hisi_llc_gran,
+	.iidr_mask  = MPAM_IIDR_MATCH_ONE,
+	.plat       = (struct acpi_platform_list[]) {
+		HIP09_ACPI_PLAT,
+		HIP09A_ACPI_PLAT,
+		HIP10_ACPI_PLAT,
+		HIP10A_ACPI_PLAT,
+		HIP10B_ACPI_PLAT,
+		HIP10C_ACPI_PLAT,
+		HIP10D_ACPI_PLAT,
+		HIP12_ACPI_PLAT,
+		HIP12B_ACPI_PLAT,
+		HIP13_ACPI_PLAT,
+		{} },
+	.workaround = HISI_EXPAND_LLC_GRAN,
 	},
 	{ NULL } /* Sentinel */
 };

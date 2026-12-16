@@ -885,19 +885,20 @@ static u16 percent_to_ca_max(u32 pc, u8 wd, struct mpam_class *class)
 	struct rdt_resource *l3 = resctrl_arch_get_resource(RDT_RESOURCE_L3);
 	u32 valid_max, ca_max;
 
-	if (read_cpuid_implementor() != ARM_CPU_IMP_HISI)
-		return percent_to_mbw_max(pc, wd);
+	if (mpam_has_quirk(HISI_EXPAND_LLC_GRAN, class)) {
+		valid_max = l3->cache.cbm_len;
 
-	valid_max = l3->cache.cbm_len;
+		if (mpam_has_quirk(HISI_EXPAND_CPBM_WD, class))
+			valid_max = hisi_hardware_cpbm_wd;
 
-	if (mpam_has_quirk(HISI_EXPAND_CPBM_WD, class))
-		valid_max = hisi_hardware_cpbm_wd;
+		if (pc >= MAX_MBA_BW)
+			return valid_max << (16 - wd);
 
-	if (pc >= MAX_MBA_BW)
-		return valid_max << (16 - wd);
+		ca_max = DIV_ROUND_UP(pc * valid_max, 100);
+		return ca_max << (16 - wd);
+	}
 
-	ca_max = DIV_ROUND_UP(pc * valid_max, 100);
-	return ca_max << (16 - wd);
+	return percent_to_mbw_max(pc, wd);
 }
 
 static u16 ca_max_to_percent(u16 ca_max, u8 wd, struct mpam_class *class)
@@ -905,19 +906,20 @@ static u16 ca_max_to_percent(u16 ca_max, u8 wd, struct mpam_class *class)
 	struct rdt_resource *l3 = resctrl_arch_get_resource(RDT_RESOURCE_L3);
 	u32 valid_max;
 
-	if (read_cpuid_implementor() != ARM_CPU_IMP_HISI)
-		return mbw_max_to_percent(ca_max, wd);
+	if (mpam_has_quirk(HISI_EXPAND_LLC_GRAN, class)) {
+		valid_max = l3->cache.cbm_len;
 
-	valid_max = l3->cache.cbm_len;
+		if (mpam_has_quirk(HISI_EXPAND_CPBM_WD, class))
+			valid_max = hisi_hardware_cpbm_wd;
 
-	if (mpam_has_quirk(HISI_EXPAND_CPBM_WD, class))
-		valid_max = hisi_hardware_cpbm_wd;
+		ca_max = ca_max >> (16 - wd);
+		if (ca_max >= valid_max)
+			return MAX_MBA_BW;
 
-	ca_max = ca_max >> (16 - wd);
-	if (ca_max >= valid_max)
-		return MAX_MBA_BW;
+		return (ca_max * 100) / valid_max;
+	}
 
-	return (ca_max * 100) / valid_max;
+	return mbw_max_to_percent(ca_max, wd);
 }
 
 /* Test whether we can export MPAM_CLASS_CACHE:{2,3}? */
@@ -1138,18 +1140,16 @@ void resctrl_arch_reset_rmid_all(struct rdt_resource *r, struct rdt_domain *d)
 	mpam_msmon_reset_all_mbwu(dom->comp);
 }
 
-static void mpam_llc_gran_hisi_workaround(struct rdt_resource *r)
+static void mpam_llc_gran_workaround(struct rdt_resource *r, struct mpam_class *class)
 {
 	unsigned int cbm_len;
 
-	if (read_cpuid_implementor() != ARM_CPU_IMP_HISI)
-		return;
+	if (mpam_has_quirk(HISI_EXPAND_LLC_GRAN, class)) {
+		cbm_len = resctrl_arch_get_resource(RDT_RESOURCE_L3)->cache.cbm_len;
+		r->membw.bw_gran = max(100 / cbm_len, 1);
+	}
 
-	if (r->fflags != RFTYPE_RES_CACHE || r->cache_level != 3)
-		return;
-
-	cbm_len = resctrl_arch_get_resource(RDT_RESOURCE_L3)->cache.cbm_len;
-	r->membw.bw_gran = max(100 / cbm_len, 1);
+	return;
 }
 
 static int mpam_resctrl_resource_init(struct mpam_resctrl_res *res)
@@ -1277,7 +1277,7 @@ static int mpam_resctrl_resource_init(struct mpam_resctrl_res *res)
 
 		r->membw.min_bw = 1;
 		r->membw.bw_gran = max(100 / (1 << cprops->cmax_wd), 1);
-		mpam_llc_gran_hisi_workaround(r);
+		mpam_llc_gran_workaround(r, class);
 		break;
 
 	case RDT_RESOURCE_L3_MIN:
@@ -1295,7 +1295,7 @@ static int mpam_resctrl_resource_init(struct mpam_resctrl_res *res)
 
 		r->membw.min_bw = 0;
 		r->membw.bw_gran = max(100 / (1 << cprops->cmax_wd), 1);
-		mpam_llc_gran_hisi_workaround(r);
+		mpam_llc_gran_workaround(r, class);
 		break;
 
 	case RDT_RESOURCE_MB_MIN:
