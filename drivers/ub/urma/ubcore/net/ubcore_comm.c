@@ -149,6 +149,31 @@ int ubcore_net_register_msg_handler(enum ubcore_net_msg_type type,
 	return 0;
 }
 
+int ubcore_net_validate_conn_req(const void *payload, uint32_t payload_len)
+{
+	const struct ubcore_comm_msg_descriptor *desc;
+	struct ubcore_comm_msg msg = { 0 };
+
+	if (!payload || payload_len < MSG_HDR_SIZE)
+		return -EINVAL;
+
+	memcpy(&msg, payload, MSG_HDR_SIZE);
+	if (msg.len > payload_len - MSG_HDR_SIZE)
+		return -EINVAL;
+
+	if (msg.protocol_id != 0 || msg.version != UBCORE_COMM_MSG_CUR_VERSION)
+		return -EINVAL;
+
+	if (msg.type != UBCORE_NET_CREATE_REQ && msg.type != UBCORE_NET_ISREF_REQ)
+		return -EINVAL;
+
+	desc = &g_msg_descriptors[msg.type];
+	if (!desc->handler || (desc->msg_len && msg.len != desc->msg_len))
+		return -EINVAL;
+
+	return 0;
+}
+
 void ubcore_net_handle_msg(struct ubcore_device *dev,
 			   struct ubcore_comm_msg *msg, void *conn)
 {

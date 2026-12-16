@@ -45,6 +45,9 @@ int ubcore_net_register_msg_handler(enum ubcore_net_msg_type type,
 				    ubcore_comm_msg_handler handler,
 				    uint16_t msg_len);
 
+/* Check the inner connection request before MAD allocates a deduplication entry. */
+int ubcore_net_validate_conn_req(const void *payload, uint32_t payload_len);
+
 /**
  * Distribute to registered handlers by message type
  */
