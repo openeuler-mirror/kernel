@@ -4777,10 +4777,10 @@ retry:
 	}
 	/*
 	 * On the other hand, an invalid partition root may be transitioned
-	 * back to a regular one with a non-empty effective xcpus.
+	 * back to a regular one if its effective xcpus has an active CPU.
 	 */
 	else if (is_partition_valid(parent) && is_partition_invalid(cs) &&
-		 !cpumask_empty(cs->effective_xcpus)) {
+		 cpumask_intersects(cs->effective_xcpus, cpu_active_mask)) {
 		update_parent_effective_cpumask(cs, partcmd_update, NULL, tmp);
 		if (is_partition_valid(cs)) {
 			compute_partition_effective_cpumask(cs, &new_cpus);
