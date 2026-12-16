@@ -69,7 +69,6 @@ bool resctrl_arch_is_mbm_core_enabled(void);
 bool resctrl_arch_is_mbm_local_enabled(void);
 bool resctrl_arch_is_mbm_total_enabled(void);
 bool resctrl_arch_is_mbm_enabled(enum resctrl_res_level rid);
-bool resctrl_arch_would_mbm_overflow(void);
 
 /* reset cached configurations, then all devices */
 void resctrl_arch_reset_resources(void);
@@ -104,6 +103,7 @@ void resctrl_arch_rmid_idx_decode(u32 idx, u32 *closid, u32 *rmid);
 u32 resctrl_arch_system_num_rmid_idx(void);
 
 struct rdt_resource;
+bool resctrl_arch_would_mbm_overflow(struct rdt_resource *r);
 void *resctrl_arch_mon_ctx_alloc(struct rdt_resource *r, int evtid);
 void resctrl_arch_mon_ctx_free(struct rdt_resource *r, int evtid, void *ctx);
 

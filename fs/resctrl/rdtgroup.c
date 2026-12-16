@@ -2692,7 +2692,7 @@ void resctrl_setup_dom_overflow(struct rdt_resource *r)
 	struct rdt_domain *d;
 
 	if (resctrl_arch_is_mbm_enabled(r->rid) &&
-	    resctrl_arch_would_mbm_overflow()) {
+	    resctrl_arch_would_mbm_overflow(r)) {
 		list_for_each_entry(d, &r->domains, list)
 			mbm_setup_overflow_handler(d, MBM_OVERFLOW_INTERVAL,
 						   RESCTRL_PICK_ANY_CPU);
@@ -4059,7 +4059,7 @@ void resctrl_offline_domain(struct rdt_resource *r, struct rdt_domain *d)
 	 * Do so before taking rdtgroup_mutex since the workers also acquire it.
 	 */
 	if (r->mon_capable) {
-		if (resctrl_arch_is_mbm_enabled(r->rid) && resctrl_arch_would_mbm_overflow())
+		if (resctrl_arch_is_mbm_enabled(r->rid) && resctrl_arch_would_mbm_overflow(r))
 			cancel_delayed_work_sync(&d->mbm_over);
 		if (resctrl_arch_is_llc_occupancy_enabled() && has_busy_rmid(d))
 			cancel_delayed_work_sync(&d->cqm_limbo);
@@ -4148,7 +4148,7 @@ int resctrl_online_domain(struct rdt_resource *r, struct rdt_domain *d)
 	if (err)
 		goto out_unlock;
 
-	if (resctrl_arch_is_mbm_enabled(r->rid) && resctrl_arch_would_mbm_overflow()) {
+	if (resctrl_arch_is_mbm_enabled(r->rid) && resctrl_arch_would_mbm_overflow(r)) {
 		INIT_DELAYED_WORK(&d->mbm_over, mbm_handle_overflow);
 		mbm_setup_overflow_handler(d, MBM_OVERFLOW_INTERVAL,
 					   RESCTRL_PICK_ANY_CPU);
@@ -4199,7 +4199,7 @@ void resctrl_setup_dom_overflow_exclude_cpu(struct rdt_resource *r,
 
 	if (resctrl_arch_is_mbm_enabled(r->rid) &&
 	    exclude_cpu == d->mbm_work_cpu &&
-	    resctrl_arch_would_mbm_overflow()) {
+	    resctrl_arch_would_mbm_overflow(r)) {
 		mutex_unlock(&rdtgroup_mutex);
 		cancel_delayed_work_sync(&d->mbm_over);
 		mutex_lock(&rdtgroup_mutex);
