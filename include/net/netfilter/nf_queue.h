@@ -23,6 +23,7 @@ struct nf_queue_entry {
 	struct nf_hook_state	state;
 	u16			size; /* sizeof(entry) + saved route keys */
 	KABI_EXTEND(bool nf_ct_is_unconfirmed)
+	KABI_EXTEND(bool in_nf_duplicate)
 
 	/* extra space to store route keys */
 };
