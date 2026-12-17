@@ -292,8 +292,9 @@ struct xfrm_state {
 	 * interpreted by xfrm_type methods. */
 	void			*data;
 
-	KABI_RESERVE(1)
-	KABI_RESERVE(2)
+	/* Slots 1 and 2 are reserved for layout compatibility; do not repurpose. */
+	KABI_USE(1, u64 compat_reserved1)
+	KABI_USE(2, u64 compat_reserved2)
 	KABI_RESERVE(3)
 	KABI_RESERVE(4)
 };
