@@ -3608,6 +3608,13 @@ int tc_setup_flow_action(struct flow_action *flow_action,
 
 		entry = &flow_action->entries[j];
 		spin_lock_bh(&act->tcfa_lock);
+
+		/* Abort the offload if we have exhausted the allocated capacity */
+		if (j >= flow_action->num_entries) {
+			err = -ENOSPC;
+			goto err_out_locked;
+		}
+
 		err = tcf_act_get_cookie(entry, act);
 		if (err)
 			goto err_out_locked;
@@ -3664,7 +3671,18 @@ int tc_setup_flow_action(struct flow_action *flow_action,
 		} else if (is_tcf_tunnel_release(act)) {
 			entry->id = FLOW_ACTION_TUNNEL_DECAP;
 		} else if (is_tcf_pedit(act)) {
-			for (k = 0; k < tcf_pedit_nkeys(act); k++) {
+			int nkeys = tcf_pedit_nkeys_locked(act);
+
+			/* If the required keys exceed the remaining capacity
+			 * return -ENOSPC to abort the offload and fallback to
+			 * software.
+			 */
+			if (nkeys > flow_action->num_entries - j) {
+				err = -ENOSPC;
+				goto err_out_locked;
+			}
+
+			for (k = 0; k < nkeys; k++) {
 				switch (tcf_pedit_cmd(act, k)) {
 				case TCA_PEDIT_KEY_EX_CMD_SET:
 					entry->id = FLOW_ACTION_MANGLE;
@@ -3777,10 +3795,13 @@ unsigned int tcf_exts_num_actions(struct tcf_exts *exts)
 	int i;
 
 	tcf_exts_for_each_action(i, act, exts) {
-		if (is_tcf_pedit(act))
-			num_acts += tcf_pedit_nkeys(act);
-		else
+		if (is_tcf_pedit(act)) {
+			spin_lock_bh(&act->tcfa_lock);
+			num_acts += tcf_pedit_nkeys_locked(act);
+			spin_unlock_bh(&act->tcfa_lock);
+		} else {
 			num_acts++;
+		}
 	}
 	return num_acts;
 }
