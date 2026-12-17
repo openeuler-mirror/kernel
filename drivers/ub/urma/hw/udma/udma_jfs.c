@@ -116,7 +116,7 @@ static int udma_remap_reserved_va(struct udma_context *ctx, struct udma_hugepage
 					   (uint64_t)page_to_pfn(priv->pages[remapped_num]),
 					   priv->page_size, vma->vm_page_prot);
 		if (ret) {
-			dev_err(dev->dev, "failed to remap PFN, ret=%d.\n", ret);
+			udma_err_rl(dev->dev, "failed to remap PFN, ret=%d.\n", ret);
 			goto err_remap;
 		}
 	}
@@ -162,8 +162,8 @@ udma_alloc_reserved_priv(struct udma_dev *dev, struct udma_jetty_queue *sq)
 	for (i = 0; i < priv->page_num; i++) {
 		priv->pages[i] = udma_alloc_pages(flag, get_order(priv->page_size));
 		if (priv->pages[i] == NULL) {
-			dev_err(dev->dev, "failed to alloc pages, order=%d.\n",
-				get_order(priv->page_size));
+			udma_err_rl(dev->dev, "failed to alloc pages, order=%d.\n",
+				    get_order(priv->page_size));
 			goto err_alloc_pages;
 		}
 	}

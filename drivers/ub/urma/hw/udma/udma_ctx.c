@@ -92,7 +92,7 @@ static int udma_get_usva_tid(struct udma_dev *dev, struct udma_context *ctx)
 		ctx->tid = UMMU_INVALID_TID;
 		ctx->ummu_dev = ummu_core_alloc_separate_tdev(&opt, &ctx->tid);
 		if (!ctx->ummu_dev) {
-			dev_err(dev->dev, "failed to alloc separate pages USVA device.\n");
+			udma_err_rl(dev->dev, "failed to alloc separate pages USVA device.\n");
 			goto err_alloc_tdev_separated;
 		}
 
@@ -104,13 +104,14 @@ static int udma_get_usva_tid(struct udma_dev *dev, struct udma_context *ctx)
 		} else {
 			ctx->seg_tree = udma_seg_tree_init();
 			if (!ctx->seg_tree) {
-				dev_err(dev->dev, "failed to init segment_range.\n");
+				udma_err_rl(dev->dev, "failed to init segment_range.\n");
 				goto err_segment_range_init;
 			}
 			ret = xa_err(__xa_store(&g_seg_tree_table, ctx->tid,
 						ctx->seg_tree, GFP_ATOMIC));
 			if (ret) {
-				dev_err(dev->dev, "failed to store segment_range, ret=%d.\n", ret);
+				udma_err_rl(dev->dev, "failed to store segment_range, ret=%d.\n",
+					    ret);
 				goto err_segment_range_store;
 			}
 		}
@@ -118,13 +119,13 @@ static int udma_get_usva_tid(struct udma_dev *dev, struct udma_context *ctx)
 	} else {
 		ctx->sva = iommu_sva_bind_device_isolated(dev->dev, ctx->mm, NULL);
 		if (IS_ERR(ctx->sva)) {
-			dev_err(dev->dev, "SVA failed to bind device.\n");
+			udma_err_rl(dev->dev, "SVA failed to bind device.\n");
 			return -EINVAL;
 		}
 
 		ret = ummu_get_tid(dev->dev, ctx->sva, &ctx->tid);
 		if (ret) {
-			dev_err(dev->dev, "failed to get TID, ret = %d.\n", ret);
+			udma_err_rl(dev->dev, "failed to get TID, ret = %d.\n", ret);
 			iommu_sva_unbind_device_isolated(ctx->sva);
 		}
 	}
@@ -158,15 +159,14 @@ struct ubcore_ucontext *udma_alloc_ucontext(struct ubcore_device *ub_dev,
 	ctx->files = current->files;
 	ret = udma_get_usva_tid(dev, ctx);
 	if (ret) {
-		dev_err(dev->dev, "failed to get USVA TID, ret = %d.\n", ret);
+		udma_err_rl(dev->dev, "failed to get USVA TID, ret = %d.\n", ret);
 		goto err_free_ctx;
 	}
 	ctx->dtu_en = dev->dtu_info.u_dtu_enable;
 	ret = udma_set_dtu_va_info(dev, ctx);
-	if (ret) {
-		dev_warn(dev->dev, "Could not set DTU, ret = %d.\n", ret);
+	if (ret)
 		ctx->dtu_en = false;
-	}
+
 	ctx->dev = dev;
 	INIT_LIST_HEAD(&ctx->pgdir_list);
 	mutex_init(&ctx->pgdir_mutex);
@@ -179,7 +179,7 @@ struct ubcore_ucontext *udma_alloc_ucontext(struct ubcore_device *ub_dev,
 
 	ret = udma_init_ctx_resp(dev, udrv_data, ctx->dtu_en);
 	if (ret) {
-		dev_err(dev->dev, "init context response failed.\n");
+		udma_err_rl(dev->dev, "init context response failed.\n");
 		goto err_init_ctx_resp;
 	}
 
@@ -303,12 +303,15 @@ static int udma_mmap_jetty_dsqe(struct udma_dev *dev, struct ubcore_ucontext *uc
 
 	j_id = get_mmap_idx(vma);
 
+	if (dev->hw_ver == UBASE_HW_VER_K_1)
+		vma->vm_page_prot = pgprot_writecombine(vma->vm_page_prot);
+
 	xa_lock(&dev->jetty_table.xa);
 	sq = xa_load(&dev->jetty_table.xa, j_id);
 	if (!sq) {
 		xa_unlock(&dev->jetty_table.xa);
-		dev_err(dev->dev,
-			"mmap failed, j_id: %llu not exist\n", j_id);
+		udma_err_rl(dev->dev,
+			    "mmap failed, j_id: %llu not exist\n", j_id);
 		return -EINVAL;
 	}
 
@@ -319,8 +322,8 @@ static int udma_mmap_jetty_dsqe(struct udma_dev *dev, struct ubcore_ucontext *uc
 
 	if (jetty_uctx != uctx) {
 		xa_unlock(&dev->jetty_table.xa);
-		dev_err(dev->dev,
-			"mmap failed, j_id: %llu, uctx invalid\n", j_id);
+		udma_err_rl(dev->dev,
+			    "mmap failed, j_id: %llu, uctx invalid\n", j_id);
 		return -EINVAL;
 	}
 	xa_unlock(&dev->jetty_table.xa);
