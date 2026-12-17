@@ -378,9 +378,8 @@ int uburma_mmap(struct file *filp, struct vm_area_struct *vma)
 	int srcu_idx;
 	int ret;
 
-	if (!file || !file->ucontext || !file->ubu_dev ||
-	    atomic_read(&file->release_state) != UBURMA_RELEASE_NONE) {
-		uburma_log_debug_rl("can not find ucontext or file is releasing.\n");
+	if (!file || !file->ubu_dev) {
+		uburma_log_debug_rl("can not find uburma file or device.\n");
 		return -EINVAL;
 	}
 
@@ -395,14 +394,31 @@ int uburma_mmap(struct file *filp, struct vm_area_struct *vma)
 		goto out;
 	}
 
+	/*
+	 * We hold mmap_lock here. Teardown can take mmap_lock while holding
+	 * ucontext_rwsem for write, so do not wait for the context lock.
+	 */
+	if (!down_read_trylock(&file->ucontext_rwsem)) {
+		ret = -EAGAIN;
+		goto out;
+	}
+
+	if (!file->ucontext ||
+	    atomic_read(&file->release_state) != UBURMA_RELEASE_NONE ||
+	    vma->vm_mm != READ_ONCE(file->ub_mn.mm)) {
+		uburma_log_debug_rl("ucontext unavailable or mmap from a different mm.\n");
+		ret = -EINVAL;
+		goto out_unlock_ucontext;
+	}
+
 	vma->vm_ops = uburma_get_umap_ops();
 	ret = ubc_dev->ops->mmap(file->ucontext, vma);
 	if (ret != 0)
-		goto out;
+		goto out_unlock_ucontext;
 
 	if (!down_read_trylock(&file->cleanup_rwsem)) {
 		ret = -EAGAIN;
-		goto out;
+		goto out_unlock_ucontext;
 	}
 	priv = kzalloc(sizeof(*priv), GFP_KERNEL);
 	if (!priv) {
@@ -413,6 +429,8 @@ int uburma_mmap(struct file *filp, struct vm_area_struct *vma)
 
 unlock_read:
 	up_read(&file->cleanup_rwsem);
+out_unlock_ucontext:
+	up_read(&file->ucontext_rwsem);
 out:
 	srcu_read_unlock(&ubu_dev->ubc_dev_srcu, srcu_idx);
 	uburma_cmd_dec(ubu_dev);
