@@ -144,10 +144,10 @@ static int ubmempfd_do_iommu_map(struct iommu_domain *domain, struct ubm_request
 
 err:
 	vfree(pages);
-	if (uba_start - req->uba != req->size) {
+	if (ret && uba_start != req->uba) {
 		pr_err("iommu map size match failed expect size = %llu, mapped size = %llu, ret %d.\n",
 		       req->size, uba_start - req->uba, ret);
-		iommu_unmap(domain, uba_start, uba_start - req->uba);
+		iommu_unmap(domain, req->uba, uba_start - req->uba);
 	}
 
 	return ret;
