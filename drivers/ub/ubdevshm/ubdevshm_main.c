@@ -20,7 +20,10 @@
 #include <linux/kthread.h>
 #include <linux/sched/task.h>
 #include <linux/version.h>
+#include <linux/printk.h>
+#include <linux/ratelimit.h>
 #include <ub/ubdevshm/ubdevshm.h>
+
 #include "ubdevshm_attr.h"
 #include "ubdevshm_main.h"
 #include "ubdevshm_uba_record.h"
@@ -169,11 +172,11 @@ EXPORT_SYMBOL_GPL(ubdevshm_unregister_ops);
 
 #define fill_role_info(role, task)	\
 ({						\
-	role.tgid = task_tgid_nr_ns(task, &init_pid_ns); \
-	role.aux = task->group_leader->start_time; \
-	role.lite = false; \
-	get_task_comm(role.name, task); \
-	&role; \
+	(role).tgid = task_tgid_nr_ns((task), &init_pid_ns); \
+	(role).aux = (task)->group_leader->start_time; \
+	(role).lite = false; \
+	get_task_comm((role).name, (task)); \
+	&(role); \
 })
 
 static void set_role(struct role_info *role, struct task_struct *task)
@@ -922,8 +925,8 @@ static int find_get_shm_container_access_ctx(struct access_ctx *ctx, struct mem_
 	if (!ctx) { // simple mode
 		cntr = find_get_shm_container(is_same_role_task, current);
 		if (!cntr) {
-			pr_err("find cntr failed in acquire uba: current tgid:%d, start_time: %llx\n",
-				current->tgid, current->group_leader->start_time);
+			pr_debug_ratelimited("find cntr failed in acquire uba: current tgid:%d, start_time: %llx\n",
+				 current->tgid, current->group_leader->start_time);
 			return -ENOENT;
 		}
 
