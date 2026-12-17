@@ -3906,7 +3906,7 @@ static int virtcca_mig_src_get_key(struct virtcca_tmi_cmd *cmd)
 		return -EINVAL;
 	}
 
-	key_info = kmalloc(sizeof(struct mig_host_key_info), GFP_KERNEL);
+	key_info = kzalloc(sizeof(struct mig_host_key_info), GFP_KERNEL);
 	if (!key_info)
 		return -ENOMEM;
 
@@ -4291,7 +4291,7 @@ static int virtcca_tmi_ioctl(unsigned long arg)
 
 	if (virtcca_migcvm_enabled &&
 		tmi_cmd.id >= VIRTCCA_TMI_GET_NOTIFY &&
-		tmi_cmd.id <= VIRTCCA_GET_DSTVM_RD) {
+		tmi_cmd.id <= VIRTCCA_SET_MIG_KEY) {
 		pr_err("migcvm is running, host mig agent is disabled!");
 		ret = -EINVAL;
 		goto out;
