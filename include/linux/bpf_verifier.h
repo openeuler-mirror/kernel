@@ -644,8 +644,7 @@ struct bpf_subprog_info {
 	KABI_FILL_HOLE(bool changes_pkt_data)
 	KABI_FILL_HOLE(bool is_cb)
 
-	bool might_sleep;
-	KABI_RESERVE(1)
+	KABI_USE(1, bool might_sleep)
 	KABI_RESERVE(2)
 	KABI_RESERVE(3)
 	KABI_RESERVE(4)
