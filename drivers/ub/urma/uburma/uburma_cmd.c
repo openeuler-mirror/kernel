@@ -3903,6 +3903,8 @@ static int uburma_cmd_bind_jetty_ex(struct ubcore_device *ubc_dev,
 	struct uburma_uobj *tjetty_uobj;
 	struct uburma_uobj *jetty_uobj;
 	struct ubcore_tjetty *tjetty;
+	struct ubcore_jetty *jetty;
+	bool invalid_reentry;
 	int ret;
 
 	UBCORE_PERF_TRACE_BEGIN(PERF_URMA_CMD_BIND_JETTY_EX);
@@ -3928,10 +3930,11 @@ static int uburma_cmd_bind_jetty_ex(struct ubcore_device *ubc_dev,
 	active_tp_cfg.tp_attr.rx_psn = arg.in.rx_psn;
 	fill_udata(&udata, file->ucontext, &arg.udata);
 
+	jetty = jetty_uobj->object;
 	tjetty = (struct ubcore_tjetty *)tjetty_uobj->object;
 	if (memcmp(&active_tp_cfg, &empty_cfg, sizeof(active_tp_cfg)) == 0) {
 		uburma_log_info_rl("tp_handle is null, exec ubcore_bind_jetty");
-		ret = ubcore_bind_jetty(jetty_uobj->object, tjetty, &udata);
+		ret = ubcore_bind_jetty(jetty, tjetty, &udata);
 	} else {
 		uburma_log_info_rl("tp_handle is null, exec ubcore_bind_jetty_ex");
 		/* Similar to uburma_jetty_ex, but bind only for RC and share_tp is 0.
@@ -3939,6 +3942,19 @@ static int uburma_cmd_bind_jetty_ex(struct ubcore_device *ubc_dev,
 		   ubcore's failure rollback. */
 		if (uburma_vtpn_need_to_transfer(ubc_dev, tjetty->cfg.trans_mode,
 						 tjetty->cfg.flag, true)) {
+			/* A reentrant bind cannot take ownership of another VTPN. */
+			if (jetty->remote_jetty == tjetty) {
+				mutex_lock(&tjetty->lock);
+				invalid_reentry = !tjetty->vtpn ||
+					tjetty->vtpn->tp_handle != active_tp_cfg.tp_handle.value;
+				mutex_unlock(&tjetty->lock);
+				if (invalid_reentry) {
+					uburma_log_err_rl("Invalid tp_handle on rebind.\n");
+					ret = -EINVAL;
+					goto out;
+				}
+			}
+
 			ret = uburma_tpid_uobj_transfer(ubc_dev, file,
 						      active_tp_cfg.tp_handle.value);
 			if (ret != 0) {
@@ -3950,8 +3966,7 @@ static int uburma_cmd_bind_jetty_ex(struct ubcore_device *ubc_dev,
 				return ret;
 			}
 		}
-		ret = ubcore_bind_jetty_ex(jetty_uobj->object, tjetty, &active_tp_cfg,
-			   &udata);
+		ret = ubcore_bind_jetty_ex(jetty, tjetty, &active_tp_cfg, &udata);
 	}
 	if (ret != 0) {
 		uburma_log_err_rl("bind jetty failed, ret: %d.\n", ret);
@@ -3960,12 +3975,14 @@ static int uburma_cmd_bind_jetty_ex(struct ubcore_device *ubc_dev,
 		return ret;
 	}
 
+	mutex_lock(&tjetty->lock);
 	if (tjetty->vtpn)
 		arg.out.tpn = tjetty->vtpn->vtpn;
 	else if (tjetty->tp)
 		arg.out.tpn = tjetty->tp->tpn;
 	else
 		arg.out.tpn = UBURMA_INVALID_TPN;
+	mutex_unlock(&tjetty->lock);
 
 	uburma_tjetty = (struct uburma_tjetty_uobj *)(tjetty_uobj);
 	uburma_tjetty->jetty_uobj = (struct uburma_jetty_uobj *)jetty_uobj;
@@ -3975,6 +3992,7 @@ static int uburma_cmd_bind_jetty_ex(struct ubcore_device *ubc_dev,
 			uburma_tjetty->jetty_uobj = NULL;
 	}
 
+out:
 	uburma_put_jetty_tjetty_objs(jetty_uobj, tjetty_uobj);
 	UBCORE_PERF_TRACE_END(PERF_URMA_CMD_BIND_JETTY_EX);
 	return ret;
