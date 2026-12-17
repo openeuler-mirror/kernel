@@ -107,6 +107,12 @@ accepted prefix. Harvest events and retry.
 One memory registration call accepts 1 to 8192 ranges. One device file
 holds at most 65536 registered ranges.
 
+### Data readiness
+
+The caller must ensure that the target file range has already been
+written before submitting an `NDS_IO_OP_PREAD`. Reading a hole or an
+unwritten extent fails with `-EFAULT`.
+
 ## Building and loading
 
 Build the module with the kernel:
