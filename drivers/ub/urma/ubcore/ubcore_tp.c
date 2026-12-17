@@ -244,6 +244,9 @@ static int ubcore_get_tp_list_from_ops(struct ubcore_device *dev,
 	uint32_t group_idx;
 	struct ubcore_tp_info *temp_buf = NULL;
 
+	if (!dev || !dev->ops || !dev->ops->get_tp_list)
+		return -EOPNOTSUPP;
+
 	if (find_tp == NULL) {
 		ubcore_log_err_rl("tpid_list find_tp out param is null.\n");
 		return -EINVAL;
@@ -360,6 +363,9 @@ int ubcore_get_tp_list(struct ubcore_device *dev, struct ubcore_get_tp_cfg *cfg,
 	uint32_t actual_total_tp_cnt = 0;
 	struct ubcore_tpid_cfg tpid_cfg = { 0 };
 	union ubcore_tp_handle tp_handle;
+
+	if (!ubcore_have_tp_ctrlplane_ops(dev))
+		return -EOPNOTSUPP;
 
 	if (validate_get_tp_cfg(cfg) != 0)
 		return -EINVAL;
