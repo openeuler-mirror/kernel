@@ -204,9 +204,8 @@ struct virtcca_mig_dst_host_info {
 };
 
 struct mig_host_key_info {
-	uint8_t msk[32];
-	uint8_t rand_iv[32];
-	uint8_t tag[16];
+	uint64_t rand_iv;
+	uint64_t rd;
 };
 
 /* used for mig agent forwarding data between the secure and non-secure worlds. */
