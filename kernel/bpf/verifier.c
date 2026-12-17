@@ -5499,6 +5499,18 @@ static bool in_rcu_cs(struct bpf_verifier_env *env)
 	       !in_sleepable(env);
 }
 
+/* Is any frame on the current path a callback that runs under RCU? */
+static bool in_rcu_callback(struct bpf_verifier_env *env)
+{
+	struct bpf_verifier_state *state = env->cur_state;
+	int i;
+
+	for (i = 0; i <= state->curframe; i++)
+		if (state->frame[i]->in_rcu_callback_fn)
+			return true;
+	return false;
+}
+
 /* Once GCC supports btf_type_tag the following mechanism will be replaced with tag check */
 BTF_SET_START(rcu_protected_types)
 BTF_ID(struct, prog_test_ref_kfunc)
@@ -9634,7 +9646,8 @@ static int check_func_call(struct bpf_verifier_env *env, struct bpf_insn *insn,
 		}
 
 		if (env->subprog_info[subprog].might_sleep &&
-		    (env->cur_state->active_rcu_lock || !in_sleepable(env))) {
+		    (env->cur_state->active_rcu_lock || !in_sleepable(env) ||
+		     in_rcu_callback(env))) {
 			verbose(env, "global functions that may sleep are not allowed\n"
 				     "in non-sleepable context, i.e., in a RCU read section\n"
 				     "or in a non-sleepable BPF program context\n");
@@ -9752,6 +9765,18 @@ static int set_map_elem_callback_state(struct bpf_verifier_env *env,
 	err = map->ops->map_set_for_each_callback_args(env, caller, callee);
 	if (err)
 		return err;
+
+	switch (map->map_type) {
+	case BPF_MAP_TYPE_HASH:
+	case BPF_MAP_TYPE_PERCPU_HASH:
+	case BPF_MAP_TYPE_LRU_HASH:
+	case BPF_MAP_TYPE_LRU_PERCPU_HASH:
+		/* Hash tables run the callback under rcu_read_lock(). */
+		callee->in_rcu_callback_fn = true;
+		break;
+	default:
+		break;
+	}
 
 	callee->in_callback_fn = true;
 	callee->callback_ret_range = retval_range(0, 1);
@@ -10358,7 +10383,7 @@ static int check_helper_call(struct bpf_verifier_env *env, struct bpf_insn *insn
 		return err;
 	}
 
-	if (env->cur_state->active_rcu_lock) {
+	if (env->cur_state->active_rcu_lock || in_rcu_callback(env)) {
 		if (fn->might_sleep) {
 			verbose(env, "sleepable helper %s#%d in rcu_read_lock region\n",
 				func_id_name(func_id), func_id);
@@ -12290,6 +12315,12 @@ static int check_kfunc_call(struct bpf_verifier_env *env, struct bpf_insn *insn,
 	} else if (rcu_unlock) {
 		verbose(env, "unmatched rcu read unlock (kernel function %s)\n", func_name);
 		return -EINVAL;
+	}
+
+	if (sleepable && in_rcu_callback(env)) {
+		verbose(env, "kernel func %s is sleepable within rcu_read_lock region\n",
+			func_name);
+		return -EACCES;
 	}
 
 	/* In case of release function, we get register number of refcounted
@@ -16912,6 +16943,9 @@ static bool func_states_equal(struct bpf_verifier_env *env, struct bpf_func_stat
 	int i;
 
 	if (old->callback_depth > cur->callback_depth)
+		return false;
+
+	if (old->in_rcu_callback_fn != cur->in_rcu_callback_fn)
 		return false;
 
 	for (i = 0; i < MAX_BPF_REG; i++)
