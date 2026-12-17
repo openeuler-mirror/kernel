@@ -487,18 +487,18 @@ static int uburma_cmd_create_jfs(struct ubcore_device *ubc_dev,
 	cfg.jfc = jfc_uobj->object;
 	fill_udata(&udata, file->ucontext, &arg.udata);
 
+	/* Hold JFAE before publishing the JFS event callback. */
+	ret = uburma_get_jfae(file);
+	if (ret != 0)
+		goto err_put_jfc;
+
 	jfs = ubcore_create_jfs(ubc_dev, &cfg, uburma_jfs_event_cb, &udata);
 	if (IS_ERR_OR_NULL(jfs)) {
 		ret = IS_ERR(jfs) ? PTR_ERR(jfs) : -EINVAL;
-		goto err_put_jfc;
+		goto err_release_events;
 	}
 	jfs_uobj->uobj.object = jfs;
 	jfs->urma_jfs = arg.in.urma_jfs;
-
-	/* Do not release jfae fd until jfs is destroyed */
-	ret = uburma_get_jfae(file);
-	if (ret != 0)
-		goto err_delete_jfs;
 
 	arg.out.id = jfs->jfs_id.id;
 	arg.out.depth = jfs->jfs_cfg.depth;
@@ -509,20 +509,20 @@ static int uburma_cmd_create_jfs(struct ubcore_device *ubc_dev,
 
 	ret = uburma_tlv_append(hdr, (void *)&arg);
 	if (ret != 0)
-		goto err_put_jfae;
+		goto err_delete_jfs;
 
 	uobj_put_read(jfc_uobj);
 	uobj_alloc_commit(&jfs_uobj->uobj);
 	UBCORE_PERF_TRACE_END(PERF_URMA_CMD_CREATE_JFS);
 	return 0;
 
-err_put_jfae:
-	uburma_put_jfae(file);
 err_delete_jfs:
 	if (ubcore_delete_jfs(jfs) != 0) {
 		rcu_assign_pointer(jfs->jfs_cfg.jfs_context, NULL);
 		synchronize_rcu();
 	}
+err_release_events:
+	uburma_release_async_event(file, &jfs_uobj->async_event_list);
 err_put_jfc:
 	uobj_put_read(jfc_uobj);
 err_alloc_abort:
