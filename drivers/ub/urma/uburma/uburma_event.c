@@ -1027,6 +1027,11 @@ struct uburma_notifier_uobj *uburma_get_notifier_uobj(int fd,
 		uburma_log_err_rl("get notifier uobj fail with fd %d\n", fd);
 		return (void *)uobj;
 	}
+	/* Flush resolves pending handles in the notifier owner's IDR. */
+	if (uobj->ufile != ufile) {
+		uobj_put_read(uobj);
+		return ERR_PTR(-EINVAL);
+	}
 
 	notifier = container_of(uobj, struct uburma_notifier_uobj, uobj);
 	uobj_get(uobj); // To keep the event file until notifier destroy.
