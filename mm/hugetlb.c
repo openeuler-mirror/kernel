@@ -7136,15 +7136,11 @@ struct page *hugetlb_follow_page_mask(struct vm_area_struct *vma,
 		/*
 		 * Note that page may be a sub-page, and with vmemmap
 		 * optimizations the page struct may be read only.
-		 * try_grab_page() will increase the ref count on the
-		 * head page, so this will be OK.
-		 *
-		 * try_grab_page() should always be able to get the page here,
-		 * because we hold the ptl lock and have verified pte_present().
+		 * try_grab_folio() updates the head page and can fail if
+		 * the folio has reached its reference count limit.
 		 */
 		ret = try_grab_folio(page_folio(page), 1, flags);
-
-		if (WARN_ON_ONCE(ret)) {
+		if (unlikely(ret)) {
 			page = ERR_PTR(ret);
 			goto out;
 		}
