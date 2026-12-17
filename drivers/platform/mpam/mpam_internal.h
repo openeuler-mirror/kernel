@@ -27,6 +27,11 @@ DECLARE_STATIC_KEY_FALSE(mpam_enabled);
  */
 #define MPAM_RESTRL_EVT_CONFIG_VALID	(READS_TO_LOCAL_MEM | NON_TEMP_WRITE_TO_LOCAL_MEM)
 
+/* Values for the HISI workaround */
+extern u16 hisi_config_cpbm_wd;
+extern u16 hisi_hardware_cpbm_wd;
+extern u32 hisi_valid_cpbm_mask;
+
 static inline bool mpam_is_enabled(void)
 {
 	return static_branch_likely(&mpam_enabled);
@@ -63,6 +68,8 @@ struct mpam_msc
 	u8			pmg_max;
 	unsigned long		ris_idxs[128 / BITS_PER_LONG];
 	u32			ris_max;
+	u32			iidr;
+	u16			quirks;
 
 	/* mpam_msc_ris of this component */
 	struct list_head	ris;
@@ -144,6 +151,35 @@ static inline void mpam_clear_feature(enum mpam_device_features feat,
 	*supported &= ~(1<<feat);
 }
 
+/* Workaround bits for msc->quirks */
+enum mpam_device_quirks {
+	HISI_SHRINK_PMG_MAX,
+	HISI_EXPAND_CPBM_WD,
+	HISI_SHRINK_MIN_CBM,
+	HISI_CSU_WORKAROUND,
+	HISI_EXPAND_LLC_GRAN,
+	HISI_SKIP_MBM_OVERFLOW,
+	MPAM_QUIRK_LAST
+};
+
+#define mpam_has_quirk(_quirk, x)	(1 << (_quirk) & (x)->quirks)
+#define mpam_set_quirk(_quirk, x)	((x)->quirks |= (1 << (_quirk)))
+
+struct mpam_quirk {
+	int (*init)(struct mpam_msc *msc, const struct mpam_quirk *quirk);
+
+	u32 iidr;
+	u32 iidr_mask;
+
+	struct acpi_platform_list *plat;
+	enum mpam_device_quirks workaround;
+};
+
+#define MPAM_IIDR_MATCH_ONE	(FIELD_PREP_CONST(MPAMF_IIDR_PRODUCTID,   0xfff) | \
+				 FIELD_PREP_CONST(MPAMF_IIDR_VARIANT,     0xf)	 | \
+				 FIELD_PREP_CONST(MPAMF_IIDR_REVISION,    0xf)	 | \
+				 FIELD_PREP_CONST(MPAMF_IIDR_IMPLEMENTER, 0xfff))
+
 struct mpam_class
 {
 	/* mpam_components in this class */
@@ -153,6 +189,7 @@ struct mpam_class
 
 	struct mpam_props	props;
 	u32			nrdy_usec;
+	u16			quirks;
 	u8			level;
 	enum mpam_class_types	type;
 
@@ -241,6 +278,10 @@ struct msmon_mbwu_state {
 	u64		correction;
 };
 
+struct msmon_csu_state {
+	bool		reset_on_next_read;
+};
+
 struct mpam_msc_ris {
 	u8			ris_idx;
 	u64			idr;
@@ -263,6 +304,7 @@ struct mpam_msc_ris {
 
 	/* msmon mbwu configuration is preserved over reset */
 	struct msmon_mbwu_state	*mbwu_state;
+	struct msmon_csu_state	*csu_state;
 
 	struct dentry		*debugfs;
 };
@@ -339,10 +381,6 @@ int mpam_resctrl_offline_cpu(unsigned int cpu);
 
 int mpam_resctrl_setup(void);
 void mpam_resctrl_exit(void);
-
-u16 mpam_cpbm_wd_hisi_workaround(u16 cpbm_wd, enum mpam_device_features feat, u8 cache_level);
-bool mpam_cpbm_hisi_check_invalid(struct rdt_resource *r, unsigned long val);
-u32 mpam_min_cbm_bits(enum resctrl_res_level rid);
 
 /*
  * MPAM MSCs have the following register layout. See:
@@ -462,8 +500,8 @@ u32 mpam_min_cbm_bits(enum resctrl_res_level rid);
 #define MPAMF_IIDR_PRODUCTID_SHIFT	20
 #define MPAMF_IIDR_VARIANT      GENMASK(19, 16)
 #define MPAMF_IIDR_VARIANT_SHIFT	16
-#define MPAMF_IIDR_REVISON      GENMASK(15, 12)
-#define MPAMF_IIDR_REVISON_SHIFT	12
+#define MPAMF_IIDR_REVISION      GENMASK(15, 12)
+#define MPAMF_IIDR_REVISION_SHIFT	12
 #define MPAMF_IIDR_IMPLEMENTER  GENMASK(11, 0)
 #define MPAMF_IIDR_IMPLEMENTER_SHIFT	0
 

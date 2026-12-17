@@ -2692,7 +2692,7 @@ void resctrl_setup_dom_overflow(struct rdt_resource *r)
 	struct rdt_domain *d;
 
 	if (resctrl_arch_is_mbm_enabled(r->rid) &&
-	    resctrl_arch_would_mbm_overflow()) {
+	    resctrl_arch_would_mbm_overflow(r)) {
 		list_for_each_entry(d, &r->domains, list)
 			mbm_setup_overflow_handler(d, MBM_OVERFLOW_INTERVAL,
 						   RESCTRL_PICK_ANY_CPU);
@@ -4049,6 +4049,22 @@ static void domain_destroy_mon_state(struct rdt_domain *d)
 
 void resctrl_offline_domain(struct rdt_resource *r, struct rdt_domain *d)
 {
+	/*
+	 * Called by architecture under CPU hotplug lock as it prepares to remove
+	 * the domain which is guaranteed to be accessible here.
+	 * The domain has been unlinked from the RCU list and a grace period
+	 * has elapsed, so no new worker can be scheduled. Drain any worker that
+	 * is in flight or pending before letting architecture proceed to free
+	 * the domain that has the workers' struct delayed_work embedded.
+	 * Do so before taking rdtgroup_mutex since the workers also acquire it.
+	 */
+	if (r->mon_capable) {
+		if (resctrl_arch_is_mbm_enabled(r->rid) && resctrl_arch_would_mbm_overflow(r))
+			cancel_delayed_work_sync(&d->mbm_over);
+		if (resctrl_arch_is_llc_occupancy_enabled() && has_busy_rmid(d))
+			cancel_delayed_work_sync(&d->cqm_limbo);
+	}
+
 	mutex_lock(&rdtgroup_mutex);
 
 	if (supports_mba_mbps() && r->rid == RDT_RESOURCE_MBA)
@@ -4064,8 +4080,6 @@ void resctrl_offline_domain(struct rdt_resource *r, struct rdt_domain *d)
 	if (resctrl_mounted && resctrl_arch_mon_capable())
 		rmdir_mondata_subdir_allrdtgrp(r, d->id);
 
-	if (resctrl_arch_is_mbm_enabled(r->rid) && resctrl_arch_would_mbm_overflow())
-		cancel_delayed_work(&d->mbm_over);
 	if (resctrl_arch_is_llc_occupancy_enabled() && has_busy_rmid(d)) {
 		/*
 		 * When a package is going down, forcefully
@@ -4076,7 +4090,6 @@ void resctrl_offline_domain(struct rdt_resource *r, struct rdt_domain *d)
 		 * package never comes back.
 		 */
 		__check_limbo(d, true);
-		cancel_delayed_work(&d->cqm_limbo);
 	}
 
 	domain_destroy_mon_state(d);
@@ -4135,7 +4148,7 @@ int resctrl_online_domain(struct rdt_resource *r, struct rdt_domain *d)
 	if (err)
 		goto out_unlock;
 
-	if (resctrl_arch_is_mbm_enabled(r->rid) && resctrl_arch_would_mbm_overflow()) {
+	if (resctrl_arch_is_mbm_enabled(r->rid) && resctrl_arch_would_mbm_overflow(r)) {
 		INIT_DELAYED_WORK(&d->mbm_over, mbm_handle_overflow);
 		mbm_setup_overflow_handler(d, MBM_OVERFLOW_INTERVAL,
 					   RESCTRL_PICK_ANY_CPU);
@@ -4186,8 +4199,10 @@ void resctrl_setup_dom_overflow_exclude_cpu(struct rdt_resource *r,
 
 	if (resctrl_arch_is_mbm_enabled(r->rid) &&
 	    exclude_cpu == d->mbm_work_cpu &&
-	    resctrl_arch_would_mbm_overflow()) {
-		cancel_delayed_work(&d->mbm_over);
+	    resctrl_arch_would_mbm_overflow(r)) {
+		mutex_unlock(&rdtgroup_mutex);
+		cancel_delayed_work_sync(&d->mbm_over);
+		mutex_lock(&rdtgroup_mutex);
 		mbm_setup_overflow_handler(d, 0, exclude_cpu);
 	}
 }
@@ -4213,7 +4228,9 @@ void resctrl_offline_cpu(unsigned int cpu)
 	if (d) {
 		if (resctrl_arch_is_llc_occupancy_enabled() &&
 		    cpu == d->cqm_work_cpu && has_busy_rmid(d)) {
-			cancel_delayed_work(&d->cqm_limbo);
+			mutex_unlock(&rdtgroup_mutex);
+			cancel_delayed_work_sync(&d->cqm_limbo);
+			mutex_lock(&rdtgroup_mutex);
 			cqm_setup_limbo_handler(d, 0, cpu);
 		}
 	}

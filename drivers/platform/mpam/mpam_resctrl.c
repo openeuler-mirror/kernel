@@ -553,6 +553,15 @@ static bool mpam_skip_check_l2_overflow(struct mpam_component *comp,
 	return ret;
 }
 
+bool resctrl_arch_would_mbm_overflow(struct rdt_resource *r)
+{
+	struct mpam_resctrl_res *res;
+
+	res = container_of(r, struct mpam_resctrl_res, resctrl_res);
+
+	return !mpam_has_quirk(HISI_SKIP_MBM_OVERFLOW, res->class);
+}
+
 int resctrl_arch_rmid_read(struct rdt_resource	*r, struct rdt_domain *d,
 			   u32 closid, u32 rmid, enum resctrl_event_id eventid,
 			   u64 *val, void *arch_mon_ctx)
@@ -880,42 +889,46 @@ static u16 percent_to_mbw_max(u32 pc, u8 wd)
 	return value;
 }
 
-static u16 percent_to_ca_max(u32 pc, u8 wd)
+static u16 percent_to_ca_max(u32 pc, u8 wd, struct mpam_class *class)
 {
 	struct rdt_resource *l3 = resctrl_arch_get_resource(RDT_RESOURCE_L3);
 	u32 valid_max, ca_max;
 
-	if (read_cpuid_implementor() != ARM_CPU_IMP_HISI)
-		return percent_to_mbw_max(pc, wd);
+	if (mpam_has_quirk(HISI_EXPAND_LLC_GRAN, class)) {
+		valid_max = l3->cache.cbm_len;
 
-	valid_max = mpam_cpbm_wd_hisi_workaround(l3->cache.cbm_len,
-						 mpam_feat_ccap_part,
-						 l3->cache_level);
+		if (mpam_has_quirk(HISI_EXPAND_CPBM_WD, class))
+			valid_max = hisi_hardware_cpbm_wd;
 
-	if (pc >= MAX_MBA_BW)
-		return valid_max << (16 - wd);
+		if (pc >= MAX_MBA_BW)
+			return valid_max << (16 - wd);
 
-	ca_max = DIV_ROUND_UP(pc * valid_max, 100);
-	return ca_max << (16 - wd);
+		ca_max = DIV_ROUND_UP(pc * valid_max, 100);
+		return ca_max << (16 - wd);
+	}
+
+	return percent_to_mbw_max(pc, wd);
 }
 
-static u16 ca_max_to_percent(u16 ca_max, u8 wd)
+static u16 ca_max_to_percent(u16 ca_max, u8 wd, struct mpam_class *class)
 {
 	struct rdt_resource *l3 = resctrl_arch_get_resource(RDT_RESOURCE_L3);
 	u32 valid_max;
 
-	if (read_cpuid_implementor() != ARM_CPU_IMP_HISI)
-		return mbw_max_to_percent(ca_max, wd);
+	if (mpam_has_quirk(HISI_EXPAND_LLC_GRAN, class)) {
+		valid_max = l3->cache.cbm_len;
 
-	valid_max = mpam_cpbm_wd_hisi_workaround(l3->cache.cbm_len,
-						 mpam_feat_ccap_part,
-						 l3->cache_level);
+		if (mpam_has_quirk(HISI_EXPAND_CPBM_WD, class))
+			valid_max = hisi_hardware_cpbm_wd;
 
-	ca_max = ca_max >> (16 - wd);
-	if (ca_max >= valid_max)
-		return MAX_MBA_BW;
+		ca_max = ca_max >> (16 - wd);
+		if (ca_max >= valid_max)
+			return MAX_MBA_BW;
 
-	return (ca_max * 100) / valid_max;
+		return (ca_max * 100) / valid_max;
+	}
+
+	return mbw_max_to_percent(ca_max, wd);
 }
 
 /* Test whether we can export MPAM_CLASS_CACHE:{2,3}? */
@@ -1136,18 +1149,16 @@ void resctrl_arch_reset_rmid_all(struct rdt_resource *r, struct rdt_domain *d)
 	mpam_msmon_reset_all_mbwu(dom->comp);
 }
 
-static void mpam_llc_gran_hisi_workaround(struct rdt_resource *r)
+static void mpam_llc_gran_workaround(struct rdt_resource *r, struct mpam_class *class)
 {
 	unsigned int cbm_len;
 
-	if (read_cpuid_implementor() != ARM_CPU_IMP_HISI)
-		return;
+	if (mpam_has_quirk(HISI_EXPAND_LLC_GRAN, class)) {
+		cbm_len = resctrl_arch_get_resource(RDT_RESOURCE_L3)->cache.cbm_len;
+		r->membw.bw_gran = max(100 / cbm_len, 1);
+	}
 
-	if (r->fflags != RFTYPE_RES_CACHE || r->cache_level != 3)
-		return;
-
-	cbm_len = resctrl_arch_get_resource(RDT_RESOURCE_L3)->cache.cbm_len;
-	r->membw.bw_gran = max(100 / cbm_len, 1);
+	return;
 }
 
 static int mpam_resctrl_resource_init(struct mpam_resctrl_res *res)
@@ -1157,24 +1168,32 @@ static int mpam_resctrl_resource_init(struct mpam_resctrl_res *res)
 	struct rdt_resource *r = &res->resctrl_res;
 	bool has_mbwu = class_has_usable_mbwu(class);
 	bool has_csu = cache_has_usable_csu(class);
+	u16 cpbm_wd;
 
 	/* Is this one of the two well-known caches? */
 	switch (res->resctrl_res.rid) {
 	case RDT_RESOURCE_L2:
 	case RDT_RESOURCE_L3:
+		cpbm_wd = class->props.cpbm_wd;
+		if (mpam_has_quirk(HISI_EXPAND_CPBM_WD, class))
+			cpbm_wd = hisi_config_cpbm_wd;
 		/* TODO: Scaling is not yet supported */
-		r->cache.cbm_len = class->props.cpbm_wd;
+		r->cache.cbm_len = cpbm_wd;
 		r->cache.arch_has_sparse_bitmasks = true;
 
 		/* mpam_devices will reject empty bitmaps */
-		r->cache.min_cbm_bits = mpam_min_cbm_bits(res->resctrl_res.rid);
+		r->cache.min_cbm_bits = 1;
+
+		/* HIP13 supports disabling L2 cache entirely by setting CPBM to zero */
+		if (mpam_has_quirk(HISI_SHRINK_MIN_CBM, class))
+			r->cache.min_cbm_bits = 0;
 
 		/* TODO: kill these properties off as they are derivatives */
 		r->format_str = "%d=%0*x";
 		r->schema_fmt = RESCTRL_SCHEMA_BITMAP;
 		r->fflags = RFTYPE_RES_CACHE;
-		r->default_ctrl = BIT_MASK(class->props.cpbm_wd) - 1;
-		r->data_width = (class->props.cpbm_wd + 3) / 4;
+		r->default_ctrl = BIT_MASK(cpbm_wd) - 1;
+		r->data_width = (cpbm_wd + 3) / 4;
 		r->cache_level = class->level;
 
 		/*
@@ -1267,7 +1286,7 @@ static int mpam_resctrl_resource_init(struct mpam_resctrl_res *res)
 
 		r->membw.min_bw = 1;
 		r->membw.bw_gran = max(100 / (1 << cprops->cmax_wd), 1);
-		mpam_llc_gran_hisi_workaround(r);
+		mpam_llc_gran_workaround(r, class);
 		break;
 
 	case RDT_RESOURCE_L3_MIN:
@@ -1285,7 +1304,7 @@ static int mpam_resctrl_resource_init(struct mpam_resctrl_res *res)
 
 		r->membw.min_bw = 0;
 		r->membw.bw_gran = max(100 / (1 << cprops->cmax_wd), 1);
-		mpam_llc_gran_hisi_workaround(r);
+		mpam_llc_gran_workaround(r, class);
 		break;
 
 	case RDT_RESOURCE_MB_MIN:
@@ -1653,9 +1672,9 @@ u32 resctrl_arch_get_config(struct rdt_resource *r, struct rdt_domain *d,
 		/* TODO: Scaling is not yet supported */
 		return cfg->cpbm;
 	case mpam_feat_ccap_part:
-		return ca_max_to_percent(cfg->cmax, cprops->cmax_wd);
+		return ca_max_to_percent(cfg->cmax, cprops->cmax_wd, res->class);
 	case mpam_feat_cmin:
-		return ca_max_to_percent(cfg->cmin, cprops->cmax_wd);
+		return ca_max_to_percent(cfg->cmin, cprops->cmax_wd, res->class);
 	case mpam_feat_intpri_part:
 		return cfg->intpri;
 	case mpam_feat_mbw_part:
@@ -1709,7 +1728,8 @@ int resctrl_arch_update_one(struct rdt_resource *r, struct rdt_domain *d,
 	switch (r->rid) {
 	case RDT_RESOURCE_L2:
 	case RDT_RESOURCE_L3:
-		if (mpam_cpbm_hisi_check_invalid(r, cfg_val))
+		if (mpam_has_quirk(HISI_EXPAND_CPBM_WD, res->class) &&
+		    !(cfg_val & hisi_valid_cpbm_mask))
 			return -EINVAL;
 
 		/* TODO: Scaling is not yet supported */
@@ -1718,12 +1738,12 @@ int resctrl_arch_update_one(struct rdt_resource *r, struct rdt_domain *d,
 		break;
 	case RDT_RESOURCE_L2_MAX:
 	case RDT_RESOURCE_L3_MAX:
-		cfg.cmax = percent_to_ca_max(cfg_val, cprops->cmax_wd);
+		cfg.cmax = percent_to_ca_max(cfg_val, cprops->cmax_wd, res->class);
 		mpam_set_feature(mpam_feat_ccap_part, &cfg);
 		break;
 	case RDT_RESOURCE_L2_MIN:
 	case RDT_RESOURCE_L3_MIN:
-		cfg.cmin = percent_to_ca_max(cfg_val, cprops->cmax_wd);
+		cfg.cmin = percent_to_ca_max(cfg_val, cprops->cmax_wd, res->class);
 		mpam_set_feature(mpam_feat_cmin, &cfg);
 		break;
 	case RDT_RESOURCE_L2_PRI:
@@ -1980,8 +2000,10 @@ int mpam_resctrl_offline_cpu(unsigned int cpu)
 		if (!cpumask_empty(&d->cpu_mask))
 			continue;
 
+		list_del_rcu(&d->list);
+		synchronize_rcu();
 		resctrl_offline_domain(&res->resctrl_res, &dom->resctrl_dom);
-		list_del(&d->list);
+
 		kfree(dom);
 	}
 

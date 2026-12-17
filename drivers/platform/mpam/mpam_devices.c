@@ -11,6 +11,7 @@
 #include <linux/cacheinfo.h>
 #include <linux/cpu.h>
 #include <linux/cpumask.h>
+#include <linux/delay.h>
 #include <linux/device.h>
 #include <linux/errno.h>
 #include <linux/gfp.h>
@@ -92,21 +93,20 @@ static DECLARE_WORK(mpam_broken_work, &mpam_disable);
  */
 LIST_HEAD(mpam_classes);
 
-static const struct midr_range hip12_cpus[] = {
-	MIDR_ALL_VERSIONS(MIDR_HISI_HIP12),
-	{ /* sentinel */ }
-};
-
-static const struct midr_range hip13_cpus[] = {
-	MIDR_ALL_VERSIONS(MIDR_HISI_HIP13),
-	{ /* sentinel */ }
-};
-
-static const struct midr_range hisi_cpus[] = {
-	MIDR_ALL_VERSIONS(MIDR_HISI_HIP12),
-	MIDR_ALL_VERSIONS(MIDR_HISI_HIP13),
-	{ /* sentinel */ }
-};
+/* Values for the HISI workaround */
+#define HIP09_ACPI_PLAT  { "HISI  ", "HIP09   ", 0, ACPI_SIG_MPAM, all_versions }
+#define HIP09A_ACPI_PLAT { "HISI  ", "HIP09A  ", 0, ACPI_SIG_MPAM, all_versions }
+#define HIP10_ACPI_PLAT  { "HISI  ", "HIP10   ", 0, ACPI_SIG_MPAM, all_versions }
+#define HIP10A_ACPI_PLAT { "HISI  ", "HIP10A  ", 0, ACPI_SIG_MPAM, all_versions }
+#define HIP10B_ACPI_PLAT { "HISI  ", "HIP10B  ", 0, ACPI_SIG_MPAM, all_versions }
+#define HIP10C_ACPI_PLAT { "HISI  ", "HIP10C  ", 0, ACPI_SIG_MPAM, all_versions }
+#define HIP10D_ACPI_PLAT { "HISI  ", "HIP10D  ", 0, ACPI_SIG_MPAM, all_versions }
+#define HIP12_ACPI_PLAT  { "HISI  ", "HIP12   ", 0, ACPI_SIG_MPAM, all_versions }
+#define HIP12B_ACPI_PLAT { "HISI  ", "HIP12B  ", 0, ACPI_SIG_MPAM, all_versions }
+#define HIP13_ACPI_PLAT  { "HISI  ", "HIP13   ", 0, ACPI_SIG_MPAM, all_versions }
+u16 hisi_config_cpbm_wd;
+u16 hisi_hardware_cpbm_wd;
+u32 hisi_valid_cpbm_mask;
 
 static u32 __mpam_read_reg(struct mpam_msc *msc, u16 reg)
 {
@@ -613,21 +613,158 @@ static struct mpam_msc_ris *mpam_get_or_create_ris(struct mpam_msc *msc,
 	return found;
 }
 
-u16 mpam_cpbm_wd_hisi_workaround(u16 cpbm_wd, enum mpam_device_features feat,
-				 u8 cache_level)
+static int mpam_enable_quirk_hisi_cpbm_wd(struct mpam_msc *msc, const struct mpam_quirk *quirk)
 {
-	if (cache_level != 3)
-		return cpbm_wd;
+	struct mpam_msc_ris *ris;
 
-	if (is_midr_in_range_list(hip12_cpus)) {
-		if (feat == mpam_feat_cpor_part)
-			return 19;
-		else if (feat == mpam_feat_ccap_part ||
-			 feat == mpam_feat_cmin)
-			return 21;
+	list_for_each_entry(ris, &msc->ris, msc_list) {
+		struct mpam_class *class = ris->comp->class;
+
+		if (class->type == MPAM_CLASS_CACHE && class->level == 3)
+			return 0;
 	}
+	return -EINVAL;
+}
 
-	return cpbm_wd;
+static int mpam_enable_quirk_hisi_min_cbm(struct mpam_msc *msc, const struct mpam_quirk *quirk)
+{
+	struct mpam_msc_ris *ris;
+
+	list_for_each_entry(ris, &msc->ris, msc_list) {
+		struct mpam_class *class = ris->comp->class;
+
+		if (class->type == MPAM_CLASS_CACHE && class->level == 2)
+			return 0;
+	}
+	return -EINVAL;
+}
+
+static int mpam_enable_quirk_hisi_csu(struct mpam_msc *msc, const struct mpam_quirk *quirk)
+{
+	struct mpam_msc_ris *ris;
+
+	list_for_each_entry(ris, &msc->ris, msc_list) {
+		struct mpam_class *class = ris->comp->class;
+
+		if (class->type == MPAM_CLASS_CACHE && class->level == 3)
+			return 0;
+	}
+	return -EINVAL;
+}
+
+static int mpam_enable_quirk_hisi_llc_gran(struct mpam_msc *msc, const struct mpam_quirk *quirk)
+{
+	struct mpam_msc_ris *ris;
+
+	list_for_each_entry(ris, &msc->ris, msc_list) {
+		struct mpam_class *class = ris->comp->class;
+
+		if (class->type == MPAM_CLASS_CACHE && class->level == 3)
+			return 0;
+	}
+	return -EINVAL;
+}
+
+static const struct mpam_quirk mpam_quirks[] = {
+	{
+	.iidr_mask  = MPAM_IIDR_MATCH_ONE,
+	.plat       = (struct acpi_platform_list[]) {
+		HIP12_ACPI_PLAT,
+		HIP12B_ACPI_PLAT,
+		HIP13_ACPI_PLAT,
+		{} },
+	.workaround = HISI_SHRINK_PMG_MAX,
+	},
+	{
+	.init       = mpam_enable_quirk_hisi_cpbm_wd,
+	.iidr_mask  = MPAM_IIDR_MATCH_ONE,
+	.plat       = (struct acpi_platform_list[]) {
+		HIP12_ACPI_PLAT,
+		HIP12B_ACPI_PLAT,
+		HIP13_ACPI_PLAT,
+		{} },
+	.workaround = HISI_EXPAND_CPBM_WD,
+	},
+	{
+	.init       = mpam_enable_quirk_hisi_min_cbm,
+	.iidr_mask  = MPAM_IIDR_MATCH_ONE,
+	.plat       = (struct acpi_platform_list[]) {
+		HIP13_ACPI_PLAT,
+		{} },
+	.workaround = HISI_SHRINK_MIN_CBM,
+	},
+	{
+	.init       = mpam_enable_quirk_hisi_csu,
+	.iidr_mask  = MPAM_IIDR_MATCH_ONE,
+	.plat       = (struct acpi_platform_list[]) {
+		HIP12_ACPI_PLAT,
+		HIP12B_ACPI_PLAT,
+		HIP13_ACPI_PLAT,
+		{} },
+	.workaround = HISI_CSU_WORKAROUND,
+	},
+	{
+	.init       = mpam_enable_quirk_hisi_llc_gran,
+	.iidr_mask  = MPAM_IIDR_MATCH_ONE,
+	.plat       = (struct acpi_platform_list[]) {
+		HIP09_ACPI_PLAT,
+		HIP09A_ACPI_PLAT,
+		HIP10_ACPI_PLAT,
+		HIP10A_ACPI_PLAT,
+		HIP10B_ACPI_PLAT,
+		HIP10C_ACPI_PLAT,
+		HIP10D_ACPI_PLAT,
+		HIP12_ACPI_PLAT,
+		HIP12B_ACPI_PLAT,
+		HIP13_ACPI_PLAT,
+		{} },
+	.workaround = HISI_EXPAND_LLC_GRAN,
+	},
+	{
+	.iidr_mask  = MPAM_IIDR_MATCH_ONE,
+	.plat       = (struct acpi_platform_list[]) {
+	/* Non-HiSilicon CPUs and HIP13 need overflow handling */
+		HIP09_ACPI_PLAT,
+		HIP09A_ACPI_PLAT,
+		HIP10_ACPI_PLAT,
+		HIP10A_ACPI_PLAT,
+		HIP10B_ACPI_PLAT,
+		HIP10C_ACPI_PLAT,
+		HIP10D_ACPI_PLAT,
+		HIP12_ACPI_PLAT,
+		HIP12B_ACPI_PLAT,
+		{} },
+	.workaround = HISI_SKIP_MBM_OVERFLOW,
+	},
+	{ NULL } /* Sentinel */
+};
+
+static void mpam_enable_quirks(struct mpam_msc *msc)
+{
+	const struct mpam_quirk *quirk;
+
+	for (quirk = &mpam_quirks[0]; quirk->iidr_mask; quirk++) {
+		int err = 0;
+
+		if ((!quirk->iidr || quirk->iidr != (msc->iidr & quirk->iidr_mask)) &&
+		    (!quirk->plat || acpi_match_platform_list(quirk->plat) < 0))
+			continue;
+
+		if (quirk->init)
+			err = quirk->init(msc, quirk);
+
+		if (err)
+			continue;
+
+		mpam_set_quirk(quirk->workaround, msc);
+	}
+}
+
+static void mpam_cpbm_wd_hisi_workaround(u16 cpbm_wd)
+{
+	hisi_config_cpbm_wd = cpbm_wd + 2;
+	hisi_hardware_cpbm_wd = cpbm_wd + 4;
+	hisi_valid_cpbm_mask = BIT_MASK(cpbm_wd) - 1;
 }
 
 static struct dentry *mpam_debugfs;
@@ -660,9 +797,11 @@ static void mpam_ris_hw_probe(struct mpam_msc_ris *ris)
 	if (FIELD_GET(MPAMF_IDR_HAS_CPOR_PART, ris->idr)) {
 		ris->cpor_idr = mpam_read_partsel_reg(msc, CPOR_IDR);
 
-		props->cpbm_wd = mpam_cpbm_wd_hisi_workaround(
-				 FIELD_GET(MPAMF_CPOR_IDR_CPBM_WD, ris->cpor_idr),
-				 mpam_feat_cpor_part, class->level);
+		props->cpbm_wd = FIELD_GET(MPAMF_CPOR_IDR_CPBM_WD, ris->cpor_idr);
+
+		if (mpam_has_quirk(HISI_EXPAND_CPBM_WD, msc))
+			mpam_cpbm_wd_hisi_workaround(props->cpbm_wd);
+
 		if (props->cpbm_wd)
 			mpam_set_feature(mpam_feat_cpor_part, props);
 	}
@@ -791,14 +930,6 @@ static void mpam_ris_hw_probe(struct mpam_msc_ris *ris)
 	}
 }
 
-static int mpam_pmg_max_workaround(u64 idr)
-{
-	if (is_midr_in_range_list(hisi_cpus))
-		return 0;
-
-	return FIELD_GET(MPAMF_IDR_PMG_MAX, idr);
-}
-
 static int mpam_msc_hw_probe(struct mpam_msc *msc)
 {
 	u64 idr;
@@ -818,13 +949,19 @@ static int mpam_msc_hw_probe(struct mpam_msc *msc)
 	}
 
 	idr = mpam_msc_read_idr(msc);
+	msc->iidr = mpam_read_partsel_reg(msc, IIDR);
 	spin_unlock(&msc->part_sel_lock);
+
+	mpam_enable_quirks(msc);
 
 	msc->ris_max = FIELD_GET(MPAMF_IDR_RIS_MAX, idr);
 
 	/* Use these values so partid/pmg always starts with a valid value */
 	msc->partid_max = FIELD_GET(MPAMF_IDR_PARTID_MAX, idr);
-	msc->pmg_max = mpam_pmg_max_workaround(idr);
+	msc->pmg_max = FIELD_GET(MPAMF_IDR_PMG_MAX, idr);
+
+	if (mpam_has_quirk(HISI_SHRINK_PMG_MAX, msc))
+		msc->pmg_max = 0;
 
 	for (ris_idx = 0; ris_idx <= msc->ris_max; ris_idx++) {
 		spin_lock(&msc->part_sel_lock);
@@ -967,22 +1104,6 @@ static void read_msmon_ctl_flt_vals(struct mon_read *m, u32 *ctl_val,
 	}
 }
 
-static bool mpam_csu_hisi_need_retrigger(struct mpam_msc_ris *ris,
-					 bool read_again)
-{
-	if (ris->comp->class->type != MPAM_CLASS_CACHE ||
-	    ris->comp->class->level != 3)
-		return false;
-
-	if (!is_midr_in_range_list(hisi_cpus))
-		return false;
-
-	if (read_again)
-		return false;
-
-	return true;
-}
-
 static void write_msmon_ctl_flt_vals(struct mon_read *m, u32 ctl_val,
 				     u32 flt_val)
 {
@@ -1027,44 +1148,12 @@ static u64 mpam_msmon_overflow_val(struct mpam_msc_ris *ris)
 		return GENMASK_ULL(30, 0) << ris->props.mbwu_scale;
 }
 
-bool resctrl_arch_would_mbm_overflow(void)
-{
-	/* Non-HiSilicon CPUs and HIP13 need overflow handling */
-	if (read_cpuid_implementor() != ARM_CPU_IMP_HISI)
-		return true;
-
-	/* HIP13 is the exception among HiSilicon CPUs */
-	return is_midr_in_range_list(hip13_cpus);
-}
-
 static bool mpam_ris_has_nrdy_bit(struct mpam_msc_ris *ris)
 {
 	if (ris->comp->class->type == MPAM_CLASS_MEMORY)
 		return read_cpuid_implementor() != ARM_CPU_IMP_HISI;
 
 	return true;
-}
-
-static u64 mpam_csu_hisi_need_halved(struct mpam_msc_ris *ris, u64 now)
-{
-	if (!is_midr_in_range_list(hisi_cpus))
-		return now;
-
-	if (ris->comp->class->type != MPAM_CLASS_CACHE ||
-	    ris->comp->class->level != 3)
-		return now;
-
-	return now >> 1;
-}
-
-u32 mpam_min_cbm_bits(enum resctrl_res_level rid)
-{
-	if (rid == RDT_RESOURCE_L2) {
-		if (is_midr_in_range_list(hip13_cpus))
-			return 0;
-	}
-
-	return 1;
 }
 
 static bool read_msmon_mbwu_is_overflow(struct mpam_msc *msc)
@@ -1095,6 +1184,7 @@ static void __ris_msmon_read(void *arg)
 	struct mpam_msc_ris *ris = m->ris;
 	struct mpam_msc *msc = m->ris->msc;
 	struct msmon_mbwu_state *mbwu_state = NULL;
+	struct msmon_csu_state *csu_state = NULL;
 	u32 mon_sel, ctl_val, flt_val, cur_ctl, cur_flt;
 
 	lockdep_assert_held(&msc->lock);
@@ -1106,8 +1196,8 @@ static void __ris_msmon_read(void *arg)
 
 	/* Selects a monitor instance to configure PARTID. */
 	wmb();
-
-	if (m->type == mpam_feat_msmon_mbwu) {
+	switch (m->type) {
+	case mpam_feat_msmon_mbwu:
 		mbwu_state = &ris->mbwu_state[ctx->mon];
 		if (mbwu_state) {
 			reset_on_next_read = mbwu_state->reset_on_next_read;
@@ -1118,6 +1208,16 @@ static void __ris_msmon_read(void *arg)
 		}
 
 		mbwu_overflow = read_msmon_mbwu_is_overflow(msc);
+		break;
+	case mpam_feat_msmon_csu:
+		csu_state = &ris->csu_state[ctx->mon];
+		if (csu_state) {
+			reset_on_next_read = csu_state->reset_on_next_read;
+			csu_state->reset_on_next_read = false;
+		}
+		break;
+	default:
+		break;
 	}
 
 	/*
@@ -1129,8 +1229,7 @@ static void __ris_msmon_read(void *arg)
 	config_mismatch = cur_flt != flt_val ||
 			  cur_ctl != (ctl_val | MSMON_CFG_x_CTL_EN);
 
-	if (config_mismatch || reset_on_next_read ||
-	    mpam_csu_hisi_need_retrigger(ris, m->err == -EBUSY)) {
+	if (config_mismatch || reset_on_next_read) {
 		write_msmon_ctl_flt_vals(m, ctl_val, flt_val);
 		if (mbwu_state) {
 			mbwu_state->correction = 0;
@@ -1149,7 +1248,8 @@ static void __ris_msmon_read(void *arg)
 		now = mpam_read_monsel_reg(msc, CSU);
 		nrdy = now & MSMON___NRDY;
 		now = FIELD_GET(MSMON___VALUE, now);
-		now = mpam_csu_hisi_need_halved(ris, now);
+		if (!nrdy && mpam_has_quirk(HISI_CSU_WORKAROUND, msc))
+			now >>= 1;
 		break;
 	case mpam_feat_msmon_mbwu:
 		/*
@@ -1186,10 +1286,8 @@ static void __ris_msmon_read(void *arg)
 		 * instead the scaled count of bytes transferred since the monitor
 		 * was last reset in the latest version (DDI0598D_b).
 		 */
-		if (ris->comp->class->type == MPAM_CLASS_MEMORY) {
-			if (!resctrl_arch_would_mbm_overflow())
-				break;
-		}
+		if (mpam_has_quirk(HISI_SKIP_MBM_OVERFLOW, msc))
+			break;
 
 		/* Add any pre-overflow value to the mbwu_state->val */
 		if (mbwu_overflow)
@@ -1199,7 +1297,8 @@ static void __ris_msmon_read(void *arg)
 		now += mbwu_state->correction;
 		break;
 	default:
-		return;
+		m->err = -EINVAL;
+		break;
 	}
 	spin_unlock_irqrestore(&msc->mon_sel_lock, flags);
 
@@ -1208,15 +1307,16 @@ static void __ris_msmon_read(void *arg)
 		return;
 	}
 
+	if (m->err)
+		return;
+
 	*(m->val) += now;
 	m->err = 0;
 }
 
 static int _msmon_read(struct mpam_component *comp, struct mon_read *arg)
 {
-	int err = 0, idx;
-	bool read_again;
-	u64 wait_jiffies;
+	int err, any_err = 0, idx;
 	struct mpam_msc *msc;
 	struct mpam_msc_ris *ris;
 
@@ -1225,38 +1325,36 @@ static int _msmon_read(struct mpam_component *comp, struct mon_read *arg)
 		arg->ris = ris;
 
 		msc = ris->msc;
-		read_again = false;
-again:
 		mutex_lock(&msc->lock);
 		err = smp_call_function_any(&msc->accessibility,
 					    __ris_msmon_read, arg, true);
 		mutex_unlock(&msc->lock);
 
-		if (arg->err == -EBUSY && !read_again) {
-			read_again = true;
-
-			wait_jiffies = usecs_to_jiffies(comp->class->nrdy_usec);
-			while (wait_jiffies)
-				wait_jiffies = schedule_timeout_uninterruptible(wait_jiffies);
-
-			goto again;
-		}
-
 		if (!err && arg->err)
 			err = arg->err;
+
+		/*
+		 * Save one error to be returned to the caller, but
+		 * keep reading counters so that get reprogrammed. On
+		 * platforms with NRDY this lets us wait once.
+		 */
 		if (err)
-			break;
+			any_err = err;
 	}
 	srcu_read_unlock(&mpam_srcu, idx);
 
-	return err;
+	return any_err;
 }
 
 int mpam_msmon_read(struct mpam_component *comp, struct mon_cfg *ctx,
 		    enum mpam_device_features type, u64 *val)
 {
-	struct mon_read arg;
 	struct mpam_props *cprops = &comp->class->props;
+	struct mpam_msc_ris *ris;
+	struct mpam_msc *msc;
+	struct mon_read arg;
+	unsigned long flags;
+	int err = 0, idx;
 
 	might_sleep();
 
@@ -1273,7 +1371,36 @@ int mpam_msmon_read(struct mpam_component *comp, struct mon_cfg *ctx,
 	arg.err = 0;
 	*val = 0;
 
-	return _msmon_read(comp, &arg);
+	if (type == mpam_feat_msmon_csu &&
+	    mpam_has_quirk(HISI_CSU_WORKAROUND, comp->class)) {
+		idx = srcu_read_lock(&mpam_srcu);
+		list_for_each_entry_rcu(ris, &comp->ris, comp_list) {
+			msc = ris->msc;
+			spin_lock_irqsave(&msc->mon_sel_lock, flags);
+			if (ris->csu_state)
+				ris->csu_state[ctx->mon].reset_on_next_read = true;
+			spin_unlock_irqrestore(&msc->mon_sel_lock, flags);
+		}
+		srcu_read_unlock(&mpam_srcu, idx);
+	}
+
+	err = _msmon_read(comp, &arg);
+	if (err == -EBUSY && comp->class->nrdy_usec) {
+		fsleep(comp->class->nrdy_usec);
+	}
+
+	if (err == -EBUSY) {
+		arg = (struct mon_read) {
+			.ctx = ctx,
+			.type = type,
+			.val = val,
+		};
+		*val = 0;
+
+		err = _msmon_read(comp, &arg);
+	}
+
+	return err;
 }
 
 void mpam_msmon_reset_all_mbwu(struct mpam_component *comp)
@@ -1352,35 +1479,23 @@ static void mpam_reset_msc_bitmap(struct mpam_msc *msc, u16 reg, u16 wd)
 		__mpam_write_reg(msc, reg, bm);
 }
 
-static u32 mpam_cpbm_hisi_workaround(u32 cpbm, u8 cache_level)
+/*
+ * Hardware restriction: cpor_idr_cpbm_wd to hisi_hardware_cpbm_wd
+ * only have half the normal capacity.
+ */
+static u32 mpam_cpbm_hisi_workaround(u32 cpbm, struct mpam_class *class)
 {
-	if (cache_level != 3 || !is_midr_in_range_list(hip12_cpus))
-		return cpbm;
+	u16 cpor_idr_cpbm_wd, shift, i;
 
-	if (cpbm & BIT(18))
-		cpbm |= (BIT(19) | BIT(20));
-
-	if (cpbm & BIT(17))
-		cpbm |= BIT(18);
-	else
-		cpbm &= ~BIT(18);
-
+	cpor_idr_cpbm_wd = class->props.cpbm_wd;
+	for (i = hisi_config_cpbm_wd - 1; i >= cpor_idr_cpbm_wd; i--) {
+		shift = i * 2 - cpor_idr_cpbm_wd;
+		if (cpbm & BIT(i))
+			cpbm |= GENMASK(shift + 1, shift);
+		else
+			cpbm &= ~GENMASK(shift + 1, shift);
+	}
 	return cpbm;
-}
-
-bool mpam_cpbm_hisi_check_invalid(struct rdt_resource *r,
-				  unsigned long val)
-{
-	if (!is_midr_in_range_list(hip12_cpus))
-		return false;
-
-	if (r->cache_level != 3)
-		return false;
-
-	if (val & ~(BIT(18) | BIT(17)))
-		return false;
-
-	return true;
 }
 
 static u16 mpam_intpri_default_val(struct mpam_msc_ris *ris)
@@ -1439,16 +1554,21 @@ static void mpam_reprogram_ris_partid(struct mpam_msc_ris *ris, u16 partid,
 	}
 
 	if (mpam_has_feature(mpam_feat_cpor_part, rprops)) {
-		if (mpam_has_feature(mpam_feat_cpor_part, cfg))
-			mpam_write_partsel_reg(msc, CPBM,
-				mpam_cpbm_hisi_workaround(cfg->cpbm,
-						ris->comp->class->level));
-		else
-			mpam_reset_msc_bitmap(msc, MPAMCFG_CPBM,
-				mpam_cpbm_wd_hisi_workaround(
-						rprops->cpbm_wd,
-						mpam_feat_cpor_part,
-						ris->comp->class->level));
+		if (mpam_has_feature(mpam_feat_cpor_part, cfg)) {
+			u32 cpbm = cfg->cpbm;
+
+			if (mpam_has_quirk(HISI_EXPAND_CPBM_WD, msc))
+				cpbm = mpam_cpbm_hisi_workaround(cpbm, ris->comp->class);
+
+			mpam_write_partsel_reg(msc, CPBM, cpbm);
+		} else {
+			u16 cpbm_wd = rprops->cpbm_wd;
+
+			if (mpam_has_quirk(HISI_EXPAND_CPBM_WD, msc))
+				cpbm_wd = hisi_hardware_cpbm_wd;
+
+			mpam_reset_msc_bitmap(msc, MPAMCFG_CPBM, cpbm_wd);
+		}
 	}
 
 	if (mpam_has_feature(mpam_feat_ccap_part, rprops)) {
@@ -2210,6 +2330,8 @@ static void mpam_enable_merge_features(void)
 			list_for_each_entry(ris, &comp->ris, comp_list) {
 				if (!ris->msc->probed)
 					continue;
+				/* Merge quirks */
+				class->quirks |= ris->msc->quirks;
 
 				__resource_props_mismatch(ris, class);
 
@@ -2393,6 +2515,7 @@ static void __destroy_component_cfg(struct mpam_component *comp)
 	unsigned long flags;
 	struct mpam_msc_ris *ris;
 	struct msmon_mbwu_state *mbwu_state;
+	struct msmon_csu_state *csu_state;
 
 	kfree(comp->cfg);
 	comp->cfg = NULL;
@@ -2400,11 +2523,14 @@ static void __destroy_component_cfg(struct mpam_component *comp)
 		mutex_lock(&ris->msc->lock);
 		spin_lock_irqsave(&ris->msc->mon_sel_lock, flags);
 		mbwu_state = ris->mbwu_state;
+		csu_state = ris->csu_state;
 		ris->mbwu_state = NULL;
+		ris->csu_state = NULL;
 		spin_unlock_irqrestore(&ris->msc->mon_sel_lock, flags);
 		mutex_unlock(&ris->msc->lock);
 
 		kfree(mbwu_state);
+		kfree(csu_state);
 	}
 }
 
@@ -2412,7 +2538,8 @@ static int __allocate_component_cfg(struct mpam_component *comp)
 {
 	unsigned long flags;
 	struct mpam_msc_ris *ris;
-	struct msmon_mbwu_state *mbwu_state;
+	struct msmon_mbwu_state *mbwu_state = NULL;
+	struct msmon_csu_state *csu_state = NULL;
 
 	if (comp->cfg)
 		return 0;
@@ -2423,24 +2550,41 @@ static int __allocate_component_cfg(struct mpam_component *comp)
 		return -ENOMEM;
 
 	list_for_each_entry(ris, &comp->ris, comp_list) {
-		if (!ris->props.num_mbwu_mon)
+		if (!ris->props.num_mbwu_mon && !ris->props.num_csu_mon)
 			continue;
 
-		mbwu_state = kcalloc(ris->props.num_mbwu_mon,
-				     sizeof(*ris->mbwu_state), GFP_KERNEL);
-		if (!mbwu_state) {
-			__destroy_component_cfg(comp);
-			return -ENOMEM;
+		mbwu_state = NULL;
+		csu_state = NULL;
+
+		if (ris->props.num_mbwu_mon) {
+			mbwu_state = kcalloc(ris->props.num_mbwu_mon,
+					sizeof(*ris->mbwu_state), GFP_KERNEL);
+			if (!mbwu_state)
+				goto out;
+		}
+
+		if (ris->props.num_csu_mon) {
+			csu_state = kcalloc(ris->props.num_csu_mon,
+					sizeof(*ris->csu_state), GFP_KERNEL);
+			if (!csu_state)
+				goto out;
 		}
 
 		mutex_lock(&ris->msc->lock);
 		spin_lock_irqsave(&ris->msc->mon_sel_lock, flags);
 		ris->mbwu_state = mbwu_state;
+		ris->csu_state = csu_state;
 		spin_unlock_irqrestore(&ris->msc->mon_sel_lock, flags);
 		mutex_unlock(&ris->msc->lock);
 	}
 
 	return 0;
+
+out:
+	kfree(mbwu_state);
+	kfree(csu_state);
+	__destroy_component_cfg(comp);
+	return -ENOMEM;
 }
 
 static int mpam_allocate_config(void)
@@ -2546,6 +2690,7 @@ static void mpam_debugfs_setup(void)
 		debugfs_create_x32("nrdy_usec", 0400, d, &class->nrdy_usec);
 		debugfs_create_x8("level", 0400, d, &class->level);
 		debugfs_create_cpumask("affinity", 0400, d, &class->affinity);
+		debugfs_create_u16("quirks", 0400, d, &class->quirks);
 		class->debugfs = d;
 
 		list_for_each_entry_rcu(comp, &class->components, class_list)
