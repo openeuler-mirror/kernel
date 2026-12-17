@@ -121,8 +121,12 @@ static int sdev_virq_bypass_active(struct kvm *kvm, struct shadow_dev *sdev)
 	msi_for_each_desc(desc, &sdev->pdev->dev, MSI_DESC_ALL) {
 		if (!kvm_vgic_v4_set_forwarding(kvm, desc->irq,
 						&irq_entries[vec])) {
-			set_bit(vec, sdev->enable);
+			struct its_vlpi_map map;
+
 			sdev->host_irq[vec] = desc->irq;
+			/* Forwarding can return zero without finding a vITS. */
+			if (!its_get_vlpi(desc->irq, &map))
+				set_bit(vec, sdev->enable);
 		} else {
 			/*
 			 * Can not use shadow device for direct injection,
