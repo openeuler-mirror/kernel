@@ -29,10 +29,12 @@ static inline void native_queued_spin_unlock(struct qspinlock *lock)
 	smp_store_release(&lock->locked, 0);
 }
 
+#ifdef CONFIG_NUMA_AWARE_SPINLOCKS
 static inline void queued_spin_lock_slowpath(struct qspinlock *lock, u32 val)
 {
 	pv_queued_spin_lock_slowpath(lock, val);
 }
+#endif
 
 static inline void queued_spin_unlock(struct qspinlock *lock)
 {
@@ -41,13 +43,13 @@ static inline void queued_spin_unlock(struct qspinlock *lock)
 #endif /* CONFIG_PARAVIRT_SPINLOCKS */
 
 #ifdef CONFIG_NUMA_AWARE_SPINLOCKS
+#include <asm-generic/qspinlock_types.h>
+
 extern void cna_configure_spin_lock_slowpath(void);
+extern void (*cna_queued_spin_lock_slowpath)(struct qspinlock *lock, u32 val);
 #endif
 
 #if defined(CONFIG_NUMA_AWARE_SPINLOCKS) && !defined(CONFIG_PARAVIRT_SPINLOCKS)
-#include <asm-generic/qspinlock_types.h>
-
-extern void (*cna_queued_spin_lock_slowpath)(struct qspinlock *lock, u32 val);
 extern void native_queued_spin_lock_slowpath(struct qspinlock *lock, u32 val);
 
 #define	queued_spin_unlock queued_spin_unlock
