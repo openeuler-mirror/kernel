@@ -40,6 +40,7 @@ DEFINE_MUTEX(slab_mutex);
 struct kmem_cache *kmem_cache;
 
 static LIST_HEAD(slab_caches_to_rcu_destroy);
+static LIST_HEAD(slab_caches_to_rcu_destroy_nosysfs);
 static void slab_caches_to_rcu_destroy_workfn(struct work_struct *work);
 static DECLARE_WORK(slab_caches_to_rcu_destroy_work,
 		    slab_caches_to_rcu_destroy_workfn);
@@ -407,9 +408,9 @@ EXPORT_SYMBOL(kmem_cache_create);
  * Note that there will be a slight delay in the deletion of sysfs files
  * if kmem_cache_release() is called indrectly from a work function.
  */
-static void kmem_cache_release(struct kmem_cache *s)
+static void kmem_cache_release(struct kmem_cache *s, bool sysfs_ready)
 {
-	if (slab_state >= FULL) {
+	if (sysfs_ready) {
 		sysfs_slab_unlink(s);
 		sysfs_slab_release(s);
 	} else {
@@ -417,7 +418,7 @@ static void kmem_cache_release(struct kmem_cache *s)
 	}
 }
 #else
-static void kmem_cache_release(struct kmem_cache *s)
+static void kmem_cache_release(struct kmem_cache *s, bool sysfs_ready)
 {
 	slab_kmem_cache_release(s);
 }
@@ -426,22 +427,26 @@ static void kmem_cache_release(struct kmem_cache *s)
 static void slab_caches_to_rcu_destroy_workfn(struct work_struct *work)
 {
 	LIST_HEAD(to_destroy);
+	LIST_HEAD(to_destroy_nosysfs);
 	struct kmem_cache *s, *s2;
 
 	/*
 	 * On destruction, SLAB_TYPESAFE_BY_RCU kmem_caches are put on the
-	 * @slab_caches_to_rcu_destroy list.  The slab pages are freed
-	 * through RCU and the associated kmem_cache are dereferenced
-	 * while freeing the pages, so the kmem_caches should be freed only
-	 * after the pending RCU operations are finished.  As rcu_barrier()
-	 * is a pretty slow operation, we batch all pending destructions
-	 * asynchronously.
+	 * @slab_caches_to_rcu_destroy list (or on the
+	 * @slab_caches_to_rcu_destroy_nosysfs list if they never got a sysfs
+	 * entry).  The slab pages are freed through RCU and the associated
+	 * kmem_cache are dereferenced while freeing the pages, so the
+	 * kmem_caches should be freed only after the pending RCU operations
+	 * are finished.  As rcu_barrier() is a pretty slow operation, we
+	 * batch all pending destructions asynchronously.
 	 */
 	mutex_lock(&slab_mutex);
 	list_splice_init(&slab_caches_to_rcu_destroy, &to_destroy);
+	list_splice_init(&slab_caches_to_rcu_destroy_nosysfs,
+			 &to_destroy_nosysfs);
 	mutex_unlock(&slab_mutex);
 
-	if (list_empty(&to_destroy))
+	if (list_empty(&to_destroy) && list_empty(&to_destroy_nosysfs))
 		return;
 
 	rcu_barrier();
@@ -449,11 +454,17 @@ static void slab_caches_to_rcu_destroy_workfn(struct work_struct *work)
 	list_for_each_entry_safe(s, s2, &to_destroy, list) {
 		debugfs_slab_release(s);
 		kfence_shutdown_cache(s);
-		kmem_cache_release(s);
+		kmem_cache_release(s, true);
+	}
+
+	list_for_each_entry_safe(s, s2, &to_destroy_nosysfs, list) {
+		debugfs_slab_release(s);
+		kfence_shutdown_cache(s);
+		kmem_cache_release(s, false);
 	}
 }
 
-static int shutdown_cache(struct kmem_cache *s)
+static int shutdown_cache(struct kmem_cache *s, bool *sysfs_ready)
 {
 	/* free asan quarantined objects */
 	kasan_cache_shutdown(s);
@@ -463,8 +474,20 @@ static int shutdown_cache(struct kmem_cache *s)
 
 	list_del(&s->list);
 
+	/*
+	 * slab_late_init() sets slab_state to FULL under slab_mutex and adds
+	 * sysfs entries only for caches still on the list. Sample the state
+	 * here, so that a cache unlinked before that point is not handed to
+	 * sysfs_slab_release() with an uninitialized kobject.
+	 */
+	*sysfs_ready = slab_state >= FULL;
+
 	if (s->flags & SLAB_TYPESAFE_BY_RCU) {
-		list_add_tail(&s->list, &slab_caches_to_rcu_destroy);
+		if (*sysfs_ready)
+			list_add_tail(&s->list, &slab_caches_to_rcu_destroy);
+		else
+			list_add_tail(&s->list,
+				      &slab_caches_to_rcu_destroy_nosysfs);
 		schedule_work(&slab_caches_to_rcu_destroy_work);
 	} else {
 		kfence_shutdown_cache(s);
@@ -485,6 +508,7 @@ void kmem_cache_destroy(struct kmem_cache *s)
 {
 	int err = -EBUSY;
 	bool rcu_set;
+	bool sysfs_ready = false;
 
 	if (unlikely(!s) || !kasan_check_byte(s))
 		return;
@@ -498,14 +522,14 @@ void kmem_cache_destroy(struct kmem_cache *s)
 	if (s->refcount)
 		goto out_unlock;
 
-	err = shutdown_cache(s);
+	err = shutdown_cache(s, &sysfs_ready);
 	WARN(err, "%s %s: Slab cache still has objects when called from %pS",
 	     __func__, s->name, (void *)_RET_IP_);
 out_unlock:
 	mutex_unlock(&slab_mutex);
 	cpus_read_unlock();
 	if (!err && !rcu_set)
-		kmem_cache_release(s);
+		kmem_cache_release(s, sysfs_ready);
 }
 EXPORT_SYMBOL(kmem_cache_destroy);
 
