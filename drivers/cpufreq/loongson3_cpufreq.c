@@ -581,6 +581,15 @@ static int loongson3_cpufreq_smc_detect(void)
 	return 0;
 }
 
+static int loongson3_dvfs_enable_detect(void)
+{
+	unsigned int level = 0x3; /* Normal boot frequency level. */
+	unsigned int core = cpu_logical_map(0);
+	u32 info = (((core >> 4) & 0xf) << 8) | (level << 4) | (core & 0xf);
+
+	return do_service_request_v0(info, CMD_SET_FREQ_INFO_V0);
+}
+
 static struct cpufreq_driver loongson3_cpufreq_driver = {
 	.name = "loongson3",
 	.flags = CPUFREQ_CONST_LOOPS,
@@ -625,6 +634,12 @@ static int loongson3_cpufreq_probe(struct platform_device *pdev)
 				 FEATURE_DVFS_ENABLE | FEATURE_DVFS_BOOST, 0);
 		if (ret < 0)
 			return -EPERM;
+	} else {
+		ret = loongson3_dvfs_enable_detect();
+		if (ret < 0) {
+			dev_warn(&pdev->dev, "SMC v0 frequency request failed; skipping driver registration\n");
+			return -ENODEV;
+		}
 	}
 
 	loongson3_cpufreq_driver.driver_data = pdev;
