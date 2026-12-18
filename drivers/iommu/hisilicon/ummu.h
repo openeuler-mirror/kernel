@@ -64,6 +64,7 @@ struct ummu_l1_tct_desc {
 };
 
 bool ummu_sva_separated_enabled(void);
+bool ummu_cont_hint_enabled(void);
 
 enum ummu_device_msi_index {
 	EVTQ_MSI_INDEX,

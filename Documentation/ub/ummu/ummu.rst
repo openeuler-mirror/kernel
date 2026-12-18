@@ -221,7 +221,7 @@ device set.
 UMMU Module Parameters
 =======================
 
-The UMMU driver exposes the following module parameter that can be set at
+The UMMU driver exposes the following module parameters that can be set at
 driver load time.
 
 ubm_granule
@@ -275,3 +275,35 @@ Examples::
 
     # Invalid value: driver warns and resets to 0
     insmod ummu.ko ubm_granule=9
+
+cont_hint_enabled
+-----------------
+
+Enable the contiguous hint (``IO_PGTABLE_QUIRK_ARM_CONT_HINT``) in the
+stage-1 page tables of the tdev allocated through the kernel-mode API for
+SVA separated mode (``ummu_core_alloc_separate_tdev()``), specified as a
+bool via the ``cont_hint_enabled`` kernel module parameter.
+
+Usage::
+
+    insmod ummu.ko cont_hint_enabled=<value>
+
+The default value is ``0`` (disabled): such tdevs are built without the
+contiguous hint because the requesting driver may unmap sub-ranges of
+its mappings, while a contiguous block cannot be unmapped partially. A
+tdev allocated through an ioctl is not affected and keeps the contiguous
+hint.
+
+When enabled, the following constraints apply:
+
+- Partial unmap is not supported: a contiguous block must be unmapped as
+  a whole. An unmap request covering only part of a contiguous block is
+  rejected with a kernel warning, and the block stays mapped.
+- Dirty tracking is not supported.
+
+The setting is reported through the ``HW_CAP_CONT_HINT`` feature bit of
+``ummu_sva_get_features()``.
+
+Examples::
+
+    insmod ummu.ko cont_hint_enabled=1
