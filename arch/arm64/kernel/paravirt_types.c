@@ -36,3 +36,19 @@ struct paravirt_patch_template pv_ops = {
 	},
 };
 EXPORT_SYMBOL(pv_ops);
+
+/*
+ * Before PV spinlocks, arm64 exposed a pointer with CNA and a function
+ * without it. Follow the slow path selected at boot in either case.
+ */
+#ifdef CONFIG_NUMA_AWARE_SPINLOCKS
+typeof(cna_queued_spin_lock_slowpath) cna_queued_spin_lock_slowpath =
+	pv_queued_spin_lock_slowpath;
+EXPORT_SYMBOL(cna_queued_spin_lock_slowpath);
+#else
+void queued_spin_lock_slowpath(struct qspinlock *lock, u32 val)
+{
+	pv_queued_spin_lock_slowpath(lock, val);
+}
+EXPORT_SYMBOL(queued_spin_lock_slowpath);
+#endif
