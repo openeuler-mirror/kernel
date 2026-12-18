@@ -834,6 +834,8 @@ static int ummu_device_get_hw_cap(struct device *dev, u32 *hw_cap)
 		feature |= HW_CAP_IOPF;
 	if (cap->features & UMMU_FEAT_FREE_BIT)
 		feature |= HW_CAP_FREE_BIT;
+	if (ummu_cont_hint_enabled())
+		feature |= HW_CAP_CONT_HINT;
 
 	*hw_cap = feature;
 
