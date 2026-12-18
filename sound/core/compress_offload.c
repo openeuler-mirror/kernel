@@ -595,10 +595,20 @@ snd_compr_set_params(struct snd_compr_stream *stream, unsigned long arg)
 		if (retval)
 			goto out;
 
-		retval = snd_compr_allocate_buffer(stream, params);
-		if (retval) {
-			retval = -ENOMEM;
-			goto out;
+		if (stream->next_track) {
+			/*
+			 * total_bytes_available/transferred still refer to the
+			 * current buffer; its geometry must not change.
+			 */
+			if (params->buffer.fragment_size != stream->runtime->fragment_size ||
+			    params->buffer.fragments != stream->runtime->fragments) {
+				retval = -EINVAL;
+				goto out;
+			}
+		} else {
+			retval = snd_compr_allocate_buffer(stream, params);
+			if (retval)
+				goto out;
 		}
 
 		retval = stream->ops->set_params(stream, params);
