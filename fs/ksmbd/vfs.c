@@ -102,6 +102,10 @@ int ksmbd_vfs_may_delete(struct dentry *dentry)
 	int ret;
 
 	parent = dget_parent(dentry);
+	if (!d_inode(parent)) {
+		dput(parent);
+		return -ENOENT;
+	}
 	ret = ksmbd_vfs_lock_parent(parent, dentry);
 	if (ret) {
 		dput(parent);
