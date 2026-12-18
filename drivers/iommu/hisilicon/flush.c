@@ -466,21 +466,51 @@ static u8 get_minist_log2size_range(size_t size)
 	return index;
 }
 
+static int ummu_device_flush_plb_tid(struct ummu_device *ummu, u32 tag, u32 tid)
+{
+	u32 plbi_num = (ummu->cap.options & UMMU_OPT_DOUBLE_PLBI) ? 2 : 1;
+	struct ummu_mcmdq_ent cmd = {
+		.opcode = CMD_PLBI_OS_EIDTID,
+		.plbi = {
+			.tid = tid,
+			.tect_tag = (u16)tag,
+		},
+	};
+	u32 idx;
+	int ret = 0;
+
+	for (idx = 0; idx < plbi_num; idx++) {
+		ret = ummu_mcmdq_issue_cmd_with_sync(ummu, &cmd);
+		if (ret)
+			dev_err(ummu->dev,
+				"issue plbi tid cmd failed, idx = %u, ret = %d\n", idx, ret);
+	}
+
+	return ret;
+}
+
 static int ummu_device_flush_plb(struct ummu_device *ummu, u32 tag, u32 tid,
 				 u64 addr, size_t size)
 {
 	u32 plbi_num = (ummu->cap.options & UMMU_OPT_DOUBLE_PLBI) ? 2 : 1;
+	u8 range = get_minist_log2size_range(size);
+	const u64 limit = 1ULL << MAX_ADDRESS_BITS;
 	struct ummu_mcmdq_ent cmd = {
 		.opcode = CMD_PLBI_OS_VA,
 		.plbi = {
 			.tid = tid,
 			.tect_tag = (u16)tag,
-			.range = get_minist_log2size_range(size),
+			.range = range,
 			.addr = addr,
 		},
 	};
 	u32 idx;
 	int ret;
+
+	if (addr >= limit || range > MAX_ADDRESS_BITS ||
+	    (1ULL << range) > limit - addr) {
+		return ummu_device_flush_plb_tid(ummu, tag, tid);
+	}
 
 	for (idx = 0; idx < plbi_num; idx++) {
 		ret = ummu_mcmdq_issue_cmd_with_sync(ummu, &cmd);
@@ -555,24 +585,9 @@ void ummu_device_flush_plb_all(struct iommu_domain *domain)
 {
 	struct ummu_base_domain *base_domain = to_ummu_base_domain(domain);
 	struct ummu_device *ummu = core_to_ummu_device(base_domain->core_dev);
-	u32 plbi_num = (ummu->cap.options & UMMU_OPT_DOUBLE_PLBI) ? 2 : 1;
 	struct ummu_domain *u_domain = to_ummu_domain(domain);
-	struct ummu_mcmdq_ent cmd = {
-		.opcode = CMD_PLBI_OS_EIDTID,
-		.plbi = {
-			.tid = base_domain->tid,
-			.tect_tag = u_domain->cfgs.tect_tag,
-		},
-	};
-	u32 idx;
-	int ret;
 
-	for (idx = 0; idx < plbi_num; idx++) {
-		ret = ummu_mcmdq_issue_cmd_with_sync(ummu, &cmd);
-		if (ret)
-			dev_err(ummu->dev,
-				"issue plbi tid cmd failed, idx = %u, ret = %d\n", idx, ret);
-	}
+	ummu_device_flush_plb_tid(ummu, u_domain->cfgs.tect_tag, base_domain->tid);
 }
 
 void ummu_device_flush_ioplb_all(struct ummu_device *ummu)
