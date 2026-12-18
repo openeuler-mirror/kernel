@@ -11,6 +11,7 @@
 #include <linux/maple_tree.h>
 
 #define UMMU_MAX_TOKEN_NUM 2
+#define MAX_ADDRESS_BITS 48
 
 struct ummu_mapt_entry_node {
 	u32 valid : 1;
