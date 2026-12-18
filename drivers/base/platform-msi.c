@@ -13,7 +13,13 @@
 #include <linux/msi.h>
 #include <linux/slab.h>
 
-#define DEV_ID_SHIFT	21
+/*
+ * The msi_desc::msi_index member is a u16 and msi_domain_populate_irqs()
+ * stores the Linux virq (which can be larger than 2048 when CONFIG_SPARSE_IRQ
+ * is enabled) in it, so split the 32-bit hwirq space evenly into a 16-bit
+ * device ID and a 16-bit MSI index.
+ */
+#define DEV_ID_SHIFT	16
 #define MAX_DEV_MSIS	(1 << (32 - DEV_ID_SHIFT))
 
 /*
@@ -147,7 +153,7 @@ static int platform_msi_alloc_priv_data(struct device *dev, unsigned int nvec,
 	int err;
 
 	/*
-	 * Limit the number of interrupts to 2048 per device. Should we
+	 * Limit the number of interrupts to 65536 per device. Should we
 	 * need to bump this up, DEV_ID_SHIFT should be adjusted
 	 * accordingly (which would impact the max number of MSI
 	 * capable devices).
