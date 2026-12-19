@@ -1632,9 +1632,9 @@ struct ubcore_vtpn *
 	if (reuse_state == UBCORE_TPID_REUSE_RESET) {
 		ret = ubcore_modify_tpid(dev, UBCORE_TPID_STATE_RTS, &modify_tpid_cfg);
 		if (ret != 0) {
+			mutex_unlock(&tpid_reuse->lock);
 			ubcore_log_err_rl("Failed to modify tpid:%u to RTS, ret:%d.\n",
 					(uint32_t)active_tp_cfg->tp_handle.bs.tpid, ret);
-			mutex_unlock(&tpid_reuse->lock);
 			return ERR_PTR(ret);
 		}
 	}

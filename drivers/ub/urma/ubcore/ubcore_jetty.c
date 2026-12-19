@@ -2151,9 +2151,9 @@ ubcore_import_jfr_ex(struct ubcore_device *dev, struct ubcore_tjetty_cfg *cfg,
 			ubcore_log_info_rl("tpid %u active.\n",
 					modify_tpid_cfg.active_cfg->tp_handle.bs.tpid);
 			if (ret != 0) {
+				mutex_unlock(&tpid_reuse->lock);
 				ubcore_log_err_rl("Failed to modify tpid:%u to RTS, ret:%d.\n",
 						(uint32_t)active_tp_cfg->tp_handle.bs.tpid, ret);
-				mutex_unlock(&tpid_reuse->lock);
 				return ERR_PTR(ret);
 			}
 		}
@@ -2239,8 +2239,8 @@ int ubcore_unimport_jfr(struct ubcore_tjetty *tjfr)
 			ret = ubcore_disconnect_vtp(tjfr->vtpn);
 		}
 		if (ret != 0 && (ret != -ENOENT || is_tp_aware == false)) {
-			ubcore_log_err_rl("Failed to disconnect vtp.\n");
 			mutex_unlock(&tjfr->lock);
+			ubcore_log_err_rl("Failed to disconnect vtp.\n");
 			UBCORE_PERF_TRACE_END(PERF_CORE_UNIMPORT_JFR);
 			return ret;
 		}
@@ -2763,8 +2763,8 @@ ubcore_remove_jetty_from_jetty_grp(struct ubcore_jetty *jetty,
 	max_jetty_in_grp = jetty->ub_dev->attr.dev_cap.max_jetty_in_jetty_grp;
 	mutex_lock(&jetty_grp->lock);
 	if (jetty_grp->jetty == NULL) {
-		ubcore_log_err_rl("jetty_grp->jetty is NULL.\n");
 		mutex_unlock(&jetty_grp->lock);
+		ubcore_log_err_rl("jetty_grp->jetty is NULL.\n");
 		return -EINVAL;
 	}
 	for (i = 0; i < max_jetty_in_grp; i++) {
@@ -3506,9 +3506,9 @@ ubcore_import_jetty_ex(struct ubcore_device *dev, struct ubcore_tjetty_cfg *cfg,
 		ubcore_log_info_rl("tpid %u active.\n",
 				modify_tpid_cfg.active_cfg->tp_handle.bs.tpid);
 		if (ret != 0) {
+			mutex_unlock(&tpid_reuse->lock);
 			ubcore_log_err_rl("Failed to modify tpid:%u to RTS, ret:%d.\n",
 					(uint32_t)active_tp_cfg->tp_handle.bs.tpid, ret);
-			mutex_unlock(&tpid_reuse->lock);
 			return ERR_PTR(ret);
 		}
 	}
