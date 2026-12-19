@@ -675,10 +675,10 @@ static int ubcore_h2d_query_tpid_list_build(struct ubcore_h2d_context *ctx,
 		now_list_len = item_hdr + (uint64_t)tl->cnt * sizeof(uint64_t);
 		if (off + now_list_len > write_cap) {
 			if (cnt == 0) {
+				mutex_unlock(&tl->lock);
 				ubcore_log_err_rl(
 				"first list node out of max_write_len, dev_name: %s, len = %llu.\n",
 							dev_name, off + now_list_len);
-				mutex_unlock(&tl->lock);
 				ubcore_tpid_list_kref_put(tl);
 				ubcore_put_device(dev);
 				*resp_len = (uint32_t)(off + now_list_len);

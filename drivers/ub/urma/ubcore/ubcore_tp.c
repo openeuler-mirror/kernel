@@ -458,10 +458,10 @@ static struct ubcore_tp_info *find_available_tp_id_nolock(struct ubcore_device *
 			state->tpid_status, state->alloced);
 		mutex_lock(&state->lock);
 		if (state->tpid_status != UBCORE_TPID_STATE_ERR && !state->alloced) {
-			ubcore_log_info_rl("find available tp handle value: %llu.\n",
-				tp_info->tp_handle.value);
 			state->alloced = true;
 			mutex_unlock(&state->lock);
+			ubcore_log_info_rl("find available tp handle value: %llu.\n",
+				tp_info->tp_handle.value);
 			ubcore_tpid_state_kref_put(state);
 			return tp_info;
 		}
@@ -835,9 +835,9 @@ int ubcore_modify_tpid(struct ubcore_device *dev, enum ubcore_tpid_status state,
 		mutex_lock(&entry->lock);
 		old_state = entry->tpid_status;
 		if (old_state != UBCORE_TPID_STATE_RESET) {
+			mutex_unlock(&entry->lock);
 			if (old_state != UBCORE_TPID_STATE_RTS)
 				ubcore_log_err_rl("Invalid state transition: %d -> RTS.\n", old_state);
-			mutex_unlock(&entry->lock);
 			ubcore_tpid_state_kref_put(entry);
 			return (old_state == UBCORE_TPID_STATE_RTS) ? 0 : -EINVAL;
 		}
@@ -868,8 +868,8 @@ int ubcore_modify_tpid(struct ubcore_device *dev, enum ubcore_tpid_status state,
 		mutex_lock(&entry->lock);
 		old_state = entry->tpid_status;
 		if (old_state != UBCORE_TPID_STATE_RTS) {
-			ubcore_log_err_rl("Invalid state transition: %d -> ERR.\n", old_state);
 			mutex_unlock(&entry->lock);
+			ubcore_log_err_rl("Invalid state transition: %d -> ERR.\n", old_state);
 			ubcore_tpid_state_kref_put(entry);
 			return -EINVAL;
 		}
@@ -904,18 +904,18 @@ int ubcore_modify_tpid(struct ubcore_device *dev, enum ubcore_tpid_status state,
 		mutex_lock(&entry->lock);
 		old_state = entry->tpid_status;
 		if (old_state == UBCORE_TPID_STATE_RESET) {
+			mutex_unlock(&entry->lock);
 			ubcore_log_warn_rl(
 				"TPID %u state is already RESET, ignore flushdone event.\n",
 				tp_id);
-			mutex_unlock(&entry->lock);
 			ubcore_tpid_state_kref_put(entry);
 			return 0;
 		}
 		if (old_state != UBCORE_TPID_STATE_ERR) {
+			mutex_unlock(&entry->lock);
 			ubcore_log_err_rl(
 				"Invalid state transition: %d -> RESET, tp_id: %u.\n",
 				old_state, tp_id);
-			mutex_unlock(&entry->lock);
 			ubcore_tpid_state_kref_put(entry);
 			return -EINVAL;
 		}
