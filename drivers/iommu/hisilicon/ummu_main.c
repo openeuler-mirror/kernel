@@ -39,6 +39,18 @@ module_param(sva_separated_mode, bool, 0444);
 MODULE_PARM_DESC(sva_separated_mode,
 	"Enable user-mode SVA with an independent page table (no process page table sharing).");
 
+static bool cont_hint_enabled;
+module_param(cont_hint_enabled, bool, 0444);
+MODULE_PARM_DESC(cont_hint_enabled,
+		 "Enable contiguous hint for tdevs from ummu_core_alloc_separate_tdev()\n"
+		 "\t\tConstraints when enabled:\n"
+		 "\t\tpartial unmap is NOT supported: a contiguous block must\n"
+		 "\t\tbe unmapped as a whole.\n"
+		 "\t\tAn unmap request covering only part of a contiguous\n"
+		 "\t\tblock is rejected with a kernel warning, and that block\n"
+		 "\t\tstays mapped.\n"
+		 "\t\tDirty tracking is not supported either.");
+
 static u16 ummu_chip_identifier;
 static bool ummu_first_gen;
 bool hw_bypass;
@@ -46,6 +58,11 @@ bool hw_bypass;
 bool ummu_sva_separated_enabled(void)
 {
 	return sva_separated_mode;
+}
+
+bool ummu_cont_hint_enabled(void)
+{
+	return cont_hint_enabled;
 }
 
 int ummu_write_reg_sync(struct ummu_device *ummu, u32 val,
