@@ -867,7 +867,8 @@ void udma_modify_jetty_precondition(struct udma_dev *dev, struct udma_jetty_queu
 		}
 
 		if (udma_wait_timeout(&sum_times, times, sq->ta_timeout)) {
-			dev_warn(dev->dev, "TA timeout, id = %u. PI = %d, CI = %d, nxt_send_ssn = %d nxt_rcv_ssn = %d state = %d.\n",
+			udma_warn_rl(dev->dev,
+				 "TA timeout, id = %u. PI = %d, CI = %d, nxt_send_ssn = %d nxt_rcv_ssn = %d state = %d.\n",
 				 sq->id, ctx.PI, ctx.CI, ctx.next_send_ssn,
 				 ctx.next_rcv_ssn, ctx.state);
 			break;
@@ -1200,7 +1201,7 @@ static bool udma_batch_destroy_jetty_precondition(struct udma_dev *dev,
 		return false;
 
 	if (batch_modify_jetty_to_error(dev, sq_list, jetty_cnt, bad_jetty_index)) {
-		dev_err(dev->dev, "batch modify jetty error failed.\n");
+		udma_err_rl(dev->dev, "batch modify jetty error failed.\n");
 		return false;
 	}
 

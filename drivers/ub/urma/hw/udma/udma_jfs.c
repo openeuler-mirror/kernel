@@ -770,7 +770,7 @@ int udma_deactive_jfs(struct ubcore_jfs *jfs, struct ubcore_udata *udata)
 
 	ret = udma_modify_and_destroy_jetty(dev, &ujfs->sq);
 	if (ret) {
-		udma_warn_rl(dev->dev, "udma modify state and destroy JFS failed, id: %u.\n",
+		udma_err_rl(dev->dev, "udma modify state and destroy JFS failed, id: %u.\n",
 			     jfs->jfs_id.id);
 		if (!ujfs->ue_rx_closed)
 			udma_open_ue_rx_with_retry(dev, true, true, false, 0);
@@ -1140,7 +1140,7 @@ udma_fill_sw_sge(struct udma_dev *dev, struct udma_sqe_ctl *sqe_ctl,
 	if (wr->flag.bs.inline_flag) {
 		for (i = 0; i < num_sge; i++) {
 			if (total_len + sge_info[i].len > max_inline_size) {
-				dev_info(dev->dev, "inline_size %u is over max_size %u.\n",
+				dev_err(dev->dev, "inline_size %u is over max_size %u.\n",
 					 total_len + sge_info[i].len, max_inline_size);
 				return -EINVAL;
 			}

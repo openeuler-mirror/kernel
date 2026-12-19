@@ -203,7 +203,7 @@ int udma_add_one_eid_guid(struct udma_dev *udma_dev,
 	eid_guid_entry = (struct udma_ctrlq_ue_eid_guid_out *)
 		xa_load(&udma_dev->eid_guid_table, eid_guid_idx);
 	if (eid_guid_entry) {
-		dev_info(udma_dev->dev, "eid-guid exist, update index = %u eid-guid.\n",
+		udma_info_rl(udma_dev->dev, "eid-guid exist, update index = %u eid-guid.\n",
 			 eid_guid_idx);
 		xa_erase(&udma_dev->eid_guid_table, eid_guid_idx);
 		(void)memcpy(&guid, &eid_guid_entry->ue_guid, sizeof(guid));

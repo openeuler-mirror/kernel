@@ -336,8 +336,9 @@ err_clr_cmdq:
 	if (cleaned < 0)
 		ret = cleaned;
 	else if (cleaned != num)
-		ubase_warn(udev,
-			   "cleaned %dBD, need to clean %dBD.\n", cleaned, num);
+		ubase_warn_rl_hr(udev, csq_clean_bd_mismatch,
+				 "cleaned %dBD, need to clean %dBD.\n", cleaned,
+				 num);
 
 	if (is_unready)
 		ubase_warn(udev, "peer cmdq is not ready.\n");
@@ -664,9 +665,9 @@ static void ubase_cmd_crq_handler(struct ubase_dev *udev)
 			       UBASE_CMD_HEADER_LENGTH;
 
 		if (unlikely(!bd_num || !(flag & UBASE_CMD_FLAG_OUT))) {
-			ubase_err(udev,
-				  "drop invalid crq message, opcode = 0x%x, bd_num = %u, flag = 0x%x.",
-				  opcode, bd_num, flag);
+			dev_err_ratelimited(udev->dev,
+					    "drop invalid crq message, opcode = 0x%x, bd_num = %u, flag = 0x%x.\n",
+					    opcode, bd_num, flag);
 			UBASE_MOVE_CRQ_RING_PTR(crq, 1);
 			ubase_write_dev(&udev->hw, UBASE_CRQ_HEAD_REG, crq->ci);
 			continue;
