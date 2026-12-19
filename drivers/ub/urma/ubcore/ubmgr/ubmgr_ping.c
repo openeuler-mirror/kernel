@@ -844,19 +844,18 @@ static void ping_try_init_ctx(const union ubcore_eid *main_ue_eid,
 	struct ubcore_eid_info eid_info = { 0 };
 
 	if (ping_find_eid_by_main_ue_eid(main_ue_eid, dev, &eid_info) != 0) {
+		mutex_unlock(&ping_ctx->init_mutex);
 		ubcore_log_info_rl(
 			"Primary eid not found, init deferred, dev:%s\n",
 			dev->dev_name);
-		mutex_unlock(&ping_ctx->init_mutex);
 		return;
 	}
 
 	ret = ping_ctx_init_jetty(dev, ping_ctx, eid_info.eid_index);
-	if (ret != 0) {
+	mutex_unlock(&ping_ctx->init_mutex);
+	if (ret != 0)
 		ubcore_log_err_rl("Failed to init ping ctx, dev:%s, ret=%d\n",
 			       dev->dev_name, ret);
-	}
-	mutex_unlock(&ping_ctx->init_mutex);
 }
 
 static void ping_try_uninit_ctx(struct ubcore_device *dev)

@@ -196,8 +196,8 @@ static int uburma_queue_async_cleanup(struct uburma_file *file,
 		return -ESHUTDOWN;
 	}
 	if (!ubu_dev->invalidate_supported) {
-		uburma_log_warn_rl("no invalidate_ucontext, sync fallback\n");
 		mutex_unlock(&ubu_dev->cleanup_lock);
+		uburma_log_warn_rl("no invalidate_ucontext, sync fallback\n");
 		return -EOPNOTSUPP;
 	}
 
@@ -306,8 +306,8 @@ static void uburma_mmu_release(struct mmu_notifier *mn, struct mm_struct *mm)
 
 	ret = uburma_queue_async_cleanup(file, &ucontext);
 	if (ret == 0) {
-		uburma_log_debug_rl("ucontext queued for async cleanup.\n");
 		srcu_read_unlock(&ubu_dev->ubc_dev_srcu, srcu_idx);
+		uburma_log_info_rl("ucontext queued for async cleanup.\n");
 		return;
 	}
 
@@ -557,8 +557,8 @@ int uburma_close(struct inode *inode, struct file *filp)
 	srcu_idx = srcu_read_lock(&ubu_dev->ubc_dev_srcu);
 	ubc_dev = srcu_dereference(ubu_dev->ubc_dev, &ubu_dev->ubc_dev_srcu);
 	if (!ubc_dev) {
-		uburma_log_info_rl("ubcore device release in another proccess.\n");
 		srcu_read_unlock(&ubu_dev->ubc_dev_srcu, srcu_idx);
+		uburma_log_info_rl("ubcore device release in another proccess.\n");
 		/* ubc_dev is gone, remove owns list cleanup; pair with kref_init(). */
 		kref_put(&file->ref, uburma_release_file);
 		return 0;
