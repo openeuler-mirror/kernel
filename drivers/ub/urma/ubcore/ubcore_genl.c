@@ -266,7 +266,7 @@ int __init ubcore_genl_init(void)
 
 	ret = genl_register_family(&ubcore_genl_family);
 	if (ret != 0)
-		ubcore_log_err("Failed to ubcore genl init\n");
+		ubcore_log_err_rl("Failed to ubcore genl init\n");
 
 	return netlink_register_notifier(&g_nl_notifier);
 }

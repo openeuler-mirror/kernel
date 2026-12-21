@@ -39,7 +39,7 @@ static int ubcore_eidtbl_add_entry(struct ubcore_device *dev,
 	for (i = 0; i < dev->attr.dev_cap.max_eid_cnt; i++) {
 		if (memcmp(dev->eid_table.eid_entries[i].eid.raw, eid->raw,
 			   UBCORE_EID_SIZE) == 0) {
-			ubcore_log_warn("eid already exists\n");
+			ubcore_log_warn_rl("eid already exists\n");
 			return 0;
 		}
 	}
@@ -51,14 +51,14 @@ static int ubcore_eidtbl_add_entry(struct ubcore_device *dev,
 			dev->eid_table.eid_entries[i].net =
 				(net == NULL) ? &init_net : net;
 			*eid_idx = i;
-			ubcore_log_info(
+			ubcore_log_info_rl(
 				"dev:%s, add eid: %pI6c, idx: %u, net:0x%p\n",
 				dev->dev_name, eid, i, net);
 			break;
 		}
 	}
 	if (i == dev->attr.dev_cap.max_eid_cnt) {
-		ubcore_log_err("eid table is full\n");
+		ubcore_log_err_rl("eid table is full\n");
 		return -1;
 	}
 	return 0;
@@ -78,13 +78,13 @@ static int ubcore_eidtbl_del_entry(struct ubcore_device *dev,
 			(void)memset(&dev->eid_table.eid_entries[i], 0,
 				     sizeof(struct ubcore_eid_entry));
 			*eid_idx = i;
-			ubcore_log_info("dev:%s, del eid: %pI6c, idx: %u\n",
+			ubcore_log_info_rl("dev:%s, del eid: %pI6c, idx: %u\n",
 					dev->dev_name, eid, i);
 			break;
 		}
 	}
 	if (i == dev->attr.dev_cap.max_eid_cnt) {
-		ubcore_log_err("eid table is empty");
+		ubcore_log_err_rl("eid table is empty");
 		return -1;
 	}
 	return 0;
@@ -110,7 +110,7 @@ static int ubcore_eidtbl_update_entry(struct ubcore_device *dev,
 		return -EINVAL;
 
 	if (eid_idx >= dev->attr.dev_cap.max_eid_cnt) {
-		ubcore_log_err("eid table is full\n");
+		ubcore_log_err_rl("eid table is full\n");
 		return -1;
 	}
 	if (is_add)
@@ -124,7 +124,7 @@ static int ubcore_eidtbl_update_entry(struct ubcore_device *dev,
 	dev->eid_table.eid_entries[eid_idx].valid = is_add;
 	dev->eid_table.eid_entries[eid_idx].eid_index = eid_idx;
 	dev->eid_table.eid_entries[eid_idx].net = net;
-	ubcore_log_info("%s eid: %pI6c, idx: %u\n",
+	ubcore_log_info_rl("%s eid: %pI6c, idx: %u\n",
 			is_add == true ? "add" : "del", eid, eid_idx);
 	return 0;
 }
@@ -171,7 +171,7 @@ static int ubcore_cmd_set_topo(struct ubcore_global_file *file,
 
 	if (arg.in.topo_info == NULL || arg.in.topo_num == 0 ||
 	    arg.in.topo_num > MAX_NODE_NUM) {
-		ubcore_log_err("Invalid set_topo_info param\n");
+		ubcore_log_err_rl("Invalid set_topo_info param\n");
 		return -EINVAL;
 	}
 	topo_map = ubcore_get_global_topo_map();
@@ -179,7 +179,7 @@ static int ubcore_cmd_set_topo(struct ubcore_global_file *file,
 		topo_map = ubcore_create_global_topo_map(arg.in.topo_info,
 							 arg.in.topo_num);
 		if (topo_map == NULL) {
-			ubcore_log_err("Failed to create topo map\n");
+			ubcore_log_err_rl("Failed to create topo map\n");
 			return -ENOMEM;
 		}
 	} else {
@@ -187,7 +187,7 @@ static int ubcore_cmd_set_topo(struct ubcore_global_file *file,
 			arg.in.topo_info, arg.in.topo_num);
 		if (ubcore_update_topo_map(new_topo_map, topo_map) != 0) {
 			ubcore_delete_topo_map(new_topo_map);
-			ubcore_log_err("Failed to update topo info\n");
+			ubcore_log_err_rl("Failed to update topo info\n");
 			return -1;
 		}
 		ubcore_delete_topo_map(new_topo_map);
@@ -206,13 +206,13 @@ static int ubcore_cmd_get_path_set(struct ubcore_global_file *file,
 
 	ret = ubcore_global_tlv_parse(hdr, (void *)&arg);
 	if (ret != 0) {
-		ubcore_log_err("Failed to parse ubcore cmd tlv.\n");
+		ubcore_log_err_rl("Failed to parse ubcore cmd tlv.\n");
 		return ret;
 	}
 	ret = ubcore_get_path_set(&arg.in.src_bonding_eid, &arg.in.dst_bonding_eid,
 		arg.in.tp_type, arg.in.iodie_level, &arg.out.path_set);
 	if (ret != 0) {
-		ubcore_log_err("Failed to get_path_set, ret: %d.\n", ret);
+		ubcore_log_err_rl("Failed to get_path_set, ret: %d.\n", ret);
 		return ret;
 	}
 	if (ubcore_global_tlv_append(hdr, (void *)&arg) != 0)
@@ -231,18 +231,18 @@ static int ubcore_insert_host_eid_batch(
 
 	if (host_eid == NULL || eids == NULL || cnas == NULL ||
 	    eid_num == 0 || eid_num > UBCORE_HOST_EID_BATCH_EID_MAX) {
-		ubcore_log_err("invalid host eid batch.\n");
+		ubcore_log_err_rl("invalid host eid batch.\n");
 		return -EINVAL;
 	}
 
 	host_info.eid = *host_eid;
 	for (i = 0; i < eid_num; i++) {
 		host_info.cna = cnas[i];
-		ubcore_log_debug("insert host_eid=" EID_FMT " cna=" EID_FMT "\n",
+		ubcore_log_debug_rl("insert host_eid=" EID_FMT " cna=" EID_FMT "\n",
 				 EID_ARGS(*host_eid), EID_RAW_ARGS(cnas[i].raw));
 		ret = ubcore_insert_host_info(&eids[i], &host_info);
 		if (ret != 0) {
-			ubcore_log_err("insert host eid batch failed, idx: %u, ret: %d\n",
+			ubcore_log_err_rl("insert host eid batch failed, idx: %u, ret: %d\n",
 				       i, ret);
 			return ret;
 		}
@@ -260,14 +260,14 @@ static int ubcore_insert_main_ue_eid_batch(
 
 	if (main_ue_eid == NULL || eids == NULL || eid_num == 0 ||
 	    eid_num > UBCORE_MAIN_UE_EID_BATCH_EID_MAX) {
-		ubcore_log_err("invalid main ue eid batch.\n");
+		ubcore_log_err_rl("invalid main ue eid batch.\n");
 		return -EINVAL;
 	}
 
 	for (i = 0; i < eid_num; i++) {
 		ret = ubcore_insert_main_ue_eid(&eids[i], main_ue_eid);
 		if (ret != 0) {
-			ubcore_log_err("insert main ue eid batch failed, idx: %u, ret: %d\n",
+			ubcore_log_err_rl("insert main ue eid batch failed, idx: %u, ret: %d\n",
 				       i, ret);
 			return ret;
 		}
@@ -302,7 +302,7 @@ static int ubcore_cmd_delete_main_ue_eid(struct ubcore_global_file *file,
 
 	ret = ubcore_delete_main_ue_eid(&arg.in.eid);
 	if (ret != 0)
-		ubcore_log_err("delete main ue eid failed, ret: %d\n", ret);
+		ubcore_log_err_rl("delete main ue eid failed, ret: %d\n", ret);
 
 	return ret;
 }
@@ -320,7 +320,7 @@ static int ubcore_cmd_lookup_main_ue_eid(struct ubcore_global_file *file,
 	ret = ubcore_lookup_main_ue_eid(&arg.in.eid,
 		&arg.out.main_ue_eid);
 	if (ret != 0) {
-		ubcore_log_err("lookup main ue eid failed, ret: %d\n", ret);
+		ubcore_log_err_rl("lookup main ue eid failed, ret: %d\n", ret);
 		return ret;
 	}
 
@@ -413,14 +413,14 @@ int ubcore_uvs_global_cmd_parse(struct ubcore_global_file *file,
 	if (hdr->command < UBCORE_CMD_SET_TOPO ||
 	    hdr->command >= UBCORE_CMD_GLOBAL_LAST ||
 	    g_ubcore_uvs_global_cmd_funcs[hdr->command].func == NULL) {
-		ubcore_log_err("bad ubcore global command: %d.\n",
+		ubcore_log_err_rl("bad ubcore global command: %d.\n",
 			       (int)hdr->command);
 		return -EINVAL;
 	}
 
 	if (g_ubcore_uvs_global_cmd_funcs[hdr->command].need_cap_verify &&
 	    !capable(CAP_NET_ADMIN)) {
-		ubcore_log_err(
+		ubcore_log_err_rl(
 			"failed cap verify, ubcore global command: %d.\n",
 			(int)hdr->command);
 		return -EPERM;

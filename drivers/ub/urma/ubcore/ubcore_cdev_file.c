@@ -45,7 +45,7 @@ static ssize_t ubcore_show_dev_attr(struct device *dev,
 	struct ubcore_device *ub_dev = get_ubcore_device(ldev);
 
 	if (!ldev || !ub_dev || !buf) {
-		ubcore_log_err("Invalid argument.\n");
+		ubcore_log_err_rl("Invalid argument.\n");
 		return -EINVAL;
 	}
 
@@ -61,7 +61,7 @@ static ssize_t ubcore_store_dev_attr(struct device *dev,
 	struct ubcore_device *ub_dev = get_ubcore_device(ldev);
 
 	if (!ldev || !ub_dev || !buf) {
-		ubcore_log_err("Invalid argument.\n");
+		ubcore_log_err_rl("Invalid argument.\n");
 		return -EINVAL;
 	}
 
@@ -732,7 +732,7 @@ static ssize_t reserved_jetty_id_show_cb(struct ubcore_device *dev, char *buf)
 
 	ret = ubcore_query_device_attr(dev, &dev->attr);
 	if (ret != 0) {
-		ubcore_log_err("failed query device attr.\n");
+		ubcore_log_err_rl("failed query device attr.\n");
 		return ret;
 	}
 	return snprintf(buf, UBCORE_MAX_VALUE_LEN, "%u-%u\n",
@@ -758,7 +758,7 @@ static ssize_t reserved_jetty_id_store_cb(struct ubcore_device *dev,
 		return -EINVAL;
 
 	if (max_jetty_id < min_jetty_id) {
-		ubcore_log_err(
+		ubcore_log_err_rl(
 			"Invalid param min jetty id:%u, max jetty id:%u\n",
 			min_jetty_id, max_jetty_id);
 		return -EINVAL;
@@ -766,7 +766,7 @@ static ssize_t reserved_jetty_id_store_cb(struct ubcore_device *dev,
 
 	ret = ubcore_config_rsvd_jetty(dev, min_jetty_id, max_jetty_id);
 	if (ret != 0) {
-		ubcore_log_err("dev:%s, cfg min jetty id:%u, max jetty id:%u\n",
+		ubcore_log_err_rl("dev:%s, cfg min jetty id:%u, max jetty id:%u\n",
 			       dev->dev_name, min_jetty_id, max_jetty_id);
 		return -EINVAL;
 	}
@@ -850,7 +850,7 @@ static ssize_t eid_show(struct device *dev, struct device_attribute *attr,
 	struct ubcore_device *ub_dev = get_ubcore_device(ldev);
 
 	if (!ldev || !ub_dev || !buf) {
-		ubcore_log_err("Invalid argument.\n");
+		ubcore_log_err_rl("Invalid argument.\n");
 		return -EINVAL;
 	}
 
@@ -922,7 +922,7 @@ static ssize_t ubcore_show_port_attr(struct ubcore_port_kobj *p,
 	struct ubcore_device *dev = p->dev;
 
 	if (!dev || !buf) {
-		ubcore_log_err("Invalid argument.\n");
+		ubcore_log_err_rl("Invalid argument.\n");
 		return -EINVAL;
 	}
 
@@ -950,7 +950,7 @@ static ssize_t state_show_cb(struct ubcore_device *dev, char *buf,
 	struct ubcore_device_status status;
 
 	if (ubcore_query_device_status(dev, &status) != 0) {
-		ubcore_log_err("query device status for state failed.\n");
+		ubcore_log_err_rl("query device status for state failed.\n");
 		return -EPERM;
 	}
 
@@ -972,7 +972,7 @@ static ssize_t active_speed_show_cb(struct ubcore_device *dev, char *buf,
 	struct ubcore_device_status status;
 
 	if (ubcore_query_device_status(dev, &status) != 0) {
-		ubcore_log_err(
+		ubcore_log_err_rl(
 			"query device status for active speed failed.\n");
 		return -EPERM;
 	}
@@ -995,7 +995,7 @@ static ssize_t active_width_show_cb(struct ubcore_device *dev, char *buf,
 	struct ubcore_device_status status;
 
 	if (ubcore_query_device_status(dev, &status) != 0) {
-		ubcore_log_err(
+		ubcore_log_err_rl(
 			"query device status for active width failed.\n");
 		return -EPERM;
 	}
@@ -1018,7 +1018,7 @@ static ssize_t active_mtu_show_cb(struct ubcore_device *dev, char *buf,
 	struct ubcore_device_status status;
 
 	if (ubcore_query_device_status(dev, &status) != 0) {
-		ubcore_log_err("query device status for active mtu failed.\n");
+		ubcore_log_err_rl("query device status for active mtu failed.\n");
 		return -EPERM;
 	}
 
@@ -1191,7 +1191,7 @@ int ubcore_create_dev_attr_files(struct ubcore_logic_device *ldev)
 
 	ret = sysfs_create_groups(&ldev->dev->kobj, ldev->dev_group);
 	if (ret != 0) {
-		ubcore_log_err("sysfs create group failed, ret:%d.\n", ret);
+		ubcore_log_err_rl("sysfs create group failed, ret:%d.\n", ret);
 		ubcore_free_eids_group(ldev);
 		return -EINVAL;
 	}
@@ -1218,7 +1218,7 @@ static ssize_t ubcore_show_priority_attr(struct ubcore_priority_kobj *p,
 	struct ubcore_device *dev = p->dev;
 
 	if (!dev || !buf) {
-		ubcore_log_err("Invalid argument.\n");
+		ubcore_log_err_rl("Invalid argument.\n");
 		return -EINVAL;
 	}
 
@@ -1231,7 +1231,7 @@ static ssize_t sl_show_cb(struct ubcore_device *dev, char *buf, uint8_t priority
 
 	ret = ubcore_query_device_attr(dev, &dev->attr);
 	if (ret != 0) {
-		ubcore_log_err("failed query device attr.\n");
+		ubcore_log_err_rl("failed query device attr.\n");
 		return ret;
 	}
 	return snprintf(buf, UBCORE_MAX_VALUE_LEN, "%u\n",
@@ -1252,7 +1252,7 @@ static ssize_t tp_type_show_cb(struct ubcore_device *dev, char *buf, uint8_t pri
 
 	ret = ubcore_query_device_attr(dev, &dev->attr);
 	if (ret != 0) {
-		ubcore_log_err("failed query device attr.\n");
+		ubcore_log_err_rl("failed query device attr.\n");
 		return ret;
 	}
 	return snprintf(buf, UBCORE_MAX_VALUE_LEN, "%u\n",
@@ -1367,7 +1367,7 @@ int ubcore_fill_logic_device_attr(struct ubcore_logic_device *ldev,
 	uint8_t p1, p2; /* port */
 
 	if (ubcore_create_dev_attr_files(ldev) != 0) {
-		ubcore_log_err("failed to fill attributes, device:%s.\n",
+		ubcore_log_err_rl("failed to fill attributes, device:%s.\n",
 			       dev->dev_name);
 		return -EPERM;
 	}

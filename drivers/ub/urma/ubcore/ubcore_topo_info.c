@@ -51,7 +51,7 @@ ubcore_create_topo_map_from_user(struct ubcore_topo_node *user_topo_infos,
 
 	if (!user_topo_infos || node_num <= 0 ||
 		node_num > MAX_NODE_NUM) {
-		ubcore_log_err("Invalid param\n");
+		ubcore_log_err_rl("Invalid param\n");
 		return NULL;
 	}
 	topo_map = vzalloc(sizeof(struct ubcore_topo_map));
@@ -61,7 +61,7 @@ ubcore_create_topo_map_from_user(struct ubcore_topo_node *user_topo_infos,
 				 (void __user *)user_topo_infos,
 				 sizeof(struct ubcore_topo_node) * node_num);
 	if (ret != 0) {
-		ubcore_log_err("Failed to copy topo infos\n");
+		ubcore_log_err_rl("Failed to copy topo infos\n");
 		vfree(topo_map);
 		return NULL;
 	}
@@ -109,7 +109,7 @@ static int update_dev_info(struct ubcore_topo_node *new_topo_info,
 			if (memcmp(&old_topo_info->agg_devs[dev_id],
 				&new_topo_info->agg_devs[dev_id],
 				sizeof(struct ubcore_topo_agg_dev)) != 0) {
-				ubcore_log_err("dev %d is not the same\n", dev_id);
+				ubcore_log_err_rl("dev %d is not the same\n", dev_id);
 				return -1;
 			}
 		}
@@ -149,7 +149,7 @@ int ubcore_update_topo_map(struct ubcore_topo_map *new_topo_map,
 	uint32_t i, j;
 
 	if (!new_topo_map || !old_topo_map) {
-		ubcore_log_err("Invalid topo map\n");
+		ubcore_log_err_rl("Invalid topo map\n");
 		return -EINVAL;
 	}
 
@@ -162,11 +162,11 @@ int ubcore_update_topo_map(struct ubcore_topo_map *new_topo_map,
 			if (new_node->node_id == old_node->node_id) {
 				found = true;
 				if (update_link_info(new_node, old_node)) {
-					ubcore_log_err("update link info failed\n");
+					ubcore_log_err_rl("update link info failed\n");
 					return -EINVAL;
 				}
 				if (update_dev_info(new_node, old_node)) {
-					ubcore_log_err("update dev info failed\n");
+					ubcore_log_err_rl("update dev info failed\n");
 					return -EINVAL;
 				}
 				break;
@@ -174,7 +174,7 @@ int ubcore_update_topo_map(struct ubcore_topo_map *new_topo_map,
 		}
 		if (!found) {
 			if (old_topo_map->node_num >= MAX_NODE_NUM) {
-				ubcore_log_err("topo map is full\n");
+				ubcore_log_err_rl("topo map is full\n");
 				return -ENOSPC;
 			}
 			(void)memcpy(&old_topo_map->topo_infos[old_topo_map->node_num],
@@ -192,16 +192,16 @@ void ubcore_show_topo_map(struct ubcore_topo_map *topo_map)
 	struct ubcore_topo_node *node;
 
 	if (!topo_map) {
-		ubcore_log_err("topo_map is NULL\n");
+		ubcore_log_err_rl("topo_map is NULL\n");
 		return;
 	}
 
-	ubcore_log_info(
+	ubcore_log_info_rl(
 		"========================== topo map start =============================\n");
 	for (node_idx = 0; node_idx < topo_map->node_num; node_idx++) {
 		node = &topo_map->topo_infos[node_idx];
 
-		ubcore_log_info(
+		ubcore_log_info_rl(
 			"===================== node %u start(is_current:%d) =======================\n",
 			node->node_id, node->is_current);
 
@@ -210,7 +210,7 @@ void ubcore_show_topo_map(struct ubcore_topo_map *topo_map)
 			for (remote_idx = 0; remote_idx < IODIE_NUM * PORT_NUM; remote_idx++) {
 				if (!node->links[local_idx][remote_idx])
 					continue;
-				ubcore_log_info(
+				ubcore_log_info_rl(
 					"link: local iodie%d port%d <-> remote iodie%d port%d connected\n",
 					local_idx / PORT_NUM, local_idx % PORT_NUM,
 					remote_idx / PORT_NUM, remote_idx % PORT_NUM);
@@ -222,22 +222,22 @@ void ubcore_show_topo_map(struct ubcore_topo_map *topo_map)
 			if (!is_eid_valid(node->agg_devs[dev_idx].agg_eid))
 				continue;
 
-			ubcore_log_info("---- dev %d agg_eid: " EID_FMT "\n", dev_idx,
+			ubcore_log_info_rl("---- dev %d agg_eid: " EID_FMT "\n", dev_idx,
 				EID_RAW_ARGS(node->agg_devs[dev_idx].agg_eid));
 
 			for (die_idx = 0; die_idx < IODIE_NUM; die_idx++) {
-				ubcore_log_info("------ chip_id[%d]: %u\n", die_idx,
+				ubcore_log_info_rl("------ chip_id[%d]: %u\n", die_idx,
 					node->agg_devs[dev_idx].ues[die_idx].chip_id);
 
-				ubcore_log_info("------ entity_id[%d]: %u\n", die_idx,
+				ubcore_log_info_rl("------ entity_id[%d]: %u\n", die_idx,
 					node->agg_devs[dev_idx].ues[die_idx].entity_id);
 
-				ubcore_log_info("------ primary_eid[%d]: " EID_FMT "\n", die_idx,
+				ubcore_log_info_rl("------ primary_eid[%d]: " EID_FMT "\n", die_idx,
 					EID_RAW_ARGS(
 						node->agg_devs[dev_idx].ues[die_idx].primary_eid));
 
 				for (port_idx = 0; port_idx < PORT_NUM; port_idx++) {
-					ubcore_log_info("-------- port_eid[%d][%d]: " EID_FMT "\n",
+					ubcore_log_info_rl("-------- port_eid[%d][%d]: " EID_FMT "\n",
 					die_idx, port_idx,
 					EID_RAW_ARGS(
 					node->agg_devs[dev_idx].ues[die_idx].port_eid[port_idx]
@@ -246,11 +246,11 @@ void ubcore_show_topo_map(struct ubcore_topo_map *topo_map)
 			}
 		}
 
-		ubcore_log_info(
+		ubcore_log_info_rl(
 			"===================== node %d end =======================\n",
 			node_idx);
 	}
-	ubcore_log_info(
+	ubcore_log_info_rl(
 		"========================== topo map end =============================\n");
 }
 
@@ -262,7 +262,7 @@ static struct ubcore_topo_node *
 
 	topo_map = g_ubcore_topo_map;
 	if (!topo_map) {
-		ubcore_log_err(
+		ubcore_log_err_rl(
 			"Failed to get topo info, ubcore topo map doesn't exist.\n");
 		return NULL;
 	}
@@ -277,7 +277,7 @@ static struct ubcore_topo_node *
 		}
 	}
 
-	ubcore_log_err(
+	ubcore_log_err_rl(
 		"Failed to get topo info, agg_eid: "EID_FMT".\n",
 		EID_ARGS(*agg_eid));
 	return NULL;
@@ -291,7 +291,7 @@ int ubcore_get_route_list(struct ubcore_route *route,
 
 	ret = ubcore_get_path_set(&route->src, &route->dst, UBCORE_RTP, false, &path_set);
 	if (ret != 0) {
-		ubcore_log_err("Failed to get path set, ret: %d\n", ret);
+		ubcore_log_err_rl("Failed to get path set, ret: %d\n", ret);
 		return ret;
 	}
 
@@ -320,7 +320,7 @@ static int ubcore_get_path_set_primary(struct ubcore_topo_node *dst_topo_info,
 			bool has_port_link = false;
 
 			if (path_idx >= UBCORE_MAX_ROUTE_NUM) {
-				ubcore_log_warn("Path set is full, path_count: %u.\n", path_idx);
+				ubcore_log_warn_rl("Path set is full, path_count: %u.\n", path_idx);
 				path_set->path_count = path_idx;
 				return 0;
 			}
@@ -362,10 +362,10 @@ static int ubcore_get_path_set_primary(struct ubcore_topo_node *dst_topo_info,
 			(void)memcpy(&path->dst_eid,
 						dst_agg_dev->ues[remote_iodie].primary_eid,
 						sizeof(union ubcore_eid));
-			ubcore_log_info("src chip_idx is %u, die_idx is %u, port_idx is %u.\n",
+			ubcore_log_info_rl("src chip_idx is %u, die_idx is %u, port_idx is %u.\n",
 				path->src_port.chip_id, path->src_port.die_id,
 				path->src_port.port_idx);
-			ubcore_log_info("dst chip_idx is %u, die_idx is %u, port_idx is %u.\n",
+			ubcore_log_info_rl("dst chip_idx is %u, die_idx is %u, port_idx is %u.\n",
 				path->dst_port.chip_id, path->dst_port.die_id,
 				path->dst_port.port_idx);
 			path_idx++;
@@ -375,7 +375,7 @@ static int ubcore_get_path_set_primary(struct ubcore_topo_node *dst_topo_info,
 	path_set->path_count = path_idx;
 
 	if (path_idx == 0) {
-		ubcore_log_err("Failed to get any valid primary path.\n");
+		ubcore_log_err_rl("Failed to get any valid primary path.\n");
 		return -EINVAL;
 	}
 
@@ -394,7 +394,7 @@ static int ubcore_get_path_set_port(struct ubcore_topo_node *src_topo_info,
 		uint32_t local_port = local_idx % PORT_NUM;
 
 		if (path_idx >= UBCORE_MAX_ROUTE_NUM) {
-			ubcore_log_warn("Path set is full, path_count: %u.\n", path_idx);
+			ubcore_log_warn_rl("Path set is full, path_count: %u.\n", path_idx);
 			path_set->path_count = path_idx;
 			return 0;
 		}
@@ -407,7 +407,7 @@ static int ubcore_get_path_set_port(struct ubcore_topo_node *src_topo_info,
 				continue;
 
 			if (path_idx >= UBCORE_MAX_ROUTE_NUM) {
-				ubcore_log_warn("Path set is full, path_count: %u.\n", path_idx);
+				ubcore_log_warn_rl("Path set is full, path_count: %u.\n", path_idx);
 				path_set->path_count = path_idx;
 				return 0;
 			}
@@ -432,10 +432,10 @@ static int ubcore_get_path_set_port(struct ubcore_topo_node *src_topo_info,
 			(void)memcpy(&path->dst_eid,
 				dst_agg_dev->ues[remote_iodie].port_eid[remote_port],
 				sizeof(union ubcore_eid));
-			ubcore_log_info("src chip_idx is %u, die_idx is %u, port_idx is %u.\n",
+			ubcore_log_info_rl("src chip_idx is %u, die_idx is %u, port_idx is %u.\n",
 				path->src_port.chip_id, path->src_port.die_id,
 				path->src_port.port_idx);
-			ubcore_log_info("dst chip_idx is %u, die_idx is %u, port_idx is %u.\n",
+			ubcore_log_info_rl("dst chip_idx is %u, die_idx is %u, port_idx is %u.\n",
 				path->dst_port.chip_id, path->dst_port.die_id,
 				path->dst_port.port_idx);
 			path_idx++;
@@ -445,7 +445,7 @@ static int ubcore_get_path_set_port(struct ubcore_topo_node *src_topo_info,
 	path_set->path_count = path_idx;
 
 	if (path_idx == 0) {
-		ubcore_log_err("Failed to get any valid port path.\n");
+		ubcore_log_err_rl("Failed to get any valid port path.\n");
 		return -EINVAL;
 	}
 
@@ -465,12 +465,12 @@ int ubcore_get_path_set(union ubcore_eid *src_bonding_eid,
 
 	if (IS_ERR_OR_NULL(src_bonding_eid) || IS_ERR_OR_NULL(dst_bonding_eid) ||
 		IS_ERR_OR_NULL(path_set)) {
-		ubcore_log_err("Invalid parameter.\n");
+		ubcore_log_err_rl("Invalid parameter.\n");
 		return -EINVAL;
 	}
 
 	if (!g_ubcore_topo_map) {
-		ubcore_log_err("Failed to get path set, ubcore topo map doesn't exist.\n");
+		ubcore_log_err_rl("Failed to get path set, ubcore topo map doesn't exist.\n");
 		return -EINVAL;
 	}
 
@@ -478,16 +478,16 @@ int ubcore_get_path_set(union ubcore_eid *src_bonding_eid,
 
 	src_topo_info = ubcore_get_topo_info_by_agg_eid(src_bonding_eid, &src_dev_id);
 	if (IS_ERR_OR_NULL(src_topo_info)) {
-		ubcore_log_err("Failed to get src_topo_info.\n");
+		ubcore_log_err_rl("Failed to get src_topo_info.\n");
 		return -EINVAL;
 	}
 	dst_topo_info = ubcore_get_topo_info_by_agg_eid(dst_bonding_eid, &dst_dev_id);
 	if (IS_ERR_OR_NULL(dst_topo_info)) {
-		ubcore_log_err("Failed to get dst_topo_info.\n");
+		ubcore_log_err_rl("Failed to get dst_topo_info.\n");
 		return -EINVAL;
 	}
 	if (src_topo_info->type != dst_topo_info->type) {
-		ubcore_log_err("src topo_type is not equal with dst topo_type.\n");
+		ubcore_log_err_rl("src topo_type is not equal with dst topo_type.\n");
 		return -EINVAL;
 	}
 	path_set->topo_type = src_topo_info->type;
@@ -504,7 +504,7 @@ int ubcore_get_path_set(union ubcore_eid *src_bonding_eid,
 	/* iodie_level == true && tp_type == RTP: paths array all empty */
 	if (iodie_level && tp_type == UBCORE_RTP) {
 		path_set->path_count = 0;
-		ubcore_log_info("iodie_level RTP mode, path_count set to 0.\n");
+		ubcore_log_info_rl("iodie_level RTP mode, path_count set to 0.\n");
 		return 0;
 	}
 
@@ -512,7 +512,7 @@ int ubcore_get_path_set(union ubcore_eid *src_bonding_eid,
 	if (iodie_level && tp_type == UBCORE_CTP) {
 		ret = ubcore_get_path_set_primary(dst_topo_info, src_agg_dev, dst_agg_dev, path_set);
 		if (ret != 0)
-			ubcore_log_err("Failed to get primary path set, ret: %d.\n", ret);
+			ubcore_log_err_rl("Failed to get primary path set, ret: %d.\n", ret);
 		return ret;
 	}
 
@@ -520,11 +520,11 @@ int ubcore_get_path_set(union ubcore_eid *src_bonding_eid,
 	ret = ubcore_get_path_set_port(src_topo_info, dst_topo_info, src_agg_dev,
 			dst_agg_dev, path_set);
 	if (ret != 0) {
-		ubcore_log_err("Failed to get port path set, ret: %d.\n", ret);
+		ubcore_log_err_rl("Failed to get port path set, ret: %d.\n", ret);
 		return ret;
 	}
 
-	ubcore_log_info("Finish to get path set, path_count: %u.\n", path_set->path_count);
+	ubcore_log_info_rl("Finish to get path set, path_count: %u.\n", path_set->path_count);
 
 	return 0;
 }

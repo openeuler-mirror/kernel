@@ -42,15 +42,15 @@ static void uburma_mmu_release(struct mmu_notifier *mn, struct mm_struct *mm)
 	struct ubcore_device *ubc_dev;
 	int srcu_idx;
 
-	uburma_log_debug("Start mmu release uobjs and ucontext\n");
+	uburma_log_debug_rl("Start mmu release uobjs and ucontext\n");
 	if (ub_mn->mm != mm || !ub_mn->mm) {
-		uburma_log_debug("mm already released.\n");
+		uburma_log_debug_rl("mm already released.\n");
 		return;
 	}
 	/* Don't set ub_mn->mm=NULL to ensure mmu_notifier_unregister gets called */
 
 	if (!ubu_dev) {
-		uburma_log_err("ubu dev is null.\n");
+		uburma_log_err_rl("ubu dev is null.\n");
 		return;
 	}
 
@@ -61,7 +61,7 @@ static void uburma_mmu_release(struct mmu_notifier *mn, struct mm_struct *mm)
 	ucontext = file->ucontext;
 	uburma_cleanup_uobjs(file, UBURMA_REMOVE_CLOSE);
 	if (ucontext) {
-		uburma_log_info("Start ubcore free ucontext.\n");
+		uburma_log_info_rl("Start ubcore free ucontext.\n");
 		if (ubc_dev) {
 			file->ucontext = NULL;
 			ubcore_free_ucontext(ubc_dev, ucontext);
@@ -69,7 +69,7 @@ static void uburma_mmu_release(struct mmu_notifier *mn, struct mm_struct *mm)
 	}
 	up_write(&file->ucontext_rwsem);
 	srcu_read_unlock(&ubu_dev->ubc_dev_srcu, srcu_idx);
-	uburma_log_debug("Release uobjs and ucontext\n");
+	uburma_log_debug_rl("Release uobjs and ucontext\n");
 }
 
 static const struct mmu_notifier_ops uburma_mm_notifier_ops = {
@@ -111,7 +111,7 @@ int uburma_mmap(struct file *filp, struct vm_area_struct *vma)
 	int ret;
 
 	if (!file || !file->ucontext || !file->ubu_dev) {
-		uburma_log_debug("can not find ucontext.\n");
+		uburma_log_debug_rl("can not find ucontext.\n");
 		return -EINVAL;
 	}
 
@@ -121,7 +121,7 @@ int uburma_mmap(struct file *filp, struct vm_area_struct *vma)
 	srcu_idx = srcu_read_lock(&ubu_dev->ubc_dev_srcu);
 	ubc_dev = srcu_dereference(ubu_dev->ubc_dev, &ubu_dev->ubc_dev_srcu);
 	if (!ubc_dev || !ubc_dev->ops || !ubc_dev->ops->mmap) {
-		uburma_log_debug("can not find ubcore device.\n");
+		uburma_log_debug_rl("can not find ubcore device.\n");
 		ret = -ENODEV;
 		goto out;
 	}
@@ -182,7 +182,7 @@ int uburma_open(struct inode *inode, struct file *filp)
 
 	ubu_dev = container_of(inode->i_cdev, struct uburma_device, cdev);
 	if (!atomic_inc_not_zero(&ubu_dev->refcnt)) {
-		uburma_log_err("device was not ready.\n");
+		uburma_log_err_rl("device was not ready.\n");
 		return -ENXIO;
 	}
 
@@ -190,7 +190,7 @@ int uburma_open(struct inode *inode, struct file *filp)
 	ubc_dev = srcu_dereference(ubu_dev->ubc_dev, &ubu_dev->ubc_dev_srcu);
 	if (!ubc_dev) {
 		ret = -EIO;
-		uburma_log_err("can not find ubcore device.\n");
+		uburma_log_err_rl("can not find ubcore device.\n");
 		goto err;
 	}
 
@@ -206,7 +206,7 @@ int uburma_open(struct inode *inode, struct file *filp)
 	file = kzalloc(sizeof(struct uburma_file), GFP_KERNEL);
 	if (!file) {
 		ret = -ENOMEM;
-		uburma_log_err("can not alloc memory.\n");
+		uburma_log_err_rl("can not alloc memory.\n");
 		if (ops_owner)
 			module_put(ops_owner);
 		goto err;
@@ -223,7 +223,7 @@ int uburma_open(struct inode *inode, struct file *filp)
 	filp->private_data = file;
 	ret = uburma_register_mmu(file);
 	if (ret != 0) {
-		uburma_log_err("fail to register mmu ret:%u\n", ret);
+		uburma_log_err_rl("fail to register mmu ret:%u\n", ret);
 		if (file->ops_owner)
 			module_put(file->ops_owner);
 		kfree(file);
@@ -259,14 +259,14 @@ int uburma_close(struct inode *inode, struct file *filp)
 	int srcu_idx;
 
 	if (!ubu_dev) {
-		uburma_log_err("ubu dev is null.\n");
+		uburma_log_err_rl("ubu dev is null.\n");
 		return -EINVAL;
 	}
 
 	srcu_idx = srcu_read_lock(&ubu_dev->ubc_dev_srcu);
 	ubc_dev = srcu_dereference(ubu_dev->ubc_dev, &ubu_dev->ubc_dev_srcu);
 	if (!ubc_dev) {
-		uburma_log_info("ubcore device release in another proccess.\n");
+		uburma_log_info_rl("ubcore device release in another proccess.\n");
 		srcu_read_unlock(&ubu_dev->ubc_dev_srcu, srcu_idx);
 		/* ubc_dev is gone, remove owns list cleanup; pair with kref_init(). */
 		kref_put(&file->ref, uburma_release_file);
@@ -284,13 +284,13 @@ int uburma_close(struct inode *inode, struct file *filp)
 	ucontext = file->ucontext;
 	uburma_cleanup_uobjs(file, UBURMA_REMOVE_CLOSE);
 	if (ucontext) {
-		uburma_log_info("Start ubcore free ucontext.\n");
+		uburma_log_info_rl("Start ubcore free ucontext.\n");
 		file->ucontext = NULL;
 		ubcore_free_ucontext(ubc_dev, ucontext);
 	}
 	up_write(&file->ucontext_rwsem);
 
-	uburma_log_debug("device: %s close.\n", ubc_dev->dev_name);
+	uburma_log_debug_rl("device: %s close.\n", ubc_dev->dev_name);
 	srcu_read_unlock(&ubu_dev->ubc_dev_srcu, srcu_idx);
 
 	/* Release the list reference taken over by the current 'close'

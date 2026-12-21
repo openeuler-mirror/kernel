@@ -73,7 +73,7 @@ static int ubcore_addr_resolve_neigh(const struct dst_entry *dst, const struct u
 		memcpy(addr->dst_mac_addr, addr->src_mac_addr, UBCORE_MAC_BYTES);
 	} else {
 		if ((ndev_flags & IFF_NOARP)) {
-			ubcore_log_err("the device do ARP internally\n");
+			ubcore_log_err_rl("the device do ARP internally\n");
 			return -1;
 		}
 		ret = ubcore_fetch_ha(dst, addr, dip);
@@ -104,12 +104,12 @@ static int ubcore_addr6_resolve(struct ubcore_net_addr *sip, const struct ubcore
 	fl6.flowi6_oif = dev_addr->bound_dev_if;
 	ret = ip6_dst_lookup(dev_addr->net, NULL, &dst, &fl6);
 	if (ret != 0) {
-		ubcore_log_err("Failed to perform route lookup on flow\n");
+		ubcore_log_err_rl("Failed to perform route lookup on flow\n");
 		return ret;
 	}
 	dst = xfrm_lookup_route(dev_addr->net, dst, flowi6_to_flowi(&fl6), NULL, 0);
 	if (IS_ERR(dst)) {
-		ubcore_log_err("Failed to find dst\n");
+		ubcore_log_err_rl("Failed to find dst\n");
 		return PTR_ERR(dst);
 	}
 	if (ipv6_addr_any(&sin6_addr))
@@ -159,7 +159,7 @@ int ubcore_get_dmac_by_ip(struct ubcore_device *dev,
 		set_addr_netns_by_mue_rcu(&dev_addr, dev->netdev);
 	} else {
 		rcu_read_unlock();
-		ubcore_log_err("Failed to get dmac, no net_dev available!\n");
+		ubcore_log_err_rl("Failed to get dmac, no net_dev available!\n");
 		return -ENODEV;
 	}
 
@@ -170,14 +170,14 @@ int ubcore_get_dmac_by_ip(struct ubcore_device *dev,
 		ret = ubcore_addr6_resolve(&sip, net_addr, &dev_addr, &dst);
 	if (ret) {
 		rcu_read_unlock();
-		ubcore_log_err("Failed to find dst, ret is %d\n", ret);
+		ubcore_log_err_rl("Failed to find dst, ret is %d\n", ret);
 		return ret;
 	}
 
 	ndev = READ_ONCE(dst->dev);
 	rcu_read_unlock();
 	if (ndev == NULL) {
-		ubcore_log_err("ndev is NULL!\n");
+		ubcore_log_err_rl("ndev is NULL!\n");
 		ret = -EINVAL;
 		goto free_rt;
 	}
