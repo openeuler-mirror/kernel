@@ -244,11 +244,64 @@ static void soft_timer_cancel(struct hrtimer *hrt)
 	hrtimer_cancel(hrt);
 }
 
+/*
+ * The timer PPI descriptor is shared by CPUs, but on GICv3 its active
+ * state is local to the CPU's redistributor. Allow hosts with CPU-local
+ * state callbacks to avoid serializing concurrent vCPU loads.
+ */
+static bool timer_irq_lockless;
+module_param(timer_irq_lockless, bool, 0644);
+MODULE_PARM_DESC(timer_irq_lockless, "Poke timer PPI active state without the global irq_desc lock");
+
+static struct irq_data *host_vtimer_irqd;
+static struct irq_data *host_ptimer_irqd;
+
+static struct irq_data *__init timer_irqd_lookup(unsigned int irq)
+{
+	struct irq_data *d;
+
+	if (!irq || !irq_is_percpu_devid(irq) ||
+	    kvm_vgic_global_state.no_hw_deactivation)
+		return NULL;
+
+	for (d = irq_get_irq_data(irq); d; ) {
+		struct irq_chip *chip = irq_data_get_irq_chip(d);
+
+		if (chip && chip->irq_set_irqchip_state)
+			return d;
+#ifdef CONFIG_IRQ_DOMAIN_HIERARCHY
+		d = d->parent_data;
+#else
+		d = NULL;
+#endif
+	}
+	return NULL;
+}
+
 static inline void set_timer_irq_phys_active(struct arch_timer_context *ctx, bool active)
 {
+	struct irq_data *d = NULL;
 	int r;
 
-	r = irq_set_irqchip_state(ctx->host_timer_irq, IRQCHIP_STATE_ACTIVE, active);
+	if (READ_ONCE(timer_irq_lockless)) {
+		if (ctx->host_timer_irq == host_vtimer_irq)
+			d = host_vtimer_irqd;
+		else if (ctx->host_timer_irq == host_ptimer_irq)
+			d = host_ptimer_irqd;
+	}
+
+	if (d) {
+		unsigned long flags;
+
+		/* Keep the GIC write and read-back together on this CPU. */
+		local_irq_save(flags);
+		r = irq_data_get_irq_chip(d)->irq_set_irqchip_state(d,
+						IRQCHIP_STATE_ACTIVE, active);
+		local_irq_restore(flags);
+	} else {
+		r = irq_set_irqchip_state(ctx->host_timer_irq,
+					  IRQCHIP_STATE_ACTIVE, active);
+	}
 	WARN_ON(r);
 }
 
@@ -1738,6 +1791,7 @@ int __init kvm_timer_hyp_init(bool has_gic)
 		static_branch_enable(&has_gic_active_state);
 	}
 
+	host_vtimer_irqd = timer_irqd_lookup(host_vtimer_irq);
 	kvm_debug("virtual timer IRQ%d\n", host_vtimer_irq);
 
 #ifdef CONFIG_VIRT_VTIMER_IRQ_BYPASS
@@ -1763,6 +1817,7 @@ ptimer_irq_init:
 			}
 		}
 
+		host_ptimer_irqd = timer_irqd_lookup(host_ptimer_irq);
 		kvm_debug("physical timer IRQ%d\n", host_ptimer_irq);
 	} else if (has_vhe()) {
 		kvm_err("kvm_arch_timer: invalid physical timer IRQ: %d\n",
