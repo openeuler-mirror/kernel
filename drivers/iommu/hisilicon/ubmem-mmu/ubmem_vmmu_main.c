@@ -610,6 +610,11 @@ static int ubmem_vmmu_init_device_resource(struct platform_device *pdev,
 	}
 	area_num = (ubmem_vmmu->ring_size - sizeof(struct ubm_request)) /
 		   sizeof(((struct ubm_request *)0)->areas[0]);
+	if (!area_num) {
+		dev_err(dev, "ring size %llu too small for one map area\n",
+			ubmem_vmmu->ring_size);
+		return -EINVAL;
+	}
 	ubmem_vmmu->max_req_area_num = (area_num > UBMEM_VMMU_ONCE_MAX_MAP_AREA_NUM) ?
 				       UBMEM_VMMU_ONCE_MAX_MAP_AREA_NUM : area_num;
 	ubmem_vmmu->max_req_size = ubmem_vmmu->max_req_area_num * UBMEM_VMMU_PAGE_SIZE_4K;
