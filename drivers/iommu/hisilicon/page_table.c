@@ -36,7 +36,15 @@ static int ummu_get_pgtable_cfg(struct ummu_domain *u_domain,
 		cfg->pgtbl_cfg.ias = (ummu->cap.features & UMMU_FEAT_VAX) ? 52 : 48;
 		cfg->pgtbl_cfg.ias = min(cfg->pgtbl_cfg.ias, VA_BITS);
 		cfg->pgtbl_cfg.oas = ummu->cap.ias;
-		if (!u_domain->no_cont_hint)
+		/*
+		 * ummu-core marks the tdev allocated through the kernel-mode
+		 * API for sva separated mode with "no-cont-hint": the driver
+		 * that requested it may unmap sub-ranges of its mappings, and
+		 * a contiguous block cannot be unmapped partially. The
+		 * "cont_hint_enabled" module parameter overrides it.
+		 */
+		if (!u_domain->no_cont_hint ||
+		    ummu_cont_hint_enabled())
 			cfg->pgtbl_cfg.quirks |= IO_PGTABLE_QUIRK_ARM_CONT_HINT;
 
 		if (ummu->cap.features & UMMU_FEAT_HD)

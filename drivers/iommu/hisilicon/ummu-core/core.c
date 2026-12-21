@@ -329,6 +329,9 @@ u32 ummu_sva_get_features(struct device *dev)
 	if (hw_cap & HW_CAP_IOPF)
 		features |= HW_CAP_IOPF;
 
+	if (hw_cap & HW_CAP_CONT_HINT)
+		features |= HW_CAP_CONT_HINT;
+
 	return features;
 }
 EXPORT_SYMBOL_GPL(ummu_sva_get_features);

@@ -994,6 +994,8 @@ static int udma_set_hw_caps(struct udma_dev *udma_dev)
 	udma_dev->caps.cqe_size = UDMA_CQE_SIZE;
 	udma_dev->caps.ipourma_en = ubase_adev_ip_over_urma_supported(udma_dev->comdev.adev);
 	udma_dev->caps.ctp_en = !(ubase_adev_ip_over_urma_utp_supported(udma_dev->comdev.adev));
+	udma_dev->caps.cont_hint_enable =
+		!!(ummu_sva_get_features(udma_dev->dev) & HW_CAP_CONT_HINT);
 	udma_dev->caps.rc_max_cnt = a_caps->rc_max_cnt;
 	udma_dev->caps.st64b_en = (udma_dev->hw_ver != UBASE_HW_VER_A_0) &&
 				  (udma_dev->hw_ver != UBASE_HW_VER_S_0);
