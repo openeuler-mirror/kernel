@@ -2082,10 +2082,11 @@ void kvm_set_vm_id_reg(struct kvm *kvm, u32 reg, u64 val)
 	*p = val;
 }
 
-static bool kvm_idreg_has_feat(struct kvm *kvm, u32 reg, u64 mask, u64 imp)
-{
-	return FIELD_GET(mask, kvm_read_vm_id_reg(kvm, reg)) >= imp;
-}
+#define kvm_idreg_has_feat(kvm, reg, mask, imp)	\
+({							\
+	u64 __val = kvm_read_vm_id_reg((kvm), (reg));	\
+	FIELD_GET((mask), __val) >= (imp);		\
+})
 
 /*
  * S1PIE and S1POE imply TCR2 and ATS1A, and S1POE also implies HPDS, but
