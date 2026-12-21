@@ -317,6 +317,11 @@ struct bpf_func_state {
 	KABI_REPLACE(struct tnum callback_ret_range,
 		     struct bpf_retval_range callback_ret_range)
 	bool in_async_callback_fn;
+	/*
+	 * The helper invokes this callback under rcu_read_lock(), so the
+	 * callback and its callees run in an RCU read-side critical section.
+	 */
+	KABI_FILL_HOLE(bool in_rcu_callback_fn)
 	/* For callback calling functions that limit number of possible
 	 * callback executions (e.g. bpf_loop) keeps track of current
 	 * simulated iteration number.
@@ -644,7 +649,7 @@ struct bpf_subprog_info {
 	KABI_FILL_HOLE(bool changes_pkt_data)
 	KABI_FILL_HOLE(bool is_cb)
 
-	KABI_RESERVE(1)
+	KABI_USE(1, bool might_sleep)
 	KABI_RESERVE(2)
 	KABI_RESERVE(3)
 	KABI_RESERVE(4)
