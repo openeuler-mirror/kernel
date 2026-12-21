@@ -640,7 +640,7 @@ static struct sk_buff *prepare_ack_packet(struct rxe_qp *qp,
 
 	err = rxe_prepare(ack, skb, &crc);
 	if (err) {
-		kfree_skb(skb);
+		rxe_put_skb(skb);
 		return NULL;
 	}
 
@@ -733,8 +733,11 @@ static enum resp_states read_reply(struct rxe_qp *qp,
 
 	err = rxe_mem_copy(res->read.mr, res->read.va, payload_addr(&ack_pkt),
 			   payload, from_mem_obj, &icrc);
-	if (err)
+	if (err) {
 		pr_err("Failed copying memory\n");
+		rxe_put_skb(skb);
+		return RESPST_ERR_RKEY_VIOLATION;
+	}
 
 	if (bth_pad(&ack_pkt)) {
 		struct rxe_dev *rxe = to_rdev(qp->ibqp.device);
