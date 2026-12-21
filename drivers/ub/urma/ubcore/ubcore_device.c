@@ -2471,8 +2471,8 @@ int ubcore_set_dev_ns_mode(bool shared)
 	}
 
 	g_dev_ns_shared = shared;
-	ubcore_log_info_rl("Dev ns mode changed to %s\n", shared ? "shared" : "exclusive");
 	up_write(&g_ubcore_net_rwsem);
+	ubcore_log_info_rl("Dev ns mode changed to %s\n", shared ? "shared" : "exclusive");
 	return 0;
 }
 
@@ -2492,8 +2492,8 @@ int ubcore_set_eid_ns_mode(bool shared)
 	}
 
 	g_eid_ns_shared = shared;
-	ubcore_log_info_rl("Eid ns mode changed to %s\n", shared ? "shared" : "exclusive");
 	up_write(&g_ubcore_net_rwsem);
+	ubcore_log_info_rl("Eid ns mode changed to %s\n", shared ? "shared" : "exclusive");
 	return 0;
 }
 
