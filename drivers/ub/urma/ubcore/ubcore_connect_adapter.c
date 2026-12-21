@@ -1128,10 +1128,10 @@ static void handle_create_req_with_tpid_reuse(struct ubcore_device *dev,
 	tpid_reuse->tp_handle_valid = true;
 	ret = ubcore_modify_tpid(dev, UBCORE_TPID_STATE_RTS, &modify_tpid_cfg);
 	if (ret != 0) {
-		ubcore_log_err_rl("Failed to modify tpid:%u to RTS, ret:%d.\n",
-				(uint32_t)active_cfg.tp_handle.bs.tpid, ret);
 		tpid_reuse->reuse_state = UBCORE_TPID_REUSE_ERROR;
 		mutex_unlock(&tpid_reuse->lock);
+		ubcore_log_err_rl("Failed to modify tpid:%u to RTS, ret:%d.\n",
+				(uint32_t)active_cfg.tp_handle.bs.tpid, ret);
 		ubcore_hash_table_rmv_tpid_reuse(dev, tpid_reuse);
 		ubcore_tpid_reuse_kref_put(tpid_reuse);
 		(void)ubcore_free_tpid_reuse(tpid_reuse);
@@ -1237,10 +1237,10 @@ int ubcore_disconnect_tpid_with_tpid_reuse(struct ubcore_tpid_reuse *tpid_reuse)
 		!ubcore_is_loopback(tpid_reuse->ub_dev, &tpid_reuse->rk.lk.peer_eid)) {
 		ret = send_destroy_req(tpid_reuse);
 		if (ret != 0) {
-			ubcore_log_err_rl("Failed to send destroy req message");
 			/* Rollback use_cnt on failure */
 			atomic_inc(&tpid_reuse->use_cnt);
 			mutex_unlock(&tpid_reuse->lock);
+			ubcore_log_err_rl("Failed to send destroy req message");
 			return ret;
 		}
 	}
