@@ -1599,10 +1599,10 @@ struct bpf_prog_aux {
 	u32 ctx_arg_info_size;
 	u32 max_rdonly_access;
 	u32 max_rdwr_access;
-	KABI_FILL_HOLE(bool is_extended) /* true if extended by freplace program */
 	KABI_FILL_HOLE(bool changes_pkt_data)
 	KABI_FILL_HOLE(bool tramp_linked) /* true if it was ever linked to a trampoline */
 	KABI_FILL_HOLE(bool might_sleep)
+	u16 freplace_link_cnt; /* counts freplace links extending this prog */
 	struct btf *attach_btf;
 	const struct bpf_ctx_arg_aux *ctx_arg_info;
 	struct mutex dst_mutex; /* protects dst_* pointers below, *after* prog becomes visible */
@@ -1687,7 +1687,7 @@ struct bpf_prog_aux {
 	KABI_RESERVE(4)
 	KABI_RESERVE(5)
 #else
-	struct mutex ext_mutex; /* mutex for is_extended and prog_array_member_cnt */
+	struct mutex ext_mutex; /* mutex for freplace_link_cnt and prog_array_member_cnt */
 #endif
 	KABI_RESERVE(6)
 	KABI_RESERVE(7)
