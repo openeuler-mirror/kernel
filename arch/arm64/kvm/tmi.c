@@ -655,3 +655,14 @@ u64 tmi_data_key_enc(uint64_t host_key_attr_p, uint64_t raw_data_attr_p)
 		&res);
 	return res.a1;
 }
+
+/*
+ * Invalidate all Secure-EL2 Stage-2 (and combined Stage-1/2) TLB entries
+ * tagged with cvm_vmid for the CVM identified by @rd (tlbi vmalls12e1is).
+ * Requires TMM firmware advertising TMI_FEATURE_REGISTER_0_NS_S2_TLBI.
+ */
+void tmi_ns_s2_tlbi(u64 rd)
+{
+	/* With the feature advertised, TLBI completes synchronously and cannot fail. */
+	arm_smccc_1_1_smc(TMI_TMM_MIG_CONTROL, TMI_TMM_NS_S2_TLBI, rd, NULL);
+}
