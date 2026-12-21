@@ -1602,7 +1602,6 @@ struct bpf_prog_aux {
 	KABI_FILL_HOLE(bool changes_pkt_data)
 	KABI_FILL_HOLE(bool tramp_linked) /* true if it was ever linked to a trampoline */
 	KABI_FILL_HOLE(bool might_sleep)
-	u16 freplace_link_cnt; /* counts freplace links extending this prog */
 	struct btf *attach_btf;
 	const struct bpf_ctx_arg_aux *ctx_arg_info;
 	struct mutex dst_mutex; /* protects dst_* pointers below, *after* prog becomes visible */
@@ -1628,6 +1627,7 @@ struct bpf_prog_aux {
 	struct bpf_kfunc_desc_tab *kfunc_tab;
 	struct bpf_kfunc_btf_tab *kfunc_btf_tab;
 	u32 size_poke_tab;
+	KABI_FILL_HOLE(u16 freplace_link_cnt) /* counts freplace links extending this prog */
 #ifdef CONFIG_FINEIBT
 	struct bpf_ksym ksym_prefix;
 #endif
