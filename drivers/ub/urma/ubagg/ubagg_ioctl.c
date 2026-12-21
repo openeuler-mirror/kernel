@@ -463,6 +463,45 @@ static int ubagg_get_path_set_user_ctl(struct ubcore_user_ctl *user_ctl)
 	return ret;
 }
 
+static_assert(UBAGG_DEV_MAX_NUM == 20);
+static_assert(sizeof(struct ubagg_jetty_id) == 24);
+static_assert(offsetof(struct ubagg_update_jetty_id_in, slaves) == 8);
+static_assert(sizeof(struct ubagg_update_jetty_id_in) == 488);
+
+static int ubagg_update_jetty_id(struct ubcore_device *dev,
+				 struct ubcore_user_ctl *user_ctl)
+{
+	struct ubagg_device *ubagg_dev = to_ubagg_dev(dev);
+	struct ubagg_update_jetty_id_in in;
+	struct ubagg_jetty *jetty;
+	struct xarray *xa;
+	int ret = 0;
+
+	if (!ubagg_dev || !user_ctl->uctx || !user_ctl->in.addr ||
+	    user_ctl->in.len != sizeof(in))
+		return -EINVAL;
+
+	if (copy_from_user(&in, (void __user *)(uintptr_t)user_ctl->in.addr,
+			   sizeof(in)))
+		return -EFAULT;
+	if (in.reserved)
+		return -EINVAL;
+
+	/* Serialize with DFX queries, peer exchange and jetty removal. */
+	xa = &ubagg_dev->jetty_xa;
+	xa_lock(xa);
+	jetty = xa_load(xa, in.vjetty_id);
+	if (!jetty)
+		ret = -ENOENT;
+	else if (jetty->base.uctx != user_ctl->uctx)
+		ret = -EPERM;
+	else
+		memcpy(jetty->ex_info.slaves, in.slaves, sizeof(in.slaves));
+	xa_unlock(xa);
+
+	return ret;
+}
+
 static int ubagg_user_ctl(struct ubcore_device *dev, struct ubcore_user_ctl *user_ctl)
 {
 	int ret = 0;
@@ -487,6 +526,9 @@ static int ubagg_user_ctl(struct ubcore_device *dev, struct ubcore_user_ctl *use
 		break;
 	case GET_SEG_CTX:
 		ret = ubagg_get_seg_ctx(dev, user_ctl);
+		break;
+	case UPDATE_JETTY_ID:
+		ret = ubagg_update_jetty_id(dev, user_ctl);
 		break;
 	case GET_TOPO_BY_EID:
 		ret = ubagg_get_topo_by_eid_user_ctl(user_ctl);
