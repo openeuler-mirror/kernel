@@ -202,6 +202,14 @@ enum ubagg_userctl_opcode {
 	FAILBACK_START = 11,
 	FAILBACK_RESULT = 12,
 	GET_TOPO_BY_EID = 13,
+	UPDATE_JETTY_ID = 14,
+};
+
+/* Full physical-slot snapshot. An empty slot is all zeroes. */
+struct ubagg_update_jetty_id_in {
+	u32 vjetty_id;
+	u32 reserved;
+	struct ubagg_jetty_id slaves[UBAGG_DEV_MAX_NUM];
 };
 
 struct ubagg_topo_by_eid_in {
