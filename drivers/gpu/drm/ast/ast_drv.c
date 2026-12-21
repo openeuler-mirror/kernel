@@ -37,12 +37,19 @@
 #include <drm/drm_module.h>
 #include <drm/drm_probe_helper.h>
 
+#include <drm/drm_gem_vram_helper.h>
+
 #include "ast_drv.h"
 
 static int ast_modeset = -1;
 
 MODULE_PARM_DESC(modeset, "Disable/Enable modesetting");
 module_param_named(modeset, ast_modeset, int, 0400);
+
+int ast_shmem = -1;
+
+MODULE_PARM_DESC(shmem, "1 = SHMEM helper, 0 = VRAM helper, -1 = Auto");
+module_param_named(shmem, ast_shmem, int, 0400);
 
 /*
  * DRM driver
@@ -68,7 +75,7 @@ static const struct drm_ioctl_desc ast_ioctls[] = {
 						DRM_AUTH|DRM_UNLOCKED),
 };
 
-static const struct drm_driver ast_driver = {
+static struct drm_driver ast_driver = {
 	.driver_features = DRIVER_ATOMIC |
 			   DRIVER_GEM |
 			   DRIVER_MODESET,
@@ -82,8 +89,6 @@ static const struct drm_driver ast_driver = {
 	.major = DRIVER_MAJOR,
 	.minor = DRIVER_MINOR,
 	.patchlevel = DRIVER_PATCHLEVEL,
-
-	DRM_GEM_SHMEM_DRIVER_OPS
 };
 
 /*
@@ -114,6 +119,21 @@ static int ast_pci_probe(struct pci_dev *pdev, const struct pci_device_id *ent)
 	struct ast_device *ast;
 	struct drm_device *dev;
 	int ret;
+
+	if (ast_shmem == -1) {
+#if defined(CONFIG_LOONGARCH)
+		ast_shmem = wc_enabled ? 1 : 0;
+#endif
+	}
+
+	if (ast_shmem) {
+		ast_driver.dumb_create = drm_gem_shmem_dumb_create;
+		ast_driver.gem_prime_import_sg_table = drm_gem_shmem_prime_import_sg_table;
+	} else {
+		ast_driver.dumb_create = drm_gem_vram_driver_dumb_create;
+		ast_driver.dumb_map_offset = drm_gem_ttm_dumb_map_offset;
+		ast_driver.debugfs_init = drm_vram_mm_debugfs_init;
+	}
 
 	ret = drm_aperture_remove_conflicting_pci_framebuffers(pdev, &ast_driver);
 	if (ret)
