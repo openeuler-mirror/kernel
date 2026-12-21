@@ -190,6 +190,7 @@ union smc_message_v0 {
 struct loongson3_freq_data {
 	unsigned int def_freq_level;
 	unsigned int def_freq_value;
+	int acpi_cpu;
 	struct cpufreq_frequency_table table[];
 };
 
@@ -372,11 +373,20 @@ static int configure_freq_table(int cpu)
 	boost_level = ret;
 
 	freq_level = min(max_level, FREQ_MAX_LEVEL);
+	if (freq_level < 1) {
+		dev_err(&pdev->dev, "invalid frequency level count %d\n", max_level);
+		return -EINVAL;
+	}
 	data = devm_kzalloc(&pdev->dev, struct_size(data, table, freq_level + 1), GFP_KERNEL);
 	if (!data)
 		return -ENOMEM;
 
-	data->def_freq_level = boost_level - 1;
+	/*
+	 * Clamp so that a bogus firmware boost level (0 or past the
+	 * table) cannot under/overflow def_freq_level.
+	 */
+	data->def_freq_level = boost_level ?
+		clamp_t(int, boost_level, 1, freq_level) - 1 : freq_level - 1;
 
 	for (i = 0; i < freq_level; i++) {
 		ret = do_service_request(core, FREQ_INFO_TYPE_FREQ, CMD_GET_FREQ_LEVEL_INFO, i, 0);
@@ -386,7 +396,9 @@ static int configure_freq_table(int cpu)
 		}
 
 		data->table[i].frequency = ret * KILO;
-		data->table[i].flags = (i >= boost_level) ? CPUFREQ_BOOST_FREQ : 0;
+		/* A boost level of 0 means no boost frequencies at all. */
+		data->table[i].flags = (boost_level && i >= boost_level) ?
+				       CPUFREQ_BOOST_FREQ : 0;
 	}
 
 	data->table[freq_level].flags = 0;
@@ -413,22 +425,28 @@ static int configure_freq_table_acpi(int cpu)
 		return -ENOMEM;
 
 	if (!zalloc_cpumask_var_node(&perf->shared_cpu_map, GFP_KERNEL,
-	    cpu_to_node(cpu)))
-		return -ENOMEM;
+	    cpu_to_node(cpu))) {
+		ret = -ENOMEM;
+		goto free_perf;
+	}
 
 	ret = acpi_processor_register_performance(perf, cpu);
 	if (ret)
-		return ret;
+		goto free_mask;
 
 	if (perf->state_count < 2) {
-		acpi_processor_unregister_performance(cpu);
-		return -EINVAL;
+		ret = -EINVAL;
+		goto unregister_perf;
 	}
 
 	data = devm_kzalloc(&pdev->dev, struct_size(data, table,
 			    perf->state_count + 1), GFP_KERNEL);
-	if (!data)
-		return -ENOMEM;
+	if (!data) {
+		ret = -ENOMEM;
+		goto unregister_perf;
+	}
+
+	data->acpi_cpu = cpu;
 
 	for (i = 0; i < perf->state_count; i++) {
 		data->table[i].frequency = perf->states[i].core_frequency *
@@ -451,6 +469,14 @@ static int configure_freq_table_acpi(int cpu)
 	per_cpu(acpi_perf_data, cpu) = perf;
 
 	return 0;
+
+unregister_perf:
+	acpi_processor_unregister_performance(cpu);
+free_mask:
+	free_cpumask_var(perf->shared_cpu_map);
+free_perf:
+	devm_kfree(&pdev->dev, perf);
+	return ret;
 }
 
 static int loongson3_cpufreq_cpu_init(struct cpufreq_policy *policy)
@@ -469,7 +495,11 @@ static int loongson3_cpufreq_cpu_init(struct cpufreq_policy *policy)
 	policy->suspend_freq = per_cpu(freq_data, cpu)->def_freq_value;
 	policy->cur = per_cpu(freq_data, cpu)->def_freq_value;
 
-	cpumask_copy(policy->cpus, topology_sibling_cpumask(cpu));
+	cpumask_clear(policy->cpus);
+	for_each_possible_cpu(i) {
+		if (cpus_are_siblings(cpu, i))
+			cpumask_set_cpu(i, policy->cpus);
+	}
 	for_each_cpu(i, policy->cpus) {
 		if (i != cpu) {
 			per_cpu(freq_data, i) = per_cpu(freq_data, cpu);
@@ -485,7 +515,10 @@ static int loongson3_cpufreq_cpu_init(struct cpufreq_policy *policy)
 
 static void loongson3_cpufreq_cpu_exit(struct cpufreq_policy *policy)
 {
-	unsigned int index;
+	unsigned int index, i;
+	struct platform_device *pdev = cpufreq_get_driver_data();
+	struct loongson3_freq_data *data = per_cpu(freq_data, policy->cpu);
+	struct acpi_processor_performance *perf = per_cpu(acpi_perf_data, policy->cpu);
 	unsigned int cpu = policy->cpu;
 	unsigned int target_freq = per_cpu(freq_data, cpu)->def_freq_value;
 
@@ -493,8 +526,25 @@ static void loongson3_cpufreq_cpu_exit(struct cpufreq_policy *policy)
 				       CPUFREQ_RELATION_H);
 	loongson3_cpufreq_target(policy, index);
 
-	if (smc_version != SMC_VERSION_V1)
-		acpi_processor_unregister_performance(cpu);
+	if (smc_version != SMC_VERSION_V1) {
+		/*
+		 * policy->cpu may have been re-nominated by SMT hotplug;
+		 * unregister on the CPU the performance state was
+		 * registered for.
+		 */
+		acpi_processor_unregister_performance(data->acpi_cpu);
+		free_cpumask_var(perf->shared_cpu_map);
+	}
+
+	for_each_possible_cpu(i) {
+		if (per_cpu(freq_data, i) == data)
+			per_cpu(freq_data, i) = NULL;
+		if (perf && per_cpu(acpi_perf_data, i) == perf)
+			per_cpu(acpi_perf_data, i) = NULL;
+	}
+	if (perf)
+		devm_kfree(&pdev->dev, perf);
+	devm_kfree(&pdev->dev, data);
 
 	pr_info("cpu %d: loongson3 cpufreq exit.\n", cpu);
 
@@ -529,6 +579,15 @@ static int loongson3_cpufreq_smc_detect(void)
 	mutex_unlock(&cpufreq_mutex[nid]);
 
 	return 0;
+}
+
+static int loongson3_dvfs_enable_detect(void)
+{
+	unsigned int level = 0x3; /* Normal boot frequency level. */
+	unsigned int core = cpu_logical_map(0);
+	u32 info = (((core >> 4) & 0xf) << 8) | (level << 4) | (core & 0xf);
+
+	return do_service_request_v0(info, CMD_SET_FREQ_INFO_V0);
 }
 
 static struct cpufreq_driver loongson3_cpufreq_driver = {
@@ -575,6 +634,12 @@ static int loongson3_cpufreq_probe(struct platform_device *pdev)
 				 FEATURE_DVFS_ENABLE | FEATURE_DVFS_BOOST, 0);
 		if (ret < 0)
 			return -EPERM;
+	} else {
+		ret = loongson3_dvfs_enable_detect();
+		if (ret < 0) {
+			dev_warn(&pdev->dev, "SMC v0 frequency request failed; skipping driver registration\n");
+			return -ENODEV;
+		}
 	}
 
 	loongson3_cpufreq_driver.driver_data = pdev;
