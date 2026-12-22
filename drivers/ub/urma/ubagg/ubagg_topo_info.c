@@ -340,8 +340,8 @@ int ubagg_topo_update(const struct ubagg_topo_node *nodes, u32 count)
 	if (ret)
 		goto out;
 	ubagg_topo_replace(topo);
-	ubagg_log_notice_rl("Topo node count: %u, topo directory size: %zu bytes.\n",
-			    topo->node_num, sizeof(*topo));
+	ubagg_log_notice_rl("Topo node count: %u, node object size: %zu bytes.\n",
+			    topo->node_num, sizeof(struct ubagg_topo_node_obj));
 	topo = NULL;
 out:
 	ubagg_topo_free(topo);
