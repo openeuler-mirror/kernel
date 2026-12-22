@@ -50,6 +50,41 @@ bool uburma_is_delay_free_enabled(void)
 	return READ_ONCE(ubres_delay_free);
 }
 
+#define UBURMA_CLEANUP_WQ_MAX_ACTIVE 64
+#define UBURMA_MODULE_PARAM_RO_PERMISSION (0444)
+
+static uint ubres_cleanup_max_active = UBURMA_CLEANUP_WQ_MAX_ACTIVE;
+
+static int uburma_cleanup_max_active_set(const char *val,
+					const struct kernel_param *kp)
+{
+	unsigned int num;
+	int ret;
+
+	ret = kstrtouint(val, 0, &num);
+	if (ret != 0)
+		return ret;
+	if (num == 0 || num > WQ_MAX_ACTIVE)
+		return -EINVAL;
+
+	return param_set_uint(val, kp);
+}
+
+static const struct kernel_param_ops uburma_cleanup_max_active_ops = {
+	.set = uburma_cleanup_max_active_set,
+	.get = param_get_uint,
+};
+
+module_param_cb(ubres_cleanup_max_active, &uburma_cleanup_max_active_ops,
+		&ubres_cleanup_max_active, UBURMA_MODULE_PARAM_RO_PERMISSION);
+MODULE_PARM_DESC(ubres_cleanup_max_active,
+		 "max_active of the per-device async cleanup workqueue (1-512, default: 64)");
+
+int uburma_cleanup_wq_max_active(void)
+{
+	return READ_ONCE(ubres_cleanup_max_active);
+}
+
 static int uburma_ratelimit_burst_set(const char *val,
 				      const struct kernel_param *kp)
 {
