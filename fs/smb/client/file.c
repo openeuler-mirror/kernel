@@ -2495,6 +2495,9 @@ refind_writable:
 			continue;
 		if (with_delete && !(open_file->fid.access & DELETE))
 			continue;
+		if ((flags & FIND_WR_NO_DIRECT) &&
+		    (open_file->f_flags & O_DIRECT))
+			continue;
 		if (OPEN_FMODE(open_file->f_flags) & FMODE_WRITE) {
 			if (!open_file->invalidHandle) {
 				/* found a good writable file */
@@ -2689,8 +2692,11 @@ cifs_writev_requeue(struct cifs_writedata *wdata)
 			 */
 			cifs_undirty_folios(inode, fpos, cur_len);
 
-		rc = cifs_get_writable_file(CIFS_I(inode), FIND_WR_ANY,
+		rc = cifs_get_writable_file(CIFS_I(inode), FIND_WR_NO_DIRECT,
 					    &wdata2->cfile);
+		if (rc)
+			rc = cifs_get_writable_file(CIFS_I(inode), FIND_WR_ANY,
+						    &wdata2->cfile);
 		if (!wdata2->cfile) {
 			cifs_dbg(VFS, "No writable handle to retry writepages rc=%d\n",
 				 rc);
@@ -2806,8 +2812,11 @@ static int cifs_partialpagewrite(struct page *page, unsigned from, unsigned to)
 		zero_user_segment(page, to, PAGE_SIZE);
 	}
 
-	rc = cifs_get_writable_file(CIFS_I(mapping->host), FIND_WR_ANY,
+	rc = cifs_get_writable_file(CIFS_I(mapping->host), FIND_WR_NO_DIRECT,
 				    &open_file);
+	if (rc)
+		rc = cifs_get_writable_file(CIFS_I(mapping->host), FIND_WR_ANY,
+					    &open_file);
 	if (!rc) {
 		bytes_written = cifs_write(open_file, open_file->pid,
 					   write_data, to - from, &offset);
@@ -2993,9 +3002,12 @@ static ssize_t cifs_write_back_from_locked_folio(struct address_space *mapping,
 	xid = get_xid();
 	server = cifs_pick_channel(cifs_sb_master_tcon(cifs_sb)->ses);
 
-	rc = cifs_get_writable_file(CIFS_I(inode), FIND_WR_ANY, &cfile);
+	rc = cifs_get_writable_file(CIFS_I(inode), FIND_WR_NO_DIRECT, &cfile);
+	if (rc)
+		rc = cifs_get_writable_file(CIFS_I(inode), FIND_WR_ANY, &cfile);
 	if (rc) {
-		cifs_dbg(VFS, "No writable handle in writepages rc=%d\n", rc);
+		cifs_dbg(VFS, "%s: couldn't find writable handle: %d\n",
+			 __func__, rc);
 		folio_unlock(folio);
 		goto err_xid;
 	}
