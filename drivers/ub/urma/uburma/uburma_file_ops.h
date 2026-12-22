@@ -27,6 +27,13 @@
  */
 bool uburma_is_delay_free_enabled(void);
 
+/**
+ * uburma_cleanup_wq_max_active() - get the async cleanup concurrency
+ *
+ * Return: max number of async cleanup works that may run concurrently on one device.
+ */
+int uburma_cleanup_wq_max_active(void);
+
 void uburma_release_file(struct kref *ref);
 int uburma_mmap(struct file *filp, struct vm_area_struct *vma);
 int uburma_open(struct inode *inode, struct file *filp);

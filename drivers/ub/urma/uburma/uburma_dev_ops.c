@@ -88,8 +88,8 @@ static int uburma_cleanup_wq_get_locked(struct uburma_device *ubu_dev)
 
 	ubu_dev->cleanup_wq =
 		alloc_workqueue("uburma_cleanup_%u",
-				WQ_UNBOUND | WQ_MEM_RECLAIM, 1,
-				ubu_dev->devnum);
+				WQ_UNBOUND | WQ_MEM_RECLAIM,
+				uburma_cleanup_wq_max_active(), ubu_dev->devnum);
 	if (!ubu_dev->cleanup_wq) {
 		uburma_log_err_rl("failed to allocate cleanup wq, devnum: %u.\n",
 			       ubu_dev->devnum);
