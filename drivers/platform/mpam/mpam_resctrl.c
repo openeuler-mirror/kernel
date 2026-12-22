@@ -1447,6 +1447,7 @@ static int mpam_sync_config(u32 reqpartid)
 	idx = srcu_read_lock(&mpam_srcu);
 	list_for_each_entry_rcu(class, &mpam_classes, classes_list) {
 		list_for_each_entry(comp, &class->components, class_list) {
+			guard(mutex)(&comp->cfg_lock);
 			err = mpam_apply_config(comp, reqpartid, NULL, true);
 			if (err)
 				return err;
@@ -1614,6 +1615,7 @@ u32 resctrl_arch_get_config(struct rdt_resource *r, struct rdt_domain *d,
 		type = CDP_DATA;
 
 	partid = resctrl_get_config_index(closid, type);
+	guard(mutex)(&dom->comp->cfg_lock);
 	cfg = &dom->comp->cfg[partid];
 
 	switch (r->rid) {
@@ -1719,6 +1721,10 @@ int resctrl_arch_update_one(struct rdt_resource *r, struct rdt_domain *d,
 
 	partid = resctrl_get_config_index(closid, t);
 	if (!r->alloc_capable || partid >= resctrl_arch_get_num_closid(r))
+		return -EINVAL;
+
+	guard(mutex)(&dom->comp->cfg_lock);
+	if (!mpam_is_enabled())
 		return -EINVAL;
 
 	cfg = dom->comp->cfg[partid];

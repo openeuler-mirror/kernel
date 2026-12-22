@@ -276,6 +276,7 @@ mpam_component_alloc(struct mpam_class *class, int id, gfp_t gfp)
 		return ERR_PTR(-ENOMEM);
 
 	comp->comp_id = id;
+	mutex_init(&comp->cfg_lock);
 	INIT_LIST_HEAD_RCU(&comp->ris);
 	/* affinity is updated when ris are added */
 	INIT_LIST_HEAD_RCU(&comp->class_list);
@@ -2867,6 +2868,7 @@ void mpam_reset_class(struct mpam_class *class)
 
 	idx = srcu_read_lock(&mpam_srcu);
 	list_for_each_entry_rcu(comp, &class->components, class_list) {
+		guard(mutex)(&comp->cfg_lock);
 		memset(comp->cfg, 0, resctrl_arch_get_num_closid(NULL) * sizeof(*comp->cfg));
 
 		list_for_each_entry_rcu(ris, &comp->ris, comp_list) {
@@ -3015,6 +3017,7 @@ int mpam_apply_config(struct mpam_component *comp, u16 partid,
 	int idx;
 
 	lockdep_assert_cpus_held();
+	lockdep_assert_held(&comp->cfg_lock);
 
 	if (!sync) {
 		/* The partid is within the range of intPARTIDs */

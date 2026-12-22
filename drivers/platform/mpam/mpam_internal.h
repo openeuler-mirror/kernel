@@ -234,8 +234,10 @@ struct mpam_component
 	/*
 	 * Array of configuration values, indexed by partid.
 	 * Read from cpuhp callbacks, hold the cpuhp lock when writing.
+	 * cfg_lock serializes resctrl updates of cfg[] with resets.
 	 */
 	struct mpam_config	*cfg;
+	struct mutex		cfg_lock;
 
 	/* member of mpam_class:components */
 	struct list_head	class_list;
