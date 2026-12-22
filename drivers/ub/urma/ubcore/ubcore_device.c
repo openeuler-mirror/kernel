@@ -1898,17 +1898,14 @@ void ubcore_free_ucontext(struct ubcore_device *dev,
 	int ret;
 	struct ubcore_cg_object cg_obj;
 
-	ubcore_log_info_rl("Start free ucontext, dev ptr: %p, ucontext ptr: %p.\n",
-			dev, ucontext);
 	if (dev == NULL || ucontext == NULL || dev->ops == NULL ||
 	    dev->ops->free_ucontext == NULL) {
-		if (dev != NULL) {
-			ubcore_log_info_rl("dev->ops ptr: %p, free_ucontext ptr: %p.\n",
-				dev->ops, dev->ops ? dev->ops->free_ucontext : NULL);
-		}
 		ubcore_log_err_rl("Invalid argument.\n");
 		return;
 	}
+
+	ubcore_log_info_rl("Start free ucontext, dev_name: %s, eid_index: %u.\n",
+			   dev->dev_name, ucontext->eid_index);
 	cg_obj = ucontext->cg_obj;
 
 	ret = dev->ops->free_ucontext(ucontext);
