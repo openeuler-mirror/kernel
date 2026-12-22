@@ -1041,11 +1041,12 @@ static inline sector_t max_io_len_target_boundary(struct dm_target *ti,
 	return ti->len - target_offset;
 }
 
-static sector_t max_io_len(struct dm_target *ti, sector_t sector)
+static sector_t __max_io_len(struct dm_target *ti, sector_t sector,
+			     unsigned int max_granularity,
+			     unsigned int max_sectors)
 {
 	sector_t target_offset = dm_target_offset(ti, sector);
 	sector_t len = max_io_len_target_boundary(ti, target_offset);
-	sector_t max_len;
 
 	/*
 	 * Does the target need to split IO even further?
@@ -1054,14 +1055,20 @@ static sector_t max_io_len(struct dm_target *ti, sector_t sector)
 	 *   blk_max_size_offset() isn't possible here. So pass in
 	 *   ti->max_io_len to override stacked chunk_sectors.
 	 */
-	if (ti->max_io_len) {
-		max_len = blk_max_size_offset(ti->table->md->queue,
-					      target_offset, ti->max_io_len);
-		if (len > max_len)
-			len = max_len;
-	}
+	if (!max_granularity)
+		return len;
+	if (likely(is_power_of_2(max_granularity)))
+		max_granularity -= target_offset & (max_granularity - 1);
+	else
+		max_granularity -= sector_div(target_offset, max_granularity);
+	return min_t(sector_t, len,
+		min(max_sectors ? : queue_max_sectors(ti->table->md->queue),
+		    max_granularity));
+}
 
-	return len;
+static inline sector_t max_io_len(struct dm_target *ti, sector_t sector)
+{
+	return __max_io_len(ti, sector, ti->max_io_len, 0);
 }
 
 int dm_set_target_max_io_len(struct dm_target *ti, sector_t len)
@@ -1512,7 +1519,9 @@ static int __clone_and_map_data_bio(struct clone_info *ci, struct dm_target *ti,
 }
 
 static int __send_changing_extent_only(struct clone_info *ci, struct dm_target *ti,
-				       unsigned num_bios)
+				       unsigned num_bios,
+				       unsigned int max_granularity,
+				       unsigned int max_sectors)
 {
 	unsigned len;
 
@@ -1526,7 +1535,7 @@ static int __send_changing_extent_only(struct clone_info *ci, struct dm_target *
 		return -EOPNOTSUPP;
 
 	len = min_t(sector_t, ci->sector_count,
-		    max_io_len_target_boundary(ti, dm_target_offset(ti, ci->sector)));
+		    __max_io_len(ti, ci->sector, max_granularity, max_sectors));
 
 	__send_duplicate_bios(ci, ti, num_bios, &len);
 
@@ -1557,25 +1566,38 @@ static bool __process_abnormal_io(struct clone_info *ci, struct dm_target *ti,
 {
 	struct bio *bio = ci->bio;
 	unsigned num_bios = 0;
+	unsigned int max_granularity = 0;
+	unsigned int max_sectors = 0;
+	struct queue_limits *limits = dm_get_queue_limits(ti->table->md);
 
 	switch (bio_op(bio)) {
 	case REQ_OP_DISCARD:
 		num_bios = ti->num_discard_bios;
+		max_sectors = limits->max_discard_sectors;
+		if (ti->max_discard_granularity)
+			max_granularity = max_sectors;
 		break;
 	case REQ_OP_SECURE_ERASE:
 		num_bios = ti->num_secure_erase_bios;
+		max_sectors = limits->max_discard_sectors;
+		if (ti->max_secure_erase_granularity)
+			max_granularity = max_sectors;
 		break;
 	case REQ_OP_WRITE_SAME:
 		num_bios = ti->num_write_same_bios;
 		break;
 	case REQ_OP_WRITE_ZEROES:
 		num_bios = ti->num_write_zeroes_bios;
+		max_sectors = limits->max_write_zeroes_sectors;
+		if (ti->max_write_zeroes_granularity)
+			max_granularity = max_sectors;
 		break;
 	default:
 		return false;
 	}
 
-	*result = __send_changing_extent_only(ci, ti, num_bios);
+	*result = __send_changing_extent_only(ci, ti, num_bios,
+					      max_granularity, max_sectors);
 	return true;
 }
 
