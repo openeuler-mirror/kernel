@@ -2871,8 +2871,17 @@ static int get_modules_for_addrs(struct module ***mods, unsigned long *addrs, u3
 			preempt_enable();
 			continue;
 		}
+#ifdef CONFIG_MODULES
+		/* A failed load frees the module despite references */
+		if (mod->state == MODULE_STATE_COMING)
+			err = -EBUSY;
+		else if (mod->state != MODULE_STATE_LIVE ||
+			 !try_module_get(mod))
+			err = -EINVAL;
+#else
 		if (!try_module_get(mod))
 			err = -EINVAL;
+#endif
 		preempt_enable();
 		if (err)
 			break;
