@@ -2501,13 +2501,15 @@ static irqreturn_t __mpam_irq_handler(int irq, struct mpam_msc *msc)
 	pr_err("error irq from msc:%u '%s', partid:%u, pmg: %u, ris: %u\n",
 	       msc->id, mpam_errcode_names[errcode], partid, pmg, ris);
 
-	if (irq_is_percpu(irq)) {
-		mpam_disable_msc_ecr(msc);
+	/*
+	 * Teardown frees this IRQ and takes mutexes, so defer it to a
+	 * workqueue.
+	 */
+	mpam_disable_msc_ecr(msc);
+	if (mpam_is_enabled())
 		schedule_work(&mpam_broken_work);
-		return IRQ_HANDLED;
-	}
 
-	return IRQ_WAKE_THREAD;
+	return IRQ_HANDLED;
 }
 
 static irqreturn_t mpam_ppi_handler(int irq, void *dev_id)
@@ -2523,8 +2525,6 @@ static irqreturn_t mpam_spi_handler(int irq, void *dev_id)
 
 	return __mpam_irq_handler(irq, msc);
 }
-
-static irqreturn_t mpam_disable_thread(int irq, void *dev_id);
 
 static int mpam_register_irqs(void)
 {
@@ -2555,11 +2555,9 @@ static int mpam_register_irqs(void)
 					       true);
 			mutex_unlock(&msc->lock);
 		} else {
-			err = devm_request_threaded_irq(&msc->pdev->dev, irq,
-							&mpam_spi_handler,
-							&mpam_disable_thread,
-							IRQF_SHARED,
-							"mpam:msc:error", msc);
+			err = devm_request_irq(&msc->pdev->dev, irq,
+					       &mpam_spi_handler, IRQF_SHARED,
+					       "mpam:msc:error", msc);
 			if (err)
 				return err;
 		}
@@ -2886,7 +2884,7 @@ void mpam_reset_class(struct mpam_class *class)
  * All of MPAMs errors indicate a software bug, restore any modified
  * controls to their reset values.
  */
-static irqreturn_t mpam_disable_thread(int irq, void *dev_id)
+void mpam_disable(struct work_struct *ignored)
 {
 	int idx;
 	struct mpam_class *class;
@@ -2898,9 +2896,10 @@ static irqreturn_t mpam_disable_thread(int irq, void *dev_id)
 	}
 	mutex_unlock(&mpam_cpuhp_state_lock);
 
-	mpam_resctrl_exit();
+	if (mpam_is_enabled())
+		static_branch_disable(&mpam_enabled);
 
-	static_branch_disable(&mpam_enabled);
+	mpam_resctrl_exit();
 
 	mpam_unregister_irqs();
 
@@ -2910,13 +2909,6 @@ static irqreturn_t mpam_disable_thread(int irq, void *dev_id)
 		mpam_reset_class(class);
 	srcu_read_unlock(&mpam_srcu, idx);
 	cpus_read_unlock();
-
-	return IRQ_HANDLED;
-}
-
-void mpam_disable(struct work_struct *ignored)
-{
-	mpam_disable_thread(0, NULL);
 }
 
 /*
