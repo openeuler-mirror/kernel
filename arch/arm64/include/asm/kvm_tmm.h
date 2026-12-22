@@ -577,4 +577,13 @@ struct crc_config {
 
 #endif
 
+struct kvm_s2_mmu;
+#if defined(CONFIG_HISI_VIRTCCA_HOST) && !defined(__KVM_NVHE_HYPERVISOR__)
+void virtcca_flush_ns_s2_tlb(struct kvm_s2_mmu *mmu);
+#else
+static inline void virtcca_flush_ns_s2_tlb(struct kvm_s2_mmu *mmu)
+{
+}
+#endif
+
 #endif

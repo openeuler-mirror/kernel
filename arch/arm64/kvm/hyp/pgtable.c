@@ -912,9 +912,11 @@ static bool stage2_try_break_pte(const struct kvm_pgtable_visit_ctx *ctx,
 			u64 addr = ALIGN_DOWN(ctx->addr, size);
 
 			kvm_tlb_flush_vmid_range(mmu, addr, size);
+			virtcca_flush_ns_s2_tlb(mmu);
 		} else if (kvm_pte_valid(ctx->old)) {
 			kvm_call_hyp(__kvm_tlb_flush_vmid_ipa, mmu,
 				     ctx->addr, ctx->level);
+			virtcca_flush_ns_s2_tlb(mmu);
 		}
 	}
 
@@ -980,6 +982,11 @@ static void stage2_unmap_put_pte(const struct kvm_pgtable_visit_ctx *ctx,
 			kvm_call_hyp(__kvm_tlb_flush_vmid_ipa, mmu, ctx->addr,
 				     ctx->level);
 		}
+
+#if defined(CONFIG_HISI_VIRTCCA_HOST) && !defined(__KVM_NVHE_HYPERVISOR__)
+		if (kvm_pte_table(ctx->old, ctx->level) || !stage2_has_fwb(pgt))
+			virtcca_flush_ns_s2_tlb(mmu);
+#endif
 	}
 
 	mm_ops->put_page(ctx->ptep);
@@ -1336,6 +1343,10 @@ int kvm_pgtable_stage2_unmap(struct kvm_pgtable *pgt, u64 addr, u64 size)
 	if (stage2_unmap_defer_tlb_flush(pgt))
 		/* Perform the deferred TLB invalidations */
 		kvm_tlb_flush_vmid_range(pgt->mmu, addr, size);
+#if defined(CONFIG_HISI_VIRTCCA_HOST) && !defined(__KVM_NVHE_HYPERVISOR__)
+	if (stage2_has_fwb(pgt))
+		virtcca_flush_ns_s2_tlb(pgt->mmu);
+#endif
 
 	return ret;
 }
@@ -1693,9 +1704,11 @@ int kvm_pgtable_stage2_relax_perms(struct kvm_pgtable *pgt, u64 addr,
 	ret = stage2_update_leaf_attrs(pgt, addr, 1, set, clr, NULL, &level,
 				       KVM_PGTABLE_WALK_HANDLE_FAULT |
 				       KVM_PGTABLE_WALK_SHARED);
-	if (!ret || ret == -EAGAIN)
+	if (!ret || ret == -EAGAIN) {
 		kvm_call_hyp(__kvm_tlb_flush_vmid_ipa_nsh, pgt->mmu, addr,
 				(ret == -EAGAIN) ? 0 : level);
+		virtcca_flush_ns_s2_tlb(pgt->mmu);
+	}
 	return ret;
 }
 

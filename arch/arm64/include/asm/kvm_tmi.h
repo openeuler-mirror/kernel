@@ -49,6 +49,8 @@
 #define TMI_FEATURE_REGISTER_0_PMU_NUM_CTRS	GENMASK(27, 23)
 #define TMI_FEATURE_REGISTER_0_HASH_SHA_256	BIT(28)
 #define TMI_FEATURE_REGISTER_0_HASH_SHA_512	BIT(29)
+/* Proposed TMM feature bit: synchronous NS Stage-2 TLBI by cvm_vmid */
+#define TMI_FEATURE_REGISTER_0_NS_S2_TLBI	BIT(30)
 
 #define TMI_CVM_PARAM_FLAG_LPA2		BIT(0)
 #define TMI_CVM_PARAM_FLAG_SVE		BIT(1)
@@ -334,7 +336,8 @@ enum tmi_tmm_mig_control_fid_e {
 	TMI_TMM_MIG_GET_MIG_KEY,
 	TMI_TMM_MIG_SET_MIG_KEY,
 	TMI_TMM_DATA_KEY_GEN,
-	TMI_TMM_DATA_KEY_ENC
+	TMI_TMM_DATA_KEY_ENC,
+	TMI_TMM_NS_S2_TLBI
 };
 
 enum tmi_tmm_mig_data_fid_e {
@@ -553,5 +556,6 @@ bool virtcca_kvm_adjust_dirty_log_range(struct kvm *kvm, phys_addr_t *start, phy
 
 u64 tmi_data_key_gen(uint64_t data_key_enc_p);
 u64 tmi_data_key_enc(uint64_t host_key_attr_p, uint64_t raw_data_attr_p);
+void tmi_ns_s2_tlbi(u64 rd);
 #endif
 #endif

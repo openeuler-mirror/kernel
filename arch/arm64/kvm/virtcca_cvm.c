@@ -138,6 +138,28 @@ static bool kvm_cvm_supports_pmu(void)
 	return tmm_supports(TMI_FEATURE_REGISTER_0_PMU_EN);
 }
 
+/* The host VMID flush does not cover the CVM VMID managed by TMM. */
+void virtcca_flush_ns_s2_tlb(struct kvm_s2_mmu *mmu)
+{
+	struct kvm *kvm;
+
+	if (!mmu || !mmu->arch || !is_virtcca_cvm_enable() ||
+	    !tmm_supports(TMI_FEATURE_REGISTER_0_NS_S2_TLBI))
+		return;
+
+	kvm = kvm_s2_mmu_to_kvm(mmu);
+	if (mmu != &kvm->arch.mmu || !kvm_is_realm(kvm) ||
+	    kvm_get_cvm_type() != VIRTCCA_CVM)
+		return;
+
+	if (virtcca_cvm_state(kvm) != CVM_STATE_ACTIVE)
+		return;
+
+	/* TMM must handle a TLBI that races with or arrives after CVM_DESTROY. */
+	dsb(ishst);
+	tmi_ns_s2_tlbi(kvm->arch.virtcca_cvm->rd);
+}
+
 static int cvm_vmid_reserve(void)
 {
 	int ret;
@@ -1089,6 +1111,8 @@ void kvm_init_tmm(void)
 
 	tmm_feat_reg0 = tmi_features(0);
 	kvm_info("TMM feature0: 0x%lx\n", tmm_feat_reg0);
+	if (!tmm_supports(TMI_FEATURE_REGISTER_0_NS_S2_TLBI))
+		pr_warn("virtCCA: TMM lacks NS Stage-2 TLBI (feature0 bit 30); falling back to legacy non-secure TLBI (unsafe under host page migration, update TMM firmware)\n");
 
 	static_branch_enable(&kvm_rme_is_available);
 	static_branch_enable(&virtcca_cvm_is_enable);
@@ -3545,6 +3569,9 @@ static int virtcca_mig_export_abort(struct kvm *kvm)
 		kvm_call_hyp(__kvm_tlb_flush_vmid_ipa_nsh, pgt->mmu, target_ipa, level);
 		target_ipa += granule;
 	}
+
+	if (target_ipa != cvm->swiotlb_start)
+		virtcca_flush_ns_s2_tlb(&kvm->arch.mmu);
 
 	virtcca_mig_state_release(cvm);
 	cvm->swiotlb_start = 0;
