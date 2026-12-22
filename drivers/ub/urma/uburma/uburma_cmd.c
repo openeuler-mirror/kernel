@@ -3547,32 +3547,48 @@ static int uburma_tpid_uobj_transfer(struct ubcore_device *ubc_dev,
 	/*	Only the first import/bind has a tpid_uobj (vtpn->tpid_uobj_id != 0)
 		reuse sees 0 and return. */
 	mutex_lock(&vtpn->state_lock);
-	tpid_uobj_id = vtpn->tpid_uobj_id;
-	vtpn->tpid_uobj_id = 0;
-	mutex_unlock(&vtpn->state_lock);
-	ubcore_put_vtpn_for_tpid(vtpn);
 
+	tpid_uobj_id = vtpn->tpid_uobj_id;
 	if (tpid_uobj_id == 0) {
 		/* reuse: no tpid_uobj to transfer */
+		mutex_unlock(&vtpn->state_lock);
 		uburma_log_info_rl("reuse tpid, do not transfer it, tphdl:%llu.\n",
 				tp_handle);
+		ubcore_put_vtpn_for_tpid(vtpn);
 		return 0;
 	}
 
 	tpid_uobj = uobj_get_del(UOBJ_CLASS_TPID, tpid_uobj_id, file);
 	if (IS_ERR_OR_NULL(tpid_uobj)) {
+		mutex_unlock(&vtpn->state_lock);
 		uburma_log_err_rl("failed to find tpid_uobj, id:%llu, tphdl:%llu.\n",
 				  tpid_uobj_id, tp_handle);
+		ubcore_put_vtpn_for_tpid(vtpn);
 		return IS_ERR(tpid_uobj) ? PTR_ERR(tpid_uobj) : -ENOENT;
 	}
+
+	/*	Ownership check */
+	if (tpid_uobj->object != (void *)vtpn) {
+		mutex_unlock(&vtpn->state_lock);
+		uburma_log_err_rl("tpid_uobj does not own the vtpn, id:%llu, tphdl:%llu.\n",
+				  tpid_uobj_id, tp_handle);
+		uobj_put_del(tpid_uobj);
+		ubcore_put_vtpn_for_tpid(vtpn);
+		return -EINVAL;
+	}
+
+	vtpn->tpid_uobj_id = 0;
+	mutex_unlock(&vtpn->state_lock);
 
 	/* detach vtpn, then remove the uobj */
 	tpid_uobj->object = NULL;
 	if (uobj_remove_commit(tpid_uobj) != 0)
 		uburma_log_err_rl("Remove tpid uobj failed.\n");
-	uobj_put_del(tpid_uobj);
 
 	uburma_log_info_rl("transfer tpid_uobj, tphdl:%llu.\n", tp_handle);
+
+	uobj_put_del(tpid_uobj);
+	ubcore_put_vtpn_for_tpid(vtpn);
 	return 0;
 }
 
