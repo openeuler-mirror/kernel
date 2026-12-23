@@ -49,6 +49,13 @@ struct kvm_pvm_vcpu {
 	bool trapped_insn_valid;
 };
 
+/*
+ * KVM adds the extension offset to the address of kvm or vcpu.
+ * Keep each member first so its address matches the start of the allocation.
+ */
+static_assert(offsetof(struct kvm_pvm, kvm) == 0);
+static_assert(offsetof(struct kvm_pvm_vcpu, vcpu) == 0);
+
 static inline struct kvm_pvm *kvm_to_pvm(struct kvm *kvm)
 {
 	return container_of(kvm, struct kvm_pvm, kvm);
