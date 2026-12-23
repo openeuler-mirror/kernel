@@ -34,6 +34,24 @@ struct ubcore_dev_addr {
 	int hoplimit;
 };
 
+/*
+ * Return the ifindex that L3 lookups must be bound to. A UB netdev enslaved
+ * to a bond cannot carry traffic itself, so use the bond device instead.
+ * Caller must hold rcu_read_lock().
+ */
+static int ubcore_bound_dev_if_rcu(struct net_device *ndev)
+{
+	struct net_device *bond_ndev;
+
+	if (netif_is_bond_slave(ndev)) {
+		bond_ndev = netdev_master_upper_dev_get_rcu(ndev);
+		if (bond_ndev)
+			return bond_ndev->ifindex;
+	}
+
+	return ndev->ifindex;
+}
+
 static int ubcore_init_dev_addr_rcu(struct ubcore_device *dev,
 				    struct ubcore_dev_addr *addr)
 {
@@ -43,7 +61,7 @@ static int ubcore_init_dev_addr_rcu(struct ubcore_device *dev,
 		return -ENODEV;
 
 	addr->net = dev_net(ndev);
-	addr->bound_dev_if = ndev->ifindex;
+	addr->bound_dev_if = ubcore_bound_dev_if_rcu(ndev);
 
 	return 0;
 }
