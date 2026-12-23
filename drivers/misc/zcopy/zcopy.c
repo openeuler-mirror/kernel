@@ -4,6 +4,7 @@
 #include <linux/init.h>
 #include <linux/module.h>
 #include <linux/ioctl.h>
+#include <linux/lockdep.h>
 #include <linux/fs.h>
 #include <linux/cdev.h>
 #include <linux/uaccess.h>
@@ -269,6 +270,47 @@ static void zcopy_pgtable_trans_huge_deposit(struct mm_struct *mm, pmd_t *pmdp,
 	pmd_huge_pte(mm, pmdp) = pgtable;
 }
 
+/*
+ * IO_ATTACH reads and updates both address spaces. Lock their mmap_locks in
+ * address order so opposite-direction attaches cannot form a lock-order
+ * cycle. Use a nested subclass for the second lock so lockdep sees the pair.
+ */
+static void zcopy_mmap_read_lock_nested(struct mm_struct *mm, int subclass)
+{
+	__mmap_lock_trace_start_locking(mm, false);
+	down_read_nested(&mm->mmap_lock, subclass);
+	__mmap_lock_trace_acquire_returned(mm, false, true);
+}
+
+static bool zcopy_mm_before(struct mm_struct *a, struct mm_struct *b)
+{
+	return (unsigned long)a < (unsigned long)b;
+}
+
+static void zcopy_mmap_read_lock_pair(struct mm_struct *src_mm,
+				      struct mm_struct *dst_mm)
+{
+	if (zcopy_mm_before(src_mm, dst_mm)) {
+		mmap_read_lock(src_mm);
+		zcopy_mmap_read_lock_nested(dst_mm, SINGLE_DEPTH_NESTING);
+	} else {
+		mmap_read_lock(dst_mm);
+		zcopy_mmap_read_lock_nested(src_mm, SINGLE_DEPTH_NESTING);
+	}
+}
+
+static void zcopy_mmap_read_unlock_pair(struct mm_struct *src_mm,
+					struct mm_struct *dst_mm)
+{
+	if (zcopy_mm_before(src_mm, dst_mm)) {
+		mmap_read_unlock(dst_mm);
+		mmap_read_unlock(src_mm);
+	} else {
+		mmap_read_unlock(src_mm);
+		mmap_read_unlock(dst_mm);
+	}
+}
+
 int attach_huge_pmd(struct vm_area_struct *dst_vma, struct vm_area_struct *src_vma,
 		unsigned long dst_addr, unsigned long src_addr, pmd_t *dst_pmdp, pmd_t *src_pmdp)
 {
@@ -496,9 +538,9 @@ static int attach_pages(unsigned long dst_addr, unsigned long src_addr,
 	}
 
 	trace_attach_page_range_start(dst_mm, src_mm, dst_addr, src_addr, size);
-	mmap_read_lock(src_mm);
+	zcopy_mmap_read_lock_pair(src_mm, dst_mm);
 	ret = attach_page_range(dst_mm, src_mm, dst_addr, src_addr, size);
-	mmap_read_unlock(src_mm);
+	zcopy_mmap_read_unlock_pair(src_mm, dst_mm);
 	trace_attach_page_range_end(dst_mm, src_mm, dst_addr, src_addr, ret);
 
 put_dst_mm:
