@@ -891,8 +891,7 @@ static struct ubcore_target_seg *ubmad_register_seg(struct ubcore_device *dev,
 		ubcore_log_err_rl("reg seg failed\n");
 		goto free;
 	}
-	ubcore_log_info_rl("Finish to register seg, va: 0x%llx, len: %llu", cfg.va,
-		      seg_len);
+	ubcore_log_info_rl("Registered seg, len: %llu.\n", seg_len);
 	return ret;
 
 free:
