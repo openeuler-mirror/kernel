@@ -47,8 +47,9 @@ static int ubcore_eidtbl_add_entry(struct ubcore_device *dev,
 				(net == NULL) ? &init_net : net;
 			*eid_idx = i;
 			ubcore_log_info_rl(
-				"dev:%s, add eid: %pI6c, idx: %u, net:0x%p\n",
-				dev->dev_name, eid, i, net);
+				"dev:%s, add eid: %pI6c, idx: %u, netns:%u\n",
+				dev->dev_name, eid, i,
+				dev->eid_table.eid_entries[i].net->ns.inum);
 			break;
 		}
 	}
