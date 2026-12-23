@@ -461,7 +461,7 @@ union ubcore_token_id_flag {
 struct ubcore_token_id {
 	struct ubcore_device *ub_dev;
 	struct ubcore_ucontext *uctx;
-	uint32_t token_id; // driver fill
+	uint32_t token_id; /* driver fill; valid bits: [27:8] (20-bit TID shifted left by 8) */
 	union ubcore_token_id_flag flag;
 	atomic_t use_cnt;
 	KABI_RESERVE(1)
@@ -500,7 +500,7 @@ struct ubcore_seg {
 	struct ubcore_ubva ubva;
 	uint64_t len;
 	union ubcore_seg_attr attr;
-	uint32_t token_id;
+	uint32_t token_id; /* valid bits: [27:8] (20-bit TID shifted left by 8) */
 };
 
 struct ubcore_target_seg_cfg {
@@ -1979,7 +1979,7 @@ struct ubcore_res_rc_val {
 struct ubcore_seg_info {
 	struct ubcore_ubva ubva;
 	uint64_t len;
-	uint32_t token_id;
+	uint32_t token_id; /* valid bits: [27:8] (20-bit TID shifted left by 8) */
 };
 
 struct ubcore_res_seg_val {
@@ -2167,7 +2167,7 @@ union ubcore_cr_flag {
 };
 
 struct ubcore_cr_token {
-	uint32_t token_id;
+	uint32_t token_id; /* valid bits: [27:8] (20-bit TID shifted left by 8) */
 	struct ubcore_token token_value;
 };
 
