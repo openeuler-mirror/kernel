@@ -6909,6 +6909,7 @@ int __access_remote_vm(struct mm_struct *mm, unsigned long addr, void *buf,
 			int ret = 0;
 
 			if (mm_is_critical_error(mm)) {
+				put_page(page);
 				mmap_read_unlock(mm);
 				return 0;
 			}
