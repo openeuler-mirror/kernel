@@ -2031,9 +2031,8 @@ static void ubmad_send_work_handler(struct ubmad_agent_priv *agent_priv,
 		}
 		if (cr.status != UBCORE_CR_SUCCESS && cr.status != UBCORE_CR_ACK_TIMEOUT_ERR) {
 			ubcore_log_err_rl(
-				"Tx status error. cr_cnt %d, status %d, comp_len %u, user_ctx: 0x%llx.\n",
-				cr_cnt, cr.status, cr.completion_len,
-				cr.user_ctx);
+				"Tx status error. cr_cnt %d, status %d, comp_len %u.\n",
+				cr_cnt, cr.status, cr.completion_len);
 			break;
 		}
 	} while (cr_cnt > 0);
@@ -2096,9 +2095,8 @@ static void ubmad_recv_work_handler(struct ubmad_agent_priv *agent_priv,
 
 		if (cr.status != UBCORE_CR_SUCCESS) {
 			ubcore_log_err_rl(
-				"Rx status error. cr_cnt %d, status %d, comp_len %u, user_ctx: 0x%llx.\n",
-				cr_cnt, cr.status, cr.completion_len,
-				cr.user_ctx);
+				"Rx status error. cr_cnt %d, status %d, comp_len %u.\n",
+				cr_cnt, cr.status, cr.completion_len);
 			break;
 		}
 	} while (cr_cnt > 0);

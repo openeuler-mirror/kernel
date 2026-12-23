@@ -186,8 +186,8 @@ static int ubagg_get_topo_by_eid_user_ctl(struct ubcore_user_ctl *user_ctl)
 
 	if (user_ctl->in.addr == 0 ||
 	    user_ctl->in.len < sizeof(struct ubagg_topo_by_eid_in)) {
-		ubagg_log_err("Invalid get topo by eid input, addr:%llu, len:%u\n",
-			      user_ctl->in.addr, user_ctl->in.len);
+		ubagg_log_err("Invalid topo input, addr_null:%d, len:%u, min_len:%zu.\n",
+			      user_ctl->in.addr == 0, user_ctl->in.len, sizeof(in));
 		return -EINVAL;
 	}
 
@@ -260,8 +260,8 @@ static int ubagg_get_rjetty(struct ubcore_device *dev,
 			return -EFAULT;
 		}
 	} else {
-		ubagg_log_err("Invalid input addr or len, addr:%llu, len:%u.\n",
-			      user_ctl->in.addr, user_ctl->in.len);
+		ubagg_log_err("Invalid jetty input, addr_null:%d, len:%u, min_len:%zu.\n",
+			      user_ctl->in.addr == 0, user_ctl->in.len, sizeof(jetty_id));
 		return -EINVAL;
 	}
 
@@ -357,8 +357,8 @@ static int ubagg_get_seg_ctx(struct ubcore_device *dev,
 			return -EFAULT;
 		}
 	} else {
-		ubagg_log_err("Invalid input addr or len, addr:%llu, len:%u.\n",
-			      user_ctl->in.addr, user_ctl->in.len);
+		ubagg_log_err("Invalid seg input, addr_null:%d, len:%u, min_len:%zu.\n",
+			      user_ctl->in.addr == 0, user_ctl->in.len, sizeof(seg));
 		return -EINVAL;
 	}
 
