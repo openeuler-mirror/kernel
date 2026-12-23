@@ -466,7 +466,7 @@ static int __folio_migrate_mapping(struct address_space *mapping,
 	if (!folio_ref_freeze(folio, expected_count)) {
 		xas_unlock_irq(&xas);
 		if (folio_is_file_lru(folio) && cache_ext_cookie >= 0)
-			cache_ext_folio_added(folio, true, cache_ext_cookie);
+			cache_ext_folio_added(folio, cache_ext_cookie);
 		return -EAGAIN;
 	}
 
@@ -1356,7 +1356,7 @@ static int migrate_folio_move(free_folio_t put_new_folio, unsigned long private,
 	 */
 	folio_add_lru(dst);
 	if (folio_is_file_lru(dst))
-		cache_ext_folio_added(dst, true, get_and_clear_cookie_from_folio_page_ext(dst));
+		cache_ext_folio_added(dst, get_and_clear_cookie_from_folio_page_ext(dst));
 	if (old_page_state & PAGE_WAS_MLOCKED)
 		lru_add_drain();
 

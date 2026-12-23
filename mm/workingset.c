@@ -258,21 +258,29 @@ static void account_cache_ext_refault(void *shadow, long nr)
 	bool workingset;
 	bool cache_ext;
 
+	if (static_branch_unlikely(&cache_ext_disabled))
+		return;
+
+	rcu_read_lock();
+
 	unpack_shadow(shadow, &memcgid, &pgdat, &eviction, &workingset, &cache_ext);
 
 	if (!cache_ext)
-		return;
+		goto out;
 
 	eviction_memcg = mem_cgroup_from_id(memcgid);
 	/* We need to account this somewhere */
 	if (!mem_cgroup_disabled() && !eviction_memcg)
 		eviction_memcg = root_mem_cgroup;
 	if (!eviction_memcg->cache_ext_ptr)
-		return;
+		goto out;
 
 	lruvec = &eviction_memcg->nodeinfo[pgdat->node_id]->lruvec;
 
 	mod_lruvec_state(lruvec, NR_FILE_CACHE_EXT_REFAULT, nr);
+
+out:
+	rcu_read_unlock();
 }
 
 static void account_refault(struct lruvec *lruvec, int type, int nr, void *shadow)

@@ -6656,6 +6656,10 @@ static void __mem_cgroup_free(struct mem_cgroup *memcg)
 	if (memcg->orig_objcg)
 		obj_cgroup_put(memcg->orig_objcg);
 
+	/*
+	 * By this point, memcg does not have any pages in its registry lists.
+	 * Otherwise, some folio would have still been holding a memcg reference.
+	 */
 	cache_ext_policy_free(memcg);
 	for_each_node(node)
 		free_mem_cgroup_per_node_info(memcg, node);

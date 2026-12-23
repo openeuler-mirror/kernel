@@ -25,7 +25,6 @@ static int cache_ext_ds_registry_init(struct mem_cgroup *memcg)
 
 		if (memcg->nodeinfo[nid]->cache_ext_ds_registry) {
 			kfree(registry);
-			WARN_ON(true);
 			return -EINVAL;
 		}
 
@@ -91,41 +90,23 @@ void cache_ext_policy_free(struct mem_cgroup *memcg)
 	kfree(memcg->cache_ext_policy);
 }
 
+/*
+ * We do not need to hold registry->lock here,
+ * since lists can be created only on init
+ */
 static struct cache_ext_list *
-cache_ext_ds_registry_get(struct cache_ext_ds_registry *registry, u64 list_id)
+cache_ext_ds_registry_get_list(struct cache_ext_ds_registry *registry, u64 list_id)
 {
-	struct cache_ext_list *list;
-	unsigned long flags;
-
-	if (list_id <= 0 || list_id > CACHE_EXT_REGISTRY_MAX_ENTRIES)
+	if (list_id <= 0 || list_id >= CACHE_EXT_REGISTRY_MAX_ENTRIES)
 		return NULL;
 
-	read_lock_irqsave(&registry->lock, flags);
-	list = &registry->items[list_id];
-	read_unlock_irqrestore(&registry->lock, flags);
-	return list;
+	return &registry->items[list_id];
 }
 
 static struct cache_ext_list *
-cache_ext_ds_registry_get_unlocked(struct cache_ext_ds_registry *registry, u64 list_id)
+cache_ext_ds_registry_get_special_list(struct cache_ext_ds_registry *registry)
 {
-	struct cache_ext_list *list;
-
-	if (list_id <= 0 || list_id > CACHE_EXT_REGISTRY_MAX_ENTRIES)
-		return NULL;
-
-	list = &registry->items[list_id];
-	return list;
-}
-
-static struct cache_ext_list *
-cache_ext_ds_registry_get_special_list_unlocked(struct cache_ext_ds_registry *registry)
-{
-	struct cache_ext_list *list;
-
-	list = &registry->items[0];
-
-	return list;
+	return &registry->items[0];
 }
 
 static inline struct cache_ext_ds_registry *
@@ -134,6 +115,10 @@ cache_ext_ds_registry_from_memcg(struct mem_cgroup *memcg, int nid)
 	return memcg->nodeinfo[nid]->cache_ext_ds_registry;
 }
 
+/*
+ * either rcu_read_lock is held from bpf hook calling function,
+ * or cgroup_lock if this is load/unload
+ */
 static struct cache_ext_ds_registry *
 cache_ext_ds_registry_from_folio(struct folio *folio)
 {
@@ -148,36 +133,32 @@ cache_ext_ds_registry_from_folio(struct folio *folio)
 
 /*
  * Register list for each NUMA node
- * Return rergistered list id or 0 in case of error.
+ * Return registered list id or 0 in case of error.
  * List id ranging from 1 to CACHE_EXT_REGISTRY_MAX_ENTRIES.
  * Since this functions is sleepable, can be called only on policy init
  */
 static u64 cache_ext_ds_registry_new_list(struct mem_cgroup *memcg)
 {
 	int nid;
-	u64 lock_id = 0;
-	unsigned long flags;
+	u64 list_id = 0;
 	int fail_node;
 
 	for_each_node(nid) {
 		struct cache_ext_ds_registry *registry =
 			cache_ext_ds_registry_from_memcg(memcg, nid);
 
-		write_lock_irqsave(&registry->lock, flags);
-		if (registry->nr_entries >= CACHE_EXT_REGISTRY_MAX_ENTRIES) {
+		if (registry->nr_entries >= CACHE_EXT_REGISTRY_MAX_ENTRIES - 1) {
 			fail_node = nid;
-			write_unlock_irqrestore(&registry->lock, flags);
 			goto cleanup;
 		}
 
 		registry->nr_entries++;
 
-		if (!lock_id)
-			lock_id = registry->nr_entries;
-		write_unlock_irqrestore(&registry->lock, flags);
+		if (!list_id)
+			list_id = registry->nr_entries;
 	}
 
-	return lock_id;
+	return list_id;
 
 cleanup:
 	for_each_node(nid) {
@@ -187,9 +168,7 @@ cleanup:
 		if (nid == fail_node)
 			break;
 
-		write_lock_irqsave(&registry->lock, flags);
 		registry->nr_entries--;
-		write_unlock_irqrestore(&registry->lock, flags);
 	}
 	return 0;
 }
@@ -303,7 +282,7 @@ static int cache_ext_list_del(struct cache_ext_ds_registry *registry,
 {
 	struct cache_ext_list_node *node = get_cache_ext_list_node(folio);
 	struct cache_ext_list *special_list =
-			cache_ext_ds_registry_get_special_list_unlocked(registry);
+			cache_ext_ds_registry_get_special_list(registry);
 
 	int ret = 0;
 	unsigned long flags;
@@ -349,78 +328,6 @@ enum cache_ext_iter_ret {
 	CACHE_EXT_EVICT_ARRAY_FILLED = 9,
 };
 
-static int cache_ext_list_iterate(struct cache_ext_ds_registry  *registry,
-			   u64 list_id, void *iter_fn,
-			   struct cache_ext_isolation_ctx *ctx)
-{
-	uint64_t ret = CACHE_EXT_DONE_ITER, cb_ret, iter = 0;
-	struct cache_ext_list_node *node, *node2;
-	struct cache_ext_list *list;
-	bpf_callback_t bpf_iter_fn = (bpf_callback_t)iter_fn;
-	unsigned long flags;
-
-	if (ctx->nr_folios_isolated >= ARRAY_SIZE(ctx->folios))
-		return CACHE_EXT_EVICT_ARRAY_FILLED;
-
-	write_lock_irqsave(&registry->lock, flags);
-	list = cache_ext_ds_registry_get_unlocked(registry, list_id);
-
-	if (!list)
-		goto exit;
-
-	list_for_each_entry_safe(node, node2, &list->head, node) {
-		struct folio *folio = node->folio;
-
-		if (!folio_test_lru(folio))
-			continue;
-
-		/*
-		 * TODO: Ensure that we don't let the callback use any of the list
-		 * helpers, or we will have a deadlock.
-		 */
-		cb_ret = bpf_iter_fn((u64)iter, (u64)node, (u64)0, (u64)0, (u64)0);
-		iter++;
-
-		if (cb_ret == CACHE_EXT_CONTINUE_ITER) {
-			continue;
-		} else if (cb_ret == CACHE_EXT_STOP_ITER) {
-			ret = CACHE_EXT_DONE_ITER;
-			break;
-		} else if (cb_ret == CACHE_EXT_ISOLATE_NODE) {
-			/*
-			 * Isolate should clear cache_ext flag, but keep single
-			 * folio reference.
-			 * Just keep cache_ext folio ref, so don't need extra
-			 * folio_get() for isolate reference.
-			 */
-			cache_ext_folio_meta_fini_unlocked(registry, node);
-			ctx->folios[ctx->nr_folios_isolated] = folio;
-			ctx->nr_folios_isolated++;
-			ctx->nr_base_pages_isolated += folio_nr_pages(folio);
-
-			mod_lruvec_state(folio_lruvec(folio),
-					NR_FILE_CACHE_EXT, -folio_nr_pages(folio));
-
-			if (ctx->nr_folios_isolated == ARRAY_SIZE(ctx->folios)) {
-				ret = CACHE_EXT_EVICT_ARRAY_FILLED;
-				break;
-			}
-		} else {
-			break;
-		}
-	}
-exit:
-	write_unlock_irqrestore(&registry->lock, flags);
-	return ret;
-}
-
-enum cache_ext_iterate_mode {
-	CACHE_EXT_ITERATE_SKIP = 0,
-	CACHE_EXT_ITERATE_HEAD,
-	CACHE_EXT_ITERATE_TAIL,
-	CACHE_EXT_ITERATE_MAX,
-};
-
 enum cache_ext_iterate_list {
 	CACHE_EXT_ITERATE_SELF = 0,
 };
@@ -447,6 +354,7 @@ static int cache_ext_list_iterate_extended(struct cache_ext_ds_registry *registr
 	unsigned long flags;
 	struct cache_ext_list *list = NULL;
 	struct cache_ext_list *continue_list = NULL;
+	LIST_HEAD(putback_list);
 
 	if (!cache_ext_validate_iterate_opts(opts))
 		return -EINVAL;
@@ -455,14 +363,14 @@ static int cache_ext_list_iterate_extended(struct cache_ext_ds_registry *registr
 		return CACHE_EXT_EVICT_ARRAY_FILLED;
 
 	if (opts->continue_list != CACHE_EXT_ITERATE_SELF) {
-		continue_list = cache_ext_ds_registry_get(registry, opts->continue_list);
+		continue_list = cache_ext_ds_registry_get_list(registry, opts->continue_list);
 		if (!continue_list)
 			return -EINVAL;
 	}
 
 	write_lock_irqsave(&registry->lock, flags);
 
-	list = cache_ext_ds_registry_get_unlocked(registry, list_id);
+	list = cache_ext_ds_registry_get_list(registry, list_id);
 
 	if (!list) {
 		ret = -EINVAL;
@@ -482,10 +390,8 @@ static int cache_ext_list_iterate_extended(struct cache_ext_ds_registry *registr
 		iter++;
 
 		if (cb_ret == CACHE_EXT_CONTINUE_ITER) {
-			if (opts->continue_mode == CACHE_EXT_ITERATE_HEAD)
-				list_move(&node->node, &continue_list->head);
-			else if (opts->continue_mode == CACHE_EXT_ITERATE_TAIL)
-				list_move_tail(&node->node, &continue_list->head);
+			if (opts->continue_mode != CACHE_EXT_ITERATE_SKIP)
+				list_move(&node->node, &putback_list);
 
 			opts->nr_folios_continue++;
 
@@ -516,12 +422,18 @@ static int cache_ext_list_iterate_extended(struct cache_ext_ds_registry *registr
 		} else
 			break;
 	}
+
+	if (opts->continue_mode == CACHE_EXT_ITERATE_HEAD)
+		list_splice(&putback_list, &continue_list->head);
+	else if (opts->continue_mode == CACHE_EXT_ITERATE_TAIL)
+		list_splice_tail(&putback_list, &continue_list->head);
+
 out_unlock:
 	write_unlock_irqrestore(&registry->lock, flags);
 	return ret;
 }
 
-int cache_ext_folio_meta_init(struct folio *folio, bool increase_ref)
+int cache_ext_folio_meta_init(struct folio *folio)
 {
 	struct cache_ext_list_node *node = get_cache_ext_list_node(folio);
 	struct cache_ext_ds_registry *registry = cache_ext_ds_registry_from_folio(folio);
@@ -532,19 +444,15 @@ int cache_ext_folio_meta_init(struct folio *folio, bool increase_ref)
 	if (unlikely(!node))
 		return -EINVAL;
 
-	if (increase_ref)
-		folio_get(folio);
+	folio_get(folio);
 
 	INIT_LIST_HEAD(&node->node);
 	node->folio = folio;
 
-	/* Paired with smp_rmb() after folio_test_cache_ext()
-	 * Required to correctly order node initilaiztion with flag setting.
-	 */
 
 	write_lock_irqsave(&registry->lock, flags);
 
-	special_list = cache_ext_ds_registry_get_special_list_unlocked(registry);
+	special_list = cache_ext_ds_registry_get_special_list(registry);
 
 	folio_set_cache_ext(folio);
 	folio_set_cache_ext_special_list(folio);
@@ -609,8 +517,8 @@ bpf_cache_ext_list_splice(u64 list_id, u64 head_id, struct mem_cgroup *memcg, in
 		return -EINVAL;
 
 	registry = cache_ext_ds_registry_from_memcg(memcg, nid);
-	list = cache_ext_ds_registry_get(registry, list_id);
-	head = cache_ext_ds_registry_get(registry, head_id);
+	list = cache_ext_ds_registry_get_list(registry, list_id);
+	head = cache_ext_ds_registry_get_list(registry, head_id);
 
 	if (!list || !head)
 		return -EINVAL;
@@ -637,8 +545,8 @@ bpf_cache_ext_list_splice_tail(u64 list_id, u64 head_id, struct mem_cgroup *memc
 		return -EINVAL;
 
 	registry = cache_ext_ds_registry_from_memcg(memcg, nid);
-	list = cache_ext_ds_registry_get(registry, list_id);
-	head = cache_ext_ds_registry_get(registry, head_id);
+	list = cache_ext_ds_registry_get_list(registry, list_id);
+	head = cache_ext_ds_registry_get_list(registry, head_id);
 
 	if (!list || !head)
 		return -EINVAL;
@@ -649,7 +557,7 @@ bpf_cache_ext_list_splice_tail(u64 list_id, u64 head_id, struct mem_cgroup *memc
 __bpf_kfunc int bpf_cache_ext_list_add(u64 list_id, struct folio *folio)
 {
 	struct cache_ext_ds_registry *registry = cache_ext_ds_registry_from_folio(folio);
-	struct cache_ext_list *list = cache_ext_ds_registry_get(registry, list_id);
+	struct cache_ext_list *list = cache_ext_ds_registry_get_list(registry, list_id);
 
 	if (!list)
 		return -EINVAL;
@@ -660,7 +568,7 @@ __bpf_kfunc int bpf_cache_ext_list_add(u64 list_id, struct folio *folio)
 __bpf_kfunc int bpf_cache_ext_list_add_tail(u64 list_id, struct folio *folio)
 {
 	struct cache_ext_ds_registry *registry = cache_ext_ds_registry_from_folio(folio);
-	struct cache_ext_list *list = cache_ext_ds_registry_get(registry, list_id);
+	struct cache_ext_list *list = cache_ext_ds_registry_get_list(registry, list_id);
 
 	if (!list)
 		return -EINVAL;
@@ -671,7 +579,7 @@ __bpf_kfunc int bpf_cache_ext_list_add_tail(u64 list_id, struct folio *folio)
 __bpf_kfunc int bpf_cache_ext_list_move(u64 list_id, struct folio *folio, bool tail)
 {
 	struct cache_ext_ds_registry *registry = cache_ext_ds_registry_from_folio(folio);
-	struct cache_ext_list *list = cache_ext_ds_registry_get(registry, list_id);
+	struct cache_ext_list *list = cache_ext_ds_registry_get_list(registry, list_id);
 
 	if (!list)
 		return -EINVAL;
@@ -691,6 +599,9 @@ __bpf_kfunc int bpf_cache_ext_list_iterate(
 	int (*iter_fn)(int idx, struct cache_ext_list_node *node),
 	struct cache_ext_isolation_ctx *ctx)
 {
+	struct cache_ext_iterate_opts opts = {
+		.continue_list = CACHE_EXT_ITERATE_SELF
+	};
 	struct cache_ext_ds_registry *registry =
 			cache_ext_ds_registry_from_memcg(memcg, ctx->numa_node_id);
 
@@ -700,7 +611,7 @@ __bpf_kfunc int bpf_cache_ext_list_iterate(
 	if (!registry)
 		return -EINVAL;
 
-	return cache_ext_list_iterate(registry, list_id, (void *)iter_fn, ctx);
+	return cache_ext_list_iterate_extended(registry, list_id, (void *)iter_fn, &opts, ctx);
 };
 
 __bpf_kfunc int bpf_cache_ext_list_iterate_extended(
@@ -725,7 +636,8 @@ __bpf_kfunc int bpf_cache_ext_list_iterate_extended(
 };
 
 #define MAX_SAMPLE_FOLIOS 2048
-DEFINE_PER_CPU(struct cache_ext_list_node *, sample_folios[MAX_SAMPLE_FOLIOS]);
+static DEFINE_PER_CPU(struct cache_ext_list_node *, sample_folios[MAX_SAMPLE_FOLIOS]);
+static DEFINE_PER_CPU(local_lock_t, sample_folios_lock) = INIT_LOCAL_LOCK(sample_folios_lock);
 
 static void __putback_list_nodes(struct cache_ext_list *list,
 				 struct cache_ext_list_node **sample_folios_arr, int size)
@@ -743,13 +655,20 @@ static int __bpf_cache_ext_list_sample(struct mem_cgroup *memcg, u64 list_id,
 {
 	unsigned int sample_size = opts->sample_size;
 	int i = 0;
-	unsigned long num_folios_to_sample = ctx->nr_folios_to_isolate * sample_size;
+	unsigned long num_folios_to_sample;
 	unsigned long flags;
 	struct cache_ext_list_node **sample_folios_arr;
 	struct cache_ext_ds_registry *registry;
 	struct cache_ext_list *list_ptr;
 	int sample_folios_size = 0;
 	int sample_folios_idx = 0;
+	unsigned long target_isolated = ctx->nr_folios_to_isolate;
+
+	if (ctx->nr_folios_isolated >= target_isolated)
+		return 0;
+
+	num_folios_to_sample = (target_isolated - ctx->nr_folios_isolated) * sample_size;
+
 
 	if (num_folios_to_sample > MAX_SAMPLE_FOLIOS)
 		return -EINVAL;
@@ -758,50 +677,50 @@ static int __bpf_cache_ext_list_sample(struct mem_cgroup *memcg, u64 list_id,
 
 	registry = cache_ext_ds_registry_from_memcg(memcg, ctx->numa_node_id);
 	write_lock_irqsave(&registry->lock, flags);
-	list_ptr = cache_ext_ds_registry_get_unlocked(registry, list_id);
+	list_ptr = cache_ext_ds_registry_get_list(registry, list_id);
 
 	if (!list_ptr) {
 		write_unlock_irqrestore(&registry->lock, flags);
 		return -EINVAL;
 	}
 
-	while (i < num_folios_to_sample) {
+	for (i = 0; i < num_folios_to_sample; i++) {
 		struct cache_ext_list_node *node;
 
 		if (list_empty(&list_ptr->head)) {
 			if (i == 0) {
-				__putback_list_nodes(list_ptr, sample_folios_arr,
-							sample_folios_size);
-
+				/*
+				 * First iteration and list is already empty.
+				 * Just return
+				 */
 				write_unlock_irqrestore(&registry->lock, flags);
 				return -EINVAL;
 			}
 
-			if (sample_folios_size < ctx->nr_folios_to_isolate) {
-				ctx->nr_folios_to_isolate = i;
+			if (sample_folios_size < (target_isolated - ctx->nr_folios_isolated)) {
+				target_isolated = ctx->nr_folios_isolated + i;
 				sample_size = 1;
 				break;
 			}
 
-			sample_size = sample_folios_size / ctx->nr_folios_to_isolate;
+			sample_size = sample_folios_size /
+					(target_isolated - ctx->nr_folios_isolated);
 			break;
 		}
 		node = list_first_entry(
 			&list_ptr->head, struct cache_ext_list_node, node);
 
-		if (!folio_test_cache_ext(node->folio)) {
-			list_del_init(&node->node);
-			continue;
-		}
+		/*
+		 * Should not be possible, just debug check
+		 */
+		VM_BUG_ON(!folio_test_cache_ext(node->folio));
 
 		sample_folios_arr[i] = node;
 		sample_folios_size++;
-		i++;
 		list_del_init(&node->node);
 	}
 
-	ctx->nr_folios_isolated = 0;
-	for (int i = 0; i < ctx->nr_folios_to_isolate; i++) {
+	for (i = ctx->nr_folios_isolated; i < target_isolated; i++) {
 		struct cache_ext_list_node *min_node = sample_folios_arr[sample_folios_idx];
 		struct folio *folio = NULL;
 		s64 min_score = score_fn(min_node);
@@ -844,15 +763,19 @@ bpf_cache_ext_list_sample(struct mem_cgroup *memcg, u64 list,
 			  struct sampling_options *opts,
 			  struct cache_ext_isolation_ctx *ctx)
 {
+	int ret = -EINVAL;
+
 	if (opts->sample_size == 0)
-		return -EINVAL;
+		return ret;
 
 	if (ctx->nr_folios_to_isolate > ARRAY_SIZE(ctx->folios))
-		return -EINVAL;
+		return ret;
 
-	scoped_guard(preempt) {
-		return __bpf_cache_ext_list_sample(memcg, list, score_fn, opts, ctx);
-	}
+	local_lock(&sample_folios_lock);
+	ret = __bpf_cache_ext_list_sample(memcg, list, score_fn, opts, ctx);
+	local_unlock(&sample_folios_lock);
+
+	return ret;
 }
 
 #define MAX_STRSTR_LEN (128)
@@ -899,7 +822,8 @@ bpf_cache_ext_filename_strstr(const char *str, u32 str__sz, struct folio *folio)
 		spin_lock(&dentry->d_lock);
 		name = dentry->d_name.name;
 
-		if (name && (strnstr(name, str, MAX_STRSTR_LEN)))
+		if (name && (strnstr(name, str,
+				min_t(unsigned int, dentry->d_name.len, MAX_STRSTR_LEN))))
 			ret = 1;
 
 		spin_unlock(&dentry->d_lock);
@@ -917,11 +841,12 @@ __bpf_kfunc bool bpf_cache_ext_list_empty(u64 list_id, struct mem_cgroup *memcg,
 	struct cache_ext_ds_registry *registry;
 	struct cache_ext_list *list;
 
-	if (!node_online(nid) || !node_state(nid, N_MEMORY))
+	if (nid < 0 || nid >= MAX_NUMNODES ||
+		!node_online(nid) || !node_state(nid, N_MEMORY))
 		return empty;
 
 	registry = cache_ext_ds_registry_from_memcg(memcg, nid);
-	list = cache_ext_ds_registry_get(registry, list_id);
+	list = cache_ext_ds_registry_get_list(registry, list_id);
 
 	if (!list)
 		return empty;
@@ -1036,8 +961,13 @@ static int __init register_cache_ext_kfuncs(void)
 		return 0;
 
 	ret = register_btf_kfunc_id_set(BPF_PROG_TYPE_STRUCT_OPS,
-					&cache_ext_kfunc_set_list_ops) ||
-		  register_btf_kfunc_id_set(BPF_PROG_TYPE_STRUCT_OPS,
+					&cache_ext_kfunc_set_list_ops);
+	if (ret) {
+		pr_err("cache_ext: failed to register kfunc sets (%d)\n", ret);
+		return ret;
+	}
+
+	ret = register_btf_kfunc_id_set(BPF_PROG_TYPE_STRUCT_OPS,
 					&cache_ext_kfunc_set_registry_ops);
 
 	if (ret) {

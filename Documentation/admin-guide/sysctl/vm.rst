@@ -1106,7 +1106,7 @@ Page cache will be reclaimed periodically if page cache is over limit.
 
 
 allow_direct_cache_ext
-===================
+======================
 
 When CONFIG_CACHE_EXT is enabled, bpf policies for page cache reclaim might be
 implemented and loaded per memory cgroup. This file controls whether direct

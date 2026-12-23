@@ -592,7 +592,7 @@ failed:
 	spin_unlock(&mapping->host->i_lock);
 
 	if (cookie >= 0)
-		cache_ext_folio_added(folio, true, cookie);
+		cache_ext_folio_added(folio, cookie);
 
 	return 0;
 }
