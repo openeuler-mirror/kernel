@@ -245,7 +245,8 @@ static const void *ubcore_net_namespace(const struct device *dev)
 	struct ubcore_device *ubc_dev;
 
 	if (ldev == NULL || ldev->ub_dev == NULL) {
-		ubcore_log_info_rl("init net %pK", ldev);
+		ubcore_log_info_rl("Using init_net: %s is NULL.\n",
+				   ldev ? "ldev->ub_dev" : "ldev");
 		return &init_net;
 	}
 
@@ -2739,7 +2740,7 @@ void ubcore_net_exit(struct net *net)
 	if (unet == NULL)
 		return;
 
-	ubcore_log_info_rl("net exit %u, net:0x%p", net->ns.inum, net);
+	ubcore_log_info_rl("net exit %u.\n", net->ns.inum);
 	down_write(&g_ubcore_net_rwsem);
 	if (list_empty(&unet->node)) {
 		up_write(&g_ubcore_net_rwsem);
@@ -2804,7 +2805,7 @@ static int ubcore_net_init(struct net *net)
 	if (unet == NULL)
 		return 0;
 
-	ubcore_log_info_rl("net init %u, net:0x%p", net->ns.inum, net);
+	ubcore_log_info_rl("net init %u.\n", net->ns.inum);
 	write_pnet(&unet->net, net);
 	if (net_eq(net, &init_net)) {
 		INIT_LIST_HEAD(&unet->node);

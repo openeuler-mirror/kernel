@@ -17,10 +17,9 @@
 
 void pr_skb_head_plus_linear(const struct sk_buff *skb, const char *prefix)
 {
-	pr_debug("[%s] skb head:0x%llx, linear:0x%llx, total len=%d, ",
-		prefix ? prefix : "IPoURMA", (u64)(skb->head), (u64)(skb->data), skb->len);
-	pr_debug("headroom=%d, linear len=%d, nr_frags=%d\n",
-		skb_headroom(skb), skb_headlen(skb), skb_shinfo(skb)->nr_frags);
+	pr_debug("[%s] skb=%p, total len=%u, headroom=%u, linear len=%u, nr_frags=%u\n",
+		 prefix ? prefix : "IPoURMA", skb, skb->len, skb_headroom(skb),
+		 skb_headlen(skb), skb_shinfo(skb)->nr_frags);
 	if ((skb_headroom(skb) + skb_headlen(skb)) > 0) {
 		pr_debug("skb starts from head:\n");
 		print_hex_dump_debug("", DUMP_PREFIX_OFFSET, IPOURMA_SKB_HEX_DUMP_ROW_SIZE,
@@ -30,4 +29,3 @@ void pr_skb_head_plus_linear(const struct sk_buff *skb, const char *prefix)
 					false);
 	}
 }
-
