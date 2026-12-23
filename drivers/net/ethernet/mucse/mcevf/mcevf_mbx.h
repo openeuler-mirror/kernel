@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
-/* Copyright (C) 2020-2026 Mucse Corporation. */
+/* Copyright (C) 2020-2026 Mucse Corporation */
 
 #ifndef _MCEVF_MBX_H_
 #define _MCEVF_MBX_H_
@@ -61,8 +61,9 @@ enum VF2PF_MBX_REQ_CMD {
 	MCE_VF_GET_DSCP_LOW,
 	MCE_VF_GET_DSCP_HIGH,
 	MCE_VF_SET_IPV4_ADDR, /* VF set IPv4 address to PF */
-	/* VF checks whether its IPv4 address conflicts with other VFs. */
-	MCE_VF_CHECK_IPV4_ADDR_CONFLICT,
+	MCE_VF_CHECK_IPV4_ADDR_CONFLICT, /* VF check if the IPv4 address
+					  * conflicted with other VFs
+					  */
 };
 
 union req_cmd {
@@ -85,17 +86,17 @@ union req_cmd {
 		unsigned char flag_vf2cm3_req : 1; /* VF->CM3 req */
 		unsigned char flag_cm32vf_req : 1; /* CM3->VF req */
 	};
-} __aligned(4) __packed;
+} __attribute__((aligned(4), packed));
 
 struct mbx_req {
 	union req_cmd cmd;
 	unsigned int data[(64 - sizeof(union req_cmd)) / 4];
-} __aligned(4) __packed;
+} __attribute__((aligned(4), packed));
 
 struct mbx_resp {
 	union req_cmd cmd;
 	unsigned int data[(64 - sizeof(union req_cmd)) / 4];
-} __aligned(4) __packed;
+} __attribute__((aligned(4), packed));
 
 enum PF2VF_EVENT_ID {
 	EVT_PF_LINK_CHANGED = 1,
@@ -145,8 +146,8 @@ int mcevf_mbx_send_req(struct mcevf_mbx_info *mbx,
 typedef void(mbx_event_req_cb)(struct mcevf_mbx_info *mbx, int event_id);
 typedef void(mbx_req_with_data_cb)(struct mcevf_mbx_info *mbx, struct mbx_req *req);
 
-int mcevf_mbx_clean_all_incoming_req(struct mcevf_hw *hw,
-				     mbx_event_req_cb *event_cb,
+int mcevf_mbx_clean_all_incomming_req(struct mcevf_hw *hw,
+				      mbx_event_req_cb *event_cb,
 				      mbx_req_with_data_cb *req_cb);
 int mcevf_mbx_send_resp_isr(struct mcevf_mbx_info *mbx, struct mbx_resp *resp);
 int mcevf_mbx_send_event(struct mcevf_mbx_info *mbx, int event_id, int timeout_us);

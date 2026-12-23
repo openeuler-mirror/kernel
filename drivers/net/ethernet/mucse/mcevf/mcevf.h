@@ -1,6 +1,4 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
-/* Copyright (C) 2020-2026 Mucse Corporation. */
-
 #ifndef _MCEVF_H_
 #define _MCEVF_H_
 
@@ -23,6 +21,8 @@
 #include <linux/wait.h>
 #include <linux/aer.h>
 #include <linux/interrupt.h>
+#include <linux/irqflags.h>
+#include <linux/preempt.h>
 #include <linux/ethtool.h>
 #include <linux/timer.h>
 #include <linux/delay.h>
@@ -47,7 +47,11 @@
 #include <net/devlink.h>
 #endif /* CONFIG_NET_DEVLINK */
 #include <linux/dim.h>
+#include "mcevf_wrap.h"
+#if IS_ENABLED(CONFIG_GNSS)
 #include <linux/gnss.h>
+#else /* !HAVE_GNSS_MODULE || !IS_ENABLED(CONFIG_GNSS) */
+#endif /* HAVE_GNSS_MODULE && IS_ENABLED(CONFIG_GNSS) */
 #include "mcevf_type.h"
 #include "mcevf_txrx.h"
 
@@ -55,17 +59,13 @@
 #if IS_ENABLED(CONFIG_VXLAN)
 #include <net/vxlan.h>
 #endif
-#include <net/gre.h>
 #if IS_ENABLED(CONFIG_GENEVE)
 #include <net/geneve.h>
 #endif
-#include <net/gtp.h>
 #include <net/udp_tunnel.h>
-#ifdef NETIF_F_HW_TC
 #include <net/pkt_cls.h>
 #include <net/tc_act/tc_mirred.h>
 #include <net/tc_act/tc_gact.h>
-#endif /* NETIF_F_HW_TC */
 #include <net/ip.h>
 #include <linux/cpu_rmap.h>
 #include <linux/atomic.h>
@@ -82,11 +82,10 @@
 
 // #define MCEVF_DEBUG
 #ifdef MCEVF_DEBUG
-#define MCEVF_DBG(NIC, fmt, args...) \
-	dev_info((NIC)->dev, "DEBUG: " fmt, ##args)
+#define MCEVF_DBG(NIC, fmt, args...) dev_info((NIC)->dev, "DEBUG: " fmt, ##args)
 #else
 #define MCEVF_DBG(NIC, fmt, args...) \
-	do {                           \
+	do {                         \
 	} while (0)
 #endif
 
@@ -108,11 +107,9 @@
 	for (pos = (head).ring; pos; pos = pos->next)
 
 /* Macros for each Tx/Rx ring in a VSI */
-#define mcevf_for_each_txq(vsi, i) \
-	for ((i) = 0; (i) < (vsi)->num_txq; (i)++)
+#define mcevf_for_each_txq(vsi, i) for ((i) = 0; (i) < (vsi)->num_txq; (i)++)
 
-#define mcevf_for_each_rxq(vsi, i) \
-	for ((i) = 0; (i) < (vsi)->num_rxq; (i)++)
+#define mcevf_for_each_rxq(vsi, i) for ((i) = 0; (i) < (vsi)->num_rxq; (i)++)
 
 /* Macro for each VSI in a PF */
 #define mcevf_for_each_vsi(pf, i) \
@@ -168,8 +165,8 @@
 #define ring_wr32(ring, off, val) mcevf_wr_reg((ring)->ring_addr + (off), (val))
 
 #define SET_BIT(n, var) ((var) = ((var) | (1 << (n))))
-#define CLR_BIT(n, var) ((var) = ((var) & ~(1 << (n))))
-#define CHK_BIT(n, var) ((var) & (1 << (n)))
+#define CLR_BIT(n, var) ((var) = ((var) & (~(1 << (n)))))
+#define CHK_BIT(n, var) (((var) & (1 << (n))))
 
 enum mcevf_boards {
 	board_n20 = 0,
@@ -197,7 +194,6 @@ enum mcevf_pf_flags {
 	MCEVF_FLAG_PF_SET_VLAN,
 	MCEVF_FLAG_PF_UPDATE_VLAN,
 	MCEVF_FLAG_PF_UPDATE_LINK,
-	MCEVF_FLAG_PF_UPDATE_FCS,
 	MCEVF_FLAG_VF_SET_DVLAN,
 	MCEVF_FLAG_MTU_CHANGED,
 	MCEVF_FLAG_HW_DIM_ENA,
@@ -268,32 +264,32 @@ enum mcevf_dvlan_type {
 struct mcevf_vlan_hdr {
 	u16 vid;
 	enum mcevf_dvlan_type type;
-} __packed;
+} __attribute__((packed));
 
 struct mcevf_dvlan_ctrl {
 	int en;
 	struct mcevf_vlan_hdr outer_hdr;
 	struct mcevf_vlan_hdr inner_hdr;
 	int cnt;
-} __packed;
+} __attribute__((packed));
 
-/* ring debug information */
+/* ring debug infomation */
 struct mcevf_d_ringinfo {
 	u16 txring_start;
 	u16 txring_end;
 	u16 rxring_start;
 	u16 rxring_end;
-	bool txring_valid;
-	bool rxring_valid;
-} __packed;
+	bool txring_vaild;
+	bool rxring_vaild;
+} __attribute__((packed));
 
-/* desc debug information */
+/* desc debug infomation */
 struct mcevf_d_descinfo {
 	u16 txring_idx;
 	u16 txdesc_idx;
 	u16 rxring_idx;
 	u16 rxdesc_idx;
-} __packed;
+} __attribute__((packed));
 
 enum mcevf_dcb_flags {
 	MCEVF_DCB_EN = 0,
@@ -358,7 +354,7 @@ struct mcevf_dcb {
 struct mcevf_pf {
 	struct pci_dev *pdev;
 	struct mcevf_hw hw;
-	struct notifier_block nb;	/* notifier for IP address changes */
+	struct notifier_block nb; /* notifier for IP address changes */
 
 	u16 max_pf_txqs; /* Total Tx queues PF wide */
 	u16 max_pf_rxqs; /* Total Rx queues PF wide */
@@ -409,7 +405,7 @@ struct mcevf_pf {
 
 	/* RDMA */
 	struct iidc_core_dev_info *cdev_infos;
-	struct mutex adev_mutex; /* protects auxiliary device state */
+	struct mutex adev_mutex; /* protects auxiliary device data */
 	bool tun_inner;
 	u32 cline_size; /* cpu cache line size */
 	u32 ipv4_addr;
@@ -475,13 +471,15 @@ struct mcevf_vsi {
 	DECLARE_BITMAP(state, MCEVF_VSI_STATE_NBITS);
 	unsigned int current_netdev_flags;
 
+	/* unicast filter updates queued by the __dev_uc_sync() callbacks */
+	struct list_head tmp_uc_filter_list;
+
 	u32 tx_restart;
 	u32 tx_busy;
 	u32 rx_buf_failed;
 	u32 rx_page_failed;
 	u64 tx_linearize;
 	/* VSI stats */
-	spinlock_t stats_lock;
 	struct rtnl_link_stats64 net_stats;
 	struct rtnl_link_stats64 net_stats_prev;
 	struct mcevf_ofld_stats ofld_stats;
@@ -506,8 +504,7 @@ static inline bool mcevf_is_xdp_ena_vsi(struct mcevf_vsi *vsi)
  *
  * returns pf->vsi[0], which by definition is the PF VSI
  */
-static inline struct mcevf_vsi *
-mcevf_get_main_vsi(struct mcevf_pf *pf)
+static inline struct mcevf_vsi *mcevf_get_main_vsi(struct mcevf_pf *pf)
 {
 	return pf->vsi[0];
 }
@@ -608,19 +605,8 @@ u16 mcevf_get_avail_rxq_count(struct mcevf_pf *pf);
 int mcevf_vsi_recfg_qs(struct mcevf_vsi *vsi, int new_rx, int new_tx,
 		       bool force);
 
-#ifdef CONFIG_SYSFS
 void mcevf_sysfs_exit(struct mcevf_pf *pf);
 int mcevf_sysfs_init(struct mcevf_pf *pf);
-#else
-static inline void mcevf_sysfs_exit(struct mcevf_pf *pf)
-{
-}
-
-static inline int mcevf_sysfs_init(struct mcevf_pf *pf)
-{
-	return 0;
-}
-#endif
 
 /* mcevf_ethtool.c */
 void mcevf_set_ethtool_ops(struct net_device *netdev);
@@ -635,7 +621,25 @@ int mcevf_init_hw(struct mcevf_hw *hw);
 int mcevf_reset_hw(struct mcevf_hw *hw, bool set_mac);
 void mcevf_set_promiscuous(struct mcevf_pf *pf);
 
+/*
+ * preemptible() is spelled out instead of called: it only moved to
+ * <linux/preempt.h> in v4.2 and older kernels keep it in
+ * <linux/kernel.h>, which this header's include chain does not
+ * guarantee.  The expression matches the kernel definition.
+ * Without PREEMPT_COUNT, preempt_count() is a constant 0 and cannot
+ * test whether sleeping is safe, hence the fallback.
+ */
+static inline bool mcevf_context_can_sleep(void)
+{
+#ifdef CONFIG_PREEMPT_COUNT
+	return preempt_count() == 0 && !irqs_disabled();
+#else
+	return !in_interrupt() && !irqs_disabled();
+#endif
+}
+
 extern unsigned int mcevf_loglevel;
+extern bool mcevf_soft_anti_cnts_en;
 
 enum MCEVF_NET_LOG {
 	LOG_MBX_IN_REQ,
@@ -646,13 +650,13 @@ enum MCEVF_NET_LOG {
 	LOG_NET_MAX, /* must be last one */
 };
 
-#define TRACE() pr_debug("%s: %d\n", __func__, __LINE__)
+#define TRACE() pr_info("%s: %d\n", __func__, __LINE__)
 
-#define logd(bit, fmt, args...)                  \
-	do {                                     \
-		if (BIT(bit) & mcevf_loglevel) { \
-			pr_debug(fmt, ##args); \
-		}                                \
+#define logd(bit, fmt, args...)                        \
+	do {                                           \
+		if (BIT(bit) & mcevf_loglevel) {       \
+			pr_info(fmt, ##args);          \
+		}                                      \
 	} while (0)
 
 #define hw_logd(bit, fmt, args...)                      \
@@ -683,9 +687,15 @@ enum MCEVF_NET_LOG {
 		}                                            \
 	} while (0)
 
+#define logd_if(bit, input...)			\
+	do {					\
+		if (BIT(bit) & mcevf_loglevel)	\
+			input;			\
+	} while (0)
+
 int speed_unzip(int speed_3bit);
 int speed_zip_to_bit3(int speed);
 
-#define __MCEVF_GET_RING_STATS_BY_HW 1
+#define __MCEVF_GET_RING_STATS_BY_HW 0
 
 #endif /* _MCEVF_H_ */

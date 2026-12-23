@@ -1,6 +1,4 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
-/* Copyright (C) 2020-2026 Mucse Corporation. */
-
 #ifndef __MCEVF_NETDEV_H_
 #define __MCEVF_NETDEV_H_
 

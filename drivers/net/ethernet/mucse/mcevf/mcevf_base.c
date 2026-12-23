@@ -1,12 +1,12 @@
-// SPDX-License-Identifier: GPL-2.0
-/* Copyright(c) 2020 - 2026 Mucse Corporation. */
-
+// SPDX-License-Identifier: GPL-2.0-only
 #include "mcevf_base.h"
 #include "mcevf_lib.h"
 #include "mcevf_irq.h"
 
-unsigned int mcevf_loglevel =
-	0 /*BIT(LOG_MBX_REQ_OUT) | BIT(LOG_MBX_IN_REQ) | BIT(LOG_MISC_IRQ)*/;
+/* debug log bits, e.g. BIT(LOG_MBX_REQ_OUT) | BIT(LOG_MBX_IN_REQ) |
+ * BIT(LOG_MISC_IRQ)
+ */
+unsigned int mcevf_loglevel;
 module_param(mcevf_loglevel, uint, 0600);
 
 static int speed_map[] = {
@@ -24,9 +24,10 @@ int speed_zip_to_bit3(int speed)
 {
 	int i;
 
-	for (i = 0; i < ARRAY_SIZE(speed_map); i++)
+	for (i = 0; i < ARRAY_SIZE(speed_map); i++) {
 		if (speed_map[i] == speed)
 			return i;
+	}
 	return 0;
 }
 
@@ -94,7 +95,6 @@ static int mcevf_vsi_alloc_q_vector(struct mcevf_vsi *vsi, u16 v_idx)
 {
 	struct mcevf_pf *pf = vsi->back;
 	struct mcevf_q_vector *q_vector;
-	int node;
 
 	/* allocate q_vector */
 	q_vector = devm_kzalloc(mcevf_pf_to_dev(pf), sizeof(*q_vector),
@@ -125,18 +125,18 @@ static int mcevf_vsi_alloc_q_vector(struct mcevf_vsi *vsi, u16 v_idx)
 	q_vector->tx.dim_params.usecs = MCEVF_TX_INT_DELAY_TIME;
 	q_vector->tx.dim_params.frames = MCEVF_TX_INT_DELAY_PKTS;
 
-	node = dev_to_node(&pf->pdev->dev);
-	q_vector->cpu = cpumask_local_spread(v_idx, node);
-	cpumask_clear(&q_vector->affinity_mask);
-	cpumask_set_cpu(q_vector->cpu, &q_vector->affinity_mask);
+	cpumask_copy(&q_vector->affinity_mask, cpu_possible_mask);
+	/* only set affinity_mask if the CPU is online */
+	// if (cpu_online(v_idx))
+	//	cpumask_set_cpu(v_idx, &q_vector->affinity_mask);
 
 	/* This will not be called in the driver load path because the netdev
 	 * will not be created yet. All other cases with register the NAPI
 	 * handler here (i.e. resume, reset/rebuild, etc.)
 	 */
 	if (vsi->netdev)
-		netif_napi_add(vsi->netdev, &q_vector->napi,
-			       mcevf_napi_poll, NAPI_POLL_WEIGHT);
+		mcevf_netif_napi_add(vsi->netdev, &q_vector->napi,
+				     mcevf_napi_poll);
 
 	/* tie q_vector and VSI together */
 	vsi->q_vectors[v_idx] = q_vector;

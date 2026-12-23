@@ -1,6 +1,4 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
-/* Copyright (C) 2020-2026 Mucse Corporation. */
-
 #ifndef _MCE_IDC_H_
 #define _MCE_IDC_H_
 
@@ -76,8 +74,8 @@ struct iidc_core_dev_info;
 #define IIDC_MAX_USER_PRIORITY		8
 #define IIDC_MAX_APPS			64
 #define IIDC_MAX_DSCP_MAPPING		64
-#define IIDC_PFC_OFF 0x0
-#define IIDC_PFC_ON 0x1
+#define IIDC_PFC_OFF		0x0
+#define IIDC_PFC_ON		0x1
 #define IIDC_VLAN_PFC_MODE		0x0
 #define IIDC_DSCP_PFC_MODE		0x1
 

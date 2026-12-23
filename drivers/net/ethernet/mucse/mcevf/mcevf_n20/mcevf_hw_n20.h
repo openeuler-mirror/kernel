@@ -1,6 +1,4 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
-/* Copyright (C) 2020-2026 Mucse Corporation. */
-
 #ifndef _MCEVF_HW_N20_H_
 #define _MCEVF_HW_N20_H_
 
@@ -38,9 +36,9 @@
 
 /* ==============================N20 invariants end ======================*/
 
-#define MODIFY_BITFIELD(var, cmd, width, offset)                  \
-	((var) = (((var) & ~((~(~0U << (width))) << (offset))) |     \
-		  (((cmd) & ~(~0U << (width))) << (offset))))
+#define MODIFY_BITFIELD(var, cmd, width, offset)                     \
+	(var = (((var) & (~((~((~(0x0)) << (width))) << (offset)))) | \
+		(((cmd) & (~((~0x0) << (width)))) << (offset))))
 
 /* NIC reg*/
 #define N20_NIC_REG_BASE 0x30000
@@ -141,7 +139,7 @@
 #define N20_DMA_REG_RX_INT_DELAY_PKTCNT 0x4c
 #define N20_DMA_REG_RX_ARB_DEF_LVL 0x50
 #define N20_DMA_REG_RX_DESC_TIMEOUT_TH 0x54
-#define N20_DMA_REG_RX_SCATTER_LENGTH 0x58
+#define N20_DMA_REG_RX_SCATTER_LENGH 0x58
 #define N20_DMA_REG_RX_TIMEOUT_DROP 0x5c
 
 /* ETH filter reg */

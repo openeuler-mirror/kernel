@@ -1,6 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0
-/* Copyright(c) 2020 - 2026 Mucse Corporation. */
-
+// SPDX-License-Identifier: GPL-2.0-only
 #include "mcevf.h"
 #include "mcevf_mbx.h"
 
@@ -54,8 +52,7 @@
 #define mbx_wr32(reg, val)		    writel((val), (reg))
 #define mbx_wr32_masked(reg, mask16, val16) writel((val16) | ((mask16) << 16), (reg))
 
-void mcevf_mbx_clear_peer_req_irq_with_stat(struct mcevf_mbx_info *mbx,
-					    enum MBX_REQ_STAT stat)
+void mcevf_mbx_clear_peer_req_irq_with_stat(struct mcevf_mbx_info *mbx, enum MBX_REQ_STAT stat)
 {
 	u32 mask;
 	u32 val;
@@ -71,15 +68,12 @@ mcevf_mbx_clear_peer_req_irq_with_no_stat_change(struct mcevf_mbx_info *mbx)
 	mbx_wr32_masked(mbx->peer2vf_ctrl, MBX_CTRL_REQ_IRQ_MSK, 0);
 }
 
-static inline int mcevf_mbx_get_req_shm_lock(struct mcevf_mbx_info *mbx,
-					     int timeout_us)
+static inline int mcevf_mbx_get_req_shm_lock(struct mcevf_mbx_info *mbx, int timeout_us)
 {
 	while (1) {
-		mbx_wr32_masked(mbx->vf2peer_shm_lock,
-				mbx->vf2peer_shm_lock_msk,
+		mbx_wr32_masked(mbx->vf2peer_shm_lock, mbx->vf2peer_shm_lock_msk,
 				mbx->vf2peer_shm_lock_msk);
-		/* Ensure the lock request reaches the peer before reading it back. */
-		mb();
+		mb(); /* ensure lock write is visible before the readback */
 		if (mbx_rd32(mbx->vf2peer_shm_lock) & mbx->vf2peer_shm_lock_msk)
 			return 0;
 
@@ -99,15 +93,12 @@ static void mcevf_mbx_put_req_shm_lock(struct mcevf_mbx_info *mbx)
 	mbx_wr32_masked(mbx->vf2peer_shm_lock, mbx->vf2peer_shm_lock_msk, 0);
 }
 
-static int mcevf_mbx_get_peer_shm_lock(struct mcevf_mbx_info *mbx,
-				       int timeout_us)
+static int mcevf_mbx_get_peer_shm_lock(struct mcevf_mbx_info *mbx, int timeout_us)
 {
 	while (1) {
-		mbx_wr32_masked(mbx->peer2vf_shm_lock,
-				mbx->peer2vf_shm_lock_msk,
+		mbx_wr32_masked(mbx->peer2vf_shm_lock, mbx->peer2vf_shm_lock_msk,
 				mbx->peer2vf_shm_lock_msk);
-		/* Ensure the lock request reaches the peer before reading it back. */
-		mb();
+		mb(); /* ensure lock write is visible before the readback */
 		if (mbx_rd32(mbx->peer2vf_shm_lock) & mbx->peer2vf_shm_lock_msk)
 			return 0;
 
@@ -196,8 +187,7 @@ int mcevf_mbx_vector_set(struct mcevf_mbx_info *mbx, int nr_vector, bool enable)
 	return 0;
 }
 
-int mcevf_mbx_send_event(struct mcevf_mbx_info *mbx, int event_id,
-			 int timeout_us)
+int mcevf_mbx_send_event(struct mcevf_mbx_info *mbx, int event_id, int timeout_us)
 {
 	int ret = 0;
 	u32 mask;
@@ -226,7 +216,7 @@ int mcevf_mbx_send_event(struct mcevf_mbx_info *mbx, int event_id,
 			break;
 		}
 
-		if (in_interrupt() || irqs_disabled())
+		if (!mcevf_context_can_sleep())
 			udelay(10);
 		else
 			usleep_range(10, 10);
@@ -272,12 +262,17 @@ int mcevf_mbx_send_resp_isr(struct mcevf_mbx_info *mbx, struct mbx_resp *resp)
 			goto quit;
 		}
 
-		if (BIT(LOG_MBX_IN_REQ) & mcevf_loglevel) {
-			dev_dbg(mbx->hw->dev, "== %s ==\n", mbx->name);
+		logd_if(LOG_MBX_IN_REQ, {
+			pr_info("== %s ==\n", mbx->name);
 			print_hex_dump(KERN_CONT,
-				       "req-in-resp: ", DUMP_PREFIX_OFFSET, 16,
-				       1, (char *)resp, total_sz, false);
-		}
+				       "req-in-resp: ",
+				       DUMP_PREFIX_OFFSET,
+				       16,
+				       1,
+				       (char *)resp,
+				       total_sz,
+				       false);
+		});
 
 		if (mcevf_mbx_get_peer_shm_lock(mbx, 200) < 0) {  // 200us
 			dev_err(mbx->hw->dev,
@@ -293,8 +288,7 @@ int mcevf_mbx_send_resp_isr(struct mcevf_mbx_info *mbx, struct mbx_resp *resp)
 
 		for (i = 0; i < total_sz / 4; i++)
 			mbx_wr32(mbx->peer2vf_shm + i * 4, ((int *)resp)[i]);
-		/* Publish the complete response before releasing the shared lock. */
-		mb();
+		mb(); /* flush response data before releasing the lock */
 		mcevf_mbx_put_peer_shm_lock(mbx);
 	}
 
@@ -304,8 +298,7 @@ quit:
 	return ret;
 }
 
-static int mcevf_mbx_read_incoming_req_isr(struct mcevf_mbx_info *mbx,
-					   struct mbx_req *req)
+static int mcevf_mbx_read_incomming_req_isr(struct mcevf_mbx_info *mbx, struct mbx_req *req)
 {
 	unsigned long flags;
 	int total_sz, i;
@@ -321,8 +314,7 @@ static int mcevf_mbx_read_incoming_req_isr(struct mcevf_mbx_info *mbx,
 	}
 
 	req_arr[0] = mbx_rd32(mbx->peer2vf_shm);
-	/* Order the header read before validating its payload length. */
-	rmb();
+	rmb(); /* ensure the header read completes before the payload reads */
 	if (req->cmd.arg_cnts > (sizeof(req->data) / 4) ||
 	    req->cmd.arg_cnts > (mbx->peer_shm_size / 4)) {
 		dev_err(mbx->hw->dev,
@@ -341,27 +333,25 @@ static int mcevf_mbx_read_incoming_req_isr(struct mcevf_mbx_info *mbx,
 	spin_lock_irqsave(&mbx->peer_shm_lock, flags);
 	for (i = 0; i < total_sz / 4; i++)
 		req_arr[i] = mbx_rd32(mbx->peer2vf_shm + i * 4);
-	/* Finish reading the request before clearing its shared-memory header. */
-	rmb();
+	rmb(); /* ensure the request reads complete before clearing shm */
 	/* set to 0 */
 	mbx_wr32(mbx->peer2vf_shm + 0, 0);
-	/* Publish the cleared header before dropping the shared lock. */
-	mb();
+	mb(); /* ensure the clear write is visible before releasing the lock */
 	mcevf_mbx_put_peer_shm_lock(mbx);
 	spin_unlock_irqrestore(&mbx->peer_shm_lock, flags);
 
-	if (BIT(LOG_MBX_IN_REQ) & mcevf_loglevel) {
-		dev_dbg(mbx->hw->dev, "== %s ==\n", mbx->name);
-		print_hex_dump(KERN_CONT, "req-in: ", DUMP_PREFIX_OFFSET, 16,
-			       1, req, total_sz, false);
-	}
+	logd_if(LOG_MBX_IN_REQ, {
+		pr_info("== %s ==\n", mbx->name);
+		print_hex_dump(KERN_CONT, "req-in: ", DUMP_PREFIX_OFFSET, 16, 1,
+			       req, total_sz, false);
+	});
 
 	return total_sz;
 }
 
-int mcevf_mbx_clean_all_incoming_req(struct mcevf_hw *hw,
-				     mbx_event_req_cb *event_cb,
-				     mbx_req_with_data_cb *req_cb)
+int mcevf_mbx_clean_all_incomming_req(struct mcevf_hw *hw,
+				      mbx_event_req_cb *event_cb,
+				      mbx_req_with_data_cb *req_cb)
 {
 	unsigned int v, stat;
 	struct mcevf_mbx_info *mbx = &hw->pf_mbx;
@@ -382,9 +372,9 @@ int mcevf_mbx_clean_all_incoming_req(struct mcevf_hw *hw,
 		event_cb(mbx, event_id);
 	} else if (stat == REQ_WITH_DATA) {
 		struct mbx_req req = {};
+		int total_size;
 
-		int total_size = mcevf_mbx_read_incoming_req_isr(mbx, &req);
-
+		total_size = mcevf_mbx_read_incomming_req_isr(mbx, &req);
 		if (total_size < 0)
 			mcevf_mbx_clear_peer_req_irq_with_stat(mbx, HAS_ERR);
 		else
@@ -396,8 +386,7 @@ int mcevf_mbx_clean_all_incoming_req(struct mcevf_hw *hw,
 	return 0;
 }
 
-static int mcevf_mbx_req_read_resp_out(struct mcevf_mbx_info *mbx,
-				       struct mbx_resp *resp)
+static int mcevf_mbx_req_read_resp_out(struct mcevf_mbx_info *mbx, struct mbx_resp *resp)
 {
 	unsigned long flags;
 	int total_sz, i;
@@ -407,8 +396,7 @@ static int mcevf_mbx_req_read_resp_out(struct mcevf_mbx_info *mbx,
 		return -EINVAL;
 
 	resp_arr[0] = mbx_rd32(mbx->vf2peer_shm);
-	/* Order the response header read before validating its payload length. */
-	rmb();
+	rmb(); /* ensure the header read completes before the payload reads */
 	if (resp->cmd.arg_cnts > (sizeof(resp->data) / 4) ||
 	    resp->cmd.arg_cnts > (mbx->req_shm_size / 4)) {
 		dev_err(mbx->hw->dev,
@@ -430,25 +418,27 @@ static int mcevf_mbx_req_read_resp_out(struct mcevf_mbx_info *mbx,
 	spin_lock_irqsave(&mbx->req_shm_lock, flags);
 	for (i = 1; i < total_sz / 4; i++)
 		resp_arr[i] = mbx_rd32(mbx->vf2peer_shm + i * 4);
-	/* Finish reading the response before clearing its shared-memory header. */
-	rmb();
+	rmb(); /* ensure the response reads complete before clearing shm */
 	mbx_wr32(mbx->vf2peer_shm + 0, 0);  // clear opcode
-	/* Publish the cleared header before releasing the shared lock. */
-	mb();
+	mb(); /* ensure the clear write is visible before releasing the lock */
 	mcevf_mbx_put_req_shm_lock(mbx);
 	spin_unlock_irqrestore(&mbx->req_shm_lock, flags);
 
-	if (BIT(LOG_MBX_REQ_OUT) & mcevf_loglevel) {
-		dev_dbg(mbx->hw->dev, "== %s ==\n", mbx->name);
-		print_hex_dump(KERN_CONT, "req-resp: ", DUMP_PREFIX_OFFSET, 16,
-			       1, resp_arr, total_sz, false);
-	}
+	logd_if(LOG_MBX_REQ_OUT, {
+		pr_info("== %s ==\n", mbx->name);
+		print_hex_dump(KERN_CONT, "req-resp: ", DUMP_PREFIX_OFFSET, 16, 1,
+			       resp_arr, total_sz, false);
+	});
 
 	return total_sz;
 }
 
-int mcevf_mbx_send_req(struct mcevf_mbx_info *mbx, int opcode, int *data,
-		       int data_bytes, struct mbx_resp *resp, int timeout_us)
+int mcevf_mbx_send_req(struct mcevf_mbx_info *mbx,
+		       int opcode,
+		       int *data,
+		       int data_bytes,
+		       struct mbx_resp *resp,
+		       int timeout_us)
 {
 	struct mbx_req req = {};
 	int i, total_sz = data_bytes + offsetof(struct mbx_req, data);
@@ -473,11 +463,11 @@ int mcevf_mbx_send_req(struct mcevf_mbx_info *mbx, int opcode, int *data,
 	if (!resp)
 		req.cmd.flag_no_resp = 1;
 
-	if (BIT(LOG_MBX_REQ_OUT) & mcevf_loglevel) {
-		dev_dbg(mbx->hw->dev, "== %s ==\n", mbx->name);
-		print_hex_dump(KERN_CONT, "req: ", DUMP_PREFIX_OFFSET, 16,
-			       1, &req, total_sz, false);
-	}
+	logd_if(LOG_MBX_REQ_OUT, {
+		pr_info("== %s ==\n", mbx->name);
+		print_hex_dump(KERN_CONT, "req: ", DUMP_PREFIX_OFFSET, 16, 1,
+			       &req, total_sz, false);
+	});
 
 	// send req
 	mutex_lock(&mbx->req_lock);
@@ -499,16 +489,19 @@ int mcevf_mbx_send_req(struct mcevf_mbx_info *mbx, int opcode, int *data,
 	mcevf_mbx_put_req_shm_lock(mbx);
 	spin_unlock_irqrestore(&mbx->req_shm_lock, flags);
 
-	/* Ensure the request data is visible before raising the peer IRQ. */
-	mb();
+	mb(); /* flush request data before raising the peer irq */
 	// send req with irq to peer
 	mbx_wr32_masked(mbx->vf2peer_ctrl,
 			MBX_CTRL_VF2PF_REQ_STAT_MSK | MBX_CTRL_REQ_IRQ_MSK,
 			(REQ_WITH_DATA << MBX_CTRL_VF2PF_REQ_STAT_SHIFT) | MBX_SEND_REQ_WITH_IRQ);
 	mbx->stats.tx_req_cnt++;
 
-	/* Order the doorbell write before polling its completion state. */
-	mb();
+	// printk("%s: vf2peer_ctrl:0x%x off:0x%x\n",
+	//        __func__,
+	//        mbx_rd32(mbx->vf2peer_ctrl),
+	//        mbx->vf2peer_ctrl - mbx->hw->eth_bar_base);
+
+	mb(); /* ensure the irq trigger write completes before waiting */
 
 	ret = -ETIMEDOUT;
 	// wait response or ack
@@ -532,7 +525,7 @@ int mcevf_mbx_send_req(struct mcevf_mbx_info *mbx, int opcode, int *data,
 			}
 			break;
 		}
-		if (in_interrupt() || irqs_disabled())
+		if (!mcevf_context_can_sleep())
 			udelay(10);
 		else
 			usleep_range(10, 10);

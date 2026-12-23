@@ -1,11 +1,9 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
-/* Copyright (C) 2020-2026 Mucse Corporation. */
-
 #ifndef __MCEVF_VERSION_H
 #define __MCEVF_VERSION_H
 
-#define DRV_VERSION "1.0.4.0.rc1.1"
+#define DRV_VERSION "1.2.0.0"
 /* Automatically changed by release.sh script */
-#define GIT_COMMIT "5058c20"
+#define GIT_COMMIT "3058ffc"
 
 #endif /* __MCEVF_VERSION_H */

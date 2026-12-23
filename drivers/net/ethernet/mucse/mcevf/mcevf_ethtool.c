@@ -1,6 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0
-/* Copyright(c) 2020 - 2026 Mucse Corporation. */
-
+// SPDX-License-Identifier: GPL-2.0-only
 #include "mcevf.h"
 #include "mcevf_lib.h"
 #include "mcevf_netdev.h"
@@ -33,6 +31,10 @@ static const struct mcevf_stats mcevf_gstrings_ofld_stats[] = {
 	MCEVF_OFLD_STAT("rx_csum_err", ofld_stats.rx_csum_err),
 	MCEVF_OFLD_STAT("rx_csum_unnecessary", ofld_stats.rx_csum_unnecessary),
 	MCEVF_OFLD_STAT("rx_csum_none", ofld_stats.rx_csum_none),
+	MCEVF_OFLD_STAT("anti-spoof-mac-dropped",
+			ofld_stats.anti_spoof_mac_dropped),
+	MCEVF_OFLD_STAT("anti-spoof-vlan-dropped",
+			ofld_stats.anti_spoof_vlan_dropped),
 };
 
 #define MCEVF_OFLD_STATS_LEN ARRAY_SIZE(mcevf_gstrings_ofld_stats)
@@ -40,6 +42,11 @@ static const struct mcevf_stats mcevf_gstrings_ofld_stats[] = {
 static const struct mcevf_stats mcevf_gstrings_txq_stats[] = {
 	MCEVF_QUEUE_STAT("packets", tx_stats.pkts),
 	MCEVF_QUEUE_STAT("bytes", tx_stats.bytes),
+#if __MCEVF_GET_RING_STATS_BY_HW
+	MCEVF_QUEUE_STAT("unicast", tx_stats.unicast),
+	MCEVF_QUEUE_STAT("multicast", tx_stats.multicast),
+	MCEVF_QUEUE_STAT("broadcast", tx_stats.broadcast),
+#endif
 	MCEVF_QUEUE_STAT("tx_busy", tx_stats.tx_busy),
 	MCEVF_QUEUE_STAT("inserted_vlan", tx_stats.inserted_vlan),
 	MCEVF_QUEUE_STAT("period_intr_drop", tx_stats.period_intr_drop),
@@ -50,6 +57,11 @@ static const struct mcevf_stats mcevf_gstrings_txq_stats[] = {
 static const struct mcevf_stats mcevf_gstrings_rxq_stats[] = {
 	MCEVF_QUEUE_STAT("packets", rx_stats.pkts),
 	MCEVF_QUEUE_STAT("bytes", rx_stats.bytes),
+#if __MCEVF_GET_RING_STATS_BY_HW
+	MCEVF_QUEUE_STAT("unicast", rx_stats.unicast),
+	MCEVF_QUEUE_STAT("multicast", rx_stats.multicast),
+	MCEVF_QUEUE_STAT("broadcast", rx_stats.broadcast),
+#endif
 	MCEVF_QUEUE_STAT("miss_drop", rx_stats.miss_drop),
 	MCEVF_QUEUE_STAT("stripped_vlan", rx_stats.stripped_vlan),
 	MCEVF_QUEUE_STAT("csum_err", rx_stats.csum_err),
@@ -150,28 +162,6 @@ static int mcevf_get_link_ksettings(struct net_device *netdev,
 	return 0;
 }
 
-#ifndef ETHTOOL_GLINKSETTINGS
-/**
- * mcevf_get_settings - Get Link Speed and Duplex settings
- * @netdev: network interface device structure
- * @ecmd: ethtool command
- *
- * Reports speed/duplex settings based on media type.  Since we've backported
- * the new API constructs to use in the old API, this ends up just being
- * a wrapper to mcevf_get_link_ksettings.
- **/
-static int mcevf_get_settings(struct net_device *netdev,
-			      struct ethtool_cmd *ecmd)
-{
-	struct ethtool_link_ksettings ks;
-
-	mcevf_get_link_ksettings(netdev, &ks);
-	_kc_ethtool_ksettings_to_cmd(&ks, ecmd);
-	ecmd->transceiver = XCVR_EXTERNAL;
-	return 0;
-}
-#endif /* !ETHTOOL_GLINKSETTINGS */
-
 static int mcevf_get_sset_count(struct net_device *netdev, int sset)
 {
 	switch (sset) {
@@ -226,21 +216,18 @@ static void mcevf_get_strings(struct net_device *netdev, u32 stringset,
 		}
 		break;
 	case ETH_SS_PRIV_FLAGS:
-		for (i = 0; i < MCEVF_PRIV_FLAG_ARRAY_SIZE; i++) {
-			snprintf(p, ETH_GSTRING_LEN, "%s",
-				 mcevf_gstrings_priv_flags[i].name);
-			p += ETH_GSTRING_LEN;
-		}
+		for (i = 0; i < MCEVF_PRIV_FLAG_ARRAY_SIZE; i++)
+			ethtool_sprintf(&p, "%s",
+					mcevf_gstrings_priv_flags[i].name);
 		break;
 	default:
 		break;
 	}
 }
 
-static void
-mcevf_get_ethtool_stats(struct net_device *netdev,
-			struct ethtool_stats __always_unused *stats,
-			  u64 *data)
+static void mcevf_get_ethtool_stats(struct net_device *netdev,
+				    struct ethtool_stats __always_unused *stats,
+				    u64 *data)
 {
 	struct mcevf_netdev_priv *np = netdev_priv(netdev);
 	struct mcevf_vsi *vsi = np->vsi;
@@ -360,7 +347,7 @@ static int mcevf_set_priv_flags(struct net_device *netdev, u32 flags)
 	u32 i;
 	bool on;
 
-	if (flags & ~GENMASK(MCEVF_PRIV_FLAG_ARRAY_SIZE - 1, 0))
+	if (flags > BIT(MCEVF_PRIV_FLAG_ARRAY_SIZE))
 		return -EINVAL;
 
 	bitmap_copy(orig_flags, pf->flags, MCEVF_PF_FLAGS_NBITS);
@@ -532,13 +519,13 @@ static void mcevf_get_rss_hash_opt(struct mcevf_hw *hw,
  * mcevf_get_rxnfc - command to get Rx flow classification rules
  * @netdev: network interface device structure
  * @cmd: ethtool rxnfc command
- * @rule_locs: buffer to return Rx flow classification rules
+ * @rule_locs: buffer to rturn Rx flow classification rules
  *
  * Returns Success if the command is supported.
  */
 static int mcevf_get_rxnfc(struct net_device *netdev,
 			   struct ethtool_rxnfc *cmd,
-			     u32 __always_unused *rule_locs)
+			   u32 __always_unused *rule_locs)
 {
 	struct mcevf_netdev_priv *np = netdev_priv(netdev);
 	struct mcevf_vsi *vsi = np->vsi;
@@ -550,6 +537,19 @@ static int mcevf_get_rxnfc(struct net_device *netdev,
 		cmd->data = vsi->num_rxq;
 		ret = 0;
 		break;
+#if 0
+	case ETHTOOL_GRXCLSRLCNT:
+		cmd->rule_cnt = hw->fdir_active_fltr;
+		cmd->data = hw->func_caps.fd_fltr_guar;
+		ret = 0;
+		break;
+	case ETHTOOL_GRXCLSRULE:
+		ret = mcevf_get_ethtool_fdir_entry(hw, cmd);
+		break;
+	case ETHTOOL_GRXCLSRLALL:
+		ret = mcevf_get_fdir_fltr_ids(hw, cmd, (u32 *)rule_locs);
+		break;
+#endif
 	case ETHTOOL_GRXFH:
 		mcevf_get_rss_hash_opt(hw, cmd);
 		ret = 0;
@@ -633,6 +633,12 @@ static int mcevf_set_rxnfc(struct net_device *netdev,
 	struct mcevf_vsi *vsi = np->vsi;
 
 	switch (cmd->cmd) {
+#if 0
+	case ETHTOOL_SRXCLSRLINS:
+		return mcevf_add_ntuple_ethtool(vsi, cmd);
+	case ETHTOOL_SRXCLSRLDEL:
+		return mcevf_del_ntuple_ethtool(vsi, cmd);
+#endif
 	case ETHTOOL_SRXFH:
 		return mcevf_set_rss_hash_opt(vsi, cmd);
 	default:
@@ -641,15 +647,13 @@ static int mcevf_set_rxnfc(struct net_device *netdev,
 	return -EOPNOTSUPP;
 }
 
-#if defined(ETHTOOL_GRSSH) && defined(ETHTOOL_SRSSH)
 /**
  * mcevf_get_rxfh_key_size - get the RSS hash key size
  * @netdev: network interface device structure
  *
  * Returns the table size.
  */
-static u32
-mcevf_get_rxfh_key_size(struct net_device __always_unused *netdev)
+static u32 mcevf_get_rxfh_key_size(struct net_device __always_unused *netdev)
 {
 	struct mcevf_netdev_priv *np = netdev_priv(netdev);
 	struct mcevf_vsi *vsi = np->vsi;
@@ -686,8 +690,11 @@ static int mcevf_get_rxfh(struct net_device *netdev, u32 *indir, u8 *key,
 	if (!indir)
 		return 0;
 	for (i = 0; i < hw->func_caps.common_cap.rss_table_size; i++) {
-		indir[i] = (netdev->features & NETIF_F_RXHASH) ?
-				   (u32)hw->rss_table[i] : 0;
+		if (netdev->features & NETIF_F_RXHASH) {
+			indir[i] = (u32)(hw->rss_table[i]);
+		} else {
+			indir[i] = 0;
+		}
 	}
 
 	if (key) {
@@ -700,8 +707,9 @@ static int mcevf_get_rxfh(struct net_device *netdev, u32 *indir, u8 *key,
 /**
  * mcevf_set_rxfh - set the Rx flow hash indirection table
  * @netdev: network interface device structure
- * @rxfh: ethtool RSS params including indirection table and hash key
- * @extack: extended ack for error reporting
+ * @indir: indirection table
+ * @key: hash key
+ * @hfunc: hash function
  *
  * Returns -EINVAL if the table specifies an invalid queue ID, otherwise
  * returns 0 after programming the table.
@@ -750,14 +758,14 @@ static int mcevf_set_rxfh(struct net_device *netdev, const u32 *indir,
 	if (indir) {
 		int i;
 
-		for (i = 0; i < hw->func_caps.common_cap.rss_table_size; i++)
-			hw->rss_table[i] = (u16)indir[i];
+		for (i = 0; i < hw->func_caps.common_cap.rss_table_size; i++) {
+			hw->rss_table[i] = (u16)(indir[i]);
+		}
 		hw->ops->set_rss_table(hw, vsi->num_rxq);
 	}
 
 	return 0;
 }
-#endif /* ETHTOOL_GRSSH && ETHTOOL_SRSSH */
 
 /**
  * mcevf_get_max_txq - return the maximum number of Tx queues for in a PF
@@ -823,7 +831,8 @@ static void mcevf_get_channels(struct net_device *dev,
 	/* report maximum channels */
 	ch->max_rx = mcevf_get_max_rxq(pf);
 	ch->max_tx = mcevf_get_max_txq(pf);
-	ch->max_rx = ch->max_tx = mcevf_get_max_queue_msix_cnt(pf);
+	ch->max_rx = mcevf_get_max_queue_msix_cnt(pf);
+	ch->max_tx = ch->max_rx;
 	ch->max_combined = min_t(int, ch->max_rx, ch->max_tx);
 
 	ch->max_rx = 0;
@@ -912,13 +921,15 @@ static int mcevf_set_channels(struct net_device *dev,
 		return -EINVAL;
 	}
 
-	return mcevf_vsi_recfg_qs(vsi, new_rx, new_tx, false);
+	mcevf_vsi_recfg_qs(vsi, new_rx, new_tx, false);
+	//mcevf_vsi_set_dflt_rss_lut(vsi, new_rx);
+	return 0;
 }
 
-static void
-mcevf_get_ringparam(struct net_device *netdev, struct ethtool_ringparam *ring,
-		    struct kernel_ethtool_ringparam __always_unused *kernel_rp,
-		    struct netlink_ext_ack __always_unused *extack)
+static void mcevf_get_ringparam(struct net_device *netdev,
+				struct ethtool_ringparam *ring,
+				struct kernel_ethtool_ringparam __always_unused *kernel_rp,
+				struct netlink_ext_ack __always_unused *extack)
 {
 	struct mcevf_netdev_priv *np = netdev_priv(netdev);
 	struct mcevf_vsi *vsi = np->vsi;
@@ -935,10 +946,10 @@ mcevf_get_ringparam(struct net_device *netdev, struct ethtool_ringparam *ring,
 	ring->rx_jumbo_pending = 0;
 }
 
-static int
-mcevf_set_ringparam(struct net_device *netdev, struct ethtool_ringparam *ring,
-		    struct kernel_ethtool_ringparam __always_unused *kernel_rp,
-		    struct netlink_ext_ack __always_unused *extack)
+static int mcevf_set_ringparam(struct net_device *netdev,
+			       struct ethtool_ringparam *ring,
+			       struct kernel_ethtool_ringparam __always_unused *kernel_rp,
+			       struct netlink_ext_ack __always_unused *extack)
 {
 	struct mcevf_netdev_priv *np = netdev_priv(netdev);
 	struct mcevf_ring *tx_rings = NULL;
@@ -954,8 +965,9 @@ mcevf_set_ringparam(struct net_device *netdev, struct ethtool_ringparam *ring,
 	    ring->rx_pending < MCEVF_MIN_NUM_DESC) {
 		netdev_err(netdev,
 			   "Descriptors requested (Tx: %d / Rx: %d) out of range [%d-%d] (increment %d)\n",
-			   ring->tx_pending, ring->rx_pending, MCEVF_MIN_NUM_DESC,
-			   MCEVF_MAX_NUM_DESC, MCEVF_REQ_DESC_MULTIPLE);
+			   ring->tx_pending, ring->rx_pending,
+			   MCEVF_MIN_NUM_DESC, MCEVF_MAX_NUM_DESC,
+			   MCEVF_REQ_DESC_MULTIPLE);
 		return -EINVAL;
 	}
 
@@ -1169,26 +1181,6 @@ static int __mcevf_get_coalesce(struct net_device *netdev,
 	return 0;
 }
 
-#ifndef ETHTOOL_COALESCE_USECS
-/**
- * mcevf_is_coalesce_param_invalid - check for unsupported coalesce parameters
- * @ec: ethtool structure to fill with driver's coalesce settings
- */
-static bool mcevf_is_coalesce_param_invalid(struct ethtool_coalesce *ec)
-{
-	if (ec->rx_coalesce_usecs_irq || ec->rx_max_coalesced_frames_irq ||
-	    ec->tx_coalesce_usecs_irq || ec->tx_max_coalesced_frames_irq ||
-	    ec->stats_block_coalesce_usecs || ec->pkt_rate_low ||
-	    ec->rx_coalesce_usecs_low || ec->rx_max_coalesced_frames_low ||
-	    ec->tx_coalesce_usecs_low || ec->tx_max_coalesced_frames_low ||
-	    ec->pkt_rate_high || ec->rx_max_coalesced_frames_high ||
-	    ec->tx_coalesce_usecs_high || ec->tx_max_coalesced_frames_high ||
-	    ec->rate_sample_interval)
-		return true;
-	return false;
-}
-#endif /* !ETHTOOL_COALESCE_USECS */
-
 static int mcevf_check_coalesce_param(struct net_device *netdev,
 				      struct ethtool_coalesce *ec)
 {
@@ -1275,10 +1267,6 @@ static int __mcevf_set_coalesce(struct net_device *netdev,
 		return -EINVAL;
 	}
 
-#ifndef ETHTOOL_COALESCE_USECS
-	if (mcevf_is_coalesce_param_invalid(ec))
-		return -EOPNOTSUPP;
-#endif /* !ETHTOOL_COALESCE_USECS */
 	if (mcevf_check_coalesce_param(netdev, ec))
 		return -EINVAL;
 
@@ -1320,7 +1308,6 @@ mcevf_set_coalesce(struct net_device *netdev, struct ethtool_coalesce *ec,
 	return __mcevf_set_coalesce(netdev, ec, -1);
 }
 
-#ifdef ETHTOOL_PERQUEUE
 static int mcevf_get_per_q_coalesce(struct net_device *netdev, u32 q_num,
 				    struct ethtool_coalesce *ec)
 {
@@ -1329,9 +1316,7 @@ static int mcevf_get_per_q_coalesce(struct net_device *netdev, u32 q_num,
 
 	return __mcevf_get_coalesce(netdev, ec, (int)q_num);
 }
-#endif /* ETHTOOL_PERQUEUE */
 
-#ifdef ETHTOOL_PERQUEUE
 static int mcevf_set_per_q_coalesce(struct net_device *netdev, u32 q_num,
 				    struct ethtool_coalesce *ec)
 {
@@ -1340,7 +1325,6 @@ static int mcevf_set_per_q_coalesce(struct net_device *netdev, u32 q_num,
 
 	return __mcevf_set_coalesce(netdev, ec, (int)q_num);
 }
-#endif /* ETHTOOL_PERQUEUE */
 
 static const struct ethtool_ops mcevf_ethtool_ops = {
 	.get_drvinfo = mcevf_get_drvinfo,
@@ -1352,41 +1336,27 @@ static const struct ethtool_ops mcevf_ethtool_ops = {
 	.set_priv_flags = mcevf_set_priv_flags,
 	.get_rxnfc = mcevf_get_rxnfc,
 	.set_rxnfc = mcevf_set_rxnfc,
-#if defined(ETHTOOL_GRSSH) && defined(ETHTOOL_SRSSH)
 	.get_rxfh_key_size = mcevf_get_rxfh_key_size,
 	.get_rxfh_indir_size = mcevf_get_rxfh_indir_size,
 	.get_rxfh = mcevf_get_rxfh,
 	.set_rxfh = mcevf_set_rxfh,
-#endif /* ETHTOOL_GRSSH && ETHTOOL_SRSSH */
 	.get_channels = mcevf_get_channels,
 	.set_channels = mcevf_set_channels,
-#ifdef ETHTOOL_GLINKSETTINGS
 	.get_link_ksettings = mcevf_get_link_ksettings,
-#else
-	.get_settings = mcevf_get_settings,
-#endif /* ETHTOOL_GLINKSETTINGS */
 	.get_ringparam = mcevf_get_ringparam,
 	.set_ringparam = mcevf_set_ringparam,
 	.get_msglevel = mcevf_get_msglevel,
 	.set_msglevel = mcevf_set_msglevel,
-#ifdef ETHTOOL_COALESCE_USECS
 	.supported_coalesce_params = ETHTOOL_COALESCE_USECS |
 				     ETHTOOL_COALESCE_MAX_FRAMES |
 				     ETHTOOL_COALESCE_USE_ADAPTIVE,
-#endif /* ETHTOOL_COALESCE_USECS */
 	.get_coalesce = mcevf_get_coalesce,
 	.set_coalesce = mcevf_set_coalesce,
-#ifdef ETHTOOL_PERQUEUE
 	.get_per_queue_coalesce = mcevf_get_per_q_coalesce,
 	.set_per_queue_coalesce = mcevf_set_per_q_coalesce,
-#endif /* ETHTOOL_PERQUEUE */
 };
 
 void mcevf_set_ethtool_ops(struct net_device *netdev)
 {
-#ifndef ETHTOOL_OPS_COMPAT
 	netdev->ethtool_ops = &mcevf_ethtool_ops;
-#else
-	SET_ETHTOOL_OPS(netdev, &mcevf_ethtool_ops);
-#endif
 }

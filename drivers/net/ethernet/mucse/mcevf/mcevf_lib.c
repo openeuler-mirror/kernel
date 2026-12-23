@@ -1,6 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0
-/* Copyright(c) 2020 - 2026 Mucse Corporation. */
-
+// SPDX-License-Identifier: GPL-2.0-only
 #include "mcevf.h"
 #include "mcevf_base.h"
 #include "mcevf_irq.h"
@@ -22,7 +20,8 @@ int mcevf_get_num_local_cpus(struct device *dev)
 		return cpumask_weight(cpumask_of_node(node));
 }
 
-/* mcevf_normalize_cpu_count - normalize the cpu count.
+/*
+ * mcevf_normalize_cpu_count - normalize the cpu count.
  * @num_cpus: number of cpu cores
  *
  * Returns the cpu count limited to a predefined
@@ -43,8 +42,9 @@ int mcevf_normalize_cpu_count(int num_cpus)
  */
 static void mcevf_vsi_set_num_desc(struct mcevf_vsi *vsi)
 {
-	/* A user could change the values of num_[tr]x_desc using ethtool -G,
-	 * so keep those values instead of overwriting them with the defaults.
+	/* a user could change the values of num_[tr]x_desc using
+	 * ethtool -G so we should keep those values instead of
+	 * overwriting them with the defaults.
 	 */
 	if (!vsi->num_rx_desc)
 		vsi->num_rx_desc = MCEVF_MAX_NUM_DESC;
@@ -59,7 +59,8 @@ static void mcevf_vsi_set_num_qs(struct mcevf_vsi *vsi)
 
 	vsi->base_vector = pf->qvec_irq_base;
 
-	q_irq_cnt = pf->num_msix_cnt - pf->num_mbox_irqs - pf->num_rdma_irqs;
+	q_irq_cnt =
+		pf->num_msix_cnt - pf->num_mbox_irqs - pf->num_rdma_irqs;
 	vsi->num_q_vectors = q_irq_cnt;
 	vsi->alloc_txq = pf->max_pf_txqs;
 	vsi->alloc_rxq = pf->max_pf_rxqs;
@@ -76,7 +77,8 @@ static void mcevf_vsi_set_num_qs(struct mcevf_vsi *vsi)
 		if (vsi->req_rxq)
 			vsi->num_rxq = vsi->req_rxq;
 		else
-			vsi->num_rxq = min_t(u16, q_irq_cnt, vsi->alloc_rxq);
+			vsi->num_rxq =
+				min_t(u16, q_irq_cnt, vsi->alloc_rxq);
 	}
 	mcevf_vsi_set_num_desc(vsi);
 }
@@ -96,29 +98,35 @@ static int mcevf_vsi_alloc_arrays(struct mcevf_vsi *vsi)
 	/* allocate memory for both Tx and Rx ring pointers */
 	vsi->tx_rings = devm_kcalloc(dev, vsi->alloc_txq,
 				     sizeof(*vsi->tx_rings), GFP_KERNEL);
-	if (!vsi->tx_rings)
+	if (!vsi->tx_rings) {
+		dev_err(dev, "vsi devm_kcalloc tx_rings failed\n");
 		return -ENOMEM;
+	}
 
 	vsi->rx_rings = devm_kcalloc(dev, vsi->alloc_rxq,
 				     sizeof(*vsi->rx_rings), GFP_KERNEL);
-	if (!vsi->rx_rings)
+	if (!vsi->rx_rings) {
+		dev_err(dev, "vsi devm_kcalloc rx_rings failed\n");
 		goto err_rings;
+	}
 
-	vsi->txq_map = devm_kcalloc(dev, vsi->alloc_txq, sizeof(*vsi->txq_map),
-				    GFP_KERNEL);
+	vsi->txq_map = devm_kcalloc(dev, vsi->alloc_txq,
+				    sizeof(*vsi->txq_map), GFP_KERNEL);
 	if (!vsi->txq_map)
 		goto err_txq_map;
 
-	vsi->rxq_map = devm_kcalloc(dev, vsi->alloc_rxq, sizeof(*vsi->rxq_map),
-				    GFP_KERNEL);
+	vsi->rxq_map = devm_kcalloc(dev, vsi->alloc_rxq,
+				    sizeof(*vsi->rxq_map), GFP_KERNEL);
 	if (!vsi->rxq_map)
 		goto err_rxq_map;
 
 	/* allocate memory for q_vector pointers */
 	vsi->q_vectors = devm_kcalloc(dev, vsi->num_q_vectors,
 				      sizeof(*vsi->q_vectors), GFP_KERNEL);
-	if (!vsi->q_vectors)
+	if (!vsi->q_vectors) {
+		dev_err(dev, "vsi devm_kcalloc q_vectors failed\n");
 		goto err_vectors;
+	}
 
 	return 0;
 
@@ -142,7 +150,8 @@ err_rings:
  * @irq: interrupt number
  * @data: pointer to a q_vector
  */
-irqreturn_t mcevf_msix_clean_rings(int __always_unused irq, void *data)
+static irqreturn_t mcevf_msix_clean_rings(int __always_unused irq,
+					  void *data)
 {
 	struct mcevf_q_vector *q_vector = data;
 
@@ -178,11 +187,13 @@ static int mcevf_vsi_alloc_stat_arrays(struct mcevf_vsi *vsi)
 
 	alloc_qps = vsi->alloc_txq;
 
-	vsi_stat->tx_ring_stats = devm_kcalloc(dev, alloc_qps,
-					       sizeof(*vsi_stat->tx_ring_stats), GFP_KERNEL);
+	vsi_stat->tx_ring_stats =
+		devm_kcalloc(dev, alloc_qps,
+			     sizeof(*vsi_stat->tx_ring_stats), GFP_KERNEL);
 
-	vsi_stat->rx_ring_stats = devm_kcalloc(dev, alloc_qps,
-					       sizeof(*vsi_stat->rx_ring_stats), GFP_KERNEL);
+	vsi_stat->rx_ring_stats =
+		devm_kcalloc(dev, alloc_qps,
+			     sizeof(*vsi_stat->rx_ring_stats), GFP_KERNEL);
 
 	if (!vsi_stat->tx_ring_stats || !vsi_stat->rx_ring_stats)
 		goto err_alloc;
@@ -240,17 +251,20 @@ static struct mcevf_vsi *mcevf_vsi_alloc(struct mcevf_pf *pf)
 	}
 
 	if (pf->vsi[pf->next_vsi]) {
-		dev_err(dev, "VSI slot %u already in use!\n", pf->next_vsi);
+		dev_err(dev, "VSI slot %u already in use!\n",
+			pf->next_vsi);
 		goto unlock_pf;
 	}
 
 	vsi = devm_kzalloc(dev, sizeof(*vsi), GFP_KERNEL);
-	if (!vsi)
+	if (!vsi) {
+		dev_err(dev, "vsi devm_kzalloc failed!\n");
 		goto unlock_pf;
+	}
 
 	vsi->back = pf;
 	vsi->idx = pf->next_vsi;
-	spin_lock_init(&vsi->stats_lock);
+	INIT_LIST_HEAD(&vsi->tmp_uc_filter_list);
 
 	mcevf_vsi_set_num_qs(vsi);
 	if (mcevf_vsi_alloc_arrays(vsi))
@@ -262,8 +276,8 @@ static struct mcevf_vsi *mcevf_vsi_alloc(struct mcevf_pf *pf)
 		goto err_rings;
 
 	pf->vsi[vsi->idx] = vsi;
-	pf->next_vsi =
-		mcevf_get_free_slot(pf->vsi, pf->num_alloc_vsi, pf->next_vsi);
+	pf->next_vsi = mcevf_get_free_slot(pf->vsi, pf->num_alloc_vsi,
+					   pf->next_vsi);
 
 	goto unlock_pf;
 
@@ -291,7 +305,6 @@ static void mcevf_vsi_free_arrays(struct mcevf_vsi *vsi)
 		devm_kfree(dev, vsi->q_vectors);
 		vsi->q_vectors = NULL;
 	}
-	spin_lock_bh(&vsi->stats_lock);
 	if (vsi->tx_rings) {
 		devm_kfree(dev, vsi->tx_rings);
 		vsi->tx_rings = NULL;
@@ -300,7 +313,6 @@ static void mcevf_vsi_free_arrays(struct mcevf_vsi *vsi)
 		devm_kfree(dev, vsi->rx_rings);
 		vsi->rx_rings = NULL;
 	}
-	spin_unlock_bh(&vsi->stats_lock);
 	if (vsi->txq_map) {
 		devm_kfree(dev, vsi->txq_map);
 		vsi->txq_map = NULL;
@@ -322,7 +334,8 @@ static void mcevf_vsi_clear_rings(struct mcevf_vsi *vsi)
 	/* Avoid stale references by clearing map from vector to ring */
 	if (vsi->q_vectors) {
 		mcevf_for_each_q_vector(vsi, i) {
-			struct mcevf_q_vector *q_vector = vsi->q_vectors[i];
+			struct mcevf_q_vector *q_vector =
+				vsi->q_vectors[i];
 
 			if (q_vector) {
 				q_vector->tx.ring = NULL;
@@ -331,12 +344,14 @@ static void mcevf_vsi_clear_rings(struct mcevf_vsi *vsi)
 		}
 	}
 
-	if (vsi->tx_rings)
+	if (vsi->tx_rings) {
 		for (i = 0; i < vsi->alloc_txq; i++)
 			mcevf_destroy_txring(vsi, i);
-	if (vsi->rx_rings)
+	}
+	if (vsi->rx_rings) {
 		for (i = 0; i < vsi->alloc_rxq; i++)
 			mcevf_destroy_rxring(vsi, i);
+	}
 }
 
 /**
@@ -345,8 +360,11 @@ static void mcevf_vsi_clear_rings(struct mcevf_vsi *vsi)
  */
 static int mcevf_vsi_alloc_rings(struct mcevf_vsi *vsi)
 {
+	struct mcevf_pf *pf = vsi->back;
+	struct device *dev;
 	u16 i;
 
+	dev = mcevf_pf_to_dev(pf);
 	/* Allocate Tx rings */
 	for (i = 0; i < vsi->alloc_txq; i++) {
 		if (mcevf_create_txring(vsi, i))
@@ -436,7 +454,8 @@ static void mcevf_vsi_map_rings_to_vectors(struct mcevf_vsi *vsi)
 		q_vector->tx.ring = NULL;
 		q_base = vsi->num_txq - tx_rings_rem;
 
-		for (q_id = q_base; q_id < (q_base + tx_rings_per_v); q_id++) {
+		for (q_id = q_base; q_id < (q_base + tx_rings_per_v);
+		     q_id++) {
 			struct mcevf_ring *tx_ring = vsi->tx_rings[q_id];
 
 			if (tx_ring) {
@@ -458,7 +477,8 @@ static void mcevf_vsi_map_rings_to_vectors(struct mcevf_vsi *vsi)
 		q_vector->rx.ring = NULL;
 		q_base = vsi->num_rxq - rx_rings_rem;
 
-		for (q_id = q_base; q_id < (q_base + rx_rings_per_v); q_id++) {
+		for (q_id = q_base; q_id < (q_base + rx_rings_per_v);
+		     q_id++) {
 			struct mcevf_ring *rx_ring = vsi->rx_rings[q_id];
 
 			if (rx_ring) {
@@ -520,7 +540,8 @@ static int mcevf_vsi_alloc_ring_stats(struct mcevf_vsi *vsi)
 		ring_stats = tx_ring_stats[i];
 
 		if (!ring_stats) {
-			ring_stats = kzalloc(sizeof(*ring_stats), GFP_KERNEL);
+			ring_stats =
+				kzalloc(sizeof(*ring_stats), GFP_KERNEL);
 			if (!ring_stats)
 				goto err_out;
 
@@ -539,7 +560,8 @@ static int mcevf_vsi_alloc_ring_stats(struct mcevf_vsi *vsi)
 		ring_stats = rx_ring_stats[i];
 
 		if (!ring_stats) {
-			ring_stats = kzalloc(sizeof(*ring_stats), GFP_KERNEL);
+			ring_stats =
+				kzalloc(sizeof(*ring_stats), GFP_KERNEL);
 			if (!ring_stats)
 				goto err_out;
 
@@ -580,7 +602,8 @@ static int mcevf_vsi_clear(struct mcevf_vsi *vsi)
 	dev = mcevf_pf_to_dev(pf);
 
 	if (!pf->vsi[vsi->idx] || pf->vsi[vsi->idx] != vsi) {
-		dev_dbg(dev, "vsi does not exist at pf->vsi[%d]\n", vsi->idx);
+		dev_dbg(dev, "vsi does not exist at pf->vsi[%d]\n",
+			vsi->idx);
 		return -EINVAL;
 	}
 
@@ -598,7 +621,8 @@ static int mcevf_vsi_clear(struct mcevf_vsi *vsi)
 	return 0;
 }
 
-int mcevf_free_irq_res(struct mcevf_res_tracker *res, u16 needed, u16 start)
+int mcevf_free_irq_res(struct mcevf_res_tracker *res, u16 needed,
+		       u16 start)
 {
 	u16 i = start;
 
@@ -626,7 +650,8 @@ int mcevf_get_irq_res(struct mcevf_pf *pf, struct mcevf_res_tracker *res,
 			res->num_entries);
 		return -EINVAL;
 	}
-	if (needed > res->end || start > res->end || start + needed > res->end)
+	if (needed > res->end || start > res->end ||
+	    start + needed > res->end)
 		return -ENOMEM;
 	do {
 		/* skip already allocated entries */
@@ -639,7 +664,7 @@ int mcevf_get_irq_res(struct mcevf_pf *pf, struct mcevf_res_tracker *res,
 		if (end == (start + needed)) {
 			int i = start;
 
-			/* there was enough, so assign it to the requester */
+			/* there was enough, so assign it to the requestor */
 			while (i != end)
 				res->list[i++] = MCEVF_RES_VALID_BIT;
 
@@ -679,7 +704,6 @@ static void mcevf_vsi_free_q_irq_res(struct mcevf_vsi *vsi)
 
 /**
  * mcevf_vsi_cfg_qvec_irq - assign irq_vector to ring
- * @vsi: VSI being configured
  */
 static void mcevf_vsi_cfg_qvec_irq(struct mcevf_vsi *vsi)
 {
@@ -691,6 +715,14 @@ static void mcevf_vsi_cfg_qvec_irq(struct mcevf_vsi *vsi)
 	u16 qvec_base = vsi->base_vector;
 	int i = 0, j = 0;
 
+#if 0
+	/* clear all */
+	for (i = 0; i < pf->max_pf_txqs; i++)
+		hw->ops->cfg_vec2tqirq(hw, i, 0);
+
+	for (i = 0; i < pf->max_pf_rxqs; i++)
+		hw->ops->cfg_vec2rqirq(hw, i, 0);
+#endif
 	mcevf_for_each_q_vector(vsi, i) {
 		q_vector = vsi->q_vectors[i];
 		j = q_vector->v_idx;
@@ -699,18 +731,16 @@ static void mcevf_vsi_cfg_qvec_irq(struct mcevf_vsi *vsi)
 			if (!tx_ring)
 				continue;
 
-			hw->ops->cfg_vec2tqirq(hw,
-					       tx_ring->q_index + hw->ring_base_addr,
-					       j + qvec_base);
+			hw->ops->cfg_vec2tqirq(hw, tx_ring->q_index + hw->ring_base_addr,
+					      (j + qvec_base));
 		}
 
 		mcevf_rc_for_each_ring(rx_ring, q_vector->rx) {
 			if (!rx_ring)
 				continue;
 
-			hw->ops->cfg_vec2rqirq(hw,
-					       rx_ring->q_index + hw->ring_base_addr,
-					       j + qvec_base);
+			hw->ops->cfg_vec2rqirq(hw, rx_ring->q_index + hw->ring_base_addr,
+					      (j + qvec_base));
 		}
 	}
 }
@@ -779,7 +809,8 @@ unroll_vsi_alloc:
  */
 void mcevf_vsi_cfg_frame_size(struct mcevf_vsi *vsi)
 {
-	if (!vsi->netdev || test_bit(MCEVF_FLAG_LEGACY_RX, vsi->back->flags)) {
+	if (!vsi->netdev ||
+	    test_bit(MCEVF_FLAG_LEGACY_RX, vsi->back->flags)) {
 		vsi->max_frame = MCEVF_ETH_DFT_FRAME_MAX_LEN;
 		vsi->rx_buf_len = MCEVF_RXBUF_2048;
 #if (PAGE_SIZE < 8192)
@@ -829,19 +860,20 @@ static void mcevf_vsi_free_irq(struct mcevf_vsi *vsi)
 		irq_num = mcevf_get_irq_num(pf, vector);
 
 		/* free only the irqs that were actually requested */
-		if (!vsi->q_vectors[i] || !(vsi->q_vectors[i]->num_ring_tx ||
-					    vsi->q_vectors[i]->num_ring_rx))
+		if (!vsi->q_vectors[i] ||
+		    !(vsi->q_vectors[i]->num_ring_tx ||
+		      vsi->q_vectors[i]->num_ring_rx))
 			continue;
 
 		/* clear the affinity notifier in the IRQ descriptor */
 		// if (!IS_ENABLED(CONFIG_RFS_ACCEL))
 		if (1)
 			irq_set_affinity_notifier(irq_num, NULL);
-		irq_set_affinity_hint(irq_num, NULL);
 
 		/* clear the affinity_mask in the IRQ descriptor */
 		synchronize_irq(irq_num);
-		devm_free_irq(mcevf_pf_to_dev(pf), irq_num, vsi->q_vectors[i]);
+		devm_free_irq(mcevf_pf_to_dev(pf), irq_num,
+			      vsi->q_vectors[i]);
 	}
 }
 
@@ -940,14 +972,14 @@ int mcevf_down(struct mcevf_vsi *vsi)
 	tx_err = mcevf_vsi_stop_lan_tx_rings(vsi);
 	if (tx_err)
 		netdev_err(vsi->netdev,
-			   "Failed stop Tx rings, VSI %d error %d\n", vsi->idx,
-			   tx_err);
+			   "Failed stop Tx rings, VSI %d error %d\n",
+			   vsi->idx, tx_err);
 
 	rx_err = mcevf_vsi_stop_all_rx_rings(vsi);
 	if (rx_err)
 		netdev_err(vsi->netdev,
-			   "Failed stop Rx rings, VSI %d error %d\n", vsi->idx,
-			   rx_err);
+			   "Failed stop Rx rings, VSI %d error %d\n",
+			   vsi->idx, rx_err);
 
 	mcevf_napi_disable_all(vsi);
 
@@ -997,11 +1029,11 @@ int mcevf_vsi_release(struct mcevf_vsi *vsi)
 		return -ENODEV;
 	pf = vsi->back;
 
-	/* Do not unregister while driver is in the reset recovery pending state.
-	 * Since reset/rebuild happens through the PF service task workqueue, it
-	 * is not a good idea to unregister a netdev associated with the PF that
-	 * is running the work queue items. This avoids a
-	 * check_flush_dependency() warning on this workqueue.
+	/* do not unregister while driver is in the reset recovery pending
+	 * state. Since reset/rebuild happens through PF service task workqueue,
+	 * it's not a good idea to unregister netdev that is associated to the
+	 * PF that is running the work queue items currently. This is done to
+	 * avoid check_flush_dependency() warning on this wq
 	 */
 	if (vsi->netdev &&
 	    (test_bit(MCEVF_VSI_NETDEV_REGISTERED, vsi->state))) {
@@ -1023,7 +1055,8 @@ int mcevf_vsi_release(struct mcevf_vsi *vsi)
 	if (vsi->netdev) {
 		if (test_bit(MCEVF_VSI_NETDEV_REGISTERED, vsi->state)) {
 			unregister_netdev(vsi->netdev);
-			clear_bit(MCEVF_VSI_NETDEV_REGISTERED, vsi->state);
+			clear_bit(MCEVF_VSI_NETDEV_REGISTERED,
+				  vsi->state);
 		}
 		if (test_bit(MCEVF_VSI_NETDEV_ALLOCD, vsi->state)) {
 			free_netdev(vsi->netdev);
@@ -1202,6 +1235,27 @@ static void mcevf_napi_enable_all(struct mcevf_vsi *vsi)
 		mcevf_napi_enable(vsi->q_vectors[v_idx]);
 }
 
+#if 0
+/* ndo_set_tx_maxrate is not available on this kernel,
+ * so there is no way to set tx_maxrate and nothing to restore.
+ */
+static void mcevf_restore_queue_tx_maxrate(struct mcevf_vsi *vsi)
+{
+	struct mcevf_hw *hw = &vsi->back->hw;
+	struct mcevf_ring *ring = NULL;
+	struct netdev_queue *q;
+	int i;
+
+	mcevf_for_each_txq(vsi, i) {
+		ring = vsi->tx_rings[i];
+		if (!ring)
+			continue;
+		q = netdev_get_tx_queue(ring->netdev, ring->q_index);
+		hw->ops->cfg_txring_bw_lmt(ring, q->tx_maxrate);
+	}
+}
+#endif
+
 static int mcevf_vsi_update_hw(struct mcevf_vsi *vsi)
 {
 	struct mcevf_hw *hw = &vsi->back->hw;
@@ -1225,7 +1279,9 @@ static int mcevf_vsi_update_hw(struct mcevf_vsi *vsi)
 	hw->ops->set_rss_hash_type(hw);
 	hw->ops->set_rss_hash(hw, features);
 	hw->ops->set_max_pktlen(hw, netdev->mtu);
-
+#if 0
+	mcevf_restore_queue_tx_maxrate(vsi);
+#endif
 	return err;
 }
 
@@ -1288,7 +1344,8 @@ int mcevf_vsi_open(struct mcevf_vsi *vsi)
 		goto err_setup_rx;
 
 	snprintf(int_name, sizeof(int_name) - 1, "%s-%s",
-		 dev_driver_string(mcevf_pf_to_dev(pf)), vsi->netdev->name);
+		 dev_driver_string(mcevf_pf_to_dev(pf)),
+		 vsi->netdev->name);
 	err = mcevf_vsi_req_irq_msix(vsi, int_name);
 	if (err)
 		goto err_setup_rx;
@@ -1341,8 +1398,8 @@ int mcevf_up(struct mcevf_vsi *vsi)
  * @txq: pointer to a return value of Tx base queue number
  * @rxq: pointer to a return value of Rx base queue number
  */
-void mcevf_vsi_get_q_vector_q_base(struct mcevf_vsi *vsi, u16 vector_id,
-				   u16 *txq, u16 *rxq)
+void mcevf_vsi_get_q_vector_q_base(struct mcevf_vsi *vsi,
+				   u16 vector_id, u16 *txq, u16 *rxq)
 {
 	int i;
 
@@ -1378,7 +1435,8 @@ static void mcevf_update_ring_stats(struct mcevf_ring *ring, u64 pkts,
  * @pkts: number of processed packets
  * @bytes: number of processed bytes
  */
-void mcevf_update_tx_ring_stats(struct mcevf_ring *tx_ring, u64 pkts, u64 bytes)
+void mcevf_update_tx_ring_stats(struct mcevf_ring *tx_ring, u64 pkts,
+				u64 bytes)
 {
 	u64_stats_update_begin(&tx_ring->ring_stats->syncp);
 	mcevf_update_ring_stats(tx_ring, pkts, bytes);
@@ -1391,7 +1449,8 @@ void mcevf_update_tx_ring_stats(struct mcevf_ring *tx_ring, u64 pkts, u64 bytes)
  * @pkts: number of processed packets
  * @bytes: number of processed bytes
  */
-void mcevf_update_rx_ring_stats(struct mcevf_ring *rx_ring, u64 pkts, u64 bytes)
+void mcevf_update_rx_ring_stats(struct mcevf_ring *rx_ring, u64 pkts,
+				u64 bytes)
 {
 	u64_stats_update_begin(&rx_ring->ring_stats->syncp);
 	mcevf_update_ring_stats(rx_ring, pkts, bytes);
@@ -1407,6 +1466,7 @@ static void mcevf_reinit_rss_table(struct mcevf_pf *pf)
 /**
  * mcevf_vsi_rebuild - Rebuild VSI after reset
  * @vsi: VSI to be rebuild
+ * @init_vsi: is this an initialization or a reconfigure of the VSI
  *
  * Returns 0 on success and negative value on failure
  */
@@ -1479,9 +1539,11 @@ static int __mcevf_get_valid_rss_size(struct mcevf_pf *pf, int new_size)
 int mcevf_vsi_set_dflt_rss_lut(struct mcevf_vsi *vsi, int req_rss_size)
 {
 	struct mcevf_pf *pf = vsi->back;
+	struct device *dev;
 	struct mcevf_hw *hw;
 	int rss_size = 1;
 
+	dev = mcevf_pf_to_dev(pf);
 	hw = &pf->hw;
 
 	if (!req_rss_size)
@@ -1503,10 +1565,19 @@ int mcevf_mbx_handle_pf_vlan(struct mcevf_hw *hw, u32 vtag)
 	struct net_device *netdev = mcevf_hw_to_netdev(hw);
 
 	MCEVF_SET_USED(netdev);
-	if (!!vtag)
+	if (!!vtag) {
+#if 0
+		netdev->features &= ~NETIF_F_HW_VLAN_CTAG_RX;
+		netdev->features &= ~NETIF_F_HW_VLAN_CTAG_TX;
+#endif
 		set_bit(MCEVF_FLAG_PF_SET_VLAN, pf->flags);
-	else
+	} else {
+#if 0
+		netdev->features |= NETIF_F_HW_VLAN_CTAG_RX;
+		netdev->features |= NETIF_F_HW_VLAN_CTAG_TX;
+#endif
 		clear_bit(MCEVF_FLAG_PF_SET_VLAN, pf->flags);
+	}
 	return 0;
 }
 

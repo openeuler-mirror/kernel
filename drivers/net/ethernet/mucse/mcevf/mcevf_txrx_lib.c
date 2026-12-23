@@ -1,6 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0
-/* Copyright(c) 2020 - 2026 Mucse Corporation. */
-
+// SPDX-License-Identifier: GPL-2.0-only
 #include "mcevf.h"
 #include "mcevf_txrx_lib.h"
 #include "mcevf_txrx.h"
@@ -27,8 +25,8 @@ static void mcevf_rx_hash(struct mcevf_ring *rx_ring,
 	hash = le32_to_cpu(rx_desc->rss_hash);
 
 	switch (GET_RD_O_L3_TYPE(rx_desc->cmd)) {
-	case L3TYPE_IPV4:
-	case L3TYPE_IPV6:
+	case L3TYPE_IPv4:
+	case L3TYPE_IPv6:
 		if (hw->rss_hash_type &
 		    (MCEVF_F_HASH_IPV6 | MCEVF_F_HASH_IPV4)) {
 			hash_type = PKT_HASH_TYPE_L3;
@@ -56,8 +54,8 @@ static void mcevf_rx_hash(struct mcevf_ring *rx_ring,
 }
 
 /**
- * mcevf_process_rx_csum - Indicate in skb if checksum is good
- * @rx_ring: the ring we care about
+ * mcevf_rx_csum - Indicate in skb if checksum is good
+ * @ring: the ring we care about
  * @skb: skb currently being received and modified
  * @rx_desc: the receive descriptor
  *
@@ -154,6 +152,22 @@ static void mcevf_process_rx_vlan(struct mcevf_ring *rx_ring,
 	print_hex_dump(KERN_CONT, "rx_desc: ", DUMP_PREFIX_NONE, 16, 1,
 		       rx_desc, 32, true);
 #endif
+#if 0
+	netdev_info(netdev, "rx vlan vlan_valid=%d qinq_valid=%d vlan_strip=%d\n",
+		    vlan_valid, qinq_valid, vlan_strip);
+	/* TODO: test code for vlan insert/strip */
+	struct mcevf_netdev_priv *np = netdev_priv(netdev);
+	struct mcevf_pf *pf = np->vsi->back;
+
+	if (test_bit(MCEVF_FLAG_PF_SET_VLAN, pf->flags)) {
+		//__vlan_hwaccel_clear_tag(skb);
+		//skb = skb_vlan_untag(skb);
+		skb_vlan_pop(skb);
+	} else {
+		__vlan_hwaccel_put_tag(skb, htons(ETH_P_8021Q), 4);
+	}
+	return;
+#endif
 
 	if (!vlan_valid || !vlan_strip)
 		return;
@@ -239,9 +253,8 @@ void mcevf_process_skb_fields(struct mcevf_ring *rx_ring,
 {
 	mcevf_rx_hash(rx_ring, rx_desc, skb);
 	mcevf_process_rx_csum(rx_ring, skb, rx_desc);
+
 	mcevf_process_rx_vlan(rx_ring, skb, rx_desc);
 	/* modifies the skb - consumes the enet header */
 	skb->protocol = eth_type_trans(skb, rx_ring->netdev);
-	/* Ensure network header points to L3 for GRO/stack consumers. */
-	skb_reset_network_header(skb);
 }

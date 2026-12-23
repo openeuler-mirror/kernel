@@ -1,5 +1,5 @@
-// SPDX-License-Identifier: GPL-2.0
-/* Copyright(c) 2020 - 2026 Mucse Corporation. */
+// SPDX-License-Identifier: GPL-2.0-only
+/* Copyright (C) 2020-2026 Mucse Corporation */
 
 #include "mcevf.h"
 #include "mcevf_mbx.h"
@@ -49,12 +49,12 @@ static int mcevf_set_mbx_promisc_mode(struct mcevf_hw *hw, bool en)
 	}
 
 	/* set vport attr on vf addr workspace */
-	if (flags & FLAG_VF_UNICAST_PROMISC)
+	if (flags | FLAG_VF_UNICAST_PROMISC)
 		hw->ops->set_uc_promisc(hw, true);
 	else
 		hw->ops->set_uc_promisc(hw, false);
 
-	if (flags & FLAG_VF_MULTICAST_PROMISC)
+	if (flags | FLAG_VF_MULTICAST_PROMISC)
 		hw->ops->set_mc_promisc(hw, true);
 	else
 		hw->ops->set_mc_promisc(hw, false);
@@ -151,8 +151,8 @@ static int mcevf_set_add_uc_filter(struct mcevf_hw *hw, const u8 *addr)
 	msgbuf[0] = 0;
 	memcpy(mac_addr, addr, 6);
 
-	err = mcevf_mbx_send_req(mbx, MCE_VF_SET_MACVLAN_ADDR, msgbuf,
-				 sizeof(msgbuf), NULL, 5 * 1000);
+	err = mcevf_mbx_send_req(mbx, MCE_VF_SET_MACVLAN_ADDR, msgbuf, sizeof(msgbuf),
+				 NULL, 5 * 1000);
 
 	hw_logd(LOG_MBX_REQ_OUT, "%s: %s mac-addr:%pM err:%d\n", __func__,
 		mbx->name, addr, err);
@@ -169,8 +169,8 @@ static int mcevf_set_del_uc_filter(struct mcevf_hw *hw, const u8 *addr)
 	msgbuf[0] = 0;
 	memcpy(mac_addr, addr, 6);
 
-	err = mcevf_mbx_send_req(mbx, MCE_VF_DEL_MACVLAN_ADDR, msgbuf,
-				 sizeof(msgbuf), NULL, 5 * 1000);
+	err = mcevf_mbx_send_req(mbx, MCE_VF_DEL_MACVLAN_ADDR, msgbuf, sizeof(msgbuf),
+				 NULL, 5 * 1000);
 
 	hw_logd(LOG_MBX_REQ_OUT, "%s: %s mac-addr:%pM err:%d\n", __func__,
 		mbx->name, addr, err);
@@ -186,8 +186,8 @@ static int mcevf_set_notify_promisc_mode(struct mcevf_hw *hw, u32 flags)
 	hw_logd(LOG_MBX_REQ_OUT, "%s: %s flags:0x%x\n", __func__, mbx->name,
 		flags);
 
-	err = mcevf_mbx_send_req(mbx, MCE_VF_SET_PROMISC_MODE, msgbuf,
-				 sizeof(msgbuf), NULL, 5 * 1000);
+	err = mcevf_mbx_send_req(mbx, MCE_VF_SET_PROMISC_MODE, msgbuf, sizeof(msgbuf),
+				 NULL, 5 * 1000);
 	return err;
 }
 
@@ -374,7 +374,7 @@ void mcevf_mbx_pf_event_req_isr(struct mcevf_mbx_info *mbx, int event_id)
 		v = mcevf_mbx_get_pf_stat(mbx, PF_LINKUP);
 		if (v < 0) {
 			dev_err(mbx->hw->dev,
-				"%s:%s mcevf_mbx_get_pf_stat failed!\n",
+				"%s:%s mcevf_mbx_get_pf_stat faild!\n",
 				__func__, mbx->name);
 		} else {
 			if (v > 0) {
@@ -411,12 +411,10 @@ void mcevf_mbx_pf_event_req_isr(struct mcevf_mbx_info *mbx, int event_id)
 		set_bit(MCEVF_FLAG_FORCE_OPEN, pf->flags);
 		break;
 	case EVT_PF_FORECE_FCS_ON:
-		set_bit(MCEVF_FLAG_NETDEV_STATE_FCS_ENA, pf->flags);
-		set_bit(MCEVF_FLAG_PF_UPDATE_FCS, pf->flags);
+		netdev->features |= NETIF_F_RXFCS;
 		break;
 	case EVT_PF_FORECE_FCS_OFF:
-		clear_bit(MCEVF_FLAG_NETDEV_STATE_FCS_ENA, pf->flags);
-		set_bit(MCEVF_FLAG_PF_UPDATE_FCS, pf->flags);
+		netdev->features &= ~NETIF_F_RXFCS;
 		break;
 	case EVT_PF_FORECE_SPOOF_ON:
 		set_bit(MCEVF_FLAG_SPOOF_ON, pf->flags);

@@ -1,6 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0
-/* Copyright(c) 2020 - 2026 Mucse Corporation. */
-
+// SPDX-License-Identifier: GPL-2.0-only
 #include "mcevf.h"
 #include "mcevf_fdir.h"
 
@@ -65,10 +63,10 @@ static bool mcevf_fdir_comp_rules(struct mcevf_fdir_fltr *a,
 	case MCEVF_FLTR_PTYPE_IPV6_SCTP:
 		if (a->ip.v6.dst_port == b->ip.v6.dst_port &&
 		    a->ip.v6.src_port == b->ip.v6.src_port &&
-		    !memcmp(a->ip.v6.dst_ip, b->ip.v6.dst_ip,
-			    4 * sizeof(__be32)) &&
-		    !memcmp(a->ip.v6.src_ip, b->ip.v6.src_ip,
-			    4 * sizeof(__be32))) {
+		    !(memcmp(a->ip.v6.dst_ip, b->ip.v6.dst_ip,
+			     sizeof(a->ip.v6.dst_ip))) &&
+		    !(memcmp(a->ip.v6.src_ip, b->ip.v6.src_ip,
+			     sizeof(a->ip.v6.src_ip)))) {
 			ret = true;
 		}
 		break;

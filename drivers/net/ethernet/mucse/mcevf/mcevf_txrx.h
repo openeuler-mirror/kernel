@@ -1,6 +1,4 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
-/* Copyright (C) 2020-2026 Mucse Corporation. */
-
 #ifndef _MCEVF_TXRX_H_
 #define _MCEVF_TXRX_H_
 
@@ -21,14 +19,19 @@
 #define MCEVF_MAX_TXD_PWR (14)
 #define MCEVF_MAX_DATA_PER_TXD BIT(MCEVF_MAX_TXD_PWR)
 /* Tx descriptors needed, worst case */
+#if 0
+#define DESC_NEEDED                                   \
+	(MAX_SKB_FRAGS + MCEVF_DESCS_FOR_CTX_DESC + \
+	 MCEVF_DESCS_PER_CACHE_LINE + MCEVF_DESCS_FOR_SKB_DATA_PTR)
+#else
 #define DESC_NEEDED 32
+#endif
 #define MCEVF_RX_DMA_ATTR \
 	(DMA_ATTR_SKIP_CPU_SYNC | DMA_ATTR_WEAK_ORDERING)
 
-#define MCEVF_DESC_UNUSED(R)                                        \
-	((u16)((((R)->next_to_clean > (R)->next_to_use) ? 0 :         \
-							  (R)->count) + \
-	       (R)->next_to_clean - (R)->next_to_use - 1))
+#define MCEVF_DESC_UNUSED(R)					       \
+	((u16)((((R)->next_to_clean > (R)->next_to_use) ? 0 :	       \
+		(R)->count) + (R)->next_to_clean - (R)->next_to_use - 1))
 
 enum mcevf_container_type {
 	MCEVF_RX_CONTAINER,
@@ -245,6 +248,7 @@ struct mcevf_ring {
 		u16 next_to_alloc;
 		u16 next_rs_idx;
 	};
+
 	u32 flags;
 #define MCEVF_RX_FLAGS_RING_BUILD_SKB BIT(1)
 } ____cacheline_internodealigned_in_smp;
@@ -291,7 +295,7 @@ void mcevf_enable_vec_txrx_irq(struct mcevf_q_vector *vector);
 void mcevf_start_tx_ring(struct mcevf_ring *tx_ring);
 void mcevf_stop_tx_ring(struct mcevf_ring *tx_ring);
 netdev_tx_t mcevf_start_xmit(struct sk_buff *skb,
-			     struct net_device *ndev);
+			       struct net_device *ndev);
 bool mcevf_clean_tx_irq(struct mcevf_ring *tx_ring, int napi_budget);
 int mcevf_vsi_start_all_tx_rings(struct mcevf_vsi *vsi);
 void mcevf_update_tx_dim(struct mcevf_ring *tx_ring);

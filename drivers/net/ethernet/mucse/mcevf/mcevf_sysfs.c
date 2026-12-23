@@ -1,5 +1,5 @@
-// SPDX-License-Identifier: GPL-2.0
-/* Copyright(c) 2020 - 2026 Mucse Corporation. */
+// SPDX-License-Identifier: GPL-2.0-only
+/* Copyright (C) 2022 - 2026 Mucse Corporation */
 #include "mcevf.h"
 #include "mcevf_netdev.h"
 #include "mcevf_txrx_lib.h"
@@ -16,8 +16,8 @@
 
 #define mcevf_dev_to_netdev(n) container_of(n, struct net_device, dev)
 
-static ssize_t pf_vlan_show(struct device *dev, struct device_attribute *attr,
-			    char *buf)
+static ssize_t pf_vlan_show(struct device *dev,
+			    struct device_attribute *attr, char *buf)
 {
 	struct net_device *netdev = mcevf_dev_to_netdev(dev);
 	struct mcevf_pf *pf = mcevf_netdev_to_pf(netdev);
@@ -27,21 +27,149 @@ static ssize_t pf_vlan_show(struct device *dev, struct device_attribute *attr,
 	return ret;
 }
 
+#if 0
+static int __mcevf_check_dvlan(u32 proto, u32 id,
+			       enum mcevf_dvlan_type *type)
+{
+	if (proto == 0x8100)
+		*type = MCEVF_VLAN_TYPE_8100;
+	else if (proto == 0x88a8)
+		*type = MCEVF_VLAN_TYPE_88A8;
+	else
+		return -EINVAL;
+	if (id <= 0 || id >= 4095)
+		return -EINVAL;
+
+	return 0;
+}
+
+static ssize_t set_dvlan_show(struct device *dev,
+			      struct device_attribute *attr, char *buf)
+{
+	struct net_device *netdev = mcevf_dev_to_netdev(dev);
+	struct mcevf_pf *pf = mcevf_netdev_to_pf(netdev);
+	struct mcevf_dvlan_ctrl *dvc = &pf->dvlan_ctrl;
+	int ret = 0;
+
+	ret = sprintf(buf,
+		      "double vlan: enable:%d\n"
+		      "outer_vlan_type:0x%s outer_vlan_vid:%d\n"
+		      "inner_vlan_type:0x%s inner_vlan_vid:%d\n",
+		      dvc->en,
+		      dvc->outer_hdr.type == MCEVF_VLAN_TYPE_8100 ? "8100" :
+							      "88a8",
+		      dvc->outer_hdr.vid,
+		      dvc->inner_hdr.type == MCEVF_VLAN_TYPE_8100 ? "8100" :
+							      "88a8",
+		      dvc->inner_hdr.vid);
+	return ret;
+}
+
+static ssize_t set_dvlan_store(struct device *dev,
+			       struct device_attribute *attr,
+			       const char *buf, size_t count)
+{
+	struct net_device *netdev = mcevf_dev_to_netdev(dev);
+	struct mcevf_pf *pf = mcevf_netdev_to_pf(netdev);
+	struct mcevf_hw *hw = &pf->hw;
+	int cnt = 0;
+	struct mcevf_dvlan_ctrl *dvc = &pf->dvlan_ctrl;
+	int o_proto, i_proto;
+
+	memset(dvc, 0, sizeof(struct mcevf_dvlan_ctrl));
+	/* enable(1/0) + outer_vlan_type(8100/88a8) + outer_vlan_vla(vid) +
+	 * inner_vlan_type(8100/88a8) + inner_vlan_val(vid)
+	 */
+	cnt = sscanf(buf, "%d %x %hd %x %hd", &dvc->en, &o_proto,
+		     &dvc->outer_hdr.vid, &i_proto, &dvc->inner_hdr.vid);
+	if (cnt != 5)
+		return -EINVAL;
+
+	if (__mcevf_check_dvlan(o_proto, dvc->outer_hdr.vid,
+				&dvc->outer_hdr.type))
+		return -EINVAL;
+	if (__mcevf_check_dvlan(i_proto, dvc->inner_hdr.vid,
+				&dvc->inner_hdr.type))
+		return -EINVAL;
+	if (dvc->en) {
+		set_bit(MCEVF_FLAG_VF_SET_DVLAN, pf->flags);
+		pf->vlan_strip_cnt = 2;
+		dvc->cnt = 2;
+		hw->ops->set_vlan_strip(hw, netdev->features);
+		netdev->features &= ~NETIF_F_HW_VLAN_CTAG_RX;
+		netdev->features &= ~NETIF_F_HW_VLAN_CTAG_TX;
+
+		netdev->features &= ~NETIF_F_HW_VLAN_STAG_RX;
+		netdev->features &= ~NETIF_F_HW_VLAN_STAG_TX;
+		/* enable vlan filter */
+		hw->ops->set_vlan_vfta(hw, dvc->outer_hdr.vid, 0, true);
+	} else {
+		/* disable vlan filter */
+		hw->ops->set_vlan_vfta(hw, dvc->outer_hdr.vid, 0, false);
+
+		memset(dvc, 0, sizeof(struct mcevf_dvlan_ctrl));
+		clear_bit(MCEVF_FLAG_VF_SET_DVLAN, pf->flags);
+		netdev->features |= NETIF_F_HW_VLAN_CTAG_RX;
+		netdev->features |= NETIF_F_HW_VLAN_CTAG_TX;
+
+		netdev->features |= NETIF_F_HW_VLAN_STAG_RX;
+		netdev->features |= NETIF_F_HW_VLAN_STAG_TX;
+		pf->vlan_strip_cnt = 1;
+		hw->ops->set_vlan_strip(hw, netdev->features);
+	}
+
+	return count;
+}
+#endif
+
 static int __print_desc(char *buf, size_t size, void *data, int len)
 {
 	u8 *ptr = (u8 *)data;
 	int ret = 0;
-	int i;
+	int i = 0;
 
-	for (i = 0; i < len; i++)
+	for (i = 0; i < len && (size_t)ret + 1 < size; i++)
 		ret += scnprintf(buf + ret, size - ret, "%02x ", *(ptr + i));
 
 	return ret;
 }
 
-static struct netdev_queue *__mcevf_txring_txq(const struct mcevf_ring *ring)
+static struct netdev_queue *
+__mcevf_txring_txq(const struct mcevf_ring *ring)
 {
 	return netdev_get_tx_queue(ring->netdev, ring->q_index);
+}
+
+/* The caller must release RTNL after successfully obtaining the VSI. */
+static struct mcevf_vsi *mcevf_sysfs_lock_vsi(struct net_device *netdev,
+					      bool require_up)
+{
+	struct mcevf_pf *pf = mcevf_netdev_to_pf(netdev);
+	struct mcevf_vsi *vsi;
+	int err = -ENODEV;
+
+	/* Unregister may hold RTNL while waiting for this sysfs callback. */
+	if (!rtnl_trylock())
+		return ERR_PTR(-ERESTARTSYS);
+
+	if (test_bit(MCEVF_REMOVED, pf->state) ||
+	    netdev->reg_state != NETREG_REGISTERED)
+		goto unlock;
+
+	vsi = mcevf_get_main_vsi(pf);
+	if (!vsi)
+		goto unlock;
+	if (require_up && (!netif_running(netdev) ||
+			   test_bit(MCEVF_VSI_DOWN, vsi->state))) {
+		err = -ENETDOWN;
+		goto unlock;
+	}
+
+	return vsi;
+
+unlock:
+	rtnl_unlock();
+	return ERR_PTR(err);
 }
 
 static ssize_t txring_info_show(struct device *dev,
@@ -49,7 +177,7 @@ static ssize_t txring_info_show(struct device *dev,
 {
 	struct net_device *netdev = mcevf_dev_to_netdev(dev);
 	struct mcevf_pf *pf = mcevf_netdev_to_pf(netdev);
-	struct mcevf_vsi *vsi = mcevf_get_main_vsi(pf);
+	struct mcevf_vsi *vsi;
 	struct mcevf_ring *tx_ring = NULL;
 	struct mcevf_tx_buf *tx_buf = NULL;
 	struct mcevf_tx_desc *eop_desc;
@@ -58,33 +186,44 @@ static ssize_t txring_info_show(struct device *dev,
 #define __DMA_REG_TX_DESC_HEAD (0x6c)
 #define __DMA_REG_TX_DESC_TAIL (0x70)
 
-	if (!pf->d_ringinfo.txring_valid)
-		return scnprintf(buf, PAGE_SIZE,
-				 "error: need setup debug tx ring num range first\n");
+	vsi = mcevf_sysfs_lock_vsi(netdev, true);
+	if (IS_ERR(vsi))
+		return PTR_ERR(vsi);
 
-	if (!vsi || !vsi->tx_rings)
-		return -ENODEV;
+	if (!pf->d_ringinfo.txring_vaild) {
+		ret = scnprintf(buf, PAGE_SIZE,
+				"error: need setup debug tx ring num range first\n");
+		goto unlock;
+	}
+	if (!vsi->tx_rings) {
+		ret = -ENODEV;
+		goto unlock;
+	}
 
 	s_id = pf->d_ringinfo.txring_start;
 	e_id = pf->d_ringinfo.txring_end;
-	for (i = s_id; i <= e_id; i++) {
+	for (i = s_id; i <= e_id && ret < PAGE_SIZE - 1; i++) {
 		struct netdev_queue *q;
 		struct dql *dql;
 
-		if (i < 0 || i >= vsi->num_txq) {
-			ret += scnprintf(buf + ret, PAGE_SIZE - ret,
-					 "error: tx queue id:%d larger than num_txq:%d, exit!\n",
-					 i, vsi->num_txq);
-			break;
+		if (i >= vsi->num_txq) {
+			ret = scnprintf(buf, PAGE_SIZE,
+					"error: tx queue id:%d larger than num_txq:%d, exit!\n",
+					i, vsi->num_txq);
+			goto unlock;
 		}
 
 		tx_ring = vsi->tx_rings[i];
-		if (!tx_ring)
-			continue;
+		if (!tx_ring || !tx_ring->tx_buf || !tx_ring->desc ||
+		    !tx_ring->ring_addr) {
+			ret = -ENODEV;
+			goto unlock;
+		}
 		q = __mcevf_txring_txq(tx_ring);
 		dql = &q->dql;
+		// tx_ring->tx_buf
 		ret += scnprintf(buf + ret, PAGE_SIZE - ret,
-				 "====== tx ring num %d info: ======\n", i);
+			       "====== tx ring num %d info: ======\n", i);
 		ret += scnprintf(buf + ret, PAGE_SIZE - ret,
 				 "BQL queue state:0x%lx:\n", q->state);
 		ret += scnprintf(buf + ret, PAGE_SIZE - ret,
@@ -97,56 +236,56 @@ static ssize_t txring_info_show(struct device *dev,
 		ret += scnprintf(buf + ret, PAGE_SIZE - ret,
 				 "3: max_limit:%u min_limit:%u\n",
 				 dql->max_limit, dql->min_limit);
-		ret += scnprintf(buf + ret, PAGE_SIZE - ret,
-				 "next_to_use: %d\n", tx_ring->next_to_use);
-		ret += scnprintf(buf + ret, PAGE_SIZE - ret,
-				 "next_to_clean: %d\n",
-				 tx_ring->next_to_clean);
-		ret += scnprintf(buf + ret, PAGE_SIZE - ret,
-				 "hw_head: %d   hw_tail: %d\n",
-				 ring_rd32(tx_ring, __DMA_REG_TX_DESC_HEAD),
-				 ring_rd32(tx_ring, __DMA_REG_TX_DESC_TAIL));
+		ret += scnprintf(buf + ret, PAGE_SIZE - ret, "next_to_use: %d\n",
+			       tx_ring->next_to_use);
+		ret += scnprintf(buf + ret, PAGE_SIZE - ret, "next_to_clean: %d\n",
+			       tx_ring->next_to_clean);
+		ret += scnprintf(buf + ret, PAGE_SIZE - ret, "hw_head: %d   hw_tail: %d\n",
+			       ring_rd32(tx_ring, __DMA_REG_TX_DESC_HEAD),
+			       ring_rd32(tx_ring, __DMA_REG_TX_DESC_TAIL));
 		tx_buf = &tx_ring->tx_buf[tx_ring->next_to_clean];
 		eop_desc = tx_buf->next_to_watch;
 		if (eop_desc) {
-			ret += scnprintf(buf + ret, PAGE_SIZE - ret,
-					 "next_to_watch:\n");
+			ret += scnprintf(buf + ret, PAGE_SIZE - ret, "next_to_watch:\n");
 			ret += __print_desc(buf + ret, PAGE_SIZE - ret,
 					    eop_desc, sizeof(*eop_desc));
 			ret += scnprintf(buf + ret, PAGE_SIZE - ret, "\n");
 		} else {
-			ret += scnprintf(buf + ret, PAGE_SIZE - ret,
-					 "next_to_watch: no\n");
+			ret += scnprintf(buf + ret, PAGE_SIZE - ret, "next_to_watch: no\n");
 		}
-		if (ret >= PAGE_SIZE - 1)
-			break;
 	}
 
+unlock:
+	rtnl_unlock();
 	return ret;
 }
 
 static ssize_t txring_info_store(struct device *dev,
-				 struct device_attribute *attr, const char *buf,
-				 size_t count)
+				 struct device_attribute *attr,
+				 const char *buf, size_t count)
 {
 	struct net_device *netdev = mcevf_dev_to_netdev(dev);
 	struct mcevf_pf *pf = mcevf_netdev_to_pf(netdev);
-	struct mcevf_vsi *vsi = mcevf_get_main_vsi(pf);
+	struct mcevf_vsi *vsi;
 	int s_id, e_id, cnt;
-
-	if (!vsi)
-		return -ENODEV;
+	ssize_t ret = -EINVAL;
 
 	/* start ring id + end ring id */
 	cnt = sscanf(buf, "%d %d", &s_id, &e_id);
 	if (cnt != 2 || s_id < 0 || s_id > e_id)
 		return -EINVAL;
+	vsi = mcevf_sysfs_lock_vsi(netdev, false);
+	if (IS_ERR(vsi))
+		return PTR_ERR(vsi);
 	if (e_id >= vsi->num_txq)
-		return -EINVAL;
+		goto unlock;
 	pf->d_ringinfo.txring_start = s_id;
 	pf->d_ringinfo.txring_end = e_id;
-	pf->d_ringinfo.txring_valid = true;
-	return count;
+	pf->d_ringinfo.txring_vaild = true;
+	ret = count;
+unlock:
+	rtnl_unlock();
+	return ret;
 }
 
 static ssize_t rxring_info_show(struct device *dev,
@@ -154,7 +293,7 @@ static ssize_t rxring_info_show(struct device *dev,
 {
 	struct net_device *netdev = mcevf_dev_to_netdev(dev);
 	struct mcevf_pf *pf = mcevf_netdev_to_pf(netdev);
-	struct mcevf_vsi *vsi = mcevf_get_main_vsi(pf);
+	struct mcevf_vsi *vsi;
 	struct mcevf_ring *rx_ring = NULL;
 	struct mcevf_rx_desc_up *rx_desc = NULL;
 	int s_id, e_id;
@@ -162,79 +301,89 @@ static ssize_t rxring_info_show(struct device *dev,
 #define __DMA_REG_RX_DESC_HEAD (0x3c)
 #define __DMA_REG_RX_DESC_TAIL (0x40)
 
-	if (!pf->d_ringinfo.rxring_valid)
-		return scnprintf(buf, PAGE_SIZE,
-				 "error: need setup debug rx ring num range first\n");
+	vsi = mcevf_sysfs_lock_vsi(netdev, true);
+	if (IS_ERR(vsi))
+		return PTR_ERR(vsi);
 
-	if (!vsi || !vsi->rx_rings)
-		return -ENODEV;
+	if (!pf->d_ringinfo.rxring_vaild) {
+		ret = scnprintf(buf, PAGE_SIZE,
+				"error: need setup debug rx ring num range first\n");
+		goto unlock;
+	}
+	if (!vsi->rx_rings) {
+		ret = -ENODEV;
+		goto unlock;
+	}
 
 	s_id = pf->d_ringinfo.rxring_start;
 	e_id = pf->d_ringinfo.rxring_end;
-	for (i = s_id; i <= e_id; i++) {
-		if (i < 0 || i >= vsi->num_rxq) {
-			ret += scnprintf(buf + ret, PAGE_SIZE - ret,
-					 "error: rx queue id:%d larger than num_rxq:%d, exit!\n",
-					 i, vsi->num_rxq);
-			break;
+	for (i = s_id; i <= e_id && ret < PAGE_SIZE - 1; i++) {
+		if (i >= vsi->num_rxq) {
+			ret = scnprintf(buf, PAGE_SIZE,
+					"error: rx queue id:%d larger than num_rxq:%d, exit!\n",
+					i, vsi->num_rxq);
+			goto unlock;
 		}
-
 		rx_ring = vsi->rx_rings[i];
-		if (!rx_ring)
-			continue;
+		if (!rx_ring || !rx_ring->rx_buf || !rx_ring->desc ||
+		    !rx_ring->ring_addr) {
+			ret = -ENODEV;
+			goto unlock;
+		}
+		// tx_ring->tx_buf
 		ret += scnprintf(buf + ret, PAGE_SIZE - ret,
-				 "====== rx ring num %d info: ======\n", i);
-		ret += scnprintf(buf + ret, PAGE_SIZE - ret,
-				 "next_to_use: %d\n", rx_ring->next_to_use);
-		ret += scnprintf(buf + ret, PAGE_SIZE - ret,
-				 "next_to_clean: %d\n",
-				 rx_ring->next_to_clean);
-		ret += scnprintf(buf + ret, PAGE_SIZE - ret,
-				 "hw_head: %d   hw_tail: %d\n",
-				 ring_rd32(rx_ring, __DMA_REG_RX_DESC_HEAD),
-				 ring_rd32(rx_ring, __DMA_REG_RX_DESC_TAIL));
+			       "====== rx ring num %d info: ======\n", i);
+		ret += scnprintf(buf + ret, PAGE_SIZE - ret, "next_to_use: %d\n",
+			       rx_ring->next_to_use);
+		ret += scnprintf(buf + ret, PAGE_SIZE - ret, "next_to_clean: %d\n",
+			       rx_ring->next_to_clean);
+		ret += scnprintf(buf + ret, PAGE_SIZE - ret, "hw_head: %d   hw_tail: %d\n",
+			       ring_rd32(rx_ring, __DMA_REG_RX_DESC_HEAD),
+			       ring_rd32(rx_ring, __DMA_REG_RX_DESC_TAIL));
 		rx_desc = MCEVF_RXDESC_UP(rx_ring, rx_ring->next_to_clean);
 		if (rx_desc) {
-			ret += scnprintf(buf + ret, PAGE_SIZE - ret,
-					 "next_to_clean desc:\n");
+			ret += scnprintf(buf + ret, PAGE_SIZE - ret, "next_to_clean desc:\n");
 			ret += __print_desc(buf + ret, PAGE_SIZE - ret,
 					    rx_desc, sizeof(*rx_desc));
 			ret += scnprintf(buf + ret, PAGE_SIZE - ret, "\n");
+			rx_desc = MCEVF_RXDESC_UP(rx_ring,
+						  rx_ring->next_to_clean);
 		} else {
 			ret += scnprintf(buf + ret, PAGE_SIZE - ret,
 					 "next_to_clean desc: no\n");
 		}
-		ret += scnprintf(buf + ret, PAGE_SIZE - ret,
-				 "unused desc: %d\n",
-				 MCEVF_DESC_UNUSED(rx_ring));
-		if (ret >= PAGE_SIZE - 1)
-			break;
 	}
+unlock:
+	rtnl_unlock();
 	return ret;
 }
 
 static ssize_t rxring_info_store(struct device *dev,
-				 struct device_attribute *attr, const char *buf,
-				 size_t count)
+				 struct device_attribute *attr,
+				 const char *buf, size_t count)
 {
 	struct net_device *netdev = mcevf_dev_to_netdev(dev);
 	struct mcevf_pf *pf = mcevf_netdev_to_pf(netdev);
-	struct mcevf_vsi *vsi = mcevf_get_main_vsi(pf);
+	struct mcevf_vsi *vsi;
 	int s_id, e_id, cnt;
-
-	if (!vsi)
-		return -ENODEV;
+	ssize_t ret = -EINVAL;
 
 	/* start ring id + end ring id */
 	cnt = sscanf(buf, "%d %d", &s_id, &e_id);
 	if (cnt != 2 || s_id < 0 || s_id > e_id)
 		return -EINVAL;
+	vsi = mcevf_sysfs_lock_vsi(netdev, false);
+	if (IS_ERR(vsi))
+		return PTR_ERR(vsi);
 	if (e_id >= vsi->num_rxq)
-		return -EINVAL;
+		goto unlock;
 	pf->d_ringinfo.rxring_start = s_id;
 	pf->d_ringinfo.rxring_end = e_id;
-	pf->d_ringinfo.rxring_valid = true;
-	return count;
+	pf->d_ringinfo.rxring_vaild = true;
+	ret = count;
+unlock:
+	rtnl_unlock();
+	return ret;
 }
 
 static ssize_t txring_trig_intr_store(struct device *dev,
@@ -245,11 +394,11 @@ static ssize_t txring_trig_intr_store(struct device *dev,
 	struct mcevf_pf *pf = mcevf_netdev_to_pf(netdev);
 	struct mcevf_hw *hw = &pf->hw;
 	struct mcevf_vsi *vsi = mcevf_get_main_vsi(pf);
-	int ring_id, i;
+	int ring_id, i, cnt;
 
 	/* start ring id + end ring id */
-	if (kstrtoint(buf, 10, &ring_id) || ring_id >= vsi->num_txq ||
-	    ring_id < 0)
+	cnt = kstrtoint(buf, 0, &ring_id);
+	if (cnt || ring_id >= vsi->num_txq || ring_id < 0)
 		return -EINVAL;
 	mcevf_for_each_q_vector(vsi, i) {
 		struct mcevf_q_vector *q_vector = vsi->q_vectors[i];
@@ -264,7 +413,8 @@ static ssize_t txring_trig_intr_store(struct device *dev,
 	return count;
 }
 
-static ssize_t pf_reset_store(struct device *dev, struct device_attribute *attr,
+static ssize_t pf_reset_store(struct device *dev,
+			      struct device_attribute *attr,
 			      const char *buf, size_t count)
 {
 	struct net_device *netdev = mcevf_dev_to_netdev(dev);
@@ -338,7 +488,7 @@ static ssize_t logd_lvl_store(struct device *dev, struct device_attribute *attr,
 	int logd_idx, en, cnt;
 
 	cnt = sscanf(buf, "%d %d", &logd_idx, &en);
-	if (cnt != 2 || logd_idx >= LOG_NET_MAX) {
+	if (cnt != 2 || logd_idx < 0 || logd_idx >= LOG_NET_MAX) {
 		netdev_info(netdev, "logd_lvl: logd_idx <en 0|1>\n");
 		return -EINVAL;
 	}
@@ -486,7 +636,8 @@ static ssize_t rss_misc_type_store(struct device *dev,
 	return count;
 }
 
-static DEVICE_ATTR_RO(pf_vlan);
+static DEVICE_ATTR(pf_vlan, 0644, pf_vlan_show, NULL);
+// static DEVICE_ATTR(set_dvlan, 0644, set_dvlan_show, set_dvlan_store);
 static DEVICE_ATTR_RW(txring_info);
 static DEVICE_ATTR_RW(rxring_info);
 static DEVICE_ATTR_WO(txring_trig_intr);
@@ -529,6 +680,8 @@ int mcevf_sysfs_init(struct mcevf_pf *pf)
 
 	err = sysfs_create_group(&netdev->dev.kobj, &dev_attr_grp);
 	if (err)
-		dev_err(mcevf_pf_to_dev(pf), "Failed to create sysfs group\n");
+		dev_err(mcevf_pf_to_dev(pf),
+			"Failed to create sysfs group\n");
 	return err;
 }
+

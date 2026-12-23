@@ -1,13 +1,10 @@
-// SPDX-License-Identifier: GPL-2.0
-/* Copyright(c) 2020 - 2026 Mucse Corporation. */
-
+// SPDX-License-Identifier: GPL-2.0-only
 #include "mcevf_lib.h"
 #include "mcevf_txrx_lib.h"
 
 #include <linux/bpf_trace.h>
 #include <net/xdp.h>
 #include <net/ip6_checksum.h>
-#include <linux/ratelimit.h>
 
 int mcevf_create_txring(struct mcevf_vsi *vsi, int index)
 {
@@ -48,6 +45,7 @@ static void mcevf_set_tx_ctx(struct mcevf_ring *tx_ring)
 
 /**
  * mcevf_vsi_cfg_txq - Configure single Tx queue
+ * @vsi: the VSI that queue belongs to
  * @tx_ring: Tx ring to be configured
  */
 static int mcevf_vsi_cfg_txq(struct mcevf_ring *tx_ring)
@@ -479,9 +477,11 @@ static int __get_vlan_headers_nums(struct mcevf_pf *pf,
 		type1 = htons(v_protocol);
 #endif
 		if (v_protocol == htons(ETH_P_8021Q))
-			SET_MAC_VLAN_CTRL_INNER_TYPE(tmp_desc->mac_vlan_ctl, MCEVF_VLAN_TYPE_8100);
+			SET_MAC_VLAN_CTRL_INNER_TYPE(tmp_desc->mac_vlan_ctl,
+						     MCEVF_VLAN_TYPE_8100);
 		else
-			SET_MAC_VLAN_CTRL_INNER_TYPE(tmp_desc->mac_vlan_ctl, MCEVF_VLAN_TYPE_88A8);
+			SET_MAC_VLAN_CTRL_INNER_TYPE(tmp_desc->mac_vlan_ctl,
+						     MCEVF_VLAN_TYPE_88A8);
 	}
 
 out_drop:
@@ -510,7 +510,8 @@ static void mcevf_tx_prepare_vlan(struct mcevf_ring *tx_ring,
 					pf->dvlan_ctrl.outer_hdr.type);
 		/* inner vlan */
 		tmp_desc->vlan1 = pf->dvlan_ctrl.inner_hdr.vid;
-		SET_MAC_VLAN_CTRL_INNER_TYPE(tmp_desc->mac_vlan_ctl, pf->dvlan_ctrl.inner_hdr.type);
+		SET_MAC_VLAN_CTRL_INNER_TYPE(tmp_desc->mac_vlan_ctl,
+					     pf->dvlan_ctrl.inner_hdr.type);
 		/* 2 vlan need inserted by hw */
 		first->vlan_size += 8;
 		SET_MAC_VLAN_CTRL_CNT(tmp_desc->mac_vlan_ctl, 0);
@@ -529,13 +530,11 @@ static void mcevf_tx_prepare_vlan(struct mcevf_ring *tx_ring,
 			SET_CMD_VLAN_OUTER_TYPE(tmp_desc->cmd,
 						pf->vf_vlan_proto);
 			tmp_desc->vlan1 = skb_vlan_tag_get(skb);
-			if (skb->vlan_proto == htons(ETH_P_8021Q)) {
+			skb->vlan_proto == htons(ETH_P_8021Q) ?
 				SET_MAC_VLAN_CTRL_INNER_TYPE(tmp_desc->mac_vlan_ctl,
-							     MCEVF_VLAN_TYPE_8100);
-			} else {
+							     MCEVF_VLAN_TYPE_8100) :
 				SET_MAC_VLAN_CTRL_INNER_TYPE(tmp_desc->mac_vlan_ctl,
 							     MCEVF_VLAN_TYPE_88A8);
-			}
 
 			first->vlan_size += VLAN_HLEN + VLAN_HLEN;
 			SET_MAC_VLAN_CTRL_CNT(tmp_desc->mac_vlan_ctl, 0);
@@ -620,40 +619,28 @@ static int mcevf_tso(struct mcevf_tx_buf *first,
 
 	if (skb_shinfo(skb)->gso_type &
 	    (SKB_GSO_GRE |
-#ifdef NETIF_F_GSO_PARTIAL
 	     SKB_GSO_GRE_CSUM |
-#endif
-#ifdef NETIF_F_GSO_IPXIP4
 	     SKB_GSO_IPXIP4 | SKB_GSO_IPXIP6 |
-#else
-#ifdef NETIF_F_GSO_IPIP
-	     SKB_GSO_IPIP | SKB_GSO_SIT |
-#endif
-#endif /* NETIF_F_GSO_IPXIP4 */
 	     SKB_GSO_UDP_TUNNEL | SKB_GSO_UDP_TUNNEL_CSUM)) {
 		if (skb_shinfo(skb)->gso_type & SKB_GSO_UDP_TUNNEL_CSUM) {
 			l4.udp->len = 0;
-#ifdef NETIF_F_GSO_PARTIAL
 			if (skb_shinfo(skb)->gso_type & SKB_GSO_PARTIAL) {
 				if (ip.v4->version == 4)
-					l4.udp->check = ~csum_tcpudp_magic(ip.v4->saddr,
-						ip.v4->daddr,
-						0, IPPROTO_UDP, 0);
+					l4.udp->check =
+						~csum_tcpudp_magic(ip.v4->saddr, ip.v4->daddr,
+								  0, IPPROTO_UDP, 0);
 				else
-					l4.udp->check = ~csum_ipv6_magic(&ip.v6->saddr,
-						&ip.v6->daddr, 0,
-						IPPROTO_UDP, 0);
+					l4.udp->check =
+						~csum_ipv6_magic(&ip.v6->saddr, &ip.v6->daddr,
+								 0, IPPROTO_UDP, 0);
 			} else {
-#endif
 				/* determine offset of outer transport header */
 				l4_start = (u8)(l4.hdr - skb->data);
 				/* remove payload length from outer checksum */
 				paylen = skb->len - l4_start;
 				csum_replace_by_diff(&l4.udp->check, (__force __wsum)htonl(paylen));
 
-#ifdef NETIF_F_GSO_PARTIAL
 			}
-#endif
 			SET_CMD_L4_CHK_OFLD(tmp_desc->cmd);
 		}
 
@@ -674,7 +661,6 @@ static int mcevf_tso(struct mcevf_tx_buf *first,
 	/* remove payload length from checksum */
 	paylen = skb->len - l4_start;
 
-#ifdef NETIF_F_GSO_UDP_L4
 	if (skb_shinfo(skb)->gso_type & SKB_GSO_UDP_L4) {
 		csum_replace_by_diff(&l4.udp->check,
 				     (__force __wsum)htonl(paylen));
@@ -687,11 +673,6 @@ static int mcevf_tso(struct mcevf_tx_buf *first,
 		/* compute length of TCP segmentation header */
 		header_len = (u8)((l4.tcp->doff * 4) + l4_start);
 	}
-#else
-	csum_replace_by_diff(&l4.tcp->check,
-			     (__force __wsum)htonl(paylen));
-	header_len = (u8)((l4.tcp->doff * 4) + l4_start);
-#endif
 
 	tmp_desc->mss = skb_shinfo(skb)->gso_size;
 	/* update gso_segs and bytecount */
@@ -740,10 +721,10 @@ static int mcevf_tx_csum(struct sk_buff *skb,
 	SET_L3_HDR_LEN(tmp_desc->outer_hdr_len, (l4.hdr - ip.hdr));
 
 	if (ip.v4->version == 4) {
-		SET_CMD_L3_TYPE(tmp_desc->cmd, L3TYPE_IPV4);
+		SET_CMD_L3_TYPE(tmp_desc->cmd, L3TYPE_IPv4);
 		l4_proto = ip.v4->protocol;
 	} else {
-		SET_CMD_L3_TYPE(tmp_desc->cmd, L3TYPE_IPV6);
+		SET_CMD_L3_TYPE(tmp_desc->cmd, L3TYPE_IPv6);
 		exthdr = ip.hdr + sizeof(*ip.v6);
 		l4_proto = ip.v6->nexthdr;
 		ret = ipv6_skip_exthdr(skb, exthdr - skb->data, &l4_proto,
@@ -766,14 +747,14 @@ static int mcevf_tx_csum(struct sk_buff *skb,
 
 			switch (l4.udp->dest) {
 #if IS_ENABLED(CONFIG_VXLAN)
+#ifndef IANA_VXLAN_GPE_UDP_PORT
+#define IANA_VXLAN_GPE_UDP_PORT 4790
+#endif
 			case htons(IANA_VXLAN_UDP_PORT):
 			case htons(IANA_VXLAN_GPE_UDP_PORT):
 				tunnel = INNER_VXLAN;
 				break;
 #endif
-			case htons(GTP1U_PORT):
-				tunnel = INNER_GTP_U;
-				break;
 #if IS_ENABLED(CONFIG_GENEVE)
 			case htons(GENEVE_UDP_PORT):
 				tunnel = INNER_GENEVE;
@@ -792,7 +773,7 @@ static int mcevf_tx_csum(struct sk_buff *skb,
 			if (CMD_TSO_STATUS(tmp_desc->cmd) == 1)
 				return -1;
 
-			goto unknown_type;
+			goto unknow_type;
 		}
 
 		/* reset pointers to inner headers */
@@ -803,7 +784,7 @@ static int mcevf_tx_csum(struct sk_buff *skb,
 		if (ip.v4->version == 4) {
 			l4_proto = ip.v4->protocol;
 			SET_INNER_L3_TYPE(tmp_desc->priv_inner_type,
-					  L3TYPE_IPV4);
+					  L3TYPE_IPv4);
 		} else {
 			exthdr = ip.hdr + sizeof(*ip.v6);
 			l4_proto = ip.v6->nexthdr;
@@ -811,7 +792,7 @@ static int mcevf_tx_csum(struct sk_buff *skb,
 				ipv6_skip_exthdr(skb, exthdr - skb->data,
 						 &l4_proto, &frag_off);
 			SET_INNER_L3_TYPE(tmp_desc->priv_inner_type,
-					  L3TYPE_IPV6);
+					  L3TYPE_IPv6);
 		}
 
 		if (CMD_TSO_STATUS(tmp_desc->cmd) == 1) {
@@ -860,7 +841,7 @@ static int mcevf_tx_csum(struct sk_buff *skb,
 		SET_L4_HDR_LEN(tmp_desc->l4_hdr_len, 12);
 		break;
 	default:
-		goto unknown_type;
+		goto unknow_type;
 	}
 
 	if (tunnel != OUTTER_TYPE) {
@@ -873,7 +854,7 @@ static int mcevf_tx_csum(struct sk_buff *skb,
 
 	return 0;
 
-unknown_type:
+unknow_type:
 	SET_L2_HDR_LEN(tmp_desc->inner_hdr_len, 0);
 	SET_L3_HDR_LEN(tmp_desc->inner_hdr_len, 0);
 	SET_L4_HDR_LEN(tmp_desc->l4_hdr_len, 0);
@@ -912,6 +893,11 @@ static u16 __mcevf_cal_fifo_depth(struct mcevf_tx_buf *first)
 
 	/* it must tso we only need the last packet */
 	depth += (packet_len + ALIGN_SIZE - 1) / ALIGN_SIZE;
+#if 0
+	pr_info("gso_size is %d, total_bytes %d head_size %d vlan_size %d gso_segs %d depth %d\n",
+		first->gso_size, first->bytecount_fifo, first->head_size, first->vlan_size,
+		first->gso_segs, depth);
+#endif
 	return depth;
 }
 
@@ -956,7 +942,7 @@ static void mcevf_tx_map(struct mcevf_tx_buf *first,
 
 		while (unlikely(size > MCEVF_MAX_DATA_PER_TXD)) {
 			tx_desc->data_len = cpu_to_le16(MCEVF_MAX_DATA_PER_TXD &
-							 0xffff);
+					       0xffff);
 			mcevf_buid_ctob(tx_desc, tmp_desc);
 			tx_desc->vlan2 = first->fifo_depth;
 			tx_desc++;
@@ -1023,12 +1009,8 @@ static void mcevf_tx_map(struct mcevf_tx_buf *first,
 	mcevf_maybe_stop_tx(tx_ring, DESC_NEEDED);
 
 	/* notify HW of packet */
-#ifdef MCEVF_IGNORE_BQL
-	kick = netif_xmit_stopped(txring_txq(tx_ring)) || !netdev_xmit_more();
-#else
 	kick = __netdev_tx_sent_queue(txring_txq(tx_ring), first->bytecount,
 				      netdev_xmit_more());
-#endif
 	if (kick) {
 		/* notify HW of packet */
 		mcevf_wr_reg(tx_ring->tail, tx_ring->next_to_use);
@@ -1094,6 +1076,80 @@ static bool check_sctp_no_padding(struct sk_buff *skb)
 }
 
 /**
+ * mcevf_tx_skb_vid - return the vlan id carried by the skb
+ * @skb: packet to inspect
+ *
+ * Returns the vid of the hw accelerated tag or of the first inline 802.1Q/
+ * 802.1ad header, 0 if the frame carries no vlan tag.
+ */
+static u16 mcevf_tx_skb_vid(struct sk_buff *skb)
+{
+	struct vlan_hdr _vhdr, *vhdr;
+
+	if (skb_vlan_tag_present(skb))
+		return skb_vlan_tag_get(skb) & VLAN_VID_MASK;
+
+	if (__VLAN_ALLOWED(skb->protocol)) {
+		vhdr = skb_header_pointer(skb, ETH_HLEN, sizeof(_vhdr), &_vhdr);
+		if (vhdr)
+			return ntohs(vhdr->h_vlan_TCI) & VLAN_VID_MASK;
+	}
+
+	return 0;
+}
+
+/**
+ * mcevf_anti_spoof_drop - check a Tx packet against PF anti-spoof policy
+ * @vsi: the VSI sending the packet
+ * @skb: packet to check
+ *
+ * When the PF forces spoof check on (EVT_PF_FORECE_SPOOF_ON), frames whose
+ * source mac is not one of the macs assigned to this VF or whose vlan id is
+ * not the assigned vf vlan are dropped by the hardware/PF. Mirror that
+ * policy in software and account the drops so they are visible through
+ * "ethtool -S" as anti-spoof-mac-dropped/anti-spoof-vlan-dropped.
+ *
+ * Returns true if the packet violates the anti-spoof policy and must be
+ * dropped.
+ */
+static bool mcevf_anti_spoof_drop(struct mcevf_vsi *vsi, struct sk_buff *skb)
+{
+	struct mcevf_pf *pf = vsi->back;
+	const struct ethhdr *eth = (const struct ethhdr *)skb->data;
+	bool violation;
+	u16 vid;
+
+	if (!mcevf_soft_anti_cnts_en ||
+	    !test_bit(MCEVF_FLAG_SPOOF_ON, pf->flags))
+		return false;
+
+	if (!ether_addr_equal(eth->h_source, vsi->netdev->dev_addr) &&
+	    !ether_addr_equal(eth->h_source, pf->hw.mac.perm_addr)) {
+		vsi->ofld_stats.anti_spoof_mac_dropped++;
+		return true;
+	}
+
+	vid = mcevf_tx_skb_vid(skb);
+	if (test_bit(MCEVF_FLAG_PF_SET_VLAN, pf->flags)) {
+		/* pf vlan is inserted by hw, only a mismatched extra
+		 * tag carried by the packet is a violation
+		 */
+		violation = vid && vid != pf->vf_vlan;
+	} else {
+		/* no vlan insertion, the carried tag must match exactly,
+		 * untagged is only allowed when no vlan is assigned
+		 */
+		violation = vid != pf->vf_vlan;
+	}
+	if (violation) {
+		vsi->ofld_stats.anti_spoof_vlan_dropped++;
+		return true;
+	}
+
+	return false;
+}
+
+/**
  * mcevf_start_xmit - Selects the correct VSI and Tx queue to send buffer
  * @skb: send buffer
  * @netdev: network interface device structure
@@ -1114,6 +1170,11 @@ netdev_tx_t mcevf_start_xmit(struct sk_buff *skb,
 	if (!check_sctp_no_padding(skb)) {
 		if (skb_put_padto(skb, MCEVF_MIN_PKT_LEN))
 			return NETDEV_TX_OK;
+	}
+
+	if (mcevf_anti_spoof_drop(vsi, skb)) {
+		dev_kfree_skb_any(skb);
+		return NETDEV_TX_OK;
 	}
 
 	tx_ring = vsi->tx_rings[skb->queue_mapping];
@@ -1167,6 +1228,7 @@ netdev_tx_t mcevf_start_xmit(struct sk_buff *skb,
 
 tx_drop:
 	dev_kfree_skb_any(skb);
+	first->skb = NULL;
 	return NETDEV_TX_OK;
 }
 
@@ -1269,14 +1331,11 @@ bool mcevf_clean_tx_irq(struct mcevf_ring *tx_ring, int napi_budget)
 
 	i += tx_ring->count;
 	tx_ring->next_to_clean = i;
-	/* Publish completed descriptor reclamation before waking the queue. */
-	wmb();
+	wmb(); /* flush ring updates before notifying HW of new tail */
 	mcevf_update_tx_ring_stats(tx_ring, total_pkts, total_bytes);
 
-#ifndef MCEVF_IGNORE_BQL
 	netdev_tx_completed_queue(txring_txq(tx_ring), total_pkts,
 				  total_bytes);
-#endif
 
 #define TX_WAKE_THRESHOLD ((s16)(MAX_SKB_FRAGS * 2))
 	if (unlikely(total_pkts && netif_carrier_ok(tx_ring->netdev) &&
@@ -1418,7 +1477,8 @@ static bool mcevf_alloc_mapped_page(struct mcevf_ring *rx_ring,
 	bi->dma = dma;
 	bi->page = page;
 	bi->page_offset = mcevf_rx_offset(rx_ring);
-	bi->pagecnt_bias = 1;
+	page_ref_add(page, USHRT_MAX - 1);
+	bi->pagecnt_bias = USHRT_MAX;
 
 	return true;
 }
@@ -1461,6 +1521,7 @@ static bool mcevf_alloc_rx_bufs(struct mcevf_ring *rx_ring,
 						 bi->page_offset,
 						 rx_ring->rx_buf_len,
 						 DMA_FROM_DEVICE);
+
 		/* Refresh the desc even if buffer_addrs didn't change
 		 * because each write-back erases this info.
 		 */
@@ -1482,8 +1543,7 @@ static bool mcevf_alloc_rx_bufs(struct mcevf_ring *rx_ring,
 	if (rx_ring->next_to_use != ntu) {
 		WRITE_ONCE(rx_ring->next_to_use, ntu);
 		WRITE_ONCE(rx_ring->next_to_alloc, ntu);
-		/* Publish descriptor addresses before notifying the device. */
-		wmb();
+		wmb(); /* ensure ring updates are visible before notifying HW */
 		mcevf_wr_reg(rx_ring->tail, rx_ring->next_to_use);
 	}
 
@@ -1506,6 +1566,7 @@ static int mcevf_vsi_cfg_rxq(struct mcevf_ring *ring)
 	ring->rx_buf_len = ring->vsi->rx_buf_len;
 
 	mcevf_set_rx_ctx(ring);
+
 	mcevf_alloc_rx_bufs(ring, num_bufs);
 
 	return 0;
@@ -1644,7 +1705,7 @@ void mcevf_clean_rx_ring(struct mcevf_ring *rx_ring)
 	if (!rx_ring->rx_buf)
 		return;
 
-	/* Free all the Rx ring sk_buffs. */
+	/* Free all the Rx ring sk_buffs */
 	for (i = 0; i < rx_ring->count; i++) {
 		struct mcevf_rx_buf *rx_buf = &rx_ring->rx_buf[i];
 
@@ -1652,7 +1713,6 @@ void mcevf_clean_rx_ring(struct mcevf_ring *rx_ring)
 			dev_kfree_skb(rx_buf->skb);
 			rx_buf->skb = NULL;
 		}
-
 		if (!rx_buf->page)
 			continue;
 
@@ -1663,11 +1723,11 @@ void mcevf_clean_rx_ring(struct mcevf_ring *rx_ring)
 					      rx_buf->page_offset,
 					      rx_ring->rx_buf_len,
 					      DMA_FROM_DEVICE);
+
 		/* free resources associated with mapping */
 		dma_unmap_page_attrs(dev, rx_buf->dma,
 				     mcevf_rx_pg_size(rx_ring),
-				     DMA_FROM_DEVICE,
-				     MCEVF_RX_DMA_ATTR);
+				     DMA_FROM_DEVICE, MCEVF_RX_DMA_ATTR);
 		__page_frag_cache_drain(rx_buf->page,
 					rx_buf->pagecnt_bias);
 
@@ -1675,7 +1735,8 @@ void mcevf_clean_rx_ring(struct mcevf_ring *rx_ring)
 		rx_buf->page_offset = 0;
 	}
 
-	memset(rx_ring->rx_buf, 0, sizeof(*rx_ring->rx_buf) * rx_ring->count);
+	memset(rx_ring->rx_buf, 0,
+	       sizeof(*rx_ring->rx_buf) * rx_ring->count);
 
 	/* Zero out the descriptor ring */
 	memset(rx_ring->desc, 0, rx_ring->size);
@@ -1698,13 +1759,14 @@ void mcevf_free_rx_ring(struct mcevf_ring *rx_ring)
 	rx_ring->rx_buf = NULL;
 
 	if (rx_ring->desc) {
-		dmam_free_coherent(rx_ring->dev, rx_ring->size, rx_ring->desc,
-				   rx_ring->dma);
+		dmam_free_coherent(rx_ring->dev, rx_ring->size,
+				   rx_ring->desc, rx_ring->dma);
 		rx_ring->desc = NULL;
 	}
 }
 
-static struct mcevf_rx_buf *mcevf_rx_buf(struct mcevf_ring *rx_ring, u32 idx)
+static struct mcevf_rx_buf *mcevf_rx_buf(struct mcevf_ring *rx_ring,
+					 u32 idx)
 {
 	return &rx_ring->rx_buf[idx];
 }
@@ -1727,20 +1789,25 @@ static struct mcevf_rx_buf *mcevf_get_rx_buf(struct mcevf_ring *rx_ring,
 	struct mcevf_rx_buf *rx_buf;
 
 	rx_buf = mcevf_rx_buf(rx_ring, rx_ring->next_to_clean);
+	*rx_buf_pgcnt =
 #if (PAGE_SIZE < 8192)
-	*rx_buf_pgcnt = page_count(rx_buf->page);
+		page_count(rx_buf->page);
 #else
-	*rx_buf_pgcnt = 0;
+		0;
 #endif
 	prefetchw(rx_buf->page);
 	*skb = rx_buf->skb;
+
 	if (!size)
 		return rx_buf;
 	/* we are reusing so sync this buffer for CPU use */
 	dma_sync_single_range_for_cpu(rx_ring->dev, rx_buf->dma,
 				      rx_buf->page_offset, size,
 				      DMA_FROM_DEVICE);
+
+	/* We have pulled a buffer for use, so decrement pagecnt_bias */
 	rx_buf->pagecnt_bias--;
+
 	return rx_buf;
 }
 
@@ -1794,6 +1861,8 @@ static void mcevf_add_rx_frag(struct mcevf_ring *rx_ring,
 		return;
 	skb_add_rx_frag(skb, skb_shinfo(skb)->nr_frags, rx_buf->page,
 			rx_buf->page_offset, size, truesize);
+
+	/* page is being used so we must update the page offset */
 	mcevf_rx_buf_adjust_pg_offset(rx_buf, truesize);
 }
 
@@ -1812,7 +1881,6 @@ static struct sk_buff *mcevf_build_skb(struct mcevf_ring *rx_ring,
 {
 	u8 metasize = xdp->data - xdp->data_meta;
 	struct sk_buff *skb;
-
 #if (PAGE_SIZE < 8192)
 	unsigned int truesize = mcevf_rx_pg_size(rx_ring) / 2;
 #else
@@ -1830,6 +1898,7 @@ static struct sk_buff *mcevf_build_skb(struct mcevf_ring *rx_ring,
 	 * data, and then actual data.
 	 */
 	net_prefetch(xdp->data_meta);
+	/* napi_build_skb uses NAPI's per-CPU cache to avoid cold kmem_cache alloc */
 	skb = build_skb(xdp->data_hard_start, truesize);
 	if (unlikely(!skb))
 		return NULL;
@@ -1844,6 +1913,7 @@ static struct sk_buff *mcevf_build_skb(struct mcevf_ring *rx_ring,
 	__skb_put(skb, xdp->data_end - xdp->data);
 	if (metasize)
 		skb_metadata_set(skb, metasize);
+	/* buffer is used by skb, update page_offset */
 	mcevf_rx_buf_adjust_pg_offset(rx_buf, truesize);
 
 	return skb;
@@ -1949,7 +2019,8 @@ static unsigned int mcevf_get_headlen(unsigned char *data,
 		hdr.network += sizeof(struct udphdr);
 	}
 
-	/* If everything has gone correctly hdr.network should be the
+	/*
+	 * If everything has gone correctly hdr.network should be the
 	 * data section of the packet and will be the end of the header.
 	 * If not then it probably represents the end of the last recognized
 	 * header.
@@ -2009,10 +2080,15 @@ static struct sk_buff *mcevf_construct_skb(struct mcevf_ring *rx_ring,
 		unsigned int truesize = mcevf_rx_pg_size(rx_ring) / 2;
 #endif
 		skb_add_rx_frag(skb, 0, rx_buf->page,
-				rx_buf->page_offset + headlen, size, truesize);
+				rx_buf->page_offset + headlen, size,
+				truesize);
+		/* buffer is used by skb, update page_offset */
 		mcevf_rx_buf_adjust_pg_offset(rx_buf, truesize);
 	} else {
-		/* Data was copied into the skb without attaching a fragment. */
+		/* buffer is unused, reset bias back to rx_buf; data was copied
+		 * onto skb's linear part so there's no need for adjusting
+		 * page offset and we can reuse this buffer as-is
+		 */
 		rx_buf->pagecnt_bias++;
 	}
 
@@ -2046,7 +2122,6 @@ static bool mcevf_page_is_reserved(struct page *page)
  * mcevf_can_reuse_rx_page - Determine if page can be reused for another Rx
  * @rx_buf: buffer containing the page
  * @rx_buf_pgcnt: rx_buf page refcount pre xdp_do_redirect() call
- * @rx_buf_len: length of the receive buffer
  *
  * If page is reusable, we have a green light for calling mcevf_reuse_rx_page,
  * which will assign the current buffer to the buffer that next_to_alloc is
@@ -2077,9 +2152,9 @@ static bool mcevf_can_reuse_rx_page(struct mcevf_rx_buf *rx_buf,
 	 * the pagecnt_bias and page count so that we fully restock the
 	 * number of references the driver holds.
 	 */
-	if (likely(!pagecnt_bias)) {
-		get_page(page);
-		rx_buf->pagecnt_bias = 1;
+	if (unlikely(pagecnt_bias == 1)) {
+		page_ref_add(page, USHRT_MAX - 1);
+		rx_buf->pagecnt_bias = USHRT_MAX;
 	}
 
 	return true;
@@ -2121,7 +2196,7 @@ static void mcevf_reuse_rx_page(struct mcevf_ring *rx_ring,
  * @rx_buf_pgcnt: Rx buffer page count pre xdp_do_redirect()
  *
  * This function will update next_to_clean and then clean up the contents
- * of the rx_buf.It will either recycle the buffer or unmap it and free
+ * of the rx_buf. It will either recycle the buffer or unmap it and free
  * the associated resources.
  */
 static void mcevf_put_rx_buf(struct mcevf_ring *rx_ring,
@@ -2137,11 +2212,12 @@ static void mcevf_put_rx_buf(struct mcevf_ring *rx_ring,
 		/* hand second half of page back to the ring */
 		mcevf_reuse_rx_page(rx_ring, rx_buf);
 	} else {
-		/* Unmap and drain page fragment cache. */
+		/* we are not reusing the buffer so unmap it */
 		dma_unmap_page_attrs(rx_ring->dev, rx_buf->dma,
-				     mcevf_rx_pg_size(rx_ring), DMA_FROM_DEVICE,
-				     MCEVF_RX_DMA_ATTR);
-		__page_frag_cache_drain(rx_buf->page, rx_buf->pagecnt_bias);
+				     mcevf_rx_pg_size(rx_ring),
+				     DMA_FROM_DEVICE, MCEVF_RX_DMA_ATTR);
+		__page_frag_cache_drain(rx_buf->page,
+					rx_buf->pagecnt_bias);
 	}
 
 	/* clear contents of buffer_info */
@@ -2191,6 +2267,7 @@ static void mcevf_receive_skb(struct mcevf_ring *rx_ring,
 	//	__vlan_hwaccel_put_tag(skb, htons(ETH_P_8021Q), vlan_tag);
 	// else if ((features & NETIF_F_HW_VLAN_STAG_RX) && non_zero_vlan)
 	//	__vlan_hwaccel_put_tag(skb, htons(ETH_P_8021AD), vlan_tag);
+
 	napi_gro_receive(&rx_ring->q_vector->napi, skb);
 }
 
@@ -2210,8 +2287,8 @@ int mcevf_clean_rx_irq(struct mcevf_ring *rx_ring, int budget)
 {
 	unsigned int total_rx_bytes = 0, total_rx_pkts = 0;
 	u16 cleaned_count = MCEVF_DESC_UNUSED(rx_ring);
-	bool failure = false;
 	struct xdp_buff xdp;
+	bool failure;
 
 	/* start the loop to process Rx packets bounded by 'budget' */
 	while (likely(total_rx_pkts < (unsigned int)budget)) {
@@ -2250,7 +2327,9 @@ int mcevf_clean_rx_irq(struct mcevf_ring *rx_ring, int budget)
 
 		size = le16_to_cpu(rx_desc->data_len);
 
-		rx_buf = mcevf_get_rx_buf(rx_ring, &skb, size, &rx_buf_pgcnt);
+		rx_buf = mcevf_get_rx_buf(rx_ring, &skb, size,
+					  &rx_buf_pgcnt);
+
 		if (!size) {
 			xdp.data = NULL;
 			xdp.data_end = NULL;
@@ -2307,12 +2386,11 @@ int mcevf_clean_rx_irq(struct mcevf_ring *rx_ring, int budget)
 	}
 
 	/* return up to cleaned_count buffers to hardware */
-	failure = failure || mcevf_alloc_rx_bufs(rx_ring, cleaned_count);
+	failure = mcevf_alloc_rx_bufs(rx_ring, cleaned_count);
 
-	if (rx_ring->ring_stats) {
+	if (rx_ring->ring_stats)
 		mcevf_update_rx_ring_stats(rx_ring, total_rx_pkts,
 					   total_rx_bytes);
-	}
 
 	/* guarantee a trip back through this routine if there was a failure */
 	return failure ? budget : (int)total_rx_pkts;
