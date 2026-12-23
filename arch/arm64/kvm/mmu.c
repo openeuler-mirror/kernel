@@ -1659,6 +1659,18 @@ static int user_mem_abort(struct kvm_vcpu *vcpu, phys_addr_t fault_ipa,
 			return ret;
 	}
 
+	/*
+	 * Guest performs atomic/exclusive operations on memory with unsupported
+	 * attributes (e.g. ld64b/st64b on normal memory when no FEAT_LS64WB)
+	 * and trigger the exception here. Since the memslot is valid, inject
+	 * the fault back to the guest.
+	 */
+	if (esr_fsc_is_excl_atomic_fault(kvm_vcpu_get_esr(vcpu))) {
+		kvm_inject_dabt_excl_atomic(vcpu, kvm_vcpu_get_hfar(vcpu));
+		kvm_release_pfn_clean(pfn);
+		return 1;
+	}
+
 	fault_granule = result ? PAGE_SIZE :
 		1UL << ARM64_HW_PGTABLE_LEVEL_SHIFT(fault_level);
 	write_fault = kvm_is_write_fault(vcpu);
@@ -2050,10 +2062,31 @@ int kvm_handle_guest_abort(struct kvm_vcpu *vcpu)
 	unsigned long shadow_seq = 0;
 	unsigned long walk_seq = 0;
 
+	/* Synchronous External Abort? */
+	if (kvm_vcpu_abt_issea(vcpu)) {
+		/*
+		 * For RAS the host kernel may handle this abort.
+		 * There is no need to pass the error into the guest.
+		 */
+		if (kvm_handle_guest_sea())
+			kvm_inject_vabt(vcpu);
+
+		return 1;
+	}
+
 	fault_status = kvm_vcpu_trap_get_fault_type(vcpu);
 
-	fault_ipa = is_pvm_mode() ? kvm_vcpu_get_hfar(vcpu) :
-				   kvm_vcpu_get_fault_ipa(vcpu);
+	if (is_pvm_mode()) {
+		fault_ipa = kvm_vcpu_get_hfar(vcpu);
+	} else {
+		/*
+		 * The fault IPA should be reliable at this point as we're not
+		 * dealing with an SEA.
+		 */
+		fault_ipa = kvm_vcpu_get_fault_ipa(vcpu);
+		if (KVM_BUG_ON(fault_ipa == INVALID_GPA, vcpu->kvm))
+			return -EFAULT;
+	}
 	ipa = fault_ipa;
 	is_iabt = kvm_vcpu_trap_is_iabt(vcpu);
 
@@ -2086,18 +2119,6 @@ int kvm_handle_guest_abort(struct kvm_vcpu *vcpu)
 		}
 	}
 
-	/* Synchronous External Abort? */
-	if (kvm_vcpu_abt_issea(vcpu)) {
-		/*
-		 * For RAS the host kernel may handle this abort.
-		 * There is no need to pass the error into the guest.
-		 */
-		if (kvm_handle_guest_sea(fault_ipa, kvm_vcpu_get_esr(vcpu)))
-			kvm_inject_vabt(vcpu);
-
-		return 1;
-	}
-
 	trace_kvm_guest_fault(*vcpu_pc(vcpu), kvm_vcpu_get_esr(vcpu),
 			      kvm_vcpu_get_hfar(vcpu), fault_ipa);
 
@@ -2110,7 +2131,9 @@ int kvm_handle_guest_abort(struct kvm_vcpu *vcpu)
 	/* Keep the ordinary stage-2 FSC whitelist. */
 	if (fault_status != ESR_ELx_FSC_FAULT &&
 	    fault_status != ESR_ELx_FSC_PERM &&
-	    fault_status != ESR_ELx_FSC_ACCESS && !pvm_size_fault) {
+	    fault_status != ESR_ELx_FSC_ACCESS &&
+	    !esr_fsc_is_excl_atomic_fault(kvm_vcpu_get_esr(vcpu)) &&
+	    !pvm_size_fault) {
 		kvm_err("Unsupported FSC: EC=%#x xFSC=%#lx ESR_EL2=%#lx\n",
 			kvm_vcpu_trap_get_class(vcpu),
 			(unsigned long)kvm_vcpu_trap_get_fault(vcpu),

@@ -420,12 +420,12 @@ HWCAP2_SME_SF8DP2
 
 HWCAP2_SME_SF8DP4
     Functionality implied by ID_AA64SMFR0_EL1.SF8DP4 == 0b1.
-
 HWCAP3_LS64
-    Functionality implied by ID_AA64ISAR1_EL1.LS64 == 0b0001.
-
-HWCAP3_LS64_V
-    Functionality implied by ID_AA64ISAR1_EL1.LS64 == 0b0010.
+    Functionality implied by ID_AA64ISAR1_EL1.LS64 == 0b0001. Note that
+    the function of instruction ld64b/st64b requires support by CPU, system
+    and target (device) memory location and HWCAP3_LS64 implies the support
+    of CPU. User should only use ld64b/st64b on supported target (device)
+    memory location, otherwise fallback to the non-atomic alternatives.
 
 4. Unused AT_HWCAP bits
 -----------------------
