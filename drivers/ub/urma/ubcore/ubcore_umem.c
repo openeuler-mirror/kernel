@@ -128,8 +128,8 @@ static uint64_t umem_pin_all_pages(struct ubcore_umem *umem, uint64_t npages,
 					page_list);
 		if (pinned < 0) {
 			ubcore_log_err_rl(
-				"Pin pages failed, cur_base: %llx, page_count: %llx, pinned: %d.\n",
-				cur_base, page_count, pinned);
+				"Pin pages failed, npages: %llu, page_offset: %llu, ret: %d.\n",
+				npages, npages - page_count, pinned);
 			return npages - page_count;
 		}
 		cur_base += (uint64_t)pinned * PAGE_SIZE;
