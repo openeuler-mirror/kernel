@@ -21,6 +21,8 @@ config UB_UBUS_BUS
 	default n
 	tristate "UB Bus Driver Modular Section"
 	depends on UB_UBUS
+	depends on UB_UBFI
+	depends on UB_UMMU_CORE
 	help
 	  This option enables the modular part of the UB bus driver,
 	  which works in conjunction with the built-in part to implement

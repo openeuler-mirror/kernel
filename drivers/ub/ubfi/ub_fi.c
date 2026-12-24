@@ -14,7 +14,7 @@
 
 #define ACPI_SIG_UBRT "UBRT" /* UB Root Table */
 #define UBIOS_INFO_TABLE "linux,ubios-information-table"
-#define UBFI_MOD_VERSION "2.0.0"
+#define UBFI_MOD_VERSION "2.0.1"
 
 enum firmware_report_mode firmware_mode = UNKNOWN;
 

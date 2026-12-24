@@ -472,8 +472,9 @@ void ub_init_decoder_usi(struct ub_entity *uent)
 		return;
 	}
 
-	ret = request_irq((unsigned int)irq_num, decoder_event_deal_handle,
-			  IRQF_SHARED, "decoder_event_handle", (void *)uent);
+	ret = request_threaded_irq((unsigned int)irq_num, NULL,
+				   decoder_event_deal_handle, IRQF_SHARED,
+				   "decoder_event_handle", (void *)uent);
 	if (ret) {
 		ub_err(uent, "decoder request_irq failed, ret=%d\n", ret);
 		return;

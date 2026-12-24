@@ -7,6 +7,7 @@ config UB_HISI_UBUS
 	tristate "hisilicon ubus"
 	depends on UB_UBUS_BUS
 	depends on UB_UBUS_USI
+	depends on UB_UBFI
 	default n
 	help
 	  This option enables the modular part of the hisilicon ubus driver.
