@@ -229,8 +229,7 @@ static int uburma_queue_async_cleanup(struct uburma_file *file,
 		 * The work is already pending or running and owns the
 		 * cleanup; never run a synchronous cleanup on top of it.
 		 */
-		uburma_log_warn_rl("cleanup work already pending, file: %p.\n",
-				   file);
+		uburma_log_warn_rl("cleanup work already pending.\n");
 		ret = -EALREADY;
 		goto out_unlock;
 	}
