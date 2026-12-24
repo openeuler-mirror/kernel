@@ -4296,9 +4296,14 @@ void resctrl_offline_cpu(unsigned int cpu)
 		}
 	}
 
+out_unlock:
+	/*
+	 * The L3 overflow handler is not the only one: a mon_capable MBA
+	 * domain also has an mbm_over worker, so re-pin all resources'
+	 * handlers even when L3 monitoring is unavailable.
+	 */
 	resctrl_arch_setup_res_mbm_over_exclude_cpu(cpu);
 
-out_unlock:
 	mutex_unlock(&rdtgroup_mutex);
 }
 
