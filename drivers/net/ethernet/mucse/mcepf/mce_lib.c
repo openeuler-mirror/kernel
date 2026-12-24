@@ -1,13 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0
-/* Copyright (c) 2024-2026 Mucse Corporation. */
-
-#include <asm/unaligned.h>
+/* Copyright(c) 2024 - 2026 Mucse Corporation. */
 
 #include "mce.h"
 #include "mce_base.h"
 #include "mce_irq.h"
 #include "mce_lib.h"
-#include "mce_txrx.h"
 #include "mce_dcb.h"
 #include "mce_dcbnl.h"
 #include "mce_fdir.h"
@@ -31,11 +28,29 @@ void mce_vsi_start_hw_transmit(struct mce_vsi *vsi)
 void mce_vsi_cfg_netdev_tc(struct mce_vsi *vsi, struct mce_dcb *dcb)
 {
 	struct net_device *netdev = vsi->netdev;
+	//struct mce_tc_cfg *tccfg = &(dcb->cur_tccfg);
+	//int i = 0;
 
 	if (!netdev)
 		return;
 
 	netdev_reset_tc(netdev);
+
+	// never setup this, driver do mapping pro to tc
+	/*
+	 * if (tccfg->ntc_cnt) {
+	 * netdev_set_num_tc(netdev, tccfg->ntc_cnt);
+	 *
+	 * for (i = 0; i < MCE_MAX_PRIORITY; i++) {
+	 *	netdev_set_prio_tc_map(netdev, i, tccfg->prio_tc[i]);
+	 * }
+	 *
+	 * for (i = 0; i < tccfg->ntc_cnt; i++) {
+	 *	netdev_set_tc_queue(netdev, i, tccfg->ntc_txq_cunt[i],
+	 *			   tccfg->ntc_txq_base[i]);
+	 * }
+	 * }
+	 */
 
 	mce_vsi_reapply_xps(vsi);
 }
@@ -53,6 +68,32 @@ static void mce_vsi_dcb_all_default(struct mce_vsi *vsi)
 	mce_dcb_pfc_default(&dcb->new_pfccfg);
 }
 
+static void __mce_dcb_set_tools_control(struct mce_pf *pf, bool enable)
+{
+	struct mce_dcb *dcb = pf->dcb;
+
+	if (enable) {
+		set_bit(MCE_FLAG_DCB_TOOLS, dcb->flags);
+		set_bit(MCE_FLAG_PF_DCB_TOOLS, pf->flags);
+		dcb->dcbx_cap = DCB_CAP_DCBX_VER_IEEE |
+				DCB_CAP_DCBX_VER_CEE |
+				DCB_CAP_DCBX_LLD_MANAGED;
+	} else {
+		clear_bit(MCE_FLAG_DCB_TOOLS, dcb->flags);
+		clear_bit(MCE_FLAG_PF_DCB_TOOLS, pf->flags);
+		dcb->dcbx_cap = DCB_CAP_DCBX_VER_IEEE | DCB_CAP_DCBX_HOST;
+	}
+}
+
+void mce_dcb_set_tools_control(struct mce_pf *pf, bool enable)
+{
+	struct mce_dcb *dcb = pf->dcb;
+
+	mutex_lock(&dcb->dcb_mutex);
+	__mce_dcb_set_tools_control(pf, enable);
+	mutex_unlock(&dcb->dcb_mutex);
+}
+
 void mce_vsi_dcb_default(struct mce_vsi *vsi)
 {
 	struct mce_pf *pf = vsi->back;
@@ -65,21 +106,77 @@ void mce_vsi_dcb_default(struct mce_vsi *vsi)
 	for (i = 0; i < MCE_MAX_DSCP; i++)
 		dcb->dscp_map[i] = (i / 8);
 
-	if (test_bit(MCE_FLAG_DCB_TOOLS, dcb->flags)) {
-		dcb->dcbx_cap = DCB_CAP_DCBX_VER_IEEE | DCB_CAP_DCBX_VER_CEE |
-				DCB_CAP_DCBX_LLD_MANAGED;
-	} else {
-		dcb->dcbx_cap = DCB_CAP_DCBX_VER_IEEE |	DCB_CAP_DCBX_HOST |
-				DCB_CAP_DCBX_VER_CEE;
-	}
+	__mce_dcb_set_tools_control(pf,
+				    test_bit(MCE_FLAG_DCB_TOOLS, dcb->flags));
 
 	mce_vsi_dcb_all_default(vsi);
 
-	/* for test */
-	/* Never set up DCB state according to queue count. */
+	// for test
+	//set_bit(MCE_DCB_EN, dcb->flags);
+	/*
+	 * never setup dcb state accroding to queues count ?
+	 */
+	/*
+	 * if (vsi->num_txq >= MCE_MAX_PRIORITY) {
+	 * set_bit(MCE_DCB_EN, dcb->flags);
+	 * mce_dcbnl_set_app(dcb, vsi->netdev);
+	 * } else {
+	 * clear_bit(MCE_DCB_EN, dcb->flags);
+	 * }
+	 */
 
 	mutex_unlock(&dcb->dcb_mutex);
 }
+
+//static void mce_vsi_dcb_check(struct mce_vsi *vsi)
+//{
+//	struct mce_pf *pf = vsi->back;
+//	//struct mce_hw *hw = &(pf->hw);
+//	struct mce_dcb *dcb = pf->dcb;
+//
+//	mutex_lock(&(dcb->dcb_mutex));
+//
+//	//	if (vsi->num_txq >= MCE_MAX_PRIORITY) {
+//	//	//	if (!test_bit(MCE_DCB_EN, dcb->flags)) {
+//	//	//		mce_dcbnl_set_app(dcb, vsi->netdev);
+//	//	//		set_bit(MCE_DCB_EN, dcb->flags);
+//	//	//	}
+//	//
+//	//		if (!test_bit(MCE_PFC_EN, dcb->flags) &&
+//	//		    !test_bit(MCE_ETS_EN, dcb->flags))
+//	//			mce_vsi_dcb_all_default(vsi);
+//	//
+//	//		if (test_bit(MCE_PFC_EN, dcb->flags)) {
+//	//			u16 tmp_cnt = 0;
+//	//
+//	//			tmp_cnt = (u16)DIV_ROUND_UP(vsi->num_txq,
+//	//						    MCE_MAX_QCNT_IN_QG);
+//	//
+//	//			if (tmp_cnt >= MCE_MAX_TC_CNT)
+//	//				dcb->cur_etscfg.ets_cap = MCE_MAX_TC_CNT;
+//	//			else
+//	//				dcb->cur_etscfg.ets_cap = tmp_cnt;
+//	//		}
+//	//
+//	//	} else {
+//	//		if (test_bit(MCE_DCB_EN, dcb->flags))
+//	//			mce_dcbnl_del_app(dcb, vsi->netdev);
+//
+//	/* default close all */
+//	// don't change dcb
+//	//clear_bit(MCE_DCB_EN, dcb->flags);
+//	clear_bit(MCE_ETS_EN, dcb->flags);
+//	clear_bit(MCE_PFC_EN, dcb->flags);
+//	//clear_bit(MCE_DSCP_EN, dcb->flags);
+//
+//	mce_vsi_dcb_all_default(vsi);
+//
+//	//hw->ops->disable_tc(hw);
+//	//hw->ops->set_q_to_tc(hw, dcb);
+//	//}
+//
+//	mutex_unlock(&(dcb->dcb_mutex));
+//}
 
 /**
  * mce_vsi_recfg_qs - Change the number of queues on a VSI
@@ -89,7 +186,7 @@ void mce_vsi_dcb_default(struct mce_vsi *vsi)
  *
  * Only change the number of queues if new_tx, or new_rx is non-0.
  *
- * Returns: 0 on success.
+ * Returns 0 on success.
  */
 int mce_vsi_recfg_qs(struct mce_vsi *vsi, int new_rx, int new_tx)
 {
@@ -120,7 +217,7 @@ int mce_vsi_recfg_qs(struct mce_vsi *vsi, int new_rx, int new_tx)
 
 	mce_vsi_close(vsi);
 	mce_vsi_rebuild(vsi);
-	err = mce_vsi_open(vsi);
+	mce_vsi_open(vsi);
 done:
 	clear_bit(MCE_CFG_BUSY, pf->state);
 	return err;
@@ -129,7 +226,6 @@ done:
 /**
  * mce_vsi_type_str - maps VSI type enum to string equivalents
  * @vsi_type: VSI type enum
- * Returns: The result of the operation.
  */
 const char *mce_vsi_type_str(enum mce_vsi_type vsi_type)
 {
@@ -147,19 +243,20 @@ const char *mce_vsi_type_str(enum mce_vsi_type vsi_type)
  * mce_get_num_local_cpus - Get number of local cpus
  * @dev: pointer to device
  *
- * Return: number of local cpus
+ * Return number of local cpus
  */
 int mce_get_num_local_cpus(struct device *dev)
 {
 	int node = dev_to_node(dev);
 
 	if (node == NUMA_NO_NODE)
-		return cpumask_weight(cpu_online_mask);
+		return (int)cpumask_weight(cpu_online_mask);
 	else
-		return cpumask_weight(cpumask_of_node(node));
+		return (int)cpumask_weight(cpumask_of_node(node));
 }
 
-/* mce_normalize_cpu_count - normalize the cpu count.
+/*
+ * mce_normalize_cpu_count - normalize the cpu count.
  * @num_cpus: number of cpu cores
  *
  * Returns the cpu count limited to a predefined
@@ -183,19 +280,19 @@ int mce_normalize_cpu_count(int num_cpus, struct mce_pf *pf)
 
 static int mce_cpumask_online_nth_cpu(const struct cpumask *mask, u16 q_index)
 {
-	int num_cpus = 0;
-	int nth_cpu = 0;
-	int target;
 	int cpu;
+	int nth_cpu = 0;
+	int num_cpus = 0;
+	int target;
 
 	if (!mask)
-		return nr_cpu_ids;
+		return (int)nr_cpu_ids;
 
 	for_each_cpu_and(cpu, mask, cpu_online_mask)
 		num_cpus++;
 
 	if (!num_cpus)
-		return nr_cpu_ids;
+		return (int)nr_cpu_ids;
 
 	target = q_index % num_cpus;
 
@@ -205,20 +302,20 @@ static int mce_cpumask_online_nth_cpu(const struct cpumask *mask, u16 q_index)
 		nth_cpu++;
 	}
 
-	return nr_cpu_ids;
+	return (int)nr_cpu_ids;
 }
 
 static int mce_cpumask_online_nth_cpu_exclude(const struct cpumask *mask,
 					      const struct cpumask *exclude,
 					      u16 q_index)
 {
-	int num_cpus = 0;
-	int nth_cpu = 0;
-	int target;
 	int cpu;
+	int nth_cpu = 0;
+	int num_cpus = 0;
+	int target;
 
 	if (!mask)
-		return nr_cpu_ids;
+		return (int)nr_cpu_ids;
 
 	for_each_cpu_and(cpu, mask, cpu_online_mask) {
 		if (exclude && cpumask_test_cpu(cpu, exclude))
@@ -227,7 +324,7 @@ static int mce_cpumask_online_nth_cpu_exclude(const struct cpumask *mask,
 	}
 
 	if (!num_cpus)
-		return nr_cpu_ids;
+		return (int)nr_cpu_ids;
 
 	target = q_index % num_cpus;
 
@@ -239,25 +336,26 @@ static int mce_cpumask_online_nth_cpu_exclude(const struct cpumask *mask,
 		nth_cpu++;
 	}
 
-	return nr_cpu_ids;
+	return (int)nr_cpu_ids;
 }
 
 int mce_get_queue_affinity_cpu(struct device *dev, u16 q_index)
 {
-	int numa_cpu_cnt;
-	int node;
 	int cpu;
+	int node;
+	int numa_cpu_cnt;
 
 	if (!dev)
-		return nr_cpu_ids;
+		return (int)nr_cpu_ids;
 
 	node = dev_to_node(dev);
 	if (node != NUMA_NO_NODE) {
-		numa_cpu_cnt = cpumask_weight(cpumask_of_node(node));
+		numa_cpu_cnt = (int)cpumask_weight(cpumask_of_node(node));
 
 		if (q_index < (u16)numa_cpu_cnt) {
 			/* first N rings: bind to NUMA-local CPUs */
-			cpu = mce_cpumask_online_nth_cpu(cpumask_of_node(node), q_index);
+			cpu = mce_cpumask_online_nth_cpu(cpumask_of_node(node),
+							 q_index);
 			if (cpu < nr_cpu_ids)
 				return cpu;
 		} else {
@@ -329,6 +427,9 @@ static void mce_vsi_set_num_qs(struct mce_vsi *vsi)
 	vsi->base_vector = pf->qvec_irq_base;
 
 	if (pf->pcie_irq_mode == MCE_PCIE_IRQ_MODE_MSIX) {
+		/* TODO: vector 0-3: ring 0-3, vector 4/5: rdma
+		 * vector 6: reserved, vector 7: mbx
+		 */
 		/* turn off/on sriov num_msix_cnt must be equal to irq_tracker num */
 		if (pf->irq_tracker->num_entries)
 			pf->num_msix_cnt = pf->irq_tracker->num_entries;
@@ -349,7 +450,7 @@ static void mce_vsi_set_num_qs(struct mce_vsi *vsi)
 		pf->num_msix_cnt, pf->num_mbox_irqs, pf->num_rdma_irqs,
 		q_irq_cnt, vsi->num_q_vectors);
 	/* we always alloc for all queues */
-	/* should update if in soc, should relative with cpus? */
+	// should update if in soc, should relative with cpus?
 	vsi->alloc_txq = pf->max_pf_txqs;
 	vsi->alloc_rxq = pf->max_pf_rxqs;
 	vsi->num_tc_offset = pf->max_pf_txqs / pf->num_max_tc;
@@ -361,7 +462,7 @@ static void mce_vsi_set_num_qs(struct mce_vsi *vsi)
 			min_t(u16, q_irq_cnt, vsi->alloc_txq / pf->num_max_tc);
 	if (!user_changed)
 		vsi->num_txq_real = min_t(u16, vsi->num_txq_real, num_cpus);
-	/* if dcb on */
+	// if dcb on
 	if (test_bit(MCE_DCB_EN, dcb->flags)) {
 		/* maybe reset by tc num todo */
 		vsi->num_txq = vsi->num_txq_real * pf->num_max_tc;
@@ -415,7 +516,6 @@ static void mce_vsi_set_num_qs(struct mce_vsi *vsi)
  *
  * On error: returns error code (negative)
  * On success: returns 0
- * Returns: The result of the operation.
  */
 static int mce_vsi_alloc_arrays(struct mce_vsi *vsi)
 {
@@ -452,18 +552,15 @@ err_rings:
  * mce_msix_clean_rings - MSIX mode Interrupt Handler
  * @irq: interrupt number
  * @data: pointer to a q_vector
- * Returns: The result of the operation.
  */
 static irqreturn_t mce_msix_clean_rings(int __always_unused irq, void *data)
 {
 	struct mce_q_vector *q_vector = data;
 
-#ifndef THREAD_POLL
 	if (!q_vector->tx.ring && !q_vector->rx.ring)
 		return IRQ_HANDLED;
 	q_vector->total_events++;
 	mce_disable_vec_txrxs_irq(q_vector);
-#endif
 	napi_schedule(&q_vector->napi);
 
 	return IRQ_HANDLED;
@@ -473,18 +570,15 @@ static irqreturn_t mce_msix_clean_rings(int __always_unused irq, void *data)
  * mce_intr_clean_rings - MSI/LEGACY mode Interrupt Handler
  * @irq: interrupt number
  * @data: pointer to a q_vector
- * Returns: The result of the operation.
  */
 static irqreturn_t mce_intr_clean_rings(int __always_unused irq, void *data)
 {
 	struct mce_q_vector *q_vector = data;
 
-#ifndef THREAD_POLL
 	if (!q_vector->tx.ring && !q_vector->rx.ring)
 		return IRQ_HANDLED;
 	q_vector->total_events++;
 	mce_disable_vec_txrxs_irq(q_vector);
-#endif
 	napi_schedule(&q_vector->napi);
 	mce_misc_intr(irq, q_vector->vsi->back);
 	return IRQ_HANDLED;
@@ -515,7 +609,6 @@ static int mce_vsi_free_stat_arrays(struct mce_vsi *vsi)
 /**
  * mce_vsi_alloc_stat_arrays - Allocate statistics arrays
  * @vsi: VSI pointer
- * Returns: The result of the operation.
  */
 static int mce_vsi_alloc_stat_arrays(struct mce_vsi *vsi)
 {
@@ -537,10 +630,12 @@ static int mce_vsi_alloc_stat_arrays(struct mce_vsi *vsi)
 	alloc_qps = vsi->alloc_txq;
 
 	vsi_stat->tx_ring_stats = devm_kcalloc(dev, alloc_qps,
-					       sizeof(*vsi_stat->tx_ring_stats), GFP_KERNEL);
+					       sizeof(*vsi_stat->tx_ring_stats),
+						GFP_KERNEL);
 
 	vsi_stat->rx_ring_stats = devm_kcalloc(dev, alloc_qps,
-					       sizeof(*vsi_stat->rx_ring_stats), GFP_KERNEL);
+					       sizeof(*vsi_stat->rx_ring_stats),
+						GFP_KERNEL);
 
 	if (!vsi_stat->tx_ring_stats || !vsi_stat->rx_ring_stats)
 		goto err_alloc;
@@ -564,7 +659,6 @@ err_alloc:
  *
  * void * is being used to keep the functionality generic. This lets us use this
  * function on any array of pointers.
- * Returns: The result of the operation.
  */
 static int mce_get_free_slot(void *array, int size, int curr)
 {
@@ -724,9 +818,9 @@ int mce_get_irq_res(struct mce_pf *pf, struct mce_res_tracker *res, u16 needed,
 
 static int mce_vsi_alloc_q_irq_res(struct mce_vsi *vsi)
 {
+	struct mce_pf *pf = vsi->back;
 	u16 need_cnt = vsi->num_q_vectors;
 	u16 start_id = vsi->base_vector;
-	struct mce_pf *pf = vsi->back;
 	int ret = 0;
 
 	ret = mce_get_irq_res(pf, pf->irq_tracker, need_cnt, start_id);
@@ -738,9 +832,9 @@ static int mce_vsi_alloc_q_irq_res(struct mce_vsi *vsi)
 
 static void mce_vsi_free_q_irq_res(struct mce_vsi *vsi)
 {
+	struct mce_pf *pf = vsi->back;
 	u16 need_cnt = vsi->num_q_vectors;
 	u16 start_id = vsi->base_vector;
-	struct mce_pf *pf = vsi->back;
 	int ret = 0;
 
 	ret = mce_free_irq_res(pf->irq_tracker, need_cnt, start_id);
@@ -783,7 +877,6 @@ static void mce_vsi_clear_rings(struct mce_vsi *vsi)
 /**
  * mce_vsi_alloc_rings - Allocates Tx and Rx rings for the VSI
  * @vsi: VSI which is having rings allocated
- * Returns: The result of the operation.
  */
 static int mce_vsi_alloc_rings(struct mce_vsi *vsi)
 {
@@ -814,9 +907,9 @@ err_out:
  */
 void mce_vsi_free_stats(struct mce_vsi *vsi)
 {
-	struct rtnl_link_stats64 *stats_prev;
 	struct mce_vsi_stats *vsi_stat;
 	struct mce_pf *pf = vsi->back;
+	struct rtnl_link_stats64 *stats_prev;
 	int i;
 
 	stats_prev = &vsi->net_stats_prev;
@@ -845,6 +938,12 @@ void mce_vsi_free_stats(struct mce_vsi *vsi)
 		}
 	}
 	spin_unlock(&vsi->stats_lock);
+	//devm_kfree(mce_pf_to_dev(pf), vsi_stat->tx_ring_stats);
+	//vsi_stat->tx_ring_stats = NULL;
+	//devm_kfree(mce_pf_to_dev(pf), vsi_stat->rx_ring_stats);
+	//vsi_stat->rx_ring_stats = NULL;
+	//devm_kfree(mce_pf_to_dev(pf), vsi_stat);
+	//pf->vsi_stats[vsi->idx] = NULL;
 }
 
 /**
@@ -857,12 +956,12 @@ void mce_vsi_free_stats(struct mce_vsi *vsi)
  */
 static void mce_vsi_map_rings_to_vectors(struct mce_vsi *vsi)
 {
-	u16 q_base = 0, q_id = 0, q_base_dcb_t = 0, q_id_tx = 0;
 	int q_vectors = vsi->num_q_vectors;
 	u16 tx_rings_rem, rx_rings_rem;
+	int v_id;
 	struct mce_pf *pf = vsi->back;
 	struct mce_dcb *dcb = pf->dcb;
-	int v_id;
+	u16 q_base = 0, q_id = 0, q_base_dcb_t = 0, q_id_tx = 0;
 
 	if (vsi->type == MCE_VSI_SWITCHDEV_VF)
 		return;
@@ -880,7 +979,7 @@ static void mce_vsi_map_rings_to_vectors(struct mce_vsi *vsi)
 			(u8)DIV_ROUND_UP(tx_rings_rem, q_vectors - v_id);
 		q_vector->num_ring_tx = tx_rings_per_v;
 		q_vector->tx.ring = NULL;
-		/* if dcb on, consider num_txq_real, to valid idx ring */
+		// if dcb on, consider num_txq_real, to valid idx ring
 		if (test_bit(MCE_DCB_EN, dcb->flags)) {
 			step = pf->max_pf_txqs / pf->num_max_tc;
 
@@ -888,6 +987,7 @@ static void mce_vsi_map_rings_to_vectors(struct mce_vsi *vsi)
 				struct mce_ring *tx_ring =
 					vsi->tx_rings[q_id_tx];
 
+				//printk("dcb remap %d to vector %d\n", q_id_tx, v_id);
 				pf_logd(LOG_VECTOR_ALLOC,
 					"dcb: bind tx-queue:%d to vector %d\n",
 					q_id_tx, v_id);
@@ -964,7 +1064,6 @@ static void mce_vsi_map_rings_to_vectors(struct mce_vsi *vsi)
 /**
  * mce_vsi_alloc_ring_stats - Allocates Tx and Rx ring stats for the VSI
  * @vsi: VSI which is having stats allocated
- * Returns: The result of the operation.
  */
 static int mce_vsi_alloc_ring_stats(struct mce_vsi *vsi)
 {
@@ -1050,7 +1149,7 @@ err_out:
  * This deallocates the VSI's queue resources, removes it from the PF's
  * VSI array if necessary, and deallocates the VSI
  *
- * Returns: 0 on success, negative on failure
+ * Returns 0 on success, negative on failure
  */
 int mce_vsi_clear(struct mce_vsi *vsi)
 {
@@ -1087,12 +1186,12 @@ int mce_vsi_clear(struct mce_vsi *vsi)
 
 static void mce_vsi_cfg_qvec_irq(struct mce_vsi *vsi)
 {
-	struct mce_q_vector *q_vector = NULL;
-	u16 qvec_base = vsi->base_vector;
-	struct mce_ring *tx_ring = NULL;
-	struct mce_ring *rx_ring = NULL;
 	struct mce_pf *pf = vsi->back;
 	struct mce_hw *hw = &pf->hw;
+	struct mce_q_vector *q_vector = NULL;
+	struct mce_ring *tx_ring = NULL;
+	struct mce_ring *rx_ring = NULL;
+	u16 qvec_base = vsi->base_vector;
 	int i = 0, j = 0;
 
 	if (vsi->type == MCE_VSI_SWITCHDEV_VF)
@@ -1109,19 +1208,15 @@ static void mce_vsi_cfg_qvec_irq(struct mce_vsi *vsi)
 		j = q_vector->v_idx;
 
 		mce_rc_for_each_ring(tx_ring, q_vector->tx) {
-			if (!tx_ring)
-				continue;
-
-			hw->ops->cfg_vec2tqirq(hw, tx_ring->q_index + hw->ring_base_addr,
-				(j + qvec_base));
+			hw->ops->cfg_vec2tqirq(hw, tx_ring->q_index +
+					       hw->ring_base_addr,
+					       (j + qvec_base));
 		}
 
 		mce_rc_for_each_ring(rx_ring, q_vector->rx) {
-			if (!rx_ring)
-				continue;
-
-			hw->ops->cfg_vec2rqirq(hw, rx_ring->q_index + hw->ring_base_addr,
-				(j + qvec_base));
+			hw->ops->cfg_vec2rqirq(hw, rx_ring->q_index +
+					       hw->ring_base_addr,
+					       (j + qvec_base));
 		}
 	}
 }
@@ -1129,8 +1224,8 @@ static void mce_vsi_cfg_qvec_irq(struct mce_vsi *vsi)
 struct mce_vsi *mce_vsi_setup(struct mce_pf *pf, enum mce_vsi_type vsi_type)
 {
 	struct device *dev = mce_pf_to_dev(pf);
-	struct mce_hw *hw = &pf->hw;
 	struct mce_vsi *vsi = NULL;
+	struct mce_hw *hw = &pf->hw;
 	int ret = 0;
 
 	vsi = mce_vsi_alloc(pf, vsi_type);
@@ -1139,10 +1234,10 @@ struct mce_vsi *mce_vsi_setup(struct mce_pf *pf, enum mce_vsi_type vsi_type)
 		return NULL;
 	}
 
-	/* we start from down state */
+	// we start from down state
 	set_bit(MCE_VSI_DOWN, vsi->state);
 	vsi->port_info = hw->port_info;
-	/* in default prio 7 is for rdma */
+	// in default prio 7 is for rdma
 	if (pf->m_status == MRDMA_INSMOD)
 		vsi->valid_prio = 0x7f;
 	else
@@ -1165,7 +1260,7 @@ struct mce_vsi *mce_vsi_setup(struct mce_pf *pf, enum mce_vsi_type vsi_type)
 		dev_err(dev, "VSI failed to alloc rings\n");
 		goto unroll_vector_base;
 	}
-	/* should update me later */
+	// should update me later
 	mce_vsi_map_rings_to_vectors(vsi);
 	mce_vsi_cfg_qvec_irq(vsi);
 
@@ -1200,10 +1295,6 @@ void mce_vsi_cfg_frame_size(struct mce_vsi *vsi)
 	if (!vsi->netdev || test_bit(MCE_FLAG_LEGACY_RX, vsi->back->flags)) {
 		vsi->max_frame = MCE_ETH_DFT_FRAME_MAX_LEN;
 		vsi->rx_buf_len = MCE_RXBUF_2048;
-	} else if (mce_rx_page_pool_en && (vsi->netdev->mtu <= ETH_DATA_LEN)) {
-		/* Prefer 1.5K buffers with page_pool to reduce cache pressure. */
-		vsi->max_frame = MCE_RXBUF_1536 - NET_IP_ALIGN;
-		vsi->rx_buf_len = MCE_RXBUF_1536 - NET_IP_ALIGN;
 #if (PAGE_SIZE < 8192)
 	} else if (!MCE_2K_TOO_SMALL_WITH_PADDING &&
 		   (vsi->netdev->mtu <= ETH_DATA_LEN)) {
@@ -1246,7 +1337,6 @@ static void mce_vsi_free_irq(struct mce_vsi *vsi)
 		return;
 
 	vsi->irqs_ready = false;
-	mce_free_cpu_rx_rmap(vsi);
 
 	mce_for_each_q_vector(vsi, i) {
 		u16 vector = i + base;
@@ -1300,7 +1390,6 @@ static void mce_vsi_dis_irq(struct mce_vsi *vsi)
 /**
  * mce_vsi_stop_lan_tx_rings - Disable Tx rings
  * @vsi: the VSI being configured
- * Returns: The result of the operation.
  */
 static int mce_vsi_stop_lan_tx_rings(struct mce_vsi *vsi)
 {
@@ -1309,8 +1398,10 @@ static int mce_vsi_stop_lan_tx_rings(struct mce_vsi *vsi)
 	mce_for_each_txq_new(vsi, q_idx) {
 		if (!vsi->tx_rings[q_idx])
 			continue;
-		if (!vsi->tx_rings[q_idx]->q_vector)
+		if (!vsi->tx_rings[q_idx]->q_vector) {
+			//printk("%s skip tx queue %d\n", __func__, q_idx);
 			continue;
+		}
 
 		mce_stop_tx_ring(vsi->tx_rings[q_idx]);
 	}
@@ -1322,7 +1413,7 @@ static int mce_vsi_stop_lan_tx_rings(struct mce_vsi *vsi)
  * mce_vsi_stop_all_rx_rings - stop/disable all of a VSI's Rx rings
  * @vsi: the VSI whose rings are to be disabled
  *
- * Returns: 0 on success and a negative value on error
+ * Returns 0 on success and a negative value on error
  */
 static int mce_vsi_stop_all_rx_rings(struct mce_vsi *vsi)
 {
@@ -1364,7 +1455,6 @@ static void mce_vsi_napi_disable_all(struct mce_vsi *vsi)
  * @vsi: The VSI being stopped
  *
  * Caller of this function is expected to set the vsi->state MCE_DOWN bit
- * Returns: The result of the operation.
  */
 int mce_down(struct mce_vsi *vsi)
 {
@@ -1378,7 +1468,7 @@ int mce_down(struct mce_vsi *vsi)
 		netif_carrier_off(vsi->netdev);
 		vsi->link = 0;
 	}
-	/* don't stop since rdma may using tx */
+	// don't stop since rdma may using tx
 	mce_vsi_close_hw_transmit(vsi);
 
 	mce_vsi_dis_irq(vsi);
@@ -1399,14 +1489,18 @@ int mce_down(struct mce_vsi *vsi)
 	mce_for_each_txq_new(vsi, i) {
 		if (!vsi->tx_rings[i])
 			continue;
-		if (!vsi->tx_rings[i]->q_vector)
+		if (!vsi->tx_rings[i]->q_vector) {
+			//printk("%s skip tx queue %d\n", __func__, i);
 			continue;
+		}
 		mce_clean_tx_ring(vsi->tx_rings[i]);
 	}
 
 	mce_for_each_rxq_new(vsi, i) {
-		if (!vsi->rx_rings[i]->q_vector)
+		if (!vsi->rx_rings[i]->q_vector) {
+			//printk("%s skip tx queue %d\n", __func__, i);
 			continue;
+		}
 		mce_clean_rx_ring(vsi->rx_rings[i]);
 	}
 
@@ -1425,11 +1519,6 @@ int mce_down(struct mce_vsi *vsi)
  */
 void mce_vsi_close(struct mce_vsi *vsi)
 {
-#ifdef THREAD_POLL
-	vsi->quit_poll_thread = true;
-	usleep_range(20000, 30000);
-	kthread_stop(vsi->mce_poll_thread);
-#endif
 
 	if (!test_and_set_bit(MCE_VSI_DOWN, vsi->state))
 		mce_down(vsi);
@@ -1442,7 +1531,7 @@ void mce_vsi_close(struct mce_vsi *vsi)
  * mce_vsi_release - Delete a VSI and free its resources
  * @vsi: the VSI being removed
  *
- * Returns: 0 on success or < 0 on error
+ * Returns 0 on success or < 0 on error
  */
 int mce_vsi_release(struct mce_vsi *vsi)
 {
@@ -1517,8 +1606,10 @@ void mce_vsi_free_tx_rings(struct mce_vsi *vsi)
 	mce_for_each_txq_new(vsi, i) {
 		if (!vsi->tx_rings[i])
 			continue;
-		if (!vsi->tx_rings[i]->q_vector)
+		if (!vsi->tx_rings[i]->q_vector) {
+			//printk("%s skip tx queue %d\n", __func__, i);
 			continue;
+		}
 		if (vsi->tx_rings[i] && vsi->tx_rings[i]->desc)
 			mce_free_tx_ring(vsi->tx_rings[i]);
 	}
@@ -1563,10 +1654,10 @@ static void mce_vsi_ena_irq(struct mce_vsi *vsi)
 static void mce_tx_dim_work(struct work_struct *work)
 {
 	struct mce_ring_container *rc;
-	struct dim_cq_moder cur_moder;
+	struct dim *dim;
 	struct mce_hw *hw = NULL;
 	struct mce_ring *tx_ring;
-	struct dim *dim;
+	struct dim_cq_moder cur_moder;
 
 	dim = container_of(work, struct dim, work);
 	rc = (struct mce_ring_container *)dim->priv;
@@ -1586,10 +1677,10 @@ static void mce_tx_dim_work(struct work_struct *work)
 static void mce_rx_dim_work(struct work_struct *work)
 {
 	struct mce_ring_container *rc;
-	struct dim_cq_moder cur_moder;
+	struct dim *dim;
 	struct mce_hw *hw = NULL;
 	struct mce_ring *rx_ring;
-	struct dim *dim;
+	struct dim_cq_moder cur_moder;
 
 	dim = container_of(work, struct dim, work);
 	rc = (struct mce_ring_container *)dim->priv;
@@ -1600,9 +1691,9 @@ static void mce_rx_dim_work(struct work_struct *work)
 	mce_rc_for_each_ring(rx_ring, (*rc)) {
 		rx_ring->q_vector->rx.dim_params.frames = cur_moder.pkts;
 #ifdef MCE_RX_WB_COAL
-		/* if open rx aggregate, rx delay should never more than aggregat time */
-		/* 1024 / 100M ~ 10.24us */
-		/* soc can remove this */
+		// if open rx aggregate, rx delay should never more than aggregat time
+		// 1024 / 100M ~ 10.24us
+		// soc can remove this
 		if (cur_moder.usec < 11)
 			cur_moder.usec = 11;
 #endif
@@ -1660,24 +1751,27 @@ static void mce_vsi_napi_enable_all(struct mce_vsi *vsi)
 static void mce_restore_queue_tx_maxrate(struct mce_vsi *vsi)
 {
 	struct mce_hw *hw = &vsi->back->hw;
-	struct mce_ring *ring;
-	struct netdev_queue *queue;
-	int i, queue_index = 0;
+	struct mce_ring *ring = NULL;
+	struct netdev_queue *q;
+	int i, j = 0;
 
 	mce_for_each_txq_new(vsi, i) {
 		ring = vsi->tx_rings[i];
-		if (!ring || !ring->q_vector || !ring->netdev)
+		if (!ring)
+			continue;
+		if (!ring->q_vector)
 			continue;
 
-		queue = netdev_get_tx_queue(ring->netdev, queue_index++);
-		hw->ops->cfg_txring_bw_lmt(ring, queue->tx_maxrate);
+		q = netdev_get_tx_queue(ring->netdev, j);
+		hw->ops->cfg_txring_bw_lmt(ring, q->tx_maxrate);
+		j++;
 	}
 }
 
 static int mce_vsi_update_hw(struct mce_vsi *vsi)
 {
-	struct net_device *netdev = vsi->netdev;
 	struct mce_hw *hw = &vsi->back->hw;
+	struct net_device *netdev = vsi->netdev;
 	netdev_features_t features = netdev->features;
 	struct mce_pf *pf = mce_netdev_to_pf(netdev);
 	struct mce_vf *vf = mce_pf_to_vf(pf);
@@ -1730,7 +1824,7 @@ static int mce_clear_mac_stats(struct mce_vsi *vsi)
  * mce_up_complete - Finish the last steps of bringing up a connection
  * @vsi: The VSI being configured
  *
- * Return: 0 on success and negative value on error
+ * Return 0 on success and negative value on error
  */
 static int mce_up_complete(struct mce_vsi *vsi)
 {
@@ -1760,7 +1854,7 @@ static int mce_up_complete(struct mce_vsi *vsi)
  *
  * Initialization of the VSI
  *
- * Returns: 0 on success, negative value on error
+ * Returns 0 on success, negative value on error
  */
 int mce_vsi_open(struct mce_vsi *vsi)
 {
@@ -1768,6 +1862,12 @@ int mce_vsi_open(struct mce_vsi *vsi)
 	struct mce_pf *pf = vsi->back;
 	struct mce_dcb *dcb = pf->dcb;
 	int err;
+
+	if (vsi->irqs_ready) {
+		netdev_warn(vsi->netdev,
+			    "VSI open requested while interrupts are already requested\n");
+		return -EBUSY;
+	}
 
 	/* allocate descriptors */
 	err = mce_vsi_setup_tx_rings(vsi);
@@ -1781,7 +1881,7 @@ int mce_vsi_open(struct mce_vsi *vsi)
 	err = mce_vsi_cfg(vsi);
 	if (err)
 		goto err_setup_rx;
-	/* setup rx_mode again */
+	// setup rx_mode again
 	vsi->current_netdev_flags = 0;
 	mce_set_rx_mode(vsi->netdev);
 
@@ -1805,6 +1905,8 @@ int mce_vsi_open(struct mce_vsi *vsi)
 	if (err)
 		goto err_set_qs;
 
+	//mce_vsi_dcb_check(vsi);
+
 	err = mce_up_complete(vsi);
 	if (err)
 		goto err_up_complete;
@@ -1827,10 +1929,10 @@ err_setup_tx:
 /**
  * mce_up - Bring the connection back up after being down
  * @vsi: VSI being configured
- * Returns: The result of the operation.
  */
 int mce_up(struct mce_vsi *vsi)
 {
+	// struct mce_pf *pf = vsi->back;
 	int err;
 
 	err = mce_vsi_cfg(vsi);
@@ -1841,7 +1943,7 @@ int mce_up(struct mce_vsi *vsi)
 		return err;
 
 	netif_tx_start_all_queues(vsi->netdev);
-	return err;
+	return 0;
 }
 
 /**
@@ -1919,7 +2021,7 @@ static void mce_reinit_rss_table(struct mce_pf *pf)
  * mce_vsi_rebuild - Rebuild VSI after reset
  * @vsi: VSI to be rebuild
  *
- * Returns: 0 on success and negative value on failure
+ * Returns 0 on success and negative value on failure
  */
 int mce_vsi_rebuild(struct mce_vsi *vsi)
 {
@@ -2073,7 +2175,6 @@ void mce_realloc_and_fill_pfinfo(struct mce_pf *pf, bool sriov_on)
  * @exp: power to be raised to
  *
  * Computes: pow(base, exp), i.e. @base raised to the @exp power
- * Returns: The result of the operation.
  */
 u64 mce_int_pow(u64 base, unsigned int exp)
 {
@@ -2088,24 +2189,6 @@ u64 mce_int_pow(u64 base, unsigned int exp)
 
 	return result;
 }
-
-#ifdef THREAD_POLL
-int mce_poll_thread_handler(void *data)
-{
-	struct mce_vsi *vsi = data;
-	int i;
-
-	mce_vsi_dis_irq(vsi);
-	do {
-		for (i = 0; i < vsi->num_q_vectors; i++)
-			mce_msix_clean_rings(0, vsi->q_vectors[i]);
-
-		usleep_range(1, 4);
-	} while (!kthread_should_stop() && !vsi->quit_poll_thread);
-
-	return 0;
-}
-#endif
 
 bool mce_get_misc_irq_evt(struct mce_hw *hw, enum mce_misc_irq_type type)
 {
@@ -2156,11 +2239,11 @@ u16 mce_calc_mac_hash_val(struct mce_hw *hw, const u8 *addr, bool s_low)
 
 	if (s_low) {
 		shift = hw->uc_mc_hash_ctl.type;
-		hash_v = get_unaligned_be16(&addr[4]) >> shift;
+		hash_v = htons(*((u16 *)&addr[4])) >> shift;
 	} else {
 		shift = 16 - MCE_UC_MC_HASH_BITS_WIDTH -
 			hw->uc_mc_hash_ctl.type;
-		hash_v = get_unaligned_be16(&addr[0]) >> shift;
+		hash_v = htons(*((u16 *)&addr[0])) >> shift;
 	}
 	hash_v &= GENMASK(11, 0);
 	return hash_v;

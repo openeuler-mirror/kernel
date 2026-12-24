@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0
-/* Copyright (c) 2024-2026 Mucse Corporation. */
+/* Copyright(c) 2024 - 2026 Mucse Corporation. */
 
 #include "mce.h"
 #include "mce_base.h"
@@ -35,20 +35,116 @@ static struct mce_pf *mce_sysfs_dev_to_pf(struct device *dev)
 	return mce_netdev_to_pf(netdev);
 }
 
+#define MCE_INTERNAL_CVL_TEMP_SENSOR 0x00
+#define MCE_INTERNAL_CVL_TEMP_SENSOR_FORMAT 0x00
+#define MCE_CHMOD_READ_ONLY 0444
+
+#define MCE_TO_MILLIDEGREE(celsius) ((celsius) * 1000)
+
+static const struct hwmon_channel_info *mce_hwmon_info[] = {
+	HWMON_CHANNEL_INFO(temp, HWMON_T_INPUT | HWMON_T_MAX | HWMON_T_CRIT |
+					 HWMON_T_EMERGENCY),
+	NULL
+};
+
+static int mce_hwmon_read(struct device *dev, enum hwmon_sensor_types type,
+			  u32 attr, int channel, long *val)
+{
+	struct mce_pf *pf = (struct mce_pf *)dev_get_drvdata(dev);
+	struct mce_hw *hw = &pf->hw;
+	signed char data = 0;
+
+	if (type != hwmon_temp)
+		return -EOPNOTSUPP;
+
+	hw->ops->update_fw_stat(hw);
+	data = (signed char)hw->fw_stat.stat1.temp;
+
+	switch (attr) {
+	case hwmon_temp_input:
+		*val = MCE_TO_MILLIDEGREE(data);
+		break;
+	case hwmon_temp_max:
+		*val = MCE_TO_MILLIDEGREE(100);
+		break;
+	case hwmon_temp_crit:
+		*val = MCE_TO_MILLIDEGREE(115);
+		break;
+	case hwmon_temp_emergency:
+		*val = MCE_TO_MILLIDEGREE(120);
+		break;
+	default:
+		dev_warn(dev, "%s unsupported attribute (%d)\n", __func__,
+			 attr);
+		return -EINVAL;
+	}
+
+	return 0;
+}
+
+static umode_t mce_hwmon_is_visible(const void *data,
+				    enum hwmon_sensor_types type, u32 attr,
+				    int channel)
+{
+	if (type != hwmon_temp)
+		return 0;
+
+	switch (attr) {
+	case hwmon_temp_input:
+	case hwmon_temp_crit:
+	case hwmon_temp_max:
+	case hwmon_temp_emergency:
+		return MCE_CHMOD_READ_ONLY;
+	}
+
+	return 0;
+}
+
+static const struct hwmon_ops mce_hwmon_ops = {
+	.is_visible = mce_hwmon_is_visible,
+	.read = mce_hwmon_read,
+};
+
+static const struct hwmon_chip_info mce_chip_info = {
+	.ops = &mce_hwmon_ops,
+	.info = mce_hwmon_info,
+};
+
 static void mce_hwmon_exit(struct mce_pf *pf)
 {
+	if (!pf->hwmon_dev)
+		return;
+
+	hwmon_device_unregister(pf->hwmon_dev);
 }
 
 static int mce_hwmon_init(struct mce_pf *pf)
 {
+	struct device *dev = mce_pf_to_dev(pf);
+	struct device *hdev;
+
+	if (pf->nr_pf != 0)
+		return 0;
+
+	mce_hwmon_exit(pf);
+
+	hdev = hwmon_device_register_with_info(dev, "mce", pf, &mce_chip_info,
+					       NULL);
+	if (IS_ERR(hdev)) {
+		dev_warn(dev,
+			 "hwmon_device_register_with_info returns error (%ld)",
+			 PTR_ERR(hdev));
+		return -EACCES;
+	}
+	pf->hwmon_dev = hdev;
 	return 0;
 }
 
 static ssize_t cdev_name_show(struct device *dev, struct device_attribute *attr,
 			      char *buf)
 {
-	struct mce_pf *pf = mce_sysfs_dev_to_pf(dev);
 	int ret = 0;
+	struct mce_pf *pf = mce_sysfs_dev_to_pf(dev);
 
 	ret += sprintf(buf, "%s", pf->name);
 	buf[ret] = 0;
@@ -71,8 +167,8 @@ static ssize_t nic_prio_show(struct device *dev, struct device_attribute *attr,
 {
 	struct mce_pf *pf = mce_sysfs_dev_to_pf(dev);
 	struct mce_vsi *vsi = mce_get_main_vsi(pf);
-	char string[30];
 	int ret = 0;
+	char string[30];
 
 	to_binary(vsi->valid_prio, string, 8);
 
@@ -84,48 +180,51 @@ static ssize_t nic_prio_store(struct device *dev, struct device_attribute *attr,
 			      const char *buf, size_t count)
 {
 	struct mce_pf *pf = mce_sysfs_dev_to_pf(dev);
-	struct iidc_core_dev_info *cdev_info = pf->cdev_infos;
 	struct mce_vsi *vsi = mce_get_main_vsi(pf);
+	struct iidc_core_dev_info *cdev_info = pf->cdev_infos;
 	struct net_device *netdev;
-	struct iidc_event *event;
 	u16 valid = 0;
+	struct iidc_event *event;
 
 	netdev = mce_get_main_net_dev(pf);
 
+	//if (test_bit(MCE_FLAG_SRIOV_ENA, pf->flags))
+	//	return -EINVAL;
+	/* if sriov on, skip it now */
 	if (kstrtos16(buf, 2, &valid))
 		return -EINVAL;
 	/* should never 0 */
 	if (valid == 0)
 		return -EINVAL;
-	/* if all zero, should return */
+	// if all zero, should return
 	if ((valid & 0xff) == 0)
 		return -EINVAL;
 	if (!cdev_info)
 		return -ENODEV;
-	/* if mrdma driver on, we must reseve prio7 */
+	// if mrdma driver on, we must reseve prio7
 	if (pf->m_status == MRDMA_INSMOD) {
 		if (valid & 0x80) {
-			dev_err(mce_pf_to_dev(pf),
-				"never use prio 7 if MRDMA_INSMOD\n");
+			pr_info("never use prio 7 if MRDMA_INSMOD\n");
 			return -EINVAL;
 		}
 	}
 
 	vsi->valid_prio = valid & 0xff;
-	/* nic valid prio, should mask rdma, not use prio7 */
+	// nic valid prio, should mask rdma, not use prio7
 	cdev_info->valid_prio = (~vsi->valid_prio) & 0x7f;
 
 	mce_force_close_dcb(pf);
 	event = kzalloc(sizeof(*event), GFP_KERNEL);
 
 	set_bit(IIDC_EVENT_PRIO_CHNG, event->type);
+	//set_bit(IIDC_EVENT_AFTER_TC_CHANGE, event->type);
 	mce_send_event_to_auxs(pf, event);
 	kfree(event);
-	/* echo all valid_prio to all vfs */
+	// echo all valid_prio to all vfs
 	mce_recover_dcb(pf);
 	mce_reset_vf(netdev);
 
-	return count;
+	return (ssize_t)count;
 }
 
 static ssize_t rdma_prio_show(struct device *dev, struct device_attribute *attr,
@@ -133,8 +232,8 @@ static ssize_t rdma_prio_show(struct device *dev, struct device_attribute *attr,
 {
 	struct mce_pf *pf = mce_sysfs_dev_to_pf(dev);
 	struct iidc_core_dev_info *cdev_info = pf->cdev_infos;
-	char string[30];
 	int ret = 0;
+	char string[30];
 
 	if (!cdev_info)
 		return -ENODEV;
@@ -153,8 +252,8 @@ static ssize_t rdma_prio_store(struct device *dev,
 	struct iidc_core_dev_info *cdev_info = pf->cdev_infos;
 	struct mce_vsi *vsi = mce_get_main_vsi(pf);
 	struct net_device *netdev;
-	struct iidc_event *event;
 	u16 valid = 0;
+	struct iidc_event *event;
 
 	netdev = mce_get_main_net_dev(pf);
 	if (!cdev_info)
@@ -165,13 +264,12 @@ static ssize_t rdma_prio_store(struct device *dev,
 	if (valid == 0xff)
 		return -EINVAL;
 	if (valid == 0x7f) {
-		dev_err(mce_pf_to_dev(pf), "at least 1 for nic\n");
+		pr_info("at least 1 for nic\n");
 		return -EINVAL;
 	}
 
 	if (valid & 0x80) {
-		dev_err(mce_pf_to_dev(pf),
-			"never use prio 7, reserved for qp1\n");
+		pr_info("never use prio 7, reseved for qp1\n");
 		return -EINVAL;
 	}
 
@@ -179,7 +277,7 @@ static ssize_t rdma_prio_store(struct device *dev,
 
 	vsi->valid_prio = (~cdev_info->valid_prio);
 
-	/* if mrdma insmod, should never use prio7 */
+	// if mrdma insmod, should never use prio7
 	if (pf->m_status == MRDMA_INSMOD)
 		vsi->valid_prio &= 0x7f;
 
@@ -187,12 +285,13 @@ static ssize_t rdma_prio_store(struct device *dev,
 	event = kzalloc(sizeof(*event), GFP_KERNEL);
 
 	set_bit(IIDC_EVENT_PRIO_CHNG, event->type);
+	//set_bit(IIDC_EVENT_AFTER_TC_CHANGE, event->type);
 	mce_send_event_to_auxs(pf, event);
 	kfree(event);
 	mce_recover_dcb(pf);
 	mce_reset_vf(netdev);
 
-	return count;
+	return (ssize_t)count;
 }
 
 static ssize_t rqa_tcpsync_show(struct device *dev,
@@ -202,8 +301,8 @@ static ssize_t rqa_tcpsync_show(struct device *dev,
 	struct mce_hw *hw = &pf->hw;
 	struct mce_vf *vf = NULL;
 	int vfidx = 0, ret = 0;
-	int cnt = 0;
 	int vfnum;
+	int cnt = 0;
 
 	vf = mce_pf_to_vf(pf);
 
@@ -324,22 +423,22 @@ static ssize_t rqa_tcpsync_store(struct device *dev,
 
 	hw->vf.ops->set_vf_rqa_tcp_sync_remapping(hw, vfnum,
 						  &vf->vfinfo[vfnum].tcpsync);
-	return count;
+	return (ssize_t)count;
 }
 
 static void do_pma_rx2tx_loopback(struct mce_hw *hw, int en)
 {
 	if (en) {
 		if (hw->is_sgmii) {
-			/* 0x1f */
+			//0x1f
 			wr32(hw, CESOC_LP_RESET,
 			     MII_LP_RX_TO_TX_FIFO_RESET | PMA_LOOPBACK_RESET);
 
 			wr32(hw, CESOC_LP_EN,
-			     (31 << 16) /* mii loopback rx fifo */
+			     (31 << 16) // mii loopback rx fifo
 				     | MII_RX2TX_EN);
 
-			/* 0x10 */
+			// 0x10
 			wr32(hw, CESOC_LP_RESET,
 			     MII_LP_RX_TO_TX_FIFO_RESET |
 				     PMA_LOOPBACK_RESET_RELEASE);
@@ -371,24 +470,24 @@ static ssize_t pma_rx2tx_loopback_store(struct device *dev,
 	netdev_info(netdev, "%s:%s pma rx2tx loopback:%d\n", __func__,
 		    netdev->name, en);
 
-	return count;
+	return (ssize_t)count;
 }
 
 static void do_pcs_tx2rx_loopback(struct mce_hw *hw, int en)
 {
 	if (en) {
-		/* 0x1f */
+		//0x1f
 		wr32(hw, CESOC_LP_RESET,
 		     MII_LP_RX_TO_TX_FIFO_RESET | PMA_LOOPBACK_RESET);
 
 		if (hw->is_sgmii) {
 			wr32(hw, CESOC_LP_EN, MII_TX2RX_EN);
 		} else {
-			/* 0x1f */
+			// 0x1f
 			wr32(hw, CESOC_LP_EN,
 			     MII_LOOPBACK_RX_USE_TX_CLK | PMA_LOOPBACK_ENABLE);
 		}
-		/* 0x10 */
+		// 0x10
 		wr32(hw, CESOC_LP_RESET,
 		     MII_LP_RX_TO_TX_FIFO_RESET | PMA_LOOPBACK_RESET_RELEASE);
 	} else {
@@ -413,7 +512,7 @@ static ssize_t pcs_tx2rx_loopback_store(struct device *dev,
 	netdev_info(netdev, "%s:%s pcs tx2rx loopback:%d\n", __func__,
 		    netdev->name, en);
 
-	return count;
+	return (ssize_t)count;
 }
 
 static void do_mac_tx2rx_loopback(struct mce_hw *hw, int en)
@@ -436,8 +535,8 @@ static ssize_t mac_tx2rx_loopback_store(struct device *dev,
 					const char *buf, size_t count)
 {
 	struct mce_pf *pf = mce_sysfs_dev_to_pf(dev);
-	struct net_device *netdev = mce_get_main_net_dev(pf);
 	struct mce_hw *hw = &pf->hw;
+	struct net_device *netdev = mce_get_main_net_dev(pf);
 	s32 en = 0;
 
 	if (kstrtos32(buf, 10, &en))
@@ -448,7 +547,7 @@ static ssize_t mac_tx2rx_loopback_store(struct device *dev,
 	netdev_info(netdev, "%s:%s mac tx2rx loopback:%d\n", __func__,
 		    netdev->name, en);
 
-	return count;
+	return (ssize_t)count;
 }
 
 static ssize_t vf_true_promisc_show(struct device *dev,
@@ -494,7 +593,7 @@ static ssize_t vf_true_promisc_store(struct device *dev,
 	vf->vfinfo[vfnum].vf_true_promsic_en = !!set;
 	hw->vf.ops->set_vf_true_promisc(hw, vfnum,
 					vf->vfinfo[vfnum].vf_true_promsic_en);
-	return count;
+	return (ssize_t)count;
 }
 
 static ssize_t rss_mode_order_show(struct device *dev,
@@ -527,7 +626,7 @@ static ssize_t rss_mode_order_store(struct device *dev,
 		clear_bit(MCE_FLAG_PF_RSS_MODE_ORDER, pf->flags);
 	netdev = mce_get_main_net_dev(pf);
 	hw->ops->set_rss_hash(hw, netdev->features);
-	return count;
+	return (ssize_t)count;
 }
 
 #define MCE_SYSFS_RSS_MISC_TYPE_PTP_BIT_MSK BIT(0)
@@ -605,7 +704,7 @@ static ssize_t rss_misc_type_store(struct device *dev,
 		clear_bit(MCE_FLAG_RSS_MISC_TYPE_IPV6_TEID, pf->flags);
 
 	hw->ops->set_rss_hash_type(hw);
-	return count;
+	return (ssize_t)count;
 }
 
 static ssize_t vf_ipv4_addr_show(struct device *dev,
@@ -613,8 +712,8 @@ static ssize_t vf_ipv4_addr_show(struct device *dev,
 {
 	struct mce_pf *pf = mce_sysfs_dev_to_pf(dev);
 	struct mce_hw *hw = &pf->hw;
-	int vfidx, ret = 0;
 	struct mce_vf *vf;
+	int vfidx, ret = 0;
 	char ip_str[16];
 
 	vf = mce_pf_to_vf(pf);
@@ -660,7 +759,7 @@ static ssize_t vf_max_ring_store(struct device *dev,
 	struct mce_pf *pf = mce_sysfs_dev_to_pf(dev);
 	struct net_device *netdev = mce_get_main_net_dev(pf);
 	struct mce_hw *hw = &pf->hw;
-	int ring_cnt, cnt, err;
+	int ring_cnt, ret, err;
 
 	if (test_bit(MCE_FLAG_SRIOV_ENA, pf->flags)) {
 		netdev_err(netdev,
@@ -668,8 +767,8 @@ static ssize_t vf_max_ring_store(struct device *dev,
 		return -EPERM;
 	}
 
-	cnt = sscanf(buf, "%d", &ring_cnt);
-	if (cnt != 1 || ring_cnt == hw->vf_max_ring) {
+	ret = kstrtoint(buf, 10, &ring_cnt);
+	if (ret || ring_cnt == hw->vf_max_ring) {
 		netdev_err(netdev,
 			   "params error or new max ring equal to the previous, do nothing.\n");
 		return -EINVAL;
@@ -684,7 +783,7 @@ static ssize_t vf_max_ring_store(struct device *dev,
 	err = mce_mbx_set_vf_max_queue_cnt(hw, ring_cnt);
 	if (!err)
 		hw->vf.ops->init_vf_pcie_totalvfs(hw, hw->vf_max_ring);
-	return !!err ? err : count;
+	return err ? (ssize_t)err : (ssize_t)count;
 }
 
 static ssize_t pxe_enable_show(struct device *dev,
@@ -696,10 +795,10 @@ static ssize_t pxe_enable_show(struct device *dev,
 
 	hw->ops->update_fw_stat(hw);
 
-	ret += sprintf(buf + ret, "pxe ability:%d, %s, pxe %s\n",
+	ret += sprintf(buf + ret, "pxe ablity:%d, %s, pxe %s\n",
 		       hw->fw_stat.stat0.pxe_ablity,
-		       hw->fw_stat.stat0.pxe_fw_available ?
-			       "pxe firmware available" :
+		       hw->fw_stat.stat0.pxe_fw_availble ?
+			       "pxe firmware availble" :
 			       "no pxe firmware",
 		       hw->fw_stat.stat0.pxe_enabled ? "enabled" : "disabled");
 	return ret;
@@ -711,22 +810,22 @@ static ssize_t pxe_enable_store(struct device *dev,
 {
 	struct mce_pf *pf = mce_sysfs_dev_to_pf(dev);
 	struct net_device *netdev = mce_get_main_net_dev(pf);
-	int enable_pxe = 1, err;
 	struct mce_hw *hw = &pf->hw;
+	int enable_pxe = 1, ret, err;
 
-	if (kstrtoint(buf, 10, &enable_pxe) ||
-	    (enable_pxe != 0 && enable_pxe != 1)) {
-		netdev_err(netdev, "params error: available value: 0 , 1\n");
+	ret = kstrtoint(buf, 10, &enable_pxe);
+	if (ret || (enable_pxe != 0 && enable_pxe != 1)) {
+		netdev_err(netdev, "params error: availble value: 0 , 1\n");
 		return -EINVAL;
 	}
 
-	err = mce_mbx_set_dump(hw, 0x01440000 | (enable_pxe ? 1 : 0));
+	err = mce_mbx_set_dump(hw, 0x01440000 | (!!enable_pxe));
 	if (enable_pxe) {
-		/* wait 4s for pxe bin sync to flash */
+		// wait 4s for pxe bin sync to flash
 		mdelay(3000);
 	}
 
-	return !!err ? err : count;
+	return err ? (ssize_t)err : (ssize_t)count;
 }
 
 static DEVICE_ATTR_RO(cdev_name);
@@ -757,7 +856,7 @@ static struct attribute *vendor_dev_attrs[] = {
 	&dev_attr_rdma_prio.attr,
 	&dev_attr_rqa_tcpsync.attr,
 	&dev_attr_cdev_name.attr,
-	/*  */
+	//
 	&dev_attr_pma_rx2tx_loopback.attr,
 	&dev_attr_pcs_tx2rx_loopback.attr,
 	&dev_attr_mac_tx2rx_loopback.attr,
@@ -785,8 +884,8 @@ void mce_sysfs_exit(struct mce_pf *pf)
 {
 	struct net_device *netdev = mce_get_main_net_dev(pf);
 	struct device *dev = &netdev->dev;
-
 	sysfs_remove_groups(&dev->kobj, attr_grps);
+	// device_remove_groups(dev, attr_grps);
 	mce_hwmon_exit(pf);
 }
 
@@ -803,6 +902,7 @@ int mce_sysfs_init(struct mce_pf *pf)
 	}
 
 	err = sysfs_create_groups(&dev->kobj, attr_grps);
+	// err = device_add_groups(dev, attr_grps);
 	if (err)
 		dev_err(mce_pf_to_dev(pf), "Failed to create sysfs group\n");
 

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0
-/* Copyright (c) 2024-2026 Mucse Corporation. */
+/* Copyright(c) 2024 - 2026 Mucse Corporation. */
 
 #include "../mce.h"
 #include "../mce_base.h"
@@ -41,6 +41,7 @@ void n20_enable_rdma_tc(struct mce_hw *hw,
 	struct mce_ets_cfg *etscfg = &dcb->cur_etscfg;
 	u8 i = 0;
 	u32 val;
+
 	/* setup prio to tc map */
 	for (i = 0; i < IEEE_8021QAZ_MAX_TCS; i++) {
 		val = etscfg->prio_table[i];
@@ -54,7 +55,11 @@ void n20_enable_rdma_tc(struct mce_hw *hw,
 	val |= RDMA_ETS_EN;
 	rdma_wr32(hw, N20_RDMA_DCNQCN_OFF(N20_RDMA_TC_MODE), val);
 
+#if 0
 	/* no need setup this */
+	true_speed = hw->cur_link_speed * 1024 * 128;
+	rdma_wr32(hw, N20_RDMA_DCNQCN_OFF(N20_RDMA_TOTAL_BYTE), true_speed);
+#endif
 }
 
 void n20_disable_tc(struct mce_hw *hw)
@@ -93,9 +98,9 @@ void n20_set_tc_bw_rdma(struct mce_hw *hw,
 {
 	struct mce_ets_cfg *etscfg = NULL;
 	struct mce_tc_cfg *tccfg = NULL;
-	u64 true_speed;
 	u32 val = 0;
 	u8 i = 0;
+	u64 true_speed;
 	u8 tmp;
 
 	etscfg = &dcb->cur_etscfg;
@@ -158,10 +163,10 @@ void n20_set_qg_ctrl(struct mce_hw *hw,
 		     struct mce_dcb *dcb)
 {
 	struct mce_tc_cfg *tccfg = &dcb->cur_tccfg;
-	int qg_base_off = tccfg->qg_base_off;
+	u32 val = 0;
 	u8 i = 0, j = 0;
 	int qg_base = 0;
-	u32 val = 0;
+	int qg_base_off = tccfg->qg_base_off;
 
 	/* first close it */
 	for (i = 0; i < MCE_MAX_QGS; i++)
@@ -198,11 +203,11 @@ void n20_set_qg_rate(struct mce_hw *hw,
 		     struct mce_dcb *dcb)
 {
 	struct mce_tc_cfg *tccfg = &dcb->cur_tccfg;
-	int qg_base_off = tccfg->qg_base_off;
-	u8 i = 0, j = 0;
-	int qg_base = 0;
 	u32 val = 0;
 	u64 tmp = 0;
+	u8 i = 0, j = 0;
+	int qg_base = 0;
+	int qg_base_off = tccfg->qg_base_off;
 
 	for (i = 0; i < MCE_MAX_QGS; i++) {
 		wr32(hw, N20_DMA_TC_QG_BPS_CIR(i), 0);
@@ -237,17 +242,17 @@ void n20_set_qg_rate(struct mce_hw *hw,
 void n20_set_q_to_tc(struct mce_hw *hw,
 		     struct mce_dcb *dcb)
 {
-	struct mce_pf *pf = (struct mce_pf *)(hw->back);
 	struct mce_tc_cfg *tccfg = &dcb->cur_tccfg;
+	struct mce_pf *pf = (struct mce_pf *)(hw->back);
 	struct mce_vsi *vsi = mce_get_main_vsi(pf);
 	struct mce_ring *txq = NULL;
-	u8 i = 0, j = 0, z = 0;
-	u16 qg_base = 0;
-	u16 qg_cnt = 0;
-	u16 ring_base;
 	u32 val = 0;
 	u16 qid = 0;
+	u8 i = 0, j = 0, z = 0;
+	u16 qg_cnt = 0;
+	u16 qg_base = 0;
 	u32 tmp;
+	u16 ring_base;
 	/* for each tc */
 	for (i = 0; i < tccfg->tc_cnt; i++) {
 		qg_cnt = tccfg->tc_qgs[i];
@@ -289,16 +294,17 @@ void n20_clr_q_to_tc(struct mce_hw *hw)
 
 	for (qid = 0; qid < vsi->num_txq; qid++) {
 		txq = vsi->tx_rings[qid];
-
-		/* if ring is used */
-		if (!txq->q_vector)
-			continue;
 		if (!txq) {
 			dev_err(hw->dev,
 				"failed to set queue to tc txq-%u is null\n",
 				qid);
 			continue;
 		}
+
+		/* if ring is used */
+		if (!txq->q_vector)
+			continue;
+
 		val = ring_rd32(txq, N20_DMA_REG_TX_PRIO_LVL);
 		val &= ~F_RING_TC_EN;
 		MODIFY_BITFIELD(val, 0, 8, F_RING_TC_LOC);
@@ -308,16 +314,16 @@ void n20_clr_q_to_tc(struct mce_hw *hw)
 
 void n20_set_dft_fifo_space(struct mce_hw *hw)
 {
-	struct mce_pf *pf = (struct mce_pf *)(hw->back);
 	u32 highline = 0; /* high waterline */
 	u32 downline = 0; /* low waterline */
-	struct mce_dcb *dcb = pf->dcb;
-	struct mce_pfc_cfg *pfccfg = &dcb->cur_pfccfg;
-	u32 head = 0;
 	/* fifo deep = tail - head + 1 */
+	u32 head = 0;
 	u32 tail = 0;
 	u32 val = 0;
 	u8 i = 0;
+	struct mce_pf *pf = (struct mce_pf *)(hw->back);
+	struct mce_dcb *dcb = pf->dcb;
+	struct mce_pfc_cfg *pfccfg = &dcb->cur_pfccfg;
 
 	/* Configure the size of space used for FIFO 0 */
 	val = 0;
@@ -327,9 +333,9 @@ void n20_set_dft_fifo_space(struct mce_hw *hw)
 	MODIFY_BITFIELD(val, tail, 16, 0);
 	wr32(hw, N20_ETH_TXADDR_N_RAM(0), val);
 	if (!test_bit(MCE_FLAG_RX_BUFFER_MANUALLY, pf->flags)) {
-		pfccfg->fifo_head[0] = head;
-		pfccfg->fifo_tail[0] = tail;
-		pfccfg->fifo_depth[0] = tail - head + 1;
+		pfccfg->fifo_head[0] = (int)head;
+		pfccfg->fifo_tail[0] = (int)tail;
+		pfccfg->fifo_depth[0] = (int)(tail - head + 1);
 	}
 	wr32(hw, N20_ETH_RXADDR_N_RAM(0), val);
 
@@ -344,9 +350,9 @@ void n20_set_dft_fifo_space(struct mce_hw *hw)
 
 		if (!test_bit(MCE_FLAG_RX_BUFFER_MANUALLY, pf->flags)) {
 			/* if in manual, keep user setup */
-			pfccfg->fifo_head[i] = head;
-			pfccfg->fifo_tail[i] = tail;
-			pfccfg->fifo_depth[i] = tail - head + 1;
+			pfccfg->fifo_head[i] = (int)head;
+			pfccfg->fifo_tail[i] = (int)tail;
+			pfccfg->fifo_depth[i] = (int)(tail - head + 1);
 		}
 		wr32(hw, N20_ETH_RXADDR_N_RAM(i), val);
 		wr32(hw, N20_ETH_TXADDR_N_RAM(i), val);
@@ -388,14 +394,15 @@ void n20_set_dft_fifo_space(struct mce_hw *hw)
 
 void n20_setup_rx_buffer(struct mce_hw *hw)
 {
+	int i;
+	u32 val, pri2val = 0;
 	struct mce_pf *pf = (struct mce_pf *)hw->back;
 	struct mce_dcb *dcb = pf->dcb;
 	struct mce_pfc_cfg *pfccfg = &dcb->cur_pfccfg;
 	u32 lowfifo = 0, highfifo = 0;
 	u32 highline, downline;
-	u32 val, pri2val = 0;
+	int default_id = 0;
 	int tmp_fifo = 0;
-	int i;
 
 	/* reset rx buffer and pri_map */
 	n20_enable_proc(hw);
@@ -419,8 +426,10 @@ void n20_setup_rx_buffer(struct mce_hw *hw)
 		MODIFY_BITFIELD(val, highline, 16, 16);
 		MODIFY_BITFIELD(val, downline, 16, 0);
 		wr32(hw, N20_ETH_RXFIFO_N_LEAVEL(i), val);
-		if (pfccfg->fifo_depth[i] > tmp_fifo)
+		if (pfccfg->fifo_depth[i] > tmp_fifo) {
 			tmp_fifo = pfccfg->fifo_depth[i];
+			default_id = i;
+		}
 	}
 
 	wr32(hw, N20_ETH_RX_UP2FIFO_MAP, pri2val);
@@ -440,22 +449,22 @@ void n20_setup_rx_buffer(struct mce_hw *hw)
 
 void n20_enable_pfc(struct mce_hw *hw, struct mce_dcb *dcb)
 {
+	struct mce_pfc_cfg *pfccfg = &dcb->cur_pfccfg;
+	struct mce_pf *pf = (struct mce_pf *)hw->back;
+	u32 highline = 0; /* high waterline */
+	u32 downline = 0; /* low waterline */
+	u32 val = 0, dma_pfc = 0;
+	u32 tmp = 0;
+	u32 rdma_en = 0;
+	u32 rem_deep = 0;
+	int fifo_depth[MCE_MAX_PRIORITY];
 	u32 rx_fifo_thresh[N20_FIFO_PROG_CNT] = {
 		0x9a, 0x9a, 0x9a, 0x9a,
 		0x9a, 0x9a, 0x9a, 0x9a
 	};
-	struct mce_pfc_cfg *pfccfg = &dcb->cur_pfccfg;
-	struct mce_pf *pf = (struct mce_pf *)hw->back;
 	u32 paus_tx_cdc_fifo_thresh = 0x100;
-	u32 highline = 0; /* high waterline */
-	u32 downline = 0; /* low waterline */
-	int fifo_depth[MCE_MAX_PRIORITY];
-	u32 val = 0, dma_pfc = 0;
 	u32 prio_fifo[8] = {};
-	u32 rem_deep = 0;
-	u32 rdma_en = 0;
 	u8 fifo_cnt = 0;
-	u32 tmp = 0;
 	u32 val_mac;
 	u8 i = 0;
 
@@ -494,18 +503,18 @@ void n20_enable_pfc(struct mce_hw *hw, struct mce_dcb *dcb)
 			u32 tail = head + deep_per_fifo - 1;
 			u32 value;
 
-			MODIFY_BITFIELD(val, head, 16, 16); /* head */
-			MODIFY_BITFIELD(val, tail, 16, 0);  /* tail */
+			MODIFY_BITFIELD(val, head, 16, 16);
+			MODIFY_BITFIELD(val, tail, 16, 0);
 			if (!test_bit(MCE_FLAG_RX_BUFFER_MANUALLY, pf->flags)) {
 				wr32(hw, N20_ETH_RXADDR_N_RAM(i), val);
-				pfccfg->fifo_head[i] = head;
-				pfccfg->fifo_tail[i] = tail;
-				pfccfg->fifo_depth[i] = deep_per_fifo;
+				pfccfg->fifo_head[i] = (int)head;
+				pfccfg->fifo_tail[i] = (int)tail;
+				pfccfg->fifo_depth[i] = (int)deep_per_fifo;
 			}
-			fifo_depth[i] = deep_per_fifo;
+			fifo_depth[i] = (int)deep_per_fifo;
 			wr32(hw, N20_ETH_TXADDR_N_RAM(i), val);
-				rdma_wr32(hw, N20_RDMA_DCNQCN_OFF(N20_RDMA_FIFO_FULL_TH(i)),
-					  deep_per_fifo / 2);
+			rdma_wr32(hw, N20_RDMA_DCNQCN_OFF(N20_RDMA_FIFO_FULL_TH(i)),
+				  deep_per_fifo / 2);
 
 			value = rd32(hw, N20_PFC_FIFO_DEPTH(i / 2));
 
@@ -543,16 +552,13 @@ void n20_enable_pfc(struct mce_hw *hw, struct mce_dcb *dcb)
 				/* not valid pfc use the last fifo */
 				/* if not en pfc fifo_depth more than tso */
 				prio_fifo[i] = (fifo_cnt - 1);
-			if (fifo_depth[prio_fifo[i]] >
-			    MAX_DMA_NEED_FOR_TSO)
-				dma_pfc |= (0x8 << (4 * i));
+				if (fifo_depth[prio_fifo[i]] > MAX_DMA_NEED_FOR_TSO)
+					dma_pfc |= (0x8 << (4 * i));
 			}
 			MODIFY_BITFIELD(val, prio_fifo[i], 4, (4 * i));
 			MODIFY_BITFIELD(dma_pfc, prio_fifo[i], 3, (4 * i));
 			/* setup for rdma */
-			rdma_wr32(hw,
-				  N20_RDMA_DCNQCN_OFF(N20_RDMA_CFG_PRIO(i)),
-				  prio_fifo[i]);
+			rdma_wr32(hw, N20_RDMA_DCNQCN_OFF(N20_RDMA_CFG_PRIO(i)), prio_fifo[i]);
 		}
 		/* setup for dma */
 		wr32(hw, N20_PFC_FIFO_SELECT, dma_pfc);
@@ -570,7 +576,6 @@ void n20_enable_pfc(struct mce_hw *hw, struct mce_dcb *dcb)
 		for (i = 0; i < fifo_cnt; i++) {
 			u32 deep_per_fifo, head, tail, value;
 
-			/* can do */
 			if (i == (fifo_cnt - 1)) {
 				deep_per_fifo = N20_RESEVER;
 			} else {
@@ -582,19 +587,19 @@ void n20_enable_pfc(struct mce_hw *hw, struct mce_dcb *dcb)
 			head = tmp;
 			tail = head + deep_per_fifo - 1;
 
-			MODIFY_BITFIELD(val, head, 16, 16); /* head */
-			MODIFY_BITFIELD(val, tail, 16, 0);  /* tail */
+			MODIFY_BITFIELD(val, head, 16, 16);
+			MODIFY_BITFIELD(val, tail, 16, 0);
 
 			if (!test_bit(MCE_FLAG_RX_BUFFER_MANUALLY, pf->flags)) {
 				wr32(hw, N20_ETH_RXADDR_N_RAM(i), val);
-				pfccfg->fifo_head[i] = head;
-				pfccfg->fifo_tail[i] = tail;
-				pfccfg->fifo_depth[i] = deep_per_fifo;
+				pfccfg->fifo_head[i] = (int)head;
+				pfccfg->fifo_tail[i] = (int)tail;
+				pfccfg->fifo_depth[i] = (int)deep_per_fifo;
 			}
-			fifo_depth[i] = deep_per_fifo;
+			fifo_depth[i] = (int)deep_per_fifo;
 			wr32(hw, N20_ETH_TXADDR_N_RAM(i), val);
-				rdma_wr32(hw, N20_RDMA_DCNQCN_OFF(N20_RDMA_FIFO_FULL_TH(i)),
-					  deep_per_fifo / 2);
+			rdma_wr32(hw, N20_RDMA_DCNQCN_OFF(N20_RDMA_FIFO_FULL_TH(i)),
+				  deep_per_fifo / 2);
 
 			value = rd32(hw, N20_PFC_FIFO_DEPTH(i / 2));
 
@@ -636,16 +641,13 @@ void n20_enable_pfc(struct mce_hw *hw, struct mce_dcb *dcb)
 				/* not valid pfc use the last fifo */
 				/* if not en pfc fifo_depth more than tso */
 				prio_fifo[i] = (fifo_cnt - 1);
-			if (fifo_depth[prio_fifo[i]] >
-			    MAX_DMA_NEED_FOR_TSO)
-				dma_pfc |= (0x8 << (4 * i));
+				if (fifo_depth[prio_fifo[i]] > MAX_DMA_NEED_FOR_TSO)
+					dma_pfc |= (0x8 << (4 * i));
 			}
 			MODIFY_BITFIELD(val, prio_fifo[i], 4, (4 * i));
 			MODIFY_BITFIELD(dma_pfc, prio_fifo[i], 3, (4 * i));
 			/* setup for rdma */
-			rdma_wr32(hw,
-				  N20_RDMA_DCNQCN_OFF(N20_RDMA_CFG_PRIO(i)),
-				  prio_fifo[i]);
+			rdma_wr32(hw, N20_RDMA_DCNQCN_OFF(N20_RDMA_CFG_PRIO(i)), prio_fifo[i]);
 		}
 		/* setup for dma */
 		wr32(hw, N20_PFC_FIFO_SELECT, dma_pfc);
@@ -663,11 +665,10 @@ void n20_enable_pfc(struct mce_hw *hw, struct mce_dcb *dcb)
 		for (i = 0; i < fifo_cnt; i++) {
 			u32 deep_per_fifo, head, tail, value;
 
-			/* can do */
 			if (i == (fifo_cnt - 1)) {
 				deep_per_fifo = N20_RESEVER;
 			} else {
-				/* we resv one */
+				/* we reserve one */
 				deep_per_fifo = (u32)DIV_ROUND_UP(rem_deep,
 					(fifo_cnt - i - 1));
 			}
@@ -675,18 +676,18 @@ void n20_enable_pfc(struct mce_hw *hw, struct mce_dcb *dcb)
 			head = tmp;
 			tail = head + deep_per_fifo - 1;
 
-			MODIFY_BITFIELD(val, head, 16, 16); /* head */
-			MODIFY_BITFIELD(val, tail, 16, 0);  /* tail */
+			MODIFY_BITFIELD(val, head, 16, 16);
+			MODIFY_BITFIELD(val, tail, 16, 0);
 			if (!test_bit(MCE_FLAG_RX_BUFFER_MANUALLY, pf->flags)) {
 				wr32(hw, N20_ETH_RXADDR_N_RAM(i), val);
-				pfccfg->fifo_head[i] = head;
-				pfccfg->fifo_tail[i] = tail;
-				pfccfg->fifo_depth[i] = deep_per_fifo;
+				pfccfg->fifo_head[i] = (int)head;
+				pfccfg->fifo_tail[i] = (int)tail;
+				pfccfg->fifo_depth[i] = (int)deep_per_fifo;
 			}
-			fifo_depth[i] = deep_per_fifo;
+			fifo_depth[i] = (int)deep_per_fifo;
 			wr32(hw, N20_ETH_TXADDR_N_RAM(i), val);
-				rdma_wr32(hw, N20_RDMA_DCNQCN_OFF(N20_RDMA_FIFO_FULL_TH(i)),
-					  deep_per_fifo / 2);
+			rdma_wr32(hw, N20_RDMA_DCNQCN_OFF(N20_RDMA_FIFO_FULL_TH(i)),
+				  deep_per_fifo / 2);
 
 			value = rd32(hw, N20_PFC_FIFO_DEPTH(i / 2));
 
@@ -726,16 +727,13 @@ void n20_enable_pfc(struct mce_hw *hw, struct mce_dcb *dcb)
 				/* not valid pfc use the last fifo */
 				/* if not en pfc fifo_depth more than tso */
 				prio_fifo[i] = (fifo_cnt - 1);
-			if (fifo_depth[prio_fifo[i]] >
-			    MAX_DMA_NEED_FOR_TSO)
-				dma_pfc |= (0x8 << (4 * i));
+				if (fifo_depth[prio_fifo[i]] > MAX_DMA_NEED_FOR_TSO)
+					dma_pfc |= (0x8 << (4 * i));
 			}
 			MODIFY_BITFIELD(val, prio_fifo[i], 4, (4 * i));
 			MODIFY_BITFIELD(dma_pfc, prio_fifo[i], 3, (4 * i));
 			/* setup for rdma */
-			rdma_wr32(hw,
-				  N20_RDMA_DCNQCN_OFF(N20_RDMA_CFG_PRIO(i)),
-				  prio_fifo[i]);
+			rdma_wr32(hw, N20_RDMA_DCNQCN_OFF(N20_RDMA_CFG_PRIO(i)), prio_fifo[i]);
 		}
 		/* setup for dma */
 		wr32(hw, N20_PFC_FIFO_SELECT, dma_pfc);
@@ -866,7 +864,7 @@ void n20_enable_pfc(struct mce_hw *hw, struct mce_dcb *dcb)
 
 	rdma_wr32(hw, N20_RDMA_DCNQCN_OFF(N20_RDMA_DEADLOCK_VALUE), 100);
 	/* Start transmitting and receiving packets. */
-	/* setup rr for rx ? */
+	/* setup rr for rx */
 	/* update me later */
 	val_mac = rd32(hw, N20_M_CFG);
 
@@ -884,6 +882,7 @@ void n20_enable_pfc(struct mce_hw *hw, struct mce_dcb *dcb)
 
 void n20_disable_pfc(struct mce_hw *hw)
 {
+	u32 val = 0;
 	u32 dflt_thresh[N20_FIFO_PROG_CNT] = {
 		0x100, 0x8, 0x8, 0x8,
 		0x8, 0x8, 0x8, 0x8
@@ -892,7 +891,6 @@ void n20_disable_pfc(struct mce_hw *hw)
 	struct mce_vsi *vsi = mce_get_main_vsi(pf);
 	struct net_device *netdev = vsi->netdev;
 	u32 dflt_tx_cdc_fifo_thresh = 0x100;
-	u32 val = 0;
 	u32 val_mac;
 	u8 i = 0;
 
@@ -993,22 +991,22 @@ void n20_disable_pfc(struct mce_hw *hw)
 void n20_set_q_to_pfc(struct mce_hw *hw,
 		      struct mce_dcb *dcb)
 {
-	struct mce_pf *pf = (struct mce_pf *)(hw->back);
 	struct mce_tc_cfg *tccfg = &dcb->cur_tccfg;
+	struct mce_pf *pf = (struct mce_pf *)(hw->back);
 	struct mce_vsi *vsi = mce_get_main_vsi(pf);
 	struct mce_ring *txq = NULL;
 	int ring_base;
 	u32 val = 0;
 	u16 j = 0;
-	u16 z = 0;
 	u8 i = 0;
+	u16 z = 0;
 
 	/* setup pfc to queue map */
 	if (!tccfg->tc_cnt) {
 		/* if tc is 0; ets not open */
 		for (i = 0; i < MCE_MAX_PRIORITY; i++) {
-			u16 qcnt = tccfg->pfc_txq_count[0][i];
 			u16 base = tccfg->pfc_txq_base[0][i];
+			u16 qcnt = tccfg->pfc_txq_count[0][i];
 
 			for (j = 0; j < qcnt; j++) {
 				if (base + j > vsi->num_txq)
@@ -1032,9 +1030,7 @@ void n20_set_q_to_pfc(struct mce_hw *hw,
 
 				if (!(tccfg->tc_prios_bit[z] & (1 << i)))
 					continue;
-
-				/* if this prio valid in this tc */
-				/* setup it to hw */
+				/* if this prio valid in this tc setup it to hw */
 				for (j = 0; j < qcnt; j++) {
 					if (base + j > vsi->num_txq)
 						break;
@@ -1074,8 +1070,8 @@ void n20_clr_q_to_pfc(struct mce_hw *hw)
 
 void n20_set_dscp(struct mce_hw *hw, struct mce_dcb *dcb)
 {
-	u8 i = 0, j = 0, k = 0;
 	u32 val = 0;
+	u8 i = 0, j = 0, k = 0;
 
 	for (i = 0; i < 8; i++) {
 		val = 0;

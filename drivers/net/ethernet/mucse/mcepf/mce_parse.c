@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0
-/* Copyright (c) 2024-2026 Mucse Corporation. */
+/* Copyright(c) 2024 - 2026 Mucse Corporation. */
 
 #include "mce.h"
 #include "mce_fdir.h"
@@ -8,12 +8,10 @@
 #include "mce_parse.h"
 #include "mce_pattern.h"
 
-#if IS_ENABLED(CONFIG_NET_CLS_FLOWER)
-
 int mce_compose_init_item_type(u8 **compose)
 {
 	*compose =
-		kzalloc(sizeof(sizeof(**compose)) * MCE_FLOW_ITEM_TYPE_MAX_NUM,
+		kzalloc(sizeof(**compose) * MCE_FLOW_ITEM_TYPE_MAX_NUM,
 			GFP_KERNEL);
 	if (!(*compose))
 		return -1;
@@ -62,9 +60,8 @@ mce_parse_get_next_meta(struct mce_tc_flower_fltr *tc_fltr, void *handle,
 
 		fdir_handle = (struct mce_fdir_handle *)handle;
 		meta = &fdir_handle->meta_db[is_tunnel][*meta_num];
-		fd_logd(LOG_FDIR_DEBUG, "module_type:%d meta_num:%d\n",
-			tc_fltr->f_module,
-			 *meta_num);
+		fd_logd(LOG_FDIR_DEBUG, "module_type:%d meta_num:%d\n", tc_fltr->f_module,
+			*meta_num);
 	} else {
 		struct mce_eswitch_handle *eswitch_handle;
 
@@ -144,6 +141,16 @@ int mce_fd_check_params_valid(struct mce_pf *pf,
 	if (ret)
 		return ret;
 
+	if (pf->fdir_mode == MCE_FDIR_EXACT_MACVLAN_MODE ||
+	    pf->fdir_mode == MCE_FDIR_SIGN_MACVLAN_MODE) {
+		if (tc_fltr->parsed_inner) {
+		} else {
+		}
+	} else {
+		if (tc_fltr->parsed_inner) {
+		} else {
+		}
+	}
 	return 0;
 }
 
@@ -158,8 +165,8 @@ int mce_parse_eth(struct mce_tc_flower_fltr *tc_fltr, u32 flags,
 	if (!(flags & MCE_TC_FLWR_FIELD_ETH_TYPE_ID))
 		return -EINVAL;
 
-	meta->hdr.eth_meta.ethtype_id = be16_to_cpu(headers->l2_key.n_proto);
-	meta->mask.eth_meta.ethtype_id = be16_to_cpu(headers->l2_mask.n_proto);
+	meta->hdr.eth_meta.ethtype_id = htons(headers->l2_key.n_proto);
+	meta->mask.eth_meta.ethtype_id = htons(headers->l2_mask.n_proto);
 	fd_logd(LOG_FDIR_DEBUG, "outer start n_proto:0x%x mask:0x%x\n",
 		headers->l2_key.n_proto, headers->l2_mask.n_proto);
 	if (meta->hdr.eth_meta.ethtype_id == ETH_P_IP ||
@@ -173,8 +180,8 @@ int mce_parse_eth(struct mce_tc_flower_fltr *tc_fltr, u32 flags,
 	}
 
 	options |= MCE_OPT_ETHTYPE;
-	fd_logd(LOG_FDIR_DEBUG, "outer end n_proto:0x%x mask:0x%x\n",
-		headers->l2_key.n_proto, headers->l2_mask.n_proto);
+	fd_logd(LOG_FDIR_DEBUG, "outer end n_proto:0x%x mask:0x%x\n", headers->l2_key.n_proto,
+		headers->l2_mask.n_proto);
 	mce_compose_set_item_type(compose, MCE_FLOW_ITEM_TYPE_ETH);
 
 	if (flags & (MCE_TC_FLWR_FIELD_DST_MAC | MCE_TC_FLWR_FIELD_SRC_MAC)) {
@@ -217,13 +224,13 @@ int mce_parse_vlan(struct mce_tc_flower_fltr *tc_fltr, u32 flags,
 	if (!(flags & MCE_TC_FLWR_FIELD_VLAN))
 		return -EINVAL;
 
-	meta->hdr.vlan_meta.vlan_id = be16_to_cpu(headers->vlan_hdr.vlan_id);
-	meta->mask.vlan_meta.vlan_id = VLAN_VID_MASK;
+	meta->hdr.vlan_meta.vlan_id = cpu_to_be16(headers->vlan_hdr.vlan_id);
+	meta->mask.vlan_meta.vlan_id = cpu_to_be16(VLAN_VID_MASK);
 
 	options |= MCE_OPT_VLAN_VID;
 	mce_compose_set_item_type(compose, MCE_FLOW_ITEM_TYPE_VLAN);
-	fd_logd(LOG_FDIR_DEBUG, "vlan_id:0x%x mask:0x%x\n",
-		meta->hdr.vlan_meta.vlan_id, meta->mask.vlan_meta.vlan_id);
+	fd_logd(LOG_FDIR_DEBUG, "vlan_id:0x%x mask:0x%x\n", meta->hdr.vlan_meta.vlan_id,
+		meta->mask.vlan_meta.vlan_id);
 	if (options) {
 		meta->type = MCE_VLAN_META;
 		*inset |= options;
@@ -239,12 +246,12 @@ int mce_parse_enc_eth(struct mce_tc_flower_fltr *tc_fltr, u32 flags,
 	u64 options = 0;
 
 	headers = &tc_fltr->inner_headers;
-	meta->hdr.eth_meta.ethtype_id = be16_to_cpu(headers->l2_key.n_proto);
-	meta->mask.eth_meta.ethtype_id = be16_to_cpu(headers->l2_mask.n_proto);
+	meta->hdr.eth_meta.ethtype_id = headers->l2_key.n_proto;
+	meta->mask.eth_meta.ethtype_id = headers->l2_mask.n_proto;
 
 	/* tunnel packets, outer eth must existed, may ignore eth type */
-	fd_logd(LOG_FDIR_DEBUG, "n_proto:0x%x mask:0x%x\n",
-		headers->l2_key.n_proto, headers->l2_mask.n_proto);
+	fd_logd(LOG_FDIR_DEBUG, "n_proto:0x%x mask:0x%x\n", headers->l2_key.n_proto,
+		headers->l2_mask.n_proto);
 	mce_compose_set_item_type(compose, MCE_FLOW_ITEM_TYPE_ETH);
 
 	/* in tunnel inner mode, no need analyze eth type, return directly*/
@@ -287,15 +294,15 @@ int mce_parse_ip4(struct mce_tc_flower_fltr *tc_fltr, u32 flags,
 {
 	struct mce_tc_flower_lyr_2_4_hdrs *headers;
 	struct mce_tc_l3_hdr *l3_key, *l3_mask;
-	bool is_set = false;
 	u64 options = 0;
+	bool is_set = false;
 
 	headers = is_tunnel ? &tc_fltr->inner_headers : &tc_fltr->outer_headers;
 	l3_key = &headers->l3_key;
 	l3_mask = &headers->l3_mask;
 
-	fd_logd(LOG_FDIR_DEBUG, "n_proto:0x%x mask:0x%x\n",
-		headers->l2_key.n_proto, headers->l2_mask.n_proto);
+	fd_logd(LOG_FDIR_DEBUG, "n_proto:0x%x mask:0x%x\n", headers->l2_key.n_proto,
+		headers->l2_mask.n_proto);
 	if ((headers->l2_key.n_proto & headers->l2_mask.n_proto) !=
 	    htons(ETH_P_IP))
 		return -1;
@@ -305,9 +312,9 @@ int mce_parse_ip4(struct mce_tc_flower_fltr *tc_fltr, u32 flags,
 	    (MCE_TC_FLWR_FIELD_DEST_IPV4 | MCE_TC_FLWR_FIELD_SRC_IPV4)) {
 		if (flags & MCE_TC_FLWR_FIELD_DEST_IPV4) {
 			meta->hdr.ipv4_meta.dst_addr =
-				be32_to_cpu(l3_key->dst_ipv4);
+				cpu_to_be32(l3_key->dst_ipv4);
 			meta->mask.ipv4_meta.dst_addr =
-				be32_to_cpu(l3_mask->dst_ipv4);
+				cpu_to_be32(l3_mask->dst_ipv4);
 			options |= MCE_OPT_IPV4_DIP;
 			fd_logd(LOG_FDIR_DEBUG, "dstaddr:0x%x maskaddr:0x%x\n",
 				meta->hdr.ipv4_meta.dst_addr,
@@ -316,9 +323,9 @@ int mce_parse_ip4(struct mce_tc_flower_fltr *tc_fltr, u32 flags,
 		if (flags & MCE_TC_FLWR_FIELD_SRC_IPV4) {
 			options |= MCE_OPT_IPV4_SIP;
 			meta->hdr.ipv4_meta.src_addr =
-				be32_to_cpu(l3_key->src_ipv4);
+				cpu_to_be32(l3_key->src_ipv4);
 			meta->mask.ipv4_meta.src_addr =
-				be32_to_cpu(l3_mask->src_ipv4);
+				cpu_to_be32(l3_mask->src_ipv4);
 			fd_logd(LOG_FDIR_DEBUG, "srcaddr:0x%x maskaddr:0x%x\n",
 				meta->hdr.ipv4_meta.src_addr,
 				 meta->mask.ipv4_meta.src_addr);
@@ -364,8 +371,7 @@ int mce_parse_ip4(struct mce_tc_flower_fltr *tc_fltr, u32 flags,
 						  MCE_FLOW_ITEM_TYPE_IPV4);
 		mce_compose_set_item_type(compose,
 					  MCE_FLOW_ITEM_TYPE_IPV4_FRAG_EXT);
-		fd_logd(LOG_FDIR_DEBUG, "is_fragment:%d\n",
-			meta->hdr.ipv4_meta.is_frag);
+		fd_logd(LOG_FDIR_DEBUG, "is_fragment:0x%x\n", meta->hdr.ipv4_meta.is_frag);
 	}
 
 	if (options) {
@@ -395,9 +401,9 @@ int mce_parse_enc_ip4(struct mce_tc_flower_fltr *tc_fltr, u32 flags,
 		     MCE_TC_FLWR_FIELD_ENC_DEST_IPV4)) {
 		if (flags & MCE_TC_FLWR_FIELD_ENC_DEST_IPV4) {
 			meta->hdr.ipv4_meta.dst_addr =
-				be32_to_cpu(l3_key->dst_ipv4);
+				cpu_to_be32(l3_key->dst_ipv4);
 			meta->mask.ipv4_meta.dst_addr =
-				be32_to_cpu(l3_mask->dst_ipv4);
+				cpu_to_be32(l3_mask->dst_ipv4);
 			options |= (is_tunnel ? MCE_OPT_OUT_IPV4_DIP :
 						MCE_OPT_IPV4_DIP);
 			fd_logd(LOG_FDIR_DEBUG, "dstaddr:0x%x maskaddr:0x%x\n",
@@ -408,9 +414,9 @@ int mce_parse_enc_ip4(struct mce_tc_flower_fltr *tc_fltr, u32 flags,
 			options |= (is_tunnel ? MCE_OPT_OUT_IPV4_SIP :
 						MCE_OPT_IPV4_SIP);
 			meta->hdr.ipv4_meta.src_addr =
-				be32_to_cpu(l3_key->src_ipv4);
+				cpu_to_be32(l3_key->src_ipv4);
 			meta->mask.ipv4_meta.src_addr =
-				be32_to_cpu(l3_mask->src_ipv4);
+				cpu_to_be32(l3_mask->src_ipv4);
 			fd_logd(LOG_FDIR_DEBUG, "srcaddr:0x%x maskaddr:0x%x\n",
 				meta->hdr.ipv4_meta.src_addr,
 				 meta->mask.ipv4_meta.src_addr);
@@ -461,7 +467,7 @@ int mce_parse_enc_ip4(struct mce_tc_flower_fltr *tc_fltr, u32 flags,
 						  MCE_FLOW_ITEM_TYPE_IPV4);
 		mce_compose_set_item_type(compose,
 					  MCE_FLOW_ITEM_TYPE_IPV4_FRAG_EXT);
-		fd_logd(LOG_FDIR_DEBUG, "is_fragment:%d\n",
+		fd_logd(LOG_FDIR_DEBUG, "is_fragment:0x%x\n",
 			meta->hdr.ipv4_meta.is_frag);
 	}
 
@@ -501,9 +507,9 @@ int mce_parse_ip6(struct mce_tc_flower_fltr *tc_fltr, u32 flags,
 			ip_mask = (const __be32 *)l3_mask->src_ipv6_addr;
 			for (i = 0; i < 4; i++) {
 				ipv6_meta->src_addr[i] =
-					be32_to_cpu(ip_hdr[3 - i]);
+					cpu_to_be32(ip_hdr[3 - i]);
 				ipv6_mask->src_addr[i] =
-					be32_to_cpu(ip_mask[3 - i]);
+					cpu_to_be32(ip_mask[3 - i]);
 				fd_logd(LOG_FDIR_DEBUG,
 					"i:%d srcaddr:0x%x maskaddr:0x%x\n", i,
 				     ipv6_meta->src_addr[i],
@@ -517,9 +523,9 @@ int mce_parse_ip6(struct mce_tc_flower_fltr *tc_fltr, u32 flags,
 			ip_mask = (const __be32 *)l3_mask->dst_ipv6_addr;
 			for (i = 0; i < 4; i++) {
 				ipv6_meta->dst_addr[i] =
-					be32_to_cpu(ip_hdr[3 - i]);
+					cpu_to_be32(ip_hdr[3 - i]);
 				ipv6_mask->dst_addr[i] =
-					be32_to_cpu(ip_mask[3 - i]);
+					cpu_to_be32(ip_mask[3 - i]);
 				fd_logd(LOG_FDIR_DEBUG,
 					"i:%d dstaddr:0x%x maskaddr:0x%x\n", i,
 				     ipv6_meta->dst_addr[i],
@@ -537,8 +543,8 @@ int mce_parse_ip6(struct mce_tc_flower_fltr *tc_fltr, u32 flags,
 					  __MCE_IPV6_HDR_DSCP_MASK;
 			/* tos donnot support mask */
 			ipv6_mask->dscp = 0xff;
-			fd_logd(LOG_FDIR_DEBUG, "dscp:0x%x mask:0x%x\n",
-				ipv6_meta->dscp, ipv6_mask->dscp);
+			fd_logd(LOG_FDIR_DEBUG, "dscp:0x%x mask:0x%x\n", ipv6_meta->dscp,
+				ipv6_mask->dscp);
 			is_set = true;
 		}
 	}
@@ -550,8 +556,8 @@ int mce_parse_ip6(struct mce_tc_flower_fltr *tc_fltr, u32 flags,
 		ipv6_mask->protocol = l3_mask->ip_proto;
 		options |= MCE_OPT_L4_PROTO;
 		is_set = true;
-		fd_logd(LOG_FDIR_DEBUG, "ip_proto:0x%x mask:0x%x\n",
-			ipv6_meta->protocol, ipv6_mask->protocol);
+		fd_logd(LOG_FDIR_DEBUG, "ip_proto:0x%x mask:0x%x\n", ipv6_meta->protocol,
+			ipv6_mask->protocol);
 	}
 
 	if (is_set)
@@ -565,7 +571,7 @@ int mce_parse_ip6(struct mce_tc_flower_fltr *tc_fltr, u32 flags,
 						  MCE_FLOW_ITEM_TYPE_IPV6);
 		mce_compose_set_item_type(compose,
 					  MCE_FLOW_ITEM_TYPE_IPV6_FRAG_EXT);
-		fd_logd(LOG_FDIR_DEBUG, "is_fragment:%d\n", ipv6_meta->is_frag);
+		fd_logd(LOG_FDIR_DEBUG, "is_fragment:0x%x\n", ipv6_meta->is_frag);
 	}
 	if (options) {
 		meta->type = MCE_IPV6_META;
@@ -583,8 +589,8 @@ int mce_parse_enc_ip6(struct mce_tc_flower_fltr *tc_fltr, u32 flags,
 	const __be32 *ip_hdr = NULL, *ip_mask = NULL;
 	struct mce_tc_flower_lyr_2_4_hdrs *headers;
 	struct mce_tc_l3_hdr *l3_key, *l3_mask;
-	bool is_set = false;
 	u64 options = 0;
+	bool is_set = false;
 	int i = 0;
 
 	if (tc_fltr->parsed_inner)
@@ -601,13 +607,12 @@ int mce_parse_enc_ip6(struct mce_tc_flower_fltr *tc_fltr, u32 flags,
 			ip_mask = (const __be32 *)l3_mask->src_ipv6_addr;
 			for (i = 0; i < 4; i++) {
 				ipv6_meta->src_addr[i] =
-					be32_to_cpu(ip_hdr[3 - i]);
+					cpu_to_be32(ip_hdr[3 - i]);
 				ipv6_mask->src_addr[i] =
-					be32_to_cpu(ip_mask[3 - i]);
-				fd_logd(LOG_FDIR_DEBUG,
-					"i:%d srcaddr:0x%x maskaddr:0x%x\n",
-					i, ipv6_meta->src_addr[i],
-					ipv6_mask->src_addr[i]);
+					cpu_to_be32(ip_mask[3 - i]);
+				fd_logd(LOG_FDIR_DEBUG, "i:%d srcaddr:0x%x maskaddr:0x%x\n", i,
+					ipv6_meta->src_addr[i],
+					 ipv6_mask->src_addr[i]);
 			}
 
 			options |= (is_tunnel ? MCE_OPT_OUT_IPV6_SIP :
@@ -618,9 +623,9 @@ int mce_parse_enc_ip6(struct mce_tc_flower_fltr *tc_fltr, u32 flags,
 			ip_mask = (const __be32 *)l3_mask->dst_ipv6_addr;
 			for (i = 0; i < 4; i++) {
 				ipv6_meta->dst_addr[i] =
-					be32_to_cpu(ip_hdr[3 - i]);
+					cpu_to_be32(ip_hdr[3 - i]);
 				ipv6_mask->dst_addr[i] =
-					be32_to_cpu(ip_mask[3 - i]);
+					cpu_to_be32(ip_mask[3 - i]);
 				fd_logd(LOG_FDIR_DEBUG,
 					"%s i:%d dstaddr:0x%x maskaddr:0x%x\n",
 				     __func__, i, ipv6_meta->dst_addr[i],
@@ -638,8 +643,8 @@ int mce_parse_enc_ip6(struct mce_tc_flower_fltr *tc_fltr, u32 flags,
 					  __MCE_IPV6_HDR_DSCP_MASK;
 			/* tos donnot support mask */
 			ipv6_mask->dscp = 0xff;
-			fd_logd(LOG_FDIR_DEBUG, "dscp:0x%x mask:0x%x\n",
-				ipv6_meta->dscp, ipv6_mask->dscp);
+			fd_logd(LOG_FDIR_DEBUG, "dscp:0x%x mask:0x%x\n", ipv6_meta->dscp,
+				ipv6_mask->dscp);
 			is_set = true;
 		}
 	}
@@ -651,8 +656,8 @@ int mce_parse_enc_ip6(struct mce_tc_flower_fltr *tc_fltr, u32 flags,
 		ipv6_mask->protocol = l3_mask->ip_proto;
 		options |= MCE_OPT_L4_PROTO;
 		is_set = true;
-		fd_logd(LOG_FDIR_DEBUG, "ip_proto:0x%x mask:0x%x\n",
-			ipv6_meta->protocol, ipv6_mask->protocol);
+		fd_logd(LOG_FDIR_DEBUG, "ip_proto:0x%x mask:0x%x\n", ipv6_meta->protocol,
+			ipv6_mask->protocol);
 	}
 
 	headers = &tc_fltr->inner_headers;
@@ -672,7 +677,7 @@ int mce_parse_enc_ip6(struct mce_tc_flower_fltr *tc_fltr, u32 flags,
 						  MCE_FLOW_ITEM_TYPE_IPV6);
 		mce_compose_set_item_type(compose,
 					  MCE_FLOW_ITEM_TYPE_IPV6_FRAG_EXT);
-		fd_logd(LOG_FDIR_DEBUG, "is_fragment:%d\n", ipv6_meta->is_frag);
+		fd_logd(LOG_FDIR_DEBUG, "is_fragment:0x%x\n", ipv6_meta->is_frag);
 	}
 	if (options) {
 		meta->type = MCE_IPV6_META;
@@ -705,9 +710,9 @@ int mce_parse_udp(struct mce_tc_flower_fltr *tc_fltr, u32 flags,
 
 		if (flags & MCE_TC_FLWR_FIELD_DEST_L4_PORT) {
 			meta->hdr.udp_meta.dst_port =
-				be16_to_cpu(l4_key->dst_port);
+				cpu_to_be16(l4_key->dst_port);
 			meta->mask.udp_meta.dst_port =
-				be16_to_cpu(l4_mask->dst_port);
+				cpu_to_be16(l4_mask->dst_port);
 			options |= MCE_OPT_UDP_DPORT;
 			fd_logd(LOG_FDIR_DEBUG, "dstport:0x%x maskport:0x%x\n",
 				meta->hdr.udp_meta.dst_port,
@@ -715,9 +720,9 @@ int mce_parse_udp(struct mce_tc_flower_fltr *tc_fltr, u32 flags,
 		}
 		if (flags & MCE_TC_FLWR_FIELD_SRC_L4_PORT) {
 			meta->hdr.udp_meta.src_port =
-				be16_to_cpu(l4_key->src_port);
+				cpu_to_be16(l4_key->src_port);
 			meta->mask.udp_meta.src_port =
-				be16_to_cpu(l4_mask->src_port);
+				cpu_to_be16(l4_mask->src_port);
 			options |= MCE_OPT_UDP_SPORT;
 			fd_logd(LOG_FDIR_DEBUG, "srcport:0x%x maskport:0x%x\n",
 				meta->hdr.udp_meta.src_port,
@@ -740,12 +745,9 @@ int mce_parse_enc_udp(struct mce_tc_flower_fltr *tc_fltr, u32 flags,
 
 	headers = &tc_fltr->outer_headers;
 
-	fd_logd(LOG_FDIR_DEBUG,
-		"ip_proto:0x%x 0x%x tun type:0x%x\n",
-		headers->l3_key.ip_proto,
-		tc_fltr->outer_headers.l3_key.ip_proto,
-		tc_fltr->tunnel_type);
-	/* tunnel default over udp , but nvgre outer ip_proto cannot be udp */
+	fd_logd(LOG_FDIR_DEBUG, "ip_proto:0x%x 0x%x tun type:0x%x\n", headers->l3_key.ip_proto,
+		tc_fltr->outer_headers.l3_key.ip_proto, tc_fltr->tunnel_type);
+	/* tunnrl default over udp , but nvgre outer ip_proto cannot be udp */
 	if (!mce_enc_udp_is_support_proto(tc_fltr))
 		return -EINVAL;
 
@@ -759,9 +761,9 @@ int mce_parse_enc_udp(struct mce_tc_flower_fltr *tc_fltr, u32 flags,
 
 		if (flags & MCE_TC_FLWR_FIELD_ENC_DEST_L4_PORT) {
 			meta->hdr.udp_meta.dst_port =
-				be16_to_cpu(l4_key->dst_port);
+				cpu_to_be16(l4_key->dst_port);
 			meta->mask.udp_meta.dst_port =
-				be16_to_cpu(l4_mask->dst_port);
+				cpu_to_be16(l4_mask->dst_port);
 			options |= (is_tunnel ? MCE_OPT_OUT_L4_DPORT :
 						MCE_OPT_UDP_DPORT);
 			fd_logd(LOG_FDIR_DEBUG, "dstport:0x%x maskport:0x%x\n",
@@ -770,9 +772,9 @@ int mce_parse_enc_udp(struct mce_tc_flower_fltr *tc_fltr, u32 flags,
 		}
 		if (flags & MCE_TC_FLWR_FIELD_ENC_SRC_L4_PORT) {
 			meta->hdr.udp_meta.src_port =
-				be16_to_cpu(l4_key->src_port);
+				cpu_to_be16(l4_key->src_port);
 			meta->mask.udp_meta.src_port =
-				be16_to_cpu(l4_mask->src_port);
+				cpu_to_be16(l4_mask->src_port);
 			options |= (is_tunnel ? MCE_OPT_OUT_L4_SPORT :
 						MCE_OPT_UDP_SPORT);
 			fd_logd(LOG_FDIR_DEBUG, "srcport:0x%x maskport:0x%x\n",
@@ -810,9 +812,9 @@ int mce_parse_tcp(struct mce_tc_flower_fltr *tc_fltr, u32 flags,
 
 		if (flags & MCE_TC_FLWR_FIELD_DEST_L4_PORT) {
 			meta->hdr.tcp_meta.dst_port =
-				be16_to_cpu(l4_key->dst_port);
+				cpu_to_be16(l4_key->dst_port);
 			meta->mask.tcp_meta.dst_port =
-				be16_to_cpu(l4_mask->dst_port);
+				cpu_to_be16(l4_mask->dst_port);
 			options |= MCE_OPT_TCP_DPORT;
 			fd_logd(LOG_FDIR_DEBUG, "dstport:0x%x maskport:0x%x\n",
 				meta->hdr.tcp_meta.dst_port,
@@ -820,9 +822,9 @@ int mce_parse_tcp(struct mce_tc_flower_fltr *tc_fltr, u32 flags,
 		}
 		if (flags & MCE_TC_FLWR_FIELD_SRC_L4_PORT) {
 			meta->hdr.tcp_meta.src_port =
-				be16_to_cpu(l4_key->src_port);
+				cpu_to_be16(l4_key->src_port);
 			meta->mask.tcp_meta.src_port =
-				be16_to_cpu(l4_mask->src_port);
+				cpu_to_be16(l4_mask->src_port);
 			options |= MCE_OPT_TCP_SPORT;
 			fd_logd(LOG_FDIR_DEBUG, "srcport:0x%x maskport:0x%x\n",
 				meta->hdr.tcp_meta.src_port,
@@ -859,9 +861,9 @@ int mce_parse_sctp(struct mce_tc_flower_fltr *tc_fltr, u32 flags,
 
 		if (flags & MCE_TC_FLWR_FIELD_DEST_L4_PORT) {
 			meta->hdr.sctp_meta.dst_port =
-				be16_to_cpu(l4_key->dst_port);
+				cpu_to_be16(l4_key->dst_port);
 			meta->mask.sctp_meta.dst_port =
-				be16_to_cpu(l4_mask->dst_port);
+				cpu_to_be16(l4_mask->dst_port);
 			options |= MCE_OPT_SCTP_DPORT;
 			fd_logd(LOG_FDIR_DEBUG, "dstport:0x%x maskport:0x%x\n",
 				meta->hdr.sctp_meta.dst_port,
@@ -869,9 +871,9 @@ int mce_parse_sctp(struct mce_tc_flower_fltr *tc_fltr, u32 flags,
 		}
 		if (flags & MCE_TC_FLWR_FIELD_SRC_L4_PORT) {
 			meta->hdr.sctp_meta.src_port =
-				be16_to_cpu(l4_key->src_port);
+				cpu_to_be16(l4_key->src_port);
 			meta->mask.sctp_meta.src_port =
-				be16_to_cpu(l4_mask->src_port);
+				cpu_to_be16(l4_mask->src_port);
 			options |= MCE_OPT_SCTP_SPORT;
 			fd_logd(LOG_FDIR_DEBUG, "srcport:0x%x maskport:0x%x\n",
 				meta->hdr.sctp_meta.src_port,
@@ -896,11 +898,11 @@ int mce_parse_vxlan(struct mce_tc_flower_fltr *tc_fltr, u32 flags,
 		mce_compose_set_item_type(compose, MCE_FLOW_ITEM_TYPE_VXLAN);
 		return -1;
 	}
-	tenant_id = be32_to_cpu(tc_fltr->tenant_id) & 0x00ffffff;
+	tenant_id = be32_to_cpu(tc_fltr->tenant_id & 0xffffff00);
 	meta->hdr.vxlan_meta.vni = tenant_id;
-	meta->mask.vxlan_meta.vni = 0x00ffffff;
-	fd_logd(LOG_FDIR_DEBUG, "vni:0x%x mask:0x%x\n",
-		meta->hdr.vxlan_meta.vni, meta->mask.vxlan_meta.vni);
+	meta->mask.vxlan_meta.vni = be32_to_cpu(0xffffff00);
+	fd_logd(LOG_FDIR_DEBUG, "vni:0x%x mask:0x%x\n", meta->hdr.vxlan_meta.vni,
+		meta->mask.vxlan_meta.vni);
 	options |= MCE_OPT_VXLAN_VNI;
 	mce_compose_set_item_type(compose, MCE_FLOW_ITEM_TYPE_VXLAN);
 
@@ -922,11 +924,11 @@ int mce_parse_geneve(struct mce_tc_flower_fltr *tc_fltr, u32 flags,
 		mce_compose_set_item_type(compose, MCE_FLOW_ITEM_TYPE_GENEVE);
 		return -1;
 	}
-	tenant_id = be32_to_cpu(tc_fltr->tenant_id) & 0x00ffffff;
+	tenant_id = be32_to_cpu(tc_fltr->tenant_id & 0xffffff00);
 	meta->hdr.geneve_meta.vni = tenant_id;
-	meta->mask.geneve_meta.vni = 0x00ffffff;
-	fd_logd(LOG_FDIR_DEBUG, "vni:0x%x mask:0x%x\n",
-		meta->hdr.geneve_meta.vni, meta->mask.geneve_meta.vni);
+	meta->mask.geneve_meta.vni = be32_to_cpu(0xffffff00);
+	fd_logd(LOG_FDIR_DEBUG, "vni:0x%x mask:0x%x\n", meta->hdr.geneve_meta.vni,
+		meta->mask.geneve_meta.vni);
 	options |= MCE_OPT_GENEVE_VNI;
 	mce_compose_set_item_type(compose, MCE_FLOW_ITEM_TYPE_GENEVE);
 
@@ -947,11 +949,10 @@ int mce_parse_nvgre(struct mce_tc_flower_fltr *tc_fltr, u32 flags,
 		mce_compose_set_item_type(compose, MCE_FLOW_ITEM_TYPE_NVGRE);
 		return -1;
 	}
-	meta->hdr.nvgre_meta.key =
-		be32_to_cpu(tc_fltr->tenant_id) & 0x00ffffff;
-	meta->mask.nvgre_meta.key = 0x00ffffff;
-	fd_logd(LOG_FDIR_DEBUG, "vni:0x%x mask:0x%x\n",
-		meta->hdr.nvgre_meta.key, meta->mask.nvgre_meta.key);
+	meta->hdr.nvgre_meta.key = be32_to_cpu(tc_fltr->tenant_id & 0xffffff00);
+	meta->mask.nvgre_meta.key = be32_to_cpu(0xffffff00);
+	fd_logd(LOG_FDIR_DEBUG, "vni:0x%x mask:0x%x\n", meta->hdr.nvgre_meta.key,
+		meta->mask.nvgre_meta.key);
 	options |= MCE_OPT_NVGRE_TNI;
 	mce_compose_set_item_type(compose, MCE_FLOW_ITEM_TYPE_NVGRE);
 
@@ -973,9 +974,9 @@ int mce_parse_gtpc(struct mce_tc_flower_fltr *tc_fltr, u32 flags,
 		return -1;
 	}
 	meta->hdr.gtp_meta.teid = be32_to_cpu(tc_fltr->tenant_id);
-	meta->mask.gtp_meta.teid = 0xffffffff;
-	fd_logd(LOG_FDIR_DEBUG, "vni:0x%x mask:0x%x\n",
-		meta->hdr.gtp_meta.teid, meta->mask.gtp_meta.teid);
+	meta->mask.gtp_meta.teid = be32_to_cpu(0xffffffff);
+	fd_logd(LOG_FDIR_DEBUG, "vni:0x%x mask:0x%x\n", meta->hdr.gtp_meta.teid,
+		meta->mask.gtp_meta.teid);
 	options |= MCE_OPT_GTP_C_TEID;
 	mce_compose_set_item_type(compose, MCE_FLOW_ITEM_TYPE_GTPC);
 
@@ -997,9 +998,9 @@ int mce_parse_gtpu(struct mce_tc_flower_fltr *tc_fltr, u32 flags,
 		return -1;
 	}
 	meta->hdr.gtp_meta.teid = be32_to_cpu(tc_fltr->tenant_id);
-	meta->mask.gtp_meta.teid = 0xffffffff;
-	fd_logd(LOG_FDIR_DEBUG, "vni:0x%x mask:0x%x\n",
-		meta->hdr.gtp_meta.teid, meta->mask.gtp_meta.teid);
+	meta->mask.gtp_meta.teid = be32_to_cpu(0xffffffff);
+	fd_logd(LOG_FDIR_DEBUG, "vni:0x%x mask:0x%x\n", meta->hdr.gtp_meta.teid,
+		meta->mask.gtp_meta.teid);
 	options |= MCE_OPT_GTP_U_TEID;
 	mce_compose_set_item_type(compose, MCE_FLOW_ITEM_TYPE_GTPU);
 
@@ -1022,9 +1023,9 @@ int mce_parse_esp(struct mce_tc_flower_fltr *tc_fltr, u32 flags,
 
 	headers = is_tunnel ? &tc_fltr->inner_headers : &tc_fltr->outer_headers;
 	meta->hdr.esp_meta.spi = be32_to_cpu(headers->ipsec_hdr.spi);
-	meta->mask.esp_meta.spi = 0xffffffff;
-	fd_logd(LOG_FDIR_DEBUG, "spi:0x%x mask:0x%x\n",
-		meta->hdr.esp_meta.spi, meta->mask.esp_meta.spi);
+	meta->mask.esp_meta.spi = be32_to_cpu(0xffffffff);
+	fd_logd(LOG_FDIR_DEBUG, "spi:0x%x mask:0x%x\n", meta->hdr.esp_meta.spi,
+		meta->mask.esp_meta.spi);
 	mce_compose_set_item_type(compose, MCE_FLOW_ITEM_TYPE_ESP);
 	/* esp in tunnel, need ignore esp spi */
 	if (!is_tunnel)
@@ -1037,13 +1038,12 @@ int mce_parse_esp(struct mce_tc_flower_fltr *tc_fltr, u32 flags,
 int mce_parse_arfs_eth(struct mce_lkup_meta *meta, const struct flow_keys *fk,
 		       u64 *inset, u8 *compose)
 {
-	meta->hdr.eth_meta.ethtype_id = be16_to_cpu(fk->basic.n_proto);
-	meta->mask.eth_meta.ethtype_id = 0xffff;
-	fd_logd(LOG_FDIR_DEBUG, "ethtype:0x%x mask:0x%x\n",
-		meta->hdr.eth_meta.ethtype_id, meta->mask.eth_meta.ethtype_id);
+	meta->hdr.eth_meta.ethtype_id = htons(fk->basic.n_proto);
+	meta->mask.eth_meta.ethtype_id = htons(0xffff);
+
 	mce_compose_set_item_type(compose, MCE_FLOW_ITEM_TYPE_ETH);
 	meta->type = MCE_ETH_META;
-	*inset |= MCE_OPT_ETHTYPE;
+	*inset |= MCE_OPT_ETHTYPE | MCE_OPT_DMAC;
 
 	return 0;
 }
@@ -1051,20 +1051,14 @@ int mce_parse_arfs_eth(struct mce_lkup_meta *meta, const struct flow_keys *fk,
 int mce_parse_arfs_ip4(struct mce_lkup_meta *meta, const struct flow_keys *fk,
 		       u64 *inset, u8 *compose)
 {
-	if (fk->basic.n_proto != htons(ETH_P_IP))
+	if (htons(fk->basic.n_proto) != ETH_P_IP)
 		return -1;
 
-	meta->hdr.ipv4_meta.dst_addr = be32_to_cpu(fk->addrs.v4addrs.dst);
+	meta->hdr.ipv4_meta.dst_addr = cpu_to_be32(fk->addrs.v4addrs.dst);
 	meta->mask.ipv4_meta.dst_addr = (u32)-1;
-	meta->hdr.ipv4_meta.src_addr = be32_to_cpu(fk->addrs.v4addrs.src);
+	meta->hdr.ipv4_meta.src_addr = cpu_to_be32(fk->addrs.v4addrs.src);
 	meta->mask.ipv4_meta.src_addr = (u32)-1;
-	meta->hdr.ipv4_meta.protocol = fk->basic.ip_proto;
-	meta->mask.ipv4_meta.protocol = 0xff;
-	fd_logd(LOG_FDIR_DEBUG,
-		"ipv4:dst 0x%x mask:0x%x src 0x%x mask:0x%x protocol:0x%x\n",
-		meta->hdr.ipv4_meta.dst_addr, meta->mask.ipv4_meta.dst_addr,
-		meta->hdr.ipv4_meta.src_addr, meta->mask.ipv4_meta.src_addr,
-		meta->hdr.ipv4_meta.protocol);
+
 	mce_compose_set_item_type(compose, MCE_FLOW_ITEM_TYPE_IPV4);
 	meta->type = MCE_IPV4_META;
 	*inset |= MCE_OPT_L4_PROTO | MCE_OPT_IPV4_SIP | MCE_OPT_IPV4_DIP;
@@ -1076,31 +1070,17 @@ int mce_parse_arfs_ip6(struct mce_lkup_meta *meta, const struct flow_keys *fk,
 {
 	struct mce_ipv6_meta *ipv6_meta = &meta->hdr.ipv6_meta;
 	struct mce_ipv6_meta *ipv6_mask = &meta->mask.ipv6_meta;
-	const __be32 *ip_hdr;
-	int i;
 
-	if (fk->basic.n_proto != htons(ETH_P_IPV6))
+	if (htons(fk->basic.n_proto) != ETH_P_IPV6)
 		return -1;
 
-	ip_hdr = (const __be32 *)&fk->addrs.v6addrs.src;
-	for (i = 0; i < 4; i++) {
-		ipv6_meta->src_addr[i] = be32_to_cpu(ip_hdr[3 - i]);
-		ipv6_mask->src_addr[i] = (u32)-1;
-	}
+	memcpy(ipv6_meta->src_addr, &fk->addrs.v6addrs.src,
+	       sizeof(struct in6_addr));
+	memset(ipv6_mask->src_addr, 0xff, sizeof(struct in6_addr));
+	memcpy(ipv6_meta->dst_addr, &fk->addrs.v6addrs.dst,
+	       sizeof(struct in6_addr));
+	memset(ipv6_mask->dst_addr, 0xff, sizeof(struct in6_addr));
 
-	ip_hdr = (const __be32 *)&fk->addrs.v6addrs.dst;
-	for (i = 0; i < 4; i++) {
-		ipv6_meta->dst_addr[i] = be32_to_cpu(ip_hdr[3 - i]);
-		ipv6_mask->dst_addr[i] = (u32)-1;
-	}
-	ipv6_meta->protocol = fk->basic.ip_proto;
-	ipv6_mask->protocol = 0xff;
-	fd_logd(LOG_FDIR_DEBUG,
-		"ipv6:dst 0x%lx mask:0x%lx src 0x%lx mask:0x%lx protocol:0x%x\n",
-		*(unsigned long *)ipv6_meta->dst_addr,
-		*(unsigned long *)ipv6_mask->dst_addr,
-		*(unsigned long *)ipv6_meta->src_addr,
-		*(unsigned long *)ipv6_mask->src_addr, ipv6_meta->protocol);
 	mce_compose_set_item_type(compose, MCE_FLOW_ITEM_TYPE_IPV6);
 	meta->type = MCE_IPV6_META;
 	*inset |= MCE_OPT_L4_PROTO | MCE_OPT_IPV6_SIP | MCE_OPT_IPV6_DIP;
@@ -1113,13 +1093,11 @@ int mce_parse_arfs_udp(struct mce_lkup_meta *meta, const struct flow_keys *fk,
 	if (fk->basic.ip_proto != IPPROTO_UDP)
 		return -1;
 
-	meta->hdr.udp_meta.dst_port = be16_to_cpu(fk->ports.dst);
+	meta->hdr.udp_meta.dst_port = fk->ports.dst;
 	meta->mask.udp_meta.dst_port = 0xffff;
-	meta->hdr.udp_meta.src_port = be16_to_cpu(fk->ports.src);
+	meta->hdr.udp_meta.src_port = fk->ports.src;
 	meta->mask.udp_meta.src_port = 0xffff;
-	fd_logd(LOG_FDIR_DEBUG, "udp:dst:0x%x mask:0x%x src:0x%x mask:0x%x\n",
-		meta->hdr.udp_meta.dst_port, meta->mask.udp_meta.dst_port,
-		meta->hdr.udp_meta.src_port, meta->mask.udp_meta.src_port);
+
 	mce_compose_set_item_type(compose, MCE_FLOW_ITEM_TYPE_UDP);
 	meta->type = MCE_UDP_META;
 	*inset |= MCE_OPT_UDP_DPORT | MCE_OPT_UDP_SPORT;
@@ -1132,16 +1110,13 @@ int mce_parse_arfs_tcp(struct mce_lkup_meta *meta, const struct flow_keys *fk,
 	if (fk->basic.ip_proto != IPPROTO_TCP)
 		return -1;
 
-	meta->hdr.tcp_meta.dst_port = be16_to_cpu(fk->ports.dst);
+	meta->hdr.tcp_meta.dst_port = fk->ports.dst;
 	meta->mask.tcp_meta.dst_port = 0xffff;
-	meta->hdr.tcp_meta.src_port = be16_to_cpu(fk->ports.src);
+	meta->hdr.tcp_meta.src_port = fk->ports.src;
 	meta->mask.tcp_meta.src_port = 0xffff;
-	fd_logd(LOG_FDIR_DEBUG, "tcp:dst:0x%x mask:0x%x src:0x%x mask:0x%x\n",
-		meta->hdr.tcp_meta.dst_port, meta->mask.tcp_meta.dst_port,
-		meta->hdr.tcp_meta.src_port, meta->mask.tcp_meta.src_port);
+
 	mce_compose_set_item_type(compose, MCE_FLOW_ITEM_TYPE_TCP);
 	meta->type = MCE_TCP_META;
 	*inset |= MCE_OPT_TCP_DPORT | MCE_OPT_TCP_SPORT;
 	return 0;
 }
-#endif /* CONFIG_NET_CLS_FLOWER */

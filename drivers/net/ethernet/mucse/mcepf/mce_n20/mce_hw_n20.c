@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0
-/* Copyright (c) 2024-2026 Mucse Corporation. */
+/* Copyright(c) 2024 - 2026 Mucse Corporation. */
 
 #include <linux/pci.h>
 #include <linux/device.h>
@@ -15,11 +15,12 @@
 #include "mce_hw_debugfs.h"
 #include "mce_hw_dcb.h"
 #include "mce_hw_npu.h"
-#include "mce_hw_fdir.h"
 #include "mce_hw_ptp.h"
+#include "mce_hw_fdir.h"
 #include "../mce_fwchnl.h"
 
-/* pf_vf_num[8]: 0:pf 1:vf
+/*
+ * pf_vf_num[8]: 0:pf 1:vf
  * pf_vf_num[7:0]: vfnum
  */
 
@@ -47,16 +48,15 @@ static void n20_init_etype_clear_ram(struct mce_hw *hw)
 	}
 }
 
-#if IS_ENABLED(CONFIG_NET_CLS_FLOWER)
+
 static void n20_init_fd_clear_ram(struct mce_hw *hw)
 {
 	hw->ops->fd_clear_hw(hw);
 }
-#endif
 
 static void n20_init_vport_mc_vlan_clear_ram(struct mce_hw *hw)
 {
-	/* clear vf multicast filter table */
+	/* clear vf muiticast filter table */
 	hw->vf.ops->set_vf_clear_mc_filter(hw, false);
 	/* clear vf vlan filter table */
 	hw->vf.ops->set_vf_clear_all_flr_vlan(hw);
@@ -117,7 +117,7 @@ static void n20_update_fw_stat(struct mce_hw *hw)
 		hw->pfvfnum.pf = ret & 1;
 	} else {
 		hw->pfvfnum.pf = 0;
-		dev_err(hw->dev, "get pf id from firmware failed, default 0\n");
+		dev_err(hw->dev, "get pf id from firmware faile, default 0\n");
 	}
 	hw->nr_pf = hw->pfvfnum.pf;
 }
@@ -128,7 +128,7 @@ static void n20_wait_nic_reset_done(struct mce_hw *hw, int timeout_ms)
 		n20_update_fw_stat(hw);
 		if (hw->fw_stat.fw_nic_reset_done)
 			break;
-		usleep_range(1000, 1100);
+		udelay(1000);
 		timeout_ms--;
 	}
 	if (!timeout_ms)
@@ -137,15 +137,14 @@ static void n20_wait_nic_reset_done(struct mce_hw *hw, int timeout_ms)
 
 static void n20_reset_hw(struct mce_hw *hw)
 {
-	struct mce_pf *pf = (struct mce_pf *)(hw->back);
 	int time = 0;
 	u32 val;
 
 	/* reset nic */
 	wr32(hw, N20_NIC_RESET, 0 | F_NIC_RESET_MASK);
-	usleep_range(1000, 1100);
+	udelay(1000);
 	wr32(hw, N20_NIC_RESET, F_NIC_RESET_EN | F_NIC_RESET_MASK);
-	usleep_range(1000, 1100);
+	udelay(1000);
 
 	if (hw->rdma_bar_base) {
 		/* reset rdma */
@@ -153,7 +152,7 @@ static void n20_reset_hw(struct mce_hw *hw)
 
 		do {
 			val = rdma_rd32(hw, N20_RDMA_BTH(0x20));
-			usleep_range(1000, 1100);
+			udelay(1000);
 			time++;
 			if (time > 10) {
 				dev_err(hw->dev, "reset rdma timeout\n");
@@ -163,23 +162,22 @@ static void n20_reset_hw(struct mce_hw *hw)
 
 		if (time < 10) {
 			rdma_wr32(hw, N20_RDMA_BTH(0x18), 0);
-			usleep_range(1000, 1100);
+			udelay(1000);
 			rdma_wr32(hw, N20_RDMA_BTH(0x18), 1);
-			usleep_range(1000, 1100);
+			udelay(1000);
 			rdma_wr32(hw, N20_RDMA_BTH(0x1c), 0);
 			dev_info(hw->dev, "reset rdma ok\n");
 		}
 	}
 
 	/* mask all misc interrupt when nic reset */
+	hw->ops->set_irq_legacy_en(hw, false, 0);
 	hw->ops->set_misc_irq_mask(hw, MCE_MAC_MISC_IRQ_ALL, true);
 	wr32(hw, N20_MSIX_OFF(N20_MSIX_MISC_IRQ_CLR), 0x0);
 	/* clear nic ram */
 	n20_init_vport_bitmap_clear_ram(hw);
 	n20_init_etype_clear_ram(hw);
-#if IS_ENABLED(CONFIG_NET_CLS_FLOWER)
 	n20_init_fd_clear_ram(hw);
-#endif
 	n20_init_vport_mc_vlan_clear_ram(hw);
 	n20_init_rss_clear_ram(hw);
 	mce_mbx_reset(hw);
@@ -190,11 +188,6 @@ static void n20_reset_hw(struct mce_hw *hw)
 		mce_mbx_set_force_speed(hw, hw->saved_force_speed);
 	/* set ififo to 16k */
 	wr32(hw, N20_IFIFO_DATA_PROG_FULL, 0x100);
-	wr32(hw, PAUSE_TIMER_ALDONE_THRES, DEFAULT_THRES);
-
-	/* if in capture rdma packets, open it */
-	if (test_bit(MCE_FLAG_CAPTURE_RDMA_ENA, pf->flags))
-		hw->ops->set_capture_rdma(hw, true);
 }
 
 /**
@@ -210,7 +203,8 @@ static void n20_set_mac_station_addr(struct mce_hw *hw, const u8 *addr)
 {
 	u32 sa_lo, sa_hi;
 
-	/* Hardware reads SA registers in this order to form the on-wire MAC:
+	/*
+	 * Hardware reads SA registers in this order to form the on-wire MAC:
 	 *   SA_HI[15:8]  -> wire byte 0
 	 *   SA_HI[7:0]   -> wire byte 1
 	 *   SA_LO[31:24] -> wire byte 2
@@ -413,6 +407,7 @@ static void ddp_default_init(struct mce_hw *hw)
 
 static void n20_init_hw(struct mce_hw *hw)
 {
+	struct mce_pf *pf = container_of(hw, struct mce_pf, hw);
 	u32 val = 0;
 	int i = 0;
 
@@ -435,11 +430,17 @@ static void n20_init_hw(struct mce_hw *hw)
 	wr32(hw, N20_DMA_CONFIG, val);
 #endif
 
-	/* 2 write back is ok, it is 64bytes */
-	/* we default setup rx */
+	// 2 write back is ok, it is 64bytes
+	// we default setup rx
+	//	val = rd32(hw, N20_DMA_CONFIG);
+	//	MODIFY_BITFIELD(val, 1, 2, 0);
+	//	wr32(hw, N20_DMA_CONFIG, val);
 
 	/* enable hw rx dim (just enable not start) */
 	/* setup dim sample_inval 1ms */
+	//	val = rd32(hw, N20_DMA_CONFIG);
+	//	MODIFY_BITFIELD(val, 1, 2, 28);
+	//	wr32(hw, N20_DMA_CONFIG, val);
 
 	/* get MAC addr */
 
@@ -539,20 +540,23 @@ static void n20_init_hw(struct mce_hw *hw)
 	MODIFY_BITFIELD(val, hw->qos.interal, 10, F_TC_INTERAL_OFFSET);
 	wr32(hw, N20_DMA_TC_CTRL, val);
 
+	/* Restore RDMA steering after the port control registers are set. */
+	hw->ops->set_capture_rdma(
+		hw, test_bit(MCE_FLAG_CAPTURE_RDMA_ENA, pf->flags));
 	hw->ops->enable_axi_tx(hw);
 	hw->ops->enable_axi_rx(hw);
 }
 
 /**
- * n20_enable_proc - turn on tx and rx except handle
+ * n20_enable_proc: turn on tx and rx except handle
  * @hw:  ptr to the hw
  */
 void n20_enable_proc(struct mce_hw *hw)
 {
+	u32 val = 0;
 	struct mce_pf *pf = (struct mce_pf *)(hw->back);
 	struct mce_vsi *vsi;
 	int time = 0;
-	u32 val = 0;
 	u32 target;
 
 	vsi = mce_get_main_vsi(pf);
@@ -610,14 +614,14 @@ void n20_enable_proc(struct mce_hw *hw)
 }
 
 /**
- * n20_disable_proc - turn off tx and rx except handle
+ * n20_disable_proc： turn off tx and rx except handle
  * @hw:  ptr to the hw
  */
 void n20_disable_proc(struct mce_hw *hw)
 {
+	u32 val = 0;
 	struct mce_pf *pf = (struct mce_pf *)(hw->back);
 	struct mce_vsi *vsi;
-	u32 val = 0;
 
 	vsi = mce_get_main_vsi(pf);
 
@@ -698,6 +702,15 @@ static void n20_cfg_vec2rqirq(struct mce_hw *hw, u16 vec, u16 rirq)
 	MODIFY_BITFIELD(val, hw->pfvfnum.pf, 7, 24);
 	MODIFY_BITFIELD(val, rirq, 11, 0);
 	wr32(hw, N20_MSIX_OFF((N20_MSIX_RING_VEC(vec))), val);
+}
+
+void __maybe_unused n20_switch_loopback(struct mce_hw *hw, bool enable,
+					int src_nr_port, int dst_nr_port)
+{
+	int idx __maybe_unused = 511;
+	int src_port __maybe_unused = src_nr_port ? 129 : 128;
+	int dst_port __maybe_unused = dst_nr_port ? 129 : 128;
+
 }
 
 static int n20_set_vf_update_vm_macaddr(struct mce_hw *hw, u8 *mac_addr,
@@ -911,8 +924,8 @@ static int n20_set_vf_bw_limit_rate(struct mce_pf *pf, int vf_id,
 
 static void n20_set_vf_rebase_ring_base(struct mce_hw *hw)
 {
-	struct mce_pf *pf = container_of(hw, struct mce_pf, hw);
 	u32 val;
+	struct mce_pf *pf = container_of(hw, struct mce_pf, hw);
 
 	if (test_bit(MCE_FLAG_SRIOV_ENA, pf->flags)) {
 		hw->ring_max_cnt = hw->vf_max_ring;
@@ -956,10 +969,9 @@ static void n20_set_vf_clear_all_flr_vlan(struct mce_hw *hw)
 {
 	int i, vfnum = 0;
 
-	for (vfnum = 0; vfnum < MCE_LIMIT_VFS; vfnum++) {
+	for (vfnum = 0; vfnum < MCE_LIMIT_VFS; vfnum++)
 		for (i = 0; i < MCE_MAX_VF_VLAN_WHITE_LISTS; i++)
 			wr32(hw, N20_ETH_VF_VLAN_OFF(vfnum, i), 0);
-	}
 }
 
 static void n20_set_vf_set_vlan_promisc(struct mce_hw *hw, int vfid, bool on)
@@ -989,8 +1001,8 @@ static void n20_set_vf_set_vtag_vport_en(struct mce_hw *hw, int vfid, bool on)
 
 static void n20_set_vf_add_mc_fliter(struct mce_hw *hw, const u8 *mac_addr)
 {
-	u32 num = 0, id;
 	int avail_id;
+	u32 num = 0, id;
 
 	for (id = 0; id < MCE_MAX_MC_WHITE_LISTS; id++) {
 		if (hw->mc_info[id].en) {
@@ -1003,7 +1015,7 @@ static void n20_set_vf_add_mc_fliter(struct mce_hw *hw, const u8 *mac_addr)
 	if (id < MCE_MAX_MC_WHITE_LISTS)
 		return;
 
-	avail_id = find_first_zero_bit(hw->avail_mc, MCE_MAX_MC_WHITE_LISTS);
+	avail_id = (int)find_first_zero_bit(hw->avail_mc, MCE_MAX_MC_WHITE_LISTS);
 	if (avail_id >= MCE_MAX_MC_WHITE_LISTS) {
 		dev_err(mce_hw_to_dev(hw),
 			"vf:%d the multicast nums exceeds maximum allowed:%d\n",
@@ -1021,8 +1033,8 @@ static void n20_set_vf_add_mc_fliter(struct mce_hw *hw, const u8 *mac_addr)
 
 static void n20_set_vf_del_mc_filter(struct mce_hw *hw, const u8 *mac_addr)
 {
-	u8 addr[ETH_ALEN];
 	int id, num = 0;
+	u8 addr[ETH_ALEN];
 
 	for (id = 0; id < MCE_MAX_MC_WHITE_LISTS; id++) {
 		if (hw->mc_info[id].en) {
@@ -1223,11 +1235,11 @@ static void n20_set_rx_csum_chk_err_mask(struct mce_hw *hw, bool on)
 
 static void n20_set_vf_vlan_strip(struct mce_hw *hw, int vf_id, bool en)
 {
-	u16 txq_cnt = hw->func_caps.common_cap.vf_num_txq;
-	u32 strip_cnt, offset;
+	int i = 0;
 	u32 value = 0;
 	u32 strip_en;
-	int i = 0;
+	u32 strip_cnt, offset;
+	u16 txq_cnt = hw->func_caps.common_cap.vf_num_txq;
 
 	if (en) {
 		strip_en = 1;
@@ -1239,7 +1251,7 @@ static void n20_set_vf_vlan_strip(struct mce_hw *hw, int vf_id, bool en)
 	/* TODO: for FPGA, vf id offset need plus 4 */
 	vf_id = _vfnum(hw, vf_id);
 	offset = vf_id * txq_cnt;
-	for (i = offset; txq_cnt + offset; i++) {
+	for (i = offset; i < txq_cnt + offset; i++) {
 		value = rd32(hw, N20_RSS_OFF(N20_RSS_ACT_CONFIG_MEM(i)));
 		F_SET_VLAN_STRIP_EN(value, strip_en);
 		F_SET_VLAN_STRIP_CNT(value, strip_cnt);
@@ -1250,8 +1262,8 @@ static void n20_set_vf_vlan_strip(struct mce_hw *hw, int vf_id, bool en)
 
 static int n20_set_vf_rss_table(struct mce_hw *hw, int vf_id, u16 q_cnt)
 {
-	struct mce_pf *pf = (struct mce_pf *)hw->back;
 	u16 i = 0, offset, vfnum = _vfnum(hw, vf_id);
+	struct mce_pf *pf = (struct mce_pf *)hw->back;
 	u32 act_reta = 0, vft_reta = 0, val;
 	u32 table_size = pf->rss_tb_size;
 
@@ -1295,8 +1307,8 @@ static int __set_vf_spoofchk_mac(struct mce_hw *hw, int vfid)
 {
 	struct mce_pf *pf = container_of(hw, struct mce_pf, hw);
 	struct mce_vf *vf = mce_pf_to_vf(pf);
-	u8 *mac_addr = vf->vfinfo[vfid].vf_mac_addr;
 	u32 rar_lo, rar_hi, val, idx;
+	u8 *mac_addr = vf->vfinfo[vfid].vf_mac_addr;
 
 	idx = _vfnum(hw, vfid);
 	rar_lo = ((u32)(mac_addr[5]) | (((u32)(mac_addr[4])) << 8) |
@@ -1430,17 +1442,80 @@ static int n20_set_vf_trust_vport_en(struct mce_hw *hw, bool on)
 	val = on ? val | F_TRUST_VPORT_EN : val & ~F_TRUST_VPORT_EN;
 	wr32(hw, N20_ETH_FWD_CTRL, val);
 
-	/* Cannot modify post mode in vepa mode */
+	/* Cannnot modify post mode in vepa mode */
 	if (test_bit(MCE_FLAG_EVB_VEPA_ENA, pf->flags))
 		return 0;
 
 	if (on)
-		hw->vf.ops->set_vf_emac_post_ctrl(hw, MCE_VF_VEB_VLAN_OUTER1, false,
+		hw->vf.ops->set_vf_emac_post_ctrl(hw,
+					  MCE_VF_VEB_VLAN_OUTER1, false,
 			MCE_VF_POST_CTRL_ALLIN_TO_TXTRANS_AND_RX, true);
 	else
-		hw->vf.ops->set_vf_emac_post_ctrl(hw, MCE_VF_VEB_VLAN_OUTER1, false,
+		hw->vf.ops->set_vf_emac_post_ctrl(hw,
+					  MCE_VF_VEB_VLAN_OUTER1, false,
 			MCE_VF_POST_CTRL_FILTER_TX_TO_RX, true);
 	return 0;
+}
+
+/**
+ * n20_rd_stat64 - read a 64-bit counter that HW splits into HI/LO words
+ * @base: register window the counter lives in
+ * @reg_h: offset of the high word
+ * @reg_l: offset of the low word
+ *
+ * The high word is not a free running 32-bit counter that can be read at
+ * any time. CEMAC implements the pair as ifInOctets (0x180) plus a
+ * ifInOctetsHighOrder (0x1cc) *snapshot* register, and all the other MAC
+ * pairs are built the same way (the high words are collected in separate
+ * banks at 0xa8/0xac, 0x140..0x174, 0x178/0x17c and 0x1cc..0x1f8), which is
+ * why the high word is nowhere near LO+4. The snapshot is latched when the
+ * low word is read and released when the high word is read:
+ *
+ *            read LO  ->  counter captured into both words
+ *            read HI  ->  snapshot returned, latch released
+ *
+ * So the order must be LO first, HI second, exactly one access each per
+ * sample. Reading HI on its own returns the snapshot left over from the
+ * previous stats poll, and if a carry landed in between, the value comes
+ * out 2^32 too small - which is what makes rx_good_bytes look like it
+ * jumps backwards under heavy traffic. For the same reason HI must not be
+ * re-read within one sample: once released there is no latch behind it, so
+ * a second read is not guaranteed to match the low word.
+ *
+ * Note this also covers the read-clear drain in n20_clr_mac_stats(),
+ * which only needs every counter to be read once.
+ *
+ * The RDMA statistics block uses the same latch scheme (see
+ * mce_rdma_rd64() in mce_base.c). Not every counter read through here is a
+ * snapshot pair, though: the DMA ring counters behind N20_DMA_REG_*_LO/_HI
+ * and the DMAC filter counter are plain free running pairs, where LO first
+ * is not immune either - a carry landing between the two reads still shows
+ * up once per 2^32 counted units, only in the other direction (2^32 too
+ * large instead of too small). It costs the same, so one helper serves
+ * both rather than leaving the order to each call site.
+ */
+static u64 n20_rd_stat64(void __iomem *base, u32 reg_h, u32 reg_l)
+{
+	u32 lo_val, hi_val;
+
+	lo_val = raw_rd32(base + reg_l); /* latches the high word */
+	hi_val = raw_rd32(base + reg_h); /* consumes the snapshot */
+
+	return ((u64)hi_val << 32) | lo_val;
+}
+
+/* Same as n20_rd_stat64() for counters living behind the RDMA BAR.
+ * rdma_rd32() has to be used instead of a plain readl() because it detects
+ * a lost PCIe link.
+ */
+static u64 n20_rd_stat64_rdma(struct mce_hw *hw, u32 reg_h, u32 reg_l)
+{
+	u32 lo_val, hi_val;
+
+	lo_val = rdma_rd32(hw, reg_l);
+	hi_val = rdma_rd32(hw, reg_h);
+
+	return ((u64)hi_val << 32) | lo_val;
 }
 
 static void n20_stat_update64_lh(struct mce_hw *hw, u32 reg_l, u32 reg_h,
@@ -1449,13 +1524,10 @@ static void n20_stat_update64_lh(struct mce_hw *hw, u32 reg_l, u32 reg_h,
 {
 	u64 new_data = 0;
 
-	if (is_rdma) {
-		new_data = rdma_rd32(hw, reg_h) & (BIT_ULL(32) - 1);
-		new_data = (new_data << 32) + (rdma_rd32(hw, reg_l) & (BIT_ULL(32) - 1));
-	} else {
-		new_data = rd32(hw, reg_h) & (BIT_ULL(32) - 1);
-		new_data = (new_data << 32) + (rd32(hw, reg_l) & (BIT_ULL(32) - 1));
-	}
+	if (is_rdma)
+		new_data = n20_rd_stat64_rdma(hw, reg_h, reg_l);
+	else
+		new_data = n20_rd_stat64(hw->eth_bar_base, reg_h, reg_l);
 
 	/* Calculate the difference between the new and old values, and then
 	 * add it to the software stat value.
@@ -1504,8 +1576,7 @@ static void n20_get_hw_stats(struct mce_hw *hw, struct mce_hw_stats *prev_stats,
 			     struct mce_hw_stats *cur_stats)
 {
 	u32 val;
-	/* consider vsi count */
-	/* update nic value todo */
+
 	n20_stat_update64_lh(hw, N20_DMAC_FILTER_COUNT_L,
 			     N20_DMAC_FILTER_COUNT_H, false,
 			     &prev_stats->dmac_filter_drop,
@@ -1572,13 +1643,7 @@ static void n20_get_mac_stat32(struct mce_hw *hw, u64 *val, u32 addr)
 
 static void n20_get_mac_stat64(struct mce_hw *hw, u64 *val, u32 hi, u32 lo)
 {
-	u64 t = 0;
-
-	t = rd32(hw, hi);
-
-	t <<= 32;
-	t |= rd32(hw, lo);
-	*val = t;
+	*val = n20_rd_stat64(hw->eth_bar_base, hi, lo);
 }
 
 #define MAC_STAT32(val, addr) n20_get_mac_stat32(hw, &stats->val, addr)
@@ -1790,9 +1855,9 @@ static void n20_start_txring(struct mce_ring *tx_ring)
 
 static void n20_stop_txring(struct mce_ring *tx_ring)
 {
-	u32 timeout = 0;
 	u32 head = 0;
 	u32 tail = 0;
+	u32 timeout = 0;
 
 	if (!tx_ring)
 		return;
@@ -1821,6 +1886,7 @@ static void n20_stop_txring(struct mce_ring *tx_ring)
 
 static void n20_set_rxring_hw_dim(struct mce_ring *rx_ring, bool enable)
 {
+	u32 reg = 0;
 	struct mce_dim_cq_moder mce_rx_dim[2][MCE_HW_PROFILE] = {
 		{
 #ifdef MCE_RX_WB_COAL
@@ -1843,7 +1909,6 @@ static void n20_set_rxring_hw_dim(struct mce_ring *rx_ring, bool enable)
 		  { 256, 256 }
 		}
 	};
-	u32 reg = 0;
 	int i;
 #define MCE_RX_DIM_MODE (0)
 
@@ -1856,13 +1921,6 @@ static void n20_set_rxring_hw_dim(struct mce_ring *rx_ring, bool enable)
 
 	ring_wr32(rx_ring, DMA_REG_RX_PKT_RATE_LOW, IRQ_MIN_200K_RX);
 	ring_wr32(rx_ring, DMA_REG_RX_PKT_RATE_HIGH, IRQ_MAX_200K_RX);
-#ifdef STEP_DIM
-	reg = ring_rd32(rx_ring, DMA_REG_RX_INT_FRAMES);
-	MODIFY_BITFIELD(reg, 1, 1, 31);
-	MODIFY_BITFIELD(reg, 1, 1, 30);
-	MODIFY_BITFIELD(reg, 5, 8, 20);
-	ring_wr32(rx_ring, DMA_REG_RX_INT_FRAMES, reg);
-#else
 	reg = ring_rd32(rx_ring, DMA_REG_RX_INT_FRAMES);
 	MODIFY_BITFIELD(reg, 1, 1, 31);
 	MODIFY_BITFIELD(reg, 1, 8, 20);
@@ -1882,11 +1940,11 @@ static void n20_set_rxring_hw_dim(struct mce_ring *rx_ring, bool enable)
 				(MCE_HW_PROFILE - i - 1) * 4);
 	}
 	ring_wr32(rx_ring, DMA_REG_RX_INT_USECS, reg);
-#endif
 }
 
 static void n20_set_txring_hw_dim(struct mce_ring *tx_ring, bool enable)
 {
+	u32 reg = 0;
 	struct mce_dim_cq_moder mce_tx_dim[2][MCE_HW_PROFILE] = {
 		{ { 5, 128 }, { 8, 64 }, { 16, 32 }, { 32, 32 }, { 64, 32 } },
 		{ /* 2 is 1 since hw is 1 << x */
@@ -1898,7 +1956,6 @@ static void n20_set_txring_hw_dim(struct mce_ring *tx_ring, bool enable)
 		  { 128, 128 }
 		}
 	};
-	u32 reg = 0;
 	int i;
 #define MCE_TX_DIM_MODE (1)
 
@@ -1911,13 +1968,6 @@ static void n20_set_txring_hw_dim(struct mce_ring *tx_ring, bool enable)
 
 	ring_wr32(tx_ring, DMA_REG_TX_PKT_RATE_LOW, IRQ_MIN_200K);
 	ring_wr32(tx_ring, DMA_REG_TX_PKT_RATE_HIGH, IRQ_MAX_200K);
-#ifdef STEP_DIM
-	reg = ring_rd32(tx_ring, DMA_REG_TX_INT_FRAMES);
-	MODIFY_BITFIELD(reg, 1, 1, 31);
-	MODIFY_BITFIELD(reg, 1, 1, 30);
-	MODIFY_BITFIELD(reg, 5, 8, 20);
-	ring_wr32(tx_ring, DMA_REG_TX_INT_FRAMES, reg);
-#else
 	reg = ring_rd32(tx_ring, DMA_REG_TX_INT_FRAMES);
 	MODIFY_BITFIELD(reg, 1, 1, 31);
 	/* 1 << xx */
@@ -1940,7 +1990,6 @@ static void n20_set_txring_hw_dim(struct mce_ring *tx_ring, bool enable)
 				(MCE_HW_PROFILE - i - 1) * 4);
 	}
 	ring_wr32(tx_ring, DMA_REG_TX_INT_USECS, reg);
-#endif
 }
 
 static void n20_set_txring_ctx(struct mce_ring *tx_ring, struct mce_hw *hw)
@@ -1996,7 +2045,6 @@ static void n20_set_txring_intr_coal(struct mce_ring *tx_ring)
 	if (!tx)
 		return;
 
-	/* maybe not setup always? */
 	if (tx->dim_params.usecs != tx->dim_params.last_usecs)
 		ring_wr32(tx_ring, N20_DMA_REG_TX_INT_DELAY_TIMER,
 			  tx->dim_params.usecs * hw->axi_mhz);
@@ -2123,8 +2171,6 @@ static void n20_set_rxring_intr_coal(struct mce_ring *rx_ring)
 	if (!rx)
 		return;
 
-	/* maybe not setup always */
-	/* todo */
 	if (rx->dim_params.usecs != rx->dim_params.last_usecs)
 		ring_wr32(rx_ring, N20_DMA_REG_RX_INT_DELAY_TIMER,
 			  rx->dim_params.usecs * hw->axi_mhz);
@@ -2147,10 +2193,11 @@ static void n20_set_vlan_strip(struct mce_hw *hw, netdev_features_t features)
 	u32 i = 0, value = 0, strip_en = 0;
 
 	if (strip_cnt > N20_VLAN_MAX_STRIP_CNT) {
+		dev_warn(mce_hw_to_dev(hw), "pf vlan strip count:%d exceed!\n",
+			 strip_cnt);
 		dev_warn(mce_hw_to_dev(hw),
-			 "pf vlan strip count:%d exceed!"
 			 "(which range is >= 0 and <= %d), force setup to 1.\n",
-			 strip_cnt, N20_VLAN_MAX_STRIP_CNT);
+			 N20_VLAN_MAX_STRIP_CNT);
 		pf->vlan_strip_cnt = 1;
 		strip_cnt = pf->vlan_strip_cnt;
 	}
@@ -2177,6 +2224,21 @@ static void n20_set_vlan_strip(struct mce_hw *hw, netdev_features_t features)
 		F_SET_RETA_HASH_QUEUE_ID(value, 0);
 		wr32(hw, N20_RSS_OFF(N20_RSS_ACT_CONFIG_MEM(i)), value);
 	}
+}
+
+static void __maybe_unused zero_rss_table(struct mce_hw *hw)
+{
+	int i;
+	struct mce_pf *pf = (struct mce_pf *)(hw->back);
+	struct mce_vsi *vsi = mce_get_main_vsi(pf);
+
+	for (i = 0; i < pf->rss_tb_size; i++)
+		hw->rss_table[i] = 0;
+
+	if (test_bit(MCE_FLAG_SRIOV_ENA, pf->flags))
+		hw->vf.ops->set_vf_rss_table(hw, PFINFO_IDX, vsi->num_rxq);
+	else
+		hw->ops->set_rss_table(hw, vsi->num_rxq);
 }
 
 /**
@@ -2215,17 +2277,17 @@ static void n20_set_rss_hash(struct mce_hw *hw, netdev_features_t features)
  */
 static void n20_set_rss_key(struct mce_hw *hw)
 {
+	u32 i = 0;
+	u32 tmp_rss_key = 0;
 	u32 entry_size = ((hw->func_caps.common_cap.rss_key_size) / 4);
 	u16 vfnum = _vfnum(hw, PFINFO_IDX);
-	u32 tmp_rss_key = 0;
-	u32 i = 0;
 
 	for (i = 0; i < entry_size; i++) {
 		tmp_rss_key = (hw->rss_key[(i * 4)]);
 		tmp_rss_key |= (hw->rss_key[(i * 4) + 1] << 8);
 		tmp_rss_key |= (hw->rss_key[(i * 4) + 2] << 16);
 		tmp_rss_key |= (hw->rss_key[(i * 4) + 3] << 24);
-		tmp_rss_key = (__force u32)htonl(tmp_rss_key);
+		tmp_rss_key = htonl(tmp_rss_key);
 		wr32(hw,
 		     N20_RSS_OFF(N20_RSS_HASH_ENTRY(entry_size - i - 1, vfnum)),
 		     tmp_rss_key);
@@ -2268,15 +2330,14 @@ static void n20_set_rss_hash_type(struct mce_hw *hw)
  * n20_set_rss_table - Set the hash indirect table at hw level
  * @hw:  ptr to the hw
  * @q_cnt: queue count
- * Returns: The result of the operation.
  */
 static int n20_set_rss_table(struct mce_hw *hw, u16 q_cnt)
 {
-	struct mce_pf *pf = (struct mce_pf *)(hw->back);
-	u32 table_size = pf->rss_tb_size;
+	u16 i = 0;
 	u32 act_reta = 0;
 	u32 pft_reta = 0;
-	u16 i = 0;
+	struct mce_pf *pf = (struct mce_pf *)(hw->back);
+	u32 table_size = pf->rss_tb_size;
 
 	if (!q_cnt)
 		q_cnt = table_size;
@@ -2525,9 +2586,9 @@ static void n20_set_vlan_filter(struct mce_hw *hw, netdev_features_t features)
  */
 static void n20_add_vlan_filter(struct mce_hw *hw, u16 vid)
 {
+	u32 value = 0;
 	u32 vid_idx = 0;
 	u32 vid_bit = 0;
-	u32 value = 0;
 
 	vid_idx = (u32)((vid >> 5) & (0x7f));
 	vid_bit = (u32)(1 << (vid & 0x1f));
@@ -2543,9 +2604,9 @@ static void n20_add_vlan_filter(struct mce_hw *hw, u16 vid)
  */
 static void n20_del_vlan_filter(struct mce_hw *hw, u16 vid)
 {
+	u32 value = 0;
 	u32 vid_idx = 0;
 	u32 vid_bit = 0;
-	u32 value = 0;
 
 	vid_idx = (u32)((vid >> 5) & (0x7f));
 	vid_bit = (u32)(1 << (vid & 0x1f));
@@ -2616,13 +2677,13 @@ static void __n20_add_ntuple_filter(struct mce_hw *hw,
 	    flow_type == MCE_FLTR_PTYPE_IPV4_TCP ||
 	    flow_type == MCE_FLTR_PTYPE_IPV4_UDP ||
 	    flow_type == MCE_FLTR_PTYPE_IPV4_SCTP) {
-		src_ip = (__force u32)htonl((__force u32)rule->ip.v4.src_ip);
+		src_ip = htonl(rule->ip.v4.src_ip);
 		if (src_ip == 0)
 			filter |= F_T5_SIP_MASK;
 		else
 			filter &= ~F_T5_SIP_MASK;
 
-		dst_ip = (__force u32)htonl((__force u32)rule->ip.v4.dst_ip);
+		dst_ip = htonl(rule->ip.v4.dst_ip);
 		if (dst_ip == 0)
 			filter |= F_T5_DIP_MASK;
 		else
@@ -2638,15 +2699,13 @@ static void __n20_add_ntuple_filter(struct mce_hw *hw,
 			filter |= F_T5_SPORT_MASK;
 		else
 			filter &= ~F_T5_SPORT_MASK;
-		F_T5_SET_SPORT(port, (__force u16)htons((__force u16)
-							 rule->ip.v4.src_port));
+		F_T5_SET_SPORT(port, htons(rule->ip.v4.src_port));
 
 		if (rule->ip.v4.dst_port == 0)
 			filter |= F_T5_DPORT_MASK;
 		else
 			filter &= ~F_T5_DPORT_MASK;
-		F_T5_SET_DPORT(port, (__force u16)htons((__force u16)
-							 rule->ip.v4.dst_port));
+		F_T5_SET_DPORT(port, htons(rule->ip.v4.dst_port));
 	}
 
 	if (flow_type == MCE_FLTR_PTYPE_IPV4_OTHER) {
@@ -2671,15 +2730,13 @@ static void __n20_add_ntuple_filter(struct mce_hw *hw,
 			filter |= F_T5_SPORT_MASK;
 		else
 			filter &= ~F_T5_SPORT_MASK;
-		F_T5_SET_SPORT(port, (__force u16)htons((__force u16)
-							 rule->ip.v6.src_port));
+		F_T5_SET_SPORT(port, htons(rule->ip.v6.src_port));
 
 		if (rule->ip.v6.dst_port == 0)
 			filter |= F_T5_DPORT_MASK;
 		else
 			filter &= ~F_T5_DPORT_MASK;
-		F_T5_SET_DPORT(port, (__force u16)htons((__force u16)
-							 rule->ip.v6.dst_port));
+		F_T5_SET_DPORT(port, htons(rule->ip.v6.dst_port));
 	}
 
 	if (flow_type == MCE_FLTR_PTYPE_IPV6_OTHER) {
@@ -2724,7 +2781,6 @@ static void __n20_add_l2_filter(struct mce_hw *hw, struct mce_fdir_fltr *rule)
 	vfid = rule->vfid ? rule->vfid - 1 : pf->default_vport;
 
 	loc = MCE_MAX_ETYPE_CNT - 1 - rule->etype_loc;
-	rule->eth.type = rule->eth.type;
 	etqf |= BIT(31);
 	MODIFY_BITFIELD(etqf, rule->eth.type, 16, 0);
 	wr32(hw, N20_ETH_RQA_ETQF_OFF(vfid, loc), etqf);
@@ -2769,9 +2825,9 @@ static void n20_del_ntuple_filter(struct mce_hw *hw, struct mce_fdir_fltr *rule)
 static void __n20_del_l2_filter(struct mce_hw *hw, struct mce_fdir_fltr *rule)
 {
 	struct mce_pf *pf = container_of(hw, struct mce_pf, hw);
-	u32 etqs = 0, etqf = 0;
 	int vfid;
 	u32 loc;
+	u32 etqs = 0, etqf = 0;
 
 	if (!rule)
 		return;
@@ -2911,16 +2967,16 @@ static void n20_set_tun_select_inner(struct mce_hw *hw, bool inner)
 
 static void n20_set_pause(struct mce_hw *hw, int mtu)
 {
-	u32 tx_fifo_thresh[N20_FIFO_PROG_CNT] = { 0x100, 0x8, 0x8, 0x8,
-						  0x8,	 0x8, 0x8, 0x8 };
 	struct mce_pf *pf = (struct mce_pf *)(hw->back);
 	struct mce_flow_control *fc = &pf->fc;
 	int set_fifo_l = 0;
 	u32 val = 0;
 	u32 val_mac;
-	/* should relative with mtu */
+	u32 tx_fifo_thresh[N20_FIFO_PROG_CNT] = { 0x100, 0x8, 0x8, 0x8,
+						  0x8,	 0x8, 0x8, 0x8 };
+	/* should reltive with mtu */
 	u32 rx_fifo_thresh[N20_FIFO_PROG_CNT] = { 0x100, 0x8, 0x8, 0x8,
-						 0x8, 0x8, 0x8, 0x8 };
+						  0x8,	 0x8, 0x8, 0x8 };
 	u32 dflt_thresh[N20_FIFO_PROG_CNT] = { 0x100, 0x8, 0x8, 0x8,
 					       0x8,   0x8, 0x8, 0x8 };
 	u32 dflt_tx_cdc_fifo_thresh = 0x100;
@@ -3108,10 +3164,11 @@ static void n20_set_evb_mode(struct mce_hw *hw, int mode)
 		val &= ~F_VEPA_SW_EN;
 	wr32(hw, N20_ETH_L2_CTRL0, val);
 	if (mode == BRIDGE_MODE_VEPA)
-		hw->vf.ops->set_vf_emac_post_ctrl(hw, 0, false, MCE_VF_POST_CTRL_NORMAL, true);
+		hw->vf.ops->set_vf_emac_post_ctrl(hw,
+					  0, false, MCE_VF_POST_CTRL_NORMAL, true);
 	else
-		hw->vf.ops->set_vf_emac_post_ctrl(hw, 0, false,
-							MCE_VF_POST_CTRL_FILTER_TX_TO_RX, true);
+		hw->vf.ops->set_vf_emac_post_ctrl(hw,
+					  0, false, MCE_VF_POST_CTRL_FILTER_TX_TO_RX, true);
 }
 
 static void n20_set_dma_tso_cnts_en(struct mce_hw *hw, bool en)
@@ -3143,8 +3200,8 @@ static void n20_set_irq_legacy_en(struct mce_hw *hw, bool en, u32 tick_timer)
 
 static bool n20_get_misc_irq_evt(struct mce_hw *hw, enum mce_misc_irq_type type)
 {
-	u32 s_val, c_val = 0;
 	bool ret = false;
+	u32 s_val, c_val = 0, t_val;
 
 	s_val = rd32(hw, N20_MSIX_OFF(N20_MSIX_MISC_IRQ_ST));
 	switch (type) {
@@ -3170,10 +3227,9 @@ static bool n20_get_misc_irq_evt(struct mce_hw *hw, enum mce_misc_irq_type type)
 	/* clear misc link event */
 	if (ret) {
 		wr32(hw, N20_MSIX_OFF(N20_MSIX_MISC_IRQ_CLR), c_val);
-		/* Read back to flush the clear write. */
-		(void)rd32(hw, N20_MSIX_OFF(N20_MSIX_MISC_IRQ_CLR));
+		t_val = rd32(hw, N20_MSIX_OFF(N20_MSIX_MISC_IRQ_CLR));
 		wr32(hw, N20_MSIX_OFF(N20_MSIX_MISC_IRQ_CLR), 0);
-		(void)rd32(hw, N20_MSIX_OFF(N20_MSIX_MISC_IRQ_CLR));
+		t_val = rd32(hw, N20_MSIX_OFF(N20_MSIX_MISC_IRQ_CLR));
 	}
 
 	return !!ret;
@@ -3230,8 +3286,8 @@ static int n20_get_misc_irq_st(struct mce_hw *hw, enum mce_misc_irq_type type,
 			       u32 *val)
 {
 	struct mce_pf *pf = container_of(hw, struct mce_pf, hw);
-	u32 t_val = 0;
 	int ret = 0;
+	u32 t_val = 0;
 
 	if (!(pf->mac_misc_irq & BIT(type)))
 		return -EINVAL;
@@ -3362,7 +3418,7 @@ static int n20_clear_misc_irq_evt(struct mce_hw *hw,
 	return ret;
 }
 
-/* Initialize PTP hardware when PTP misc IRQ support is present. */
+/* TODO: only test for ptp interrupt, remove in future */
 static int n20_set_init_ptp(struct mce_hw *hw)
 {
 	/* reset ptp */
@@ -3453,29 +3509,29 @@ static u64 n20_get_hw_ring_stats(struct mce_ring *ring,
 static int n20_clear_hw_ring_stats(struct mce_hw *hw)
 {
 	int i = 0, q_id;
+	u32 val;
 
 	for (i = 0; i < hw->ring_max_cnt; i++) {
 		q_id = hw->ring_base_addr + i;
 		/* turn on read clean switch */
 		wr32(hw, N20_DMA_REG_READ_CLEAD + q_id * 0x100, 1);
-		/* Read all counters to clear the read-to-clear registers. */
-		(void)rd32(hw, N20_DMA_REG_RX_MISS_DROP + q_id * 0x100);
-		(void)rd32(hw, N20_DMA_REG_RX_BYTES_LO + q_id * 0x100);
-		(void)rd32(hw, N20_DMA_REG_RX_BYTES_HI + q_id * 0x100);
-		(void)rd32(hw, N20_DMA_REG_RX_UNICAST_LO + q_id * 0x100);
-		(void)rd32(hw, N20_DMA_REG_RX_UNICAST_HI + q_id * 0x100);
-		(void)rd32(hw, N20_DMA_REG_RX_MULTICAST_LO + q_id * 0x100);
-		(void)rd32(hw, N20_DMA_REG_RX_MULTICAST_HI + q_id * 0x100);
-		(void)rd32(hw, N20_DMA_REG_RX_BROADCAST_LO + q_id * 0x100);
-		(void)rd32(hw, N20_DMA_REG_RX_BROADCAST_HI + q_id * 0x100);
-		(void)rd32(hw, N20_DMA_REG_TX_BYTES_LO + q_id * 0x100);
-		(void)rd32(hw, N20_DMA_REG_TX_BYTES_HI + q_id * 0x100);
-		(void)rd32(hw, N20_DMA_REG_TX_UNICAST_LO + q_id * 0x100);
-		(void)rd32(hw, N20_DMA_REG_TX_UNICAST_HI + q_id * 0x100);
-		(void)rd32(hw, N20_DMA_REG_TX_MULTICAST_LO + q_id * 0x100);
-		(void)rd32(hw, N20_DMA_REG_TX_MULTICAST_HI + q_id * 0x100);
-		(void)rd32(hw, N20_DMA_REG_TX_BROADCAST_LO + q_id * 0x100);
-		(void)rd32(hw, N20_DMA_REG_TX_BROADCAST_HI + q_id * 0x100);
+		val = rd32(hw, N20_DMA_REG_RX_MISS_DROP + q_id * 0x100);
+		val = rd32(hw, N20_DMA_REG_RX_BYTES_LO + q_id * 0x100);
+		val = rd32(hw, N20_DMA_REG_RX_BYTES_HI + q_id * 0x100);
+		val = rd32(hw, N20_DMA_REG_RX_UNICAST_LO + q_id * 0x100);
+		val = rd32(hw, N20_DMA_REG_RX_UNICAST_HI + q_id * 0x100);
+		val = rd32(hw, N20_DMA_REG_RX_MULTICAST_LO + q_id * 0x100);
+		val = rd32(hw, N20_DMA_REG_RX_MULTICAST_HI + q_id * 0x100);
+		val = rd32(hw, N20_DMA_REG_RX_BROADCAST_LO + q_id * 0x100);
+		val = rd32(hw, N20_DMA_REG_RX_BROADCAST_HI + q_id * 0x100);
+		val = rd32(hw, N20_DMA_REG_TX_BYTES_LO + q_id * 0x100);
+		val = rd32(hw, N20_DMA_REG_TX_BYTES_HI + q_id * 0x100);
+		val = rd32(hw, N20_DMA_REG_TX_UNICAST_LO + q_id * 0x100);
+		val = rd32(hw, N20_DMA_REG_TX_UNICAST_HI + q_id * 0x100);
+		val = rd32(hw, N20_DMA_REG_TX_MULTICAST_LO + q_id * 0x100);
+		val = rd32(hw, N20_DMA_REG_TX_MULTICAST_HI + q_id * 0x100);
+		val = rd32(hw, N20_DMA_REG_TX_BROADCAST_LO + q_id * 0x100);
+		val = rd32(hw, N20_DMA_REG_TX_BROADCAST_HI + q_id * 0x100);
 		/* turn off read clean switch */
 		wr32(hw, N20_DMA_REG_READ_CLEAD + q_id * 0x100, 0);
 	}
@@ -3499,23 +3555,34 @@ static void n20_update_pfc_rr_mode(struct mce_hw *hw, bool on)
 static void n20_set_capture_rdma(struct mce_hw *hw, bool on)
 {
 	u32 port = 0, filter = 0, policy = 0;
+	struct mce_pf *pf = hw->back;
 	u32 val;
 
+	val = rd32(hw, N20_ETH_EMAC_POST_CTRL);
+	val |= F_VIRTUAL_INNER_EN;
 	if (on) {
-		val = rd32(hw, N20_ETH_EMAC_POST_CTRL);
-		val |= F_COPY_EN | F_VIRTUAL_INNER_EN;
-		wr32(hw, N20_ETH_EMAC_POST_CTRL, val);
+		val |= F_COPY_EN;
+	} else {
+		val &= ~F_COPY_EN;
+	}
+	wr32(hw, N20_ETH_EMAC_POST_CTRL, val);
 
-		/* todo maybe confict with eswitch */
-		val = rd32(hw, N20_ETH_L2_CTRL1);
-		val |= F_T10_MATCH_EN;
-		wr32(hw, N20_ETH_L2_CTRL1, val);
+	/* Keep the RoCEv2 rule active without packet capture. */
+	wr32(hw, N20_ETH_T10_VM_PORT(0), 0x12b7);
+	wr32(hw, N20_ETH_T10_VM_TYPE(0), 0x20000000);
+	val = F_VM_ACT_RDMA_EN;
+	if (on)
+		val |= F_VM_ACT_RC_EN;
+	F_SET_VM_MATCH_INDEX(val,
+			     test_bit(MCE_FLAG_SRIOV_ENA, pf->flags) ?
+			     hw->max_vfs : 0);
+	wr32(hw, N20_ETH_VM_T4_ACT_PVF(0), val);
 
-		/* use t10 idx 0 */
-		wr32(hw, N20_ETH_T10_VM_PORT(0), 0x12b7);
-		wr32(hw, N20_ETH_T10_VM_TYPE(0), 0x20000000);
-		wr32(hw, N20_ETH_VM_T4_ACT_PVF(0), 0x90);
+	val = rd32(hw, N20_ETH_L2_CTRL1);
+	val |= F_T10_MATCH_EN;
+	wr32(hw, N20_ETH_L2_CTRL1, val);
 
+	if (on) {
 		/* setup udp dport 4791 to ring 0 */
 		F_T5_SET_L4_TYPE(filter, IPPROTO_UDP);
 		filter &= ~F_T5_L4_TYPE_MASK;
@@ -3535,19 +3602,6 @@ static void n20_set_capture_rdma(struct mce_hw *hw, bool on)
 		wr32(hw, N20_NTUPLE_OFF(N20_NTUPLE_FILTER(511)), filter);
 		wr32(hw, N20_NTUPLE_OFF(N20_NTUPLE_POLICY(511)), policy);
 	} else {
-		val = rd32(hw, N20_ETH_EMAC_POST_CTRL);
-		val &= ~(F_COPY_EN | F_VIRTUAL_INNER_EN);
-		wr32(hw, N20_ETH_EMAC_POST_CTRL, val);
-
-		val = rd32(hw, N20_ETH_L2_CTRL1);
-		val &= ~F_T10_MATCH_EN;
-		wr32(hw, N20_ETH_L2_CTRL1, val);
-
-		/* use t10 idx 0 */
-		wr32(hw, N20_ETH_T10_VM_PORT(0), 0);
-		wr32(hw, N20_ETH_T10_VM_TYPE(0), 0);
-		wr32(hw, N20_ETH_VM_T4_ACT_PVF(0), 0x0);
-
 		/* use tuple5 idx 511 */
 		wr32(hw, N20_NTUPLE_OFF(N20_NTUPLE_SIP(511)), 0);
 		wr32(hw, N20_NTUPLE_OFF(N20_NTUPLE_DIP(511)), 0);
@@ -3717,10 +3771,9 @@ static struct mce_hw_operations n20_ops = {
 	.npu_download_firmware = n20_npu_download_firmware,
 	.update_rdma_status = n20_update_rdma_status,
 
-	/* PTP control */
-#if IS_REACHABLE(CONFIG_PTP_1588_CLOCK)
+	/* ptp control */
+#if IS_ENABLED(CONFIG_PTP_1588_CLOCK)
 	.ptp_get_systime = n20_get_systime,
-	.ptp_init_counter = n20_ptp_init_counter,
 	.ptp_init_systime = n20_init_systime,
 	.ptp_adjust_systime = n20_adjust_systime,
 	.ptp_adjfine = n20_adjfine,
@@ -3728,8 +3781,7 @@ static struct mce_hw_operations n20_ops = {
 	.ptp_tx_state = n20_ptp_tx_status,
 	.ptp_tx_stamp = n20_ptp_tx_stamp,
 #endif
-#if IS_ENABLED(CONFIG_NET_CLS_FLOWER)
-	/* Flow Director flow-engine callbacks. */
+	/* fdir callback */
 	.fd_update_entry_table = n20_fd_update_entry_table,
 	.fd_query_entry_table = n20_fd_query_entry_table,
 	.fd_update_hash_table = n20_fd_update_hash_table,
@@ -3744,7 +3796,6 @@ static struct mce_hw_operations n20_ops = {
 	.fd_init_hw = n20_fd_init_hw,
 	.fd_deinit_hw = n20_fd_deinit_hw,
 	.fd_clear_hw = n20_fd_clear_hw,
-#endif
 	.set_txring_trig_intr = n20_set_txring_trig_intr,
 	.get_hw_ring_stats = n20_get_hw_ring_stats,
 	.clear_hw_ring_stats = n20_clear_hw_ring_stats,
@@ -3777,13 +3828,15 @@ static void n20_set_vf_init_config(struct mce_hw *hw, bool en)
 			ether_addr_copy(vf->t_info.macaddr,
 					vsi->port_info->addr);
 		vf->t_info.bcmc_bitmap = MCE_F_HOLD;
-		mce_vf_set_veb_misc_rule(hw, PFINFO_IDX,
-					 VEB_POLICY_TYPE_UC_ADD_MACADDR_WITH_ACT);
+		mce_vf_set_veb_misc_rule(hw,
+					 PFINFO_IDX,
+			VEB_POLICY_TYPE_UC_ADD_MACADDR_WITH_ACT);
 
 		/* config default bc/mc mac or vlan, mc take as bc */
 		vf->t_info.bcmc_bitmap = MCE_F_HOLD;
-		mce_vf_set_veb_misc_rule(hw, PFINFO_BCMC,
-					 VEB_POLICY_TYPE_BCMC_ADD_MACADDR_WITH_ACT);
+		mce_vf_set_veb_misc_rule(hw,
+					 PFINFO_BCMC,
+			VEB_POLICY_TYPE_BCMC_ADD_MACADDR_WITH_ACT);
 	} else {
 		hw->eswitch.ops->eswitch_en(hw, false);
 		/* turn off true promisc switch for vf*/
@@ -3795,8 +3848,9 @@ static void n20_set_vf_init_config(struct mce_hw *hw, bool en)
 		val &= ~N20_ETH_L2_CTRL0_DEFAULT_CFG;
 		wr32(hw, N20_ETH_L2_CTRL0, val);
 		vf->t_info.bcmc_bitmap = MCE_F_HOLD;
-		mce_vf_set_veb_misc_rule(hw, PFINFO_BCMC,
-					 VEB_POLICY_TYPE_BCMC_ADD_MACADDR_WITH_ACT);
+		mce_vf_set_veb_misc_rule(hw,
+					 PFINFO_BCMC,
+			VEB_POLICY_TYPE_BCMC_ADD_MACADDR_WITH_ACT);
 	}
 }
 
@@ -3813,9 +3867,7 @@ static void n20_init_vf_params(struct mce_hw *hw, int max_ring)
 	hw->vf_bcmc_addr_offset = N20_VEB_BCMC_ADDR_ENTRY_OFF;
 	/* 1 pf + 0 uplink(pf take as uplink ) + vfs */
 	hw->func_caps.guar_num_vsi = 1 + 0 + MCE_MAX_VF_NUM;
-#if IS_ENABLED(CONFIG_PCI_IOV)
 	hw->func_caps.common_cap.sr_iov = 1;
-#endif
 }
 
 static void n20_init_vf_pcie_totalvfs(struct mce_hw *hw, int max_ring)
@@ -3840,6 +3892,7 @@ static void n20_set_vf_virtual_config(struct mce_hw *hw, bool en)
 	     MODIFY_BITFIELD(val, 0, 9, 16);
 	wr32(hw, N20_DMA_CONFIG, val);
 	n20_set_vf_init_config(hw, en);
+	n20_set_capture_rdma(hw, false);
 }
 
 /* data path reg will be cleared after nic-reset, manager patch reg will not */
@@ -3884,9 +3937,10 @@ static int __vf_max_queue_unzip(int v_3bit)
 	return real_v[v_3bit];
 }
 
-/* @ret: 0 pf0/pf1 all VF isolated.
- * [0]: 1:pf0 VF isolate-disabled
- * [1]: 1:pf1 VF isolate-disabled
+/*
+ * @ret: 0 pf0/pf1 all vf isolated.
+ * [0]: 1:pf0 vf isolate-disabled
+ * [1]: 1:pf1 vf isolate-disabled
  */
 static int n20_get_vf_max_supported_queue(struct mce_hw *hw,
 					  int *pf0_max_vf_queues,
@@ -3905,7 +3959,8 @@ static int n20_get_vf_max_supported_queue(struct mce_hw *hw,
 		ret |= BIT(1);
 
 	*pf0_max_vf_queues = __vf_max_queue_unzip(hw->fw_stat.stat1.pf0_vf_max_queue_cnt_3bit);
-	*pf1_max_vf_queues = __vf_max_queue_unzip(hw->fw_stat.stat1.pf0_vf_max_queue_cnt_3bit);
+	*pf1_max_vf_queues = __vf_max_queue_unzip(hw->fw_stat.stat1.pf1_vf_max_queue_cnt_3bit);
+
 	return ret;
 }
 
@@ -4045,21 +4100,20 @@ static void n20_eswitch_en(struct mce_hw *hw, bool en)
 	}
 }
 
-#if IS_ENABLED(CONFIG_NET_CLS_FLOWER)
 static void n20_eswitch_update_legacy(struct mce_hw *hw,
 				      struct mce_eswitch_filter *filter,
-					      bool add)
+				      bool add)
 {
 	struct mce_eswitch_pattern *pattern = &filter->lkup_pattern;
-	const u8 *mac = pattern->formatted.dst_mac;
+	u8 *mac = pattern->formatted.dst_mac;
 	int loc = filter->rule_loc;
-	u32 mac_lo, mac_hi;
 	u32 rule_ctrl = 0;
+	u32 mac_lo, mac_hi;
 
 	if (add) {
 		if (filter->options & MCE_OPT_DMAC) {
 			mac_lo = (mac[2] << 24) | (mac[3] << 16) |
-				 mac[4] << 8 | mac[5];
+				 (mac[4] << 8) | mac[5];
 			mac_hi = (mac[0] << 8) | mac[1];
 			wr32(hw, N20_ETH_VM_DMAC_RAH(loc), mac_hi);
 			wr32(hw, N20_ETH_VM_DMAC_RAL(loc), mac_lo);
@@ -4092,18 +4146,22 @@ static void n20_eswitch_update_legacy(struct mce_hw *hw,
 			wr32(hw, N20_ETH_VEB_ACT_PVF(loc), loc << 8);
 			if (pattern->dvport_id < MCE_MAX_VF_NUM) {
 				int idx = _vfnum(hw, pattern->dvport_id);
-				u32 v_bit = BIT(pattern->dvport_id % 32);
+				int v_bit = BIT(pattern->dvport_id % 32);
 
-				wr32(hw, N20_ETH_VPORT_SET_BITMAP(idx, loc), v_bit);
+				wr32(hw, N20_ETH_VPORT_SET_BITMAP(idx, loc),
+				     v_bit);
 			}
 		}
+
 	} else {
 		int idx = _vfnum(hw, pattern->dvport_id);
 
 		wr32(hw, N20_ETH_VM_DMAC_RAH(loc), 0);
 		wr32(hw, N20_ETH_VM_DMAC_RAL(loc), 0);
+
 		wr32(hw, N20_ETH_FLTR_DMAC_RAH(loc), 0);
 		wr32(hw, N20_ETH_FLTR_DMAC_RAL(loc), 0);
+
 		wr32(hw, N20_ETH_VM_IPORT_PVF(loc), 0);
 		wr32(hw, N20_ETH_VEB_ACT_PVF(loc), 0);
 		wr32(hw, N20_ETH_VPORT_SET_BITMAP(idx, loc), 0);
@@ -4112,21 +4170,17 @@ static void n20_eswitch_update_legacy(struct mce_hw *hw,
 
 static void n20_eswitch_update_switchdev(struct mce_hw *hw,
 					 struct mce_eswitch_filter *filter,
-						 bool add)
+					 bool add)
 {
 }
 
-static void n20_eswitch_update_bcmc_redir(struct mce_hw *hw, int vfid,
-					  bool add)
+static void n20_eswitch_update_bcmc_redir(struct mce_hw *hw, int vfid, bool add)
 {
-	u32 entry;
-	u32 val;
-	int idx;
+	int idx = _vfnum(hw, vfid);
+	u32 entry, val;
 
-	idx = _vfnum(hw, vfid);
 	entry = hw->vf_bcmc_addr_offset;
 	val = rd32(hw, N20_ETH_VPORT_SET_BITMAP(idx, entry));
-
 	if (add)
 		val |= BIT(idx % 32);
 	else
@@ -4134,15 +4188,12 @@ static void n20_eswitch_update_bcmc_redir(struct mce_hw *hw, int vfid,
 
 	wr32(hw, N20_ETH_VPORT_SET_BITMAP(idx, entry), val);
 }
-#endif
 
-static struct mce_eswitch_operations n20_eswitch_ops = {
+struct mce_eswitch_operations n20_eswitch_ops = {
 	.eswitch_en = n20_eswitch_en,
-#if IS_ENABLED(CONFIG_NET_CLS_FLOWER)
 	.eswitch_update_legacy = n20_eswitch_update_legacy,
 	.eswitch_update_switchdev = n20_eswitch_update_switchdev,
 	.eswitch_update_bcmc_redir = n20_eswitch_update_bcmc_redir,
-#endif
 };
 
 #ifdef N20_RSS_DEBUG
@@ -4178,12 +4229,12 @@ static void n20_init_feature(struct mce_hw *hw)
 
 static void n20_set_axi_mhz(struct mce_hw *hw, enum mce_axi_clk axi_mode)
 {
+	int force_axi;
 	int axi_map[] = {
 		[AXI_250_MHZ] = 250,
 		[AXI_333_MHZ] = 333,
 		[AXI_500_MHZ] = 500,
 	};
-	int force_axi;
 
 	if (axi_mode >= AXI_500_MHZ || axi_mode == AXI_NO_FORCE)
 		return;
@@ -4280,7 +4331,6 @@ int mce_get_n20_caps(struct mce_hw *hw)
 	hw->func_caps.common_cap.max_irq_cnts = N20_MAX_IRQS;
 
 	n20_init_feature(hw);
-	hw->npu_avail = ability.rpu_available;
 	hw->func_caps.common_cap.npu_capable = hw->npu_avail;
 
 	hw->func_caps.common_cap.pf_rss_tb_size = N20_RSS_PF_TABLE_SIZE;

@@ -1,11 +1,12 @@
 /* SPDX-License-Identifier: GPL-2.0 */
-/* Copyright (c) 2024-2026 Mucse Corporation. */
+/* Copyright(c) 2024 - 2026 Mucse Corporation. */
 
 #ifndef _MCE_TXRX_H_
 #define _MCE_TXRX_H_
 
 #include "mce_type.h"
 
+//#define ITR_IS_DYNAMIC(rc) ((rc)->dim_params.mode == ITR_DYNAMIC)
 #define ITR_IS_SW_DYNAMIC(rc) ((rc)->dim_params.mode == ITR_SW_DYNAMIC)
 
 #define MCE_MAX_INTRL (236)
@@ -21,18 +22,19 @@
 #define MCE_RX_BUFFER_WRITE (16)
 
 /* now tx max 16k for one desc */
-/* feiteng use 12k can get better netperf performance */
+// feiteng use 12k can get better netperf performance
 #define MCE_MAX_TXD_PWR (14)
 #define MCE_MAX_DATA_PER_TXD BIT(MCE_MAX_TXD_PWR)
 /* Tx descriptors needed, worst case */
 #define DESC_NEEDED (MAX_SKB_FRAGS + MCE_DESCS_FOR_CTX_DESC + \
 		     MCE_DESCS_PER_CACHE_LINE + MCE_DESCS_FOR_SKB_DATA_PTR)
 
-#define MCE_RX_DMA_ATTR (DMA_ATTR_SKIP_CPU_SYNC | DMA_ATTR_WEAK_ORDERING)
+#define MCE_RX_DMA_ATTR \
+	(DMA_ATTR_SKIP_CPU_SYNC | DMA_ATTR_WEAK_ORDERING)
 
-#define MCE_DESC_UNUSED(R) ( \
-	(u16)((((R)->next_to_clean > (R)->next_to_use) ? 0 : (R)->count) + \
-	      (R)->next_to_clean - (R)->next_to_use - 1))
+#define  MCE_DESC_UNUSED(R)	\
+	((u16)((((R)->next_to_clean > (R)->next_to_use) ? 0 : (R)->count) + \
+	       (R)->next_to_clean - (R)->next_to_use - 1))
 
 #define MCE_DESC(R, i) (&(((struct mce_desc *)((R)->desc))[i]))
 #define MCE_TX_DESC(R, i) (&(((struct mce_tx_desc *)((R)->desc))[i]))
@@ -83,29 +85,16 @@ struct mce_desc {
 struct mce_tx_desc {
 	__le64 addr;
 	__le16 data_len;
-	__le16 outer_hdr_len;	/* ip_hdr_len-[0:8], mac_hdr_len-[9:15] */
-	__le16 inner_hdr_len;	/* inner_ip_hdr_len-[0:8], inner_mac_hdr_len-[9:15] */
+	__le16 outer_hdr_len;	// ip_hdr_len-[0:8], mac_hdr_len-[9:15]
+	__le16 inner_hdr_len;	// inner_ip_hdr_len-[0:8], inner_mac_hdr_len-[9:15]
 	__le16 vlan0;
 	__le16 vlan1;
-	__le16 vlan2; /* now [10:0] is the fifo depth */
+	__le16 vlan2; // now [10:0] is the fifo depth
 	__le16 mss;
-	__le16 l4_hdr_len;	/* outer_l4_hdr_len-[0:7], tunnel_hdr_len-[8-15] */
+	__le16 l4_hdr_len;	// outer_l4_hdr_len-[0:7], tunnel_hdr_len-[8-15]
 	__le16 mac_vlan_ctl;
-	__le16 priv_inner_type;	/* priv_hdr_len-[0-7], inner_l3_type-[8:9], inner_l4_type-[12:15] */
+	__le16 priv_inner_type;	// priv_hdr_len-[0-7], inner_l3_type-[8:9], inner_l4_type-[12:15]
 	__le32 cmd;
-};
-
-/* CPU-side TX descriptor state, converted to little endian on submission. */
-struct mce_tx_desc_ctx {
-	u16 outer_hdr_len;
-	u16 inner_hdr_len;
-	u16 vlan0;
-	u16 vlan1;
-	u16 mss;
-	u16 l4_hdr_len;
-	u16 mac_vlan_ctl;
-	u16 priv_inner_type;
-	u32 cmd;
 };
 
 struct mce_rx_desc_down {
@@ -159,7 +148,6 @@ struct mce_rx_buf {
 	dma_addr_t dma;
 	struct page *page;
 	unsigned int page_offset;
-	unsigned int truesize;
 	u16 pagecnt_bias;
 	u16 repr_sport;
 };
@@ -191,18 +179,8 @@ struct mce_txq_stats {
 
 struct mce_rxq_stats {
 	u64 non_eop_descs;
-	u64 alloc_page_ok;
 	u64 alloc_page_failed;
 	u64 alloc_buf_failed;
-	u64 pp_alloc_ok;
-	u64 pp_alloc_fail;
-	u64 pp_recycle;
-	u64 pp_put;
-	u64 pp_re_poll;
-	u64 page_reuse_ok;
-	u64 page_reuse_reserved;
-	u64 page_reuse_refcnt;
-	u64 page_reuse_offset;
 	u64 stripped_vlan;
 	u64 csum_err;
 	u64 csum_unnecessary;
@@ -267,7 +245,6 @@ struct mce_ring {
 	u32 size;			/* length of descriptor ring in bytes */
 	u32 idx_os;
 	u16 rx_buf_len;
-	u16 rx_offset;
 	u16 next_to_use;
 	u16 next_to_clean;
 	u16 next_to_clean_old;
@@ -287,13 +264,7 @@ struct mce_ring {
 
 	u32 flags;
 #define MCE_RX_FLAGS_RING_BUILD_SKB		BIT(1)
-#define MCE_RING_FLAG_XDP			BIT(2)
 } ____cacheline_internodealigned_in_smp;
-
-static inline bool mce_ring_has_page_pool(struct mce_ring *rx_ring)
-{
-	return false;
-}
 
 static inline bool mce_ring_uses_build_skb(struct mce_ring *ring)
 {
@@ -335,9 +306,6 @@ void mce_free_tx_ring(struct mce_ring *tx_ring);
 void mce_disable_vec_txs_irq(struct mce_q_vector *vector);
 void mce_enable_vec_txs_irq(struct mce_q_vector *vector);
 void mce_stop_tx_ring(struct mce_ring *tx_ring);
-void mce_start_tx_ring(struct mce_ring *tx_ring);
-void mce_start_rx_ring(struct mce_ring *rx_ring);
-int mce_vsi_cfg_rxq(struct mce_ring *ring);
 netdev_tx_t mce_start_xmit(struct sk_buff *skb, struct net_device *ndev);
 netdev_tx_t __mce_hard_start_xmit(struct sk_buff *skb,
 				  struct net_device *ndev,

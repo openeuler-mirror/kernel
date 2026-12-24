@@ -1,15 +1,21 @@
 // SPDX-License-Identifier: GPL-2.0
-/* Copyright (c) 2024-2026 Mucse Corporation. */
+/* Copyright(c) 2024 - 2026 Mucse Corporation. */
 
 #include <linux/fs.h>
 #include <linux/debugfs.h>
 #include <linux/module.h>
 #include <linux/kernel.h>
+#include <linux/string.h>
 #include "mce.h"
 #include "mce_fwchnl.h"
 #include "mce_debugfs_regs.h"
 #include "mce_n20/mce_hw_n20.h"
 #include "mce_base.h"
+
+#define mce_va_start(v, l) __builtin_va_start(v, l)
+#define mce_va_end(v) __builtin_va_end(v)
+#define mce_va_arg(v, T) __builtin_va_arg(v, T)
+#define mce_va_copy(d, s) __builtin_va_copy(d, s)
 
 struct item {
 	unsigned char hi;
@@ -22,22 +28,18 @@ struct item {
 #define FIELD(bit_hi, bit_lo, fmt_str, descript) \
 	(&((struct item){ bit_hi, bit_lo, -1, fmt_str, descript }))
 
-#define F32(fmt_str, descript) \
-	(&((struct item){ 31, 0, -1, fmt_str, descript }))
-#define D32(descript) \
-	(&((struct item){ 31, 0, -1, "%u", descript }))
+#define F32(fmt_str, descript) (&((struct item){ 31, 0, -1, fmt_str, descript }))
+#define D32(descript) (&((struct item){ 31, 0, -1, "%u", descript }))
 #define D_32BIT (&((struct item){ 31, 0, -1, "%u", "" }))
 #define D_FIELD(descript, bit_hi, bit_lo) \
 	(&((struct item){ bit_hi, bit_lo, -1, "%u", descript }))
-#define H32(descript) \
-	(&((struct item){ 31, 0, -1, "0x%x", descript }))
-#define Hex_32BIT (&((struct item){ 31, 0, -1, "0x%x", "" }))
+#define H32(descript) (&((struct item){ 31, 0, -1, "0x%x", descript }))
+#define HEX_32BIT (&((struct item){ 31, 0, -1, "0x%x", "" }))
 
 #define FUNC_FIELD(func_id, descript, bit_hi, bit_lo, fmt_str) \
 	(&((struct item){ bit_hi, bit_lo, func_id, fmt_str, descript }))
 
-#define FUNC_D32(func_id) \
-	(&((struct item){ 31, 0, func_id, "%u", "" }))
+#define FUNC_D32(func_id) (&((struct item){ 31, 0, func_id, "%u", "" }))
 #define FUNC_D32_DESC(func_id, desc) \
 	(&((struct item){ 31, 0, func_id, "%u", desc }))
 
@@ -78,7 +80,7 @@ static inline unsigned int reg_read_bits(char *reg, int bit_hi, int bit_lo)
 	return value_pick_bits(v, bit_hi, bit_lo);
 }
 
-static inline void reg_modify_bits(u8 __iomem *reg, int bit_hi, int bit_lo,
+static inline void reg_modify_bits(char *reg, int bit_hi, int bit_lo,
 				   int value_no_shift)
 {
 	unsigned int v, mask;
@@ -176,18 +178,84 @@ static int do_normal_reg_read(struct mce_hw *hw, int reg, int *v)
 	return 0;
 }
 
+/**
+ * snprintf_stat64 - print one 64-bit statistics counter of the eth bar
+ * @hw: hardware structure
+ * @big_buf: output buffer
+ * @big_buf_sz: size of @big_buf
+ * @descript: counter name as shown in the dump
+ * @reg_lo: full offset of the low word
+ * @reg_hi: full offset of the high word
+ *
+ * The MAC keeps a 64-bit counter as a low word plus a high word, and the
+ * high word is a *snapshot* register: reading the low word latches the
+ * pair, reading the high word returns it and releases the latch again (see
+ * n20_rd_stat64() in mce_n20/mce_hw_n20.c). The two halves therefore have
+ * to be read in that order, once, and printed as a single value.
+ *
+ * Dumping them as two independent 32-bit registers is wrong twice over:
+ * the high word alone returns the snapshot of the previous low word read,
+ * and the low word of an octet counter wraps every couple of seconds at
+ * line rate, so the pair looks exactly like a counter running backwards.
+ *
+ * The DMA queue pairs are plain free running counters rather than snapshot
+ * pairs, but printing them combined is still the only way to show a byte
+ * count that does not wrap.
+ *
+ * Careful: here the low word is the *first* offset argument, which is the
+ * opposite order of n20_rd_stat64(base, reg_h, reg_l). Both are plain u32
+ * offsets so the compiler cannot tell them apart, and the offset value is
+ * no guide either (the low word of the DMAC filter counter sits at a
+ * higher offset than its high word).
+ */
+static int snprintf_stat64(struct mce_hw *hw, char *big_buf, int big_buf_sz,
+			   const char *descript, u32 reg_lo, u32 reg_hi)
+{
+	int lo_val, hi_val, err_lo, err_hi, cnt;
+	u64 val;
+
+	if (!hw || !big_buf || big_buf_sz <= 0)
+		return 0;
+
+	/* both reads always happen, even when the first one fails, so that a
+	 * snapshot is never left latched behind our back
+	 */
+	err_lo = do_normal_reg_read(hw, reg_lo, &lo_val);
+	err_hi = do_normal_reg_read(hw, reg_hi, &hi_val);
+	if (err_lo || err_hi) {
+		cnt = snprintf(big_buf, big_buf_sz,
+			       "%-30s 0x%-8x: !read error!\n", descript,
+			       reg_lo);
+	} else {
+		val = ((u64)(u32)hi_val << 32) | (u32)lo_val;
+		cnt = snprintf(big_buf, big_buf_sz,
+			       "%-30s 0x%-8x: %llu / 0x%llx\n", descript,
+			       reg_lo, (unsigned long long)val,
+			       (unsigned long long)val);
+	}
+
+	/* same clamp as snprintf_reg(): the caller computes buf_sz - cnt, so
+	 * a return value past the end would turn that size negative
+	 */
+	if (cnt > big_buf_sz)
+		cnt = big_buf_sz;
+
+	return cnt;
+}
+
 static int snprintf_reg(struct mce_hw *hw, char *big_buf, int big_buf_sz,
 			const char *descript, int reg, ...)
 {
-	int i, cnt = 0, v, err, fun_id_printed = 0;
+	int i, cnt = 0, err, fun_id_printed = 0, v_raw;
+	unsigned int v;
 	int bsz = 4096;
-	va_list args;
+	__builtin_va_list args;
 	char *buf = kmalloc(bsz, GFP_KERNEL);
 
 	if (!buf)
 		return 0;
 
-	va_start(args, reg);
+	mce_va_start(args, reg);
 
 	cnt += snprintf(buf + cnt, bsz - cnt, "%-30s 0x%-8x: ", descript, reg);
 
@@ -210,9 +278,10 @@ static int snprintf_reg(struct mce_hw *hw, char *big_buf, int big_buf_sz,
 			cnt += snprintf(buf + cnt, bsz - cnt, "F%-2d ",
 					it->func_id);
 			fun_id_printed = 1;
-			err = do_indir_func_reg_read(hw, reg, it->func_id, &v);
+			err = do_indir_func_reg_read(hw, reg, it->func_id,
+						     &v_raw);
 		} else {
-			err = do_normal_reg_read(hw, reg, &v);
+			err = do_normal_reg_read(hw, reg, &v_raw);
 		}
 
 		if (it->item_descript && strlen(it->item_descript) >= 1) {
@@ -224,6 +293,8 @@ static int snprintf_reg(struct mce_hw *hw, char *big_buf, int big_buf_sz,
 			cnt += snprintf(buf + cnt, bsz - cnt, " !read error!");
 			continue;
 		}
+
+		v = (unsigned int)v_raw;
 
 		if (!(it->hi == 31 && it->lo == 0)) {
 			if (it->hi == it->lo) {
@@ -245,13 +316,15 @@ static int snprintf_reg(struct mce_hw *hw, char *big_buf, int big_buf_sz,
 	}
 
 	cnt += snprintf(buf + cnt, bsz - cnt, "\n");
+	if (cnt > bsz - 1)
+		cnt = bsz - 1;
 	buf[cnt] = 0;
 
-	va_end(args);
+	mce_va_end(args);
 
 	if (cnt > big_buf_sz)
 		cnt = big_buf_sz;
-	strncpy(big_buf, buf, cnt);
+	memcpy(big_buf, buf, cnt);
 
 	kfree(buf);
 
@@ -261,7 +334,8 @@ static int snprintf_reg(struct mce_hw *hw, char *big_buf, int big_buf_sz,
 static int snprintf_reg_array(struct mce_hw *hw, char *big_buf, int big_buf_sz,
 			      const char *descript, int reg, const struct item *items)
 {
-	int i, cnt = 0, v, err, fun_id_printed = 0;
+	int i, cnt = 0, err, fun_id_printed = 0, v_raw;
+	unsigned int v;
 	int bsz = 4096;
 	char *buf = kmalloc(bsz, GFP_KERNEL);
 
@@ -289,9 +363,10 @@ static int snprintf_reg_array(struct mce_hw *hw, char *big_buf, int big_buf_sz,
 			cnt += snprintf(buf + cnt, bsz - cnt, "F%-2d ",
 					it->func_id);
 			fun_id_printed = 1;
-			err = do_indir_func_reg_read(hw, reg, it->func_id, &v);
+			err = do_indir_func_reg_read(hw, reg, it->func_id,
+						     &v_raw);
 		} else {
-			err = do_normal_reg_read(hw, reg, &v);
+			err = do_normal_reg_read(hw, reg, &v_raw);
 		}
 
 		if (it->item_descript && strlen(it->item_descript) >= 1) {
@@ -303,6 +378,8 @@ static int snprintf_reg_array(struct mce_hw *hw, char *big_buf, int big_buf_sz,
 			cnt += snprintf(buf + cnt, bsz - cnt, " !read error!");
 			continue;
 		}
+
+		v = (unsigned int)v_raw;
 
 		if (!(it->hi == 31 && it->lo == 0)) {
 			if (it->hi == it->lo) {
@@ -324,11 +401,13 @@ static int snprintf_reg_array(struct mce_hw *hw, char *big_buf, int big_buf_sz,
 	}
 
 	cnt += snprintf(buf + cnt, bsz - cnt, "\n");
+	if (cnt > bsz - 1)
+		cnt = bsz - 1;
 	buf[cnt] = 0;
 
 	if (cnt > big_buf_sz)
 		cnt = big_buf_sz;
-	strncpy(big_buf, buf, cnt);
+	memcpy(big_buf, buf, cnt);
 
 	kfree(buf);
 
@@ -337,6 +416,8 @@ static int snprintf_reg_array(struct mce_hw *hw, char *big_buf, int big_buf_sz,
 
 #define SNPRINTF_REG(args...) \
 	snprintf_reg(hw, buf + cnt, buf_sz - cnt, args, NULL)
+#define SNPRINTF_STAT64(desc, reg_lo, reg_hi) \
+	snprintf_stat64(hw, buf + cnt, buf_sz - cnt, desc, reg_lo, reg_hi)
 #define SNPRINTF(args...) snprintf(buf + cnt, buf_sz - cnt, args)
 #define SNPRINTF_REG_ARRAY(desc, reg, arrary) \
 	snprintf_reg_array(hw, buf + cnt, buf_sz - cnt, desc, reg, arrary)
@@ -371,8 +452,7 @@ static int sprint_n20_rx_dma_status_counters1_2(struct mce_pf *pf,
 
 	{
 		cnt += SNPRINTF_REG("dma_queue_rx_p1", 0x4010c,
-			D_FIELD("((desc_req_len[0]+queue_desc_fetch_cnt[0])<="
-				"dma_desc_fifo_unuse[0])",
+			D_FIELD("((desc_req_len[0]+queue_desc_fetch_cnt[0])<=dma_desc_fifo_unuse[0])",
 				0, 0),
 			D_FIELD("#1", 1, 1), D_FIELD("#2", 2, 2),
 			D_FIELD("#3", 3, 3), D_FIELD("#4", 4, 4),
@@ -613,9 +693,9 @@ static int sprint_n20_rx_dma_status_counters3_2(struct mce_pf *pf,
 
 	cnt += SNPRINTF_REG("dma_debug_int_cnt_rx_0:rx ring0 irq-stat", 0x402d8,
 			    D_32BIT);
-	cnt += SNPRINTF_REG("rx ring1 irq-stat", 0x402e0, D_32BIT);
-	cnt += SNPRINTF_REG("rx ring2 irq-stat", 0x402e4, D_32BIT);
-	cnt += SNPRINTF_REG("rx ring3 irq-stat", 0x402e8, D_32BIT);
+	cnt += SNPRINTF_REG("rx ring1 irq-stat", 0x402dc, D_32BIT);
+	cnt += SNPRINTF_REG("rx ring2 irq-stat", 0x402e0, D_32BIT);
+	cnt += SNPRINTF_REG("rx ring3 irq-stat", 0x402e4, D_32BIT);
 	return cnt;
 }
 
@@ -669,8 +749,8 @@ int debugfs_tx_queue_show(struct mce_pf *pf, struct mce_hw *hw, char *buf,
 {
 	int cnt = 0, i;
 
-	int queue_cnt = pf->debugfs_queue_end - pf->debugfs_queue_start + 1;
 	int start_queue_id = pf->debugfs_queue_start;
+	int queue_cnt = pf->debugfs_queue_end - pf->debugfs_queue_start + 1;
 
 	if (buf_sz <= 0)
 		return 0;
@@ -688,9 +768,9 @@ int debugfs_tx_queue_show(struct mce_pf *pf, struct mce_hw *hw, char *buf,
 		cnt += SNPRINTF_REG("tx_queue_empty", 0x01c + queue_addr_off,
 				    D_32BIT);
 		cnt += SNPRINTF_REG("tx_queue_base_addr_hi",
-				    0x060 + queue_addr_off, Hex_32BIT);
+				    0x060 + queue_addr_off, HEX_32BIT);
 		cnt += SNPRINTF_REG("tx_queue_base_addr_lo",
-				    0x064 + queue_addr_off, Hex_32BIT);
+				    0x064 + queue_addr_off, HEX_32BIT);
 		cnt += SNPRINTF_REG("tx_queue_len", 0x068 + queue_addr_off,
 				    D_32BIT);
 		cnt += SNPRINTF_REG("tx_queue_hw_head", 0x06c + queue_addr_off,
@@ -711,9 +791,9 @@ int debugfs_tx_queue_show(struct mce_pf *pf, struct mce_hw *hw, char *buf,
 		cnt += SNPRINTF_REG("dma_queue_interrupt_stat",
 				    0x020 + queue_addr_off, D_32BIT);
 		cnt += SNPRINTF_REG("dma_queue_interrupt_mask",
-				    0x024 + queue_addr_off, Hex_32BIT);
+				    0x024 + queue_addr_off, HEX_32BIT);
 		cnt += SNPRINTF_REG("dma_queue_interrupt_clear",
-				    0x028 + queue_addr_off, Hex_32BIT);
+				    0x028 + queue_addr_off, HEX_32BIT);
 		cnt += SNPRINTF_REG("tx_int_delay_timer",
 				    0x074 + queue_addr_off,
 				    D_FIELD("fifo-flow", 15, 0),
@@ -723,22 +803,16 @@ int debugfs_tx_queue_show(struct mce_pf *pf, struct mce_hw *hw, char *buf,
 		cnt += SNPRINTF_REG("tx_int_delay_pkt", 0x07c + queue_addr_off,
 				    D_32BIT);
 
-		cnt += SNPRINTF_REG("dma_queue_tx_bytes_lo",
-				    0x0e0 + queue_addr_off, D_32BIT);
-		cnt += SNPRINTF_REG("dma_queue_tx_bytes_hi",
-				    0x0e0 + 4 + queue_addr_off, D_32BIT);
-		cnt += SNPRINTF_REG("dma_queue_tx_unicast_lo",
-				    0x0e8 + queue_addr_off, D_32BIT);
-		cnt += SNPRINTF_REG("dma_queue_tx_unicast_hi",
-				    0x0e8 + 4 + queue_addr_off, D_32BIT);
-		cnt += SNPRINTF_REG("dma_queue_tx_mucast_lo",
-				    0x0f0 + queue_addr_off, D_32BIT);
-		cnt += SNPRINTF_REG("dma_queue_tx_mucast_hi",
-				    0x0f0 + 4 + queue_addr_off, D_32BIT);
-		cnt += SNPRINTF_REG("dma_queue_tx_broadcast_lo",
-				    0x0f8 + queue_addr_off, D_32BIT);
-		cnt += SNPRINTF_REG("dma_queue_tx_broadcast_hi",
-				    0x0f8 + 4 + queue_addr_off, D_32BIT);
+		cnt += SNPRINTF_STAT64("dma_queue_tx_bytes", 0x0e0 + queue_addr_off,
+				       0x0e0 + 4 + queue_addr_off);
+		cnt += SNPRINTF_STAT64("dma_queue_tx_unicast",
+				       0x0e8 + queue_addr_off,
+				       0x0e8 + 4 + queue_addr_off);
+		cnt += SNPRINTF_STAT64("dma_queue_tx_mucast", 0x0f0 + queue_addr_off,
+				       0x0f0 + 4 + queue_addr_off);
+		cnt += SNPRINTF_STAT64("dma_queue_tx_broadcast",
+				       0x0f8 + queue_addr_off,
+				       0x0f8 + 4 + queue_addr_off);
 	}
 
 	return cnt;
@@ -747,9 +821,9 @@ int debugfs_tx_queue_show(struct mce_pf *pf, struct mce_hw *hw, char *buf,
 int debugfs_rx_queue_show(struct mce_pf *pf, struct mce_hw *hw, char *buf,
 			  int buf_sz)
 {
-	int queue_cnt = pf->debugfs_queue_end - pf->debugfs_queue_start + 1;
-	int start_queue_id = pf->debugfs_queue_start;
 	int cnt = 0, i;
+	int start_queue_id = pf->debugfs_queue_start;
+	int queue_cnt = pf->debugfs_queue_end - pf->debugfs_queue_start + 1;
 
 	if (buf_sz <= 0)
 		return 0;
@@ -767,9 +841,9 @@ int debugfs_rx_queue_show(struct mce_pf *pf, struct mce_hw *hw, char *buf,
 		cnt += SNPRINTF_REG("rx_queue_empty", 0x014 + queue_addr_off,
 				    D_32BIT);
 		cnt += SNPRINTF_REG("rx_queue_base_addr_hi",
-				    0x030 + queue_addr_off, Hex_32BIT);
+				    0x030 + queue_addr_off, HEX_32BIT);
 		cnt += SNPRINTF_REG("rx_queue_base_addr_lo",
-				    0x034 + queue_addr_off, Hex_32BIT);
+				    0x034 + queue_addr_off, HEX_32BIT);
 		cnt += SNPRINTF_REG("rx_queue_len", 0x038 + queue_addr_off,
 				    D_32BIT);
 		cnt += SNPRINTF_REG("rx_queue_hw_head", 0x03c + queue_addr_off,
@@ -792,9 +866,9 @@ int debugfs_rx_queue_show(struct mce_pf *pf, struct mce_hw *hw, char *buf,
 		cnt += SNPRINTF_REG("dma_queue_interrupt",
 				    0x020 + queue_addr_off, D_32BIT);
 		cnt += SNPRINTF_REG("dma_queue_interrupt_mask",
-				    0x024 + queue_addr_off, Hex_32BIT);
+				    0x024 + queue_addr_off, HEX_32BIT);
 		cnt += SNPRINTF_REG("dma_queue_interrupt_clear",
-				    0x028 + queue_addr_off, Hex_32BIT);
+				    0x028 + queue_addr_off, HEX_32BIT);
 		cnt += SNPRINTF_REG("dma_queue_rx_pkt_intx",
 				    0x048 + queue_addr_off, D_32BIT);
 		cnt += SNPRINTF_REG("dma_queue_rx_delay_pkt",
@@ -803,22 +877,16 @@ int debugfs_rx_queue_show(struct mce_pf *pf, struct mce_hw *hw, char *buf,
 		cnt += SNPRINTF_REG("dma_queue_drop_no_desc",
 				    0x05c + queue_addr_off, D_32BIT);
 
-		cnt += SNPRINTF_REG("dma_queue_rx_bytes_lo",
-				    0x0c0 + queue_addr_off, D_32BIT);
-		cnt += SNPRINTF_REG("dma_queue_rx_bytes_hi",
-				    0x0c0 + 4 + queue_addr_off, D_32BIT);
-		cnt += SNPRINTF_REG("dma_queue_rx_unicast_lo",
-				    0x0c8 + queue_addr_off, D_32BIT);
-		cnt += SNPRINTF_REG("dma_queue_rx_unicast_hi",
-				    0x0c8 + 4 + queue_addr_off, D_32BIT);
-		cnt += SNPRINTF_REG("dma_queue_rx_mucast_lo",
-				    0x0d0 + queue_addr_off, D_32BIT);
-		cnt += SNPRINTF_REG("dma_queue_rx_mucast_hi",
-				    0x0d0 + 4 + queue_addr_off, D_32BIT);
-		cnt += SNPRINTF_REG("dma_queue_rx_broadcast_lo",
-				    0x0d8 + queue_addr_off, D_32BIT);
-		cnt += SNPRINTF_REG("dma_queue_rx_broadcast_hi",
-				    0x0d8 + 4 + queue_addr_off, D_32BIT);
+		cnt += SNPRINTF_STAT64("dma_queue_rx_bytes", 0x0c0 + queue_addr_off,
+				       0x0c0 + 4 + queue_addr_off);
+		cnt += SNPRINTF_STAT64("dma_queue_rx_unicast",
+				       0x0c8 + queue_addr_off,
+				       0x0c8 + 4 + queue_addr_off);
+		cnt += SNPRINTF_STAT64("dma_queue_rx_mucast", 0x0d0 + queue_addr_off,
+				       0x0d0 + 4 + queue_addr_off);
+		cnt += SNPRINTF_STAT64("dma_queue_rx_broadcast",
+				       0x0d8 + queue_addr_off,
+				       0x0d8 + 4 + queue_addr_off);
 	}
 
 	return cnt;
@@ -1318,18 +1386,20 @@ static int sprint_n20_rx_mac(struct mce_pf *pf, struct mce_hw *hw, char *buf,
 		return 0;
 
 	cnt += SNPRINTF("\n----mac-rx---\n");
-	cnt += SNPRINTF_REG("mac-cfg", 0x64000, Hex_32BIT, D_FIELD("rx-en", 27, 27),
+	cnt += SNPRINTF_REG("mac-cfg", 0x64000, HEX_32BIT, D_FIELD("rx-en", 27, 27),
 		D_FIELD("tx-en", 26, 26), D_FIELD("pause-disable", 20, 20),
 		D_FIELD("pfc-rx-en", 12, 12), D_FIELD("pfc-tx-en", 11, 11),
 		D_FIELD("pause-stop-en", 10, 10), D_FIELD("pause-en", 9, 9),
 		D_FIELD("jumbo-en", 6, 6), D_FIELD("truncate-en", 5, 5),
 		D_FIELD("mac-loopback", 3, 3));
 
-	cnt += SNPRINTF_REG("RxOct", 0x64000 + 0x180, D_32BIT);
-	cnt += SNPRINTF_REG("RxErrs", 0x64000 + 0x184, D_32BIT);
+	/* 64-bit counters: low word first (latches), high word second */
+	cnt += SNPRINTF_STAT64("RxOct", 0x64000 + 0x180, 0x64000 + 0x1cc);
+	cnt += SNPRINTF_STAT64("RxErrs", 0x64000 + 0x184, 0x64000 + 0x1d0);
 	cnt += SNPRINTF_REG("oversize", 0x64000 + 0x1c0, D_32BIT);
-	cnt += SNPRINTF_REG("aFrameCheckSeqErrs", 0x64000 + 0x1a0, D_32BIT);
-	cnt += SNPRINTF_REG("aAlignErr", 0x64000 + 0x88, D_32BIT);
+	cnt += SNPRINTF_REG("undersize", 0x64000 + 0x1a0, D_32BIT);
+	cnt += SNPRINTF_REG("aFrameCheckSeqErrs", 0x64000 + 0x88, D_32BIT);
+	cnt += SNPRINTF_REG("aAlignErr", 0x64000 + 0x8c, D_32BIT);
 	cnt += SNPRINTF_REG("aTooLongErr", 0x64000 + 0x98, D_32BIT);
 	cnt += SNPRINTF_REG("aInRangLenErr", 0x64000 + 0x9c, D_32BIT);
 	cnt += SNPRINTF_REG("smallDrop", 0x64000 + 0x1fc, D_32BIT);
@@ -1344,8 +1414,7 @@ static int sprint_n20_rx_mac(struct mce_pf *pf, struct mce_hw *hw, char *buf,
 	cnt += SNPRINTF_REG("PFC4", 0x64000 + 0xe0 + 4 * 4, D_32BIT);
 	cnt += SNPRINTF_REG("PFC5", 0x64000 + 0xe0 + 4 * 5, D_32BIT);
 	cnt += SNPRINTF_REG("PFC6", 0x64000 + 0xe0 + 4 * 6, D_32BIT);
-	cnt += SNPRINTF_REG("RxOk_hi", 0x64000 + 0xAC, D_32BIT);
-	cnt += SNPRINTF_REG("RxOk_lo", 0x64000 + 0x84, D_32BIT);
+	cnt += SNPRINTF_STAT64("RxOk", 0x64000 + 0x84, 0x64000 + 0xAC);
 	cnt += SNPRINTF_REG("rxtrans_sop", DEBUG_RXTRANS_BUS, FUNC_D32(18));
 	cnt += SNPRINTF_REG("rxtrans_eop", DEBUG_RXTRANS_BUS, FUNC_D32(19));
 	cnt += SNPRINTF_REG("rx_ingress_pkt_in", 0x61a0, D_32BIT);
@@ -1364,8 +1433,7 @@ static int sprint_n20_rx_mac(struct mce_pf *pf, struct mce_hw *hw, char *buf,
 		cnt += SNPRINTF_REG("port1 tx sop", 0x86468, FUNC_D32(13));
 		cnt += SNPRINTF_REG("port1 tx eop", 0x8646c, FUNC_D32(13));
 	}
-	cnt += SNPRINTF_REG("TxOk_hi", 0x64000 + 0xA8, D_32BIT);
-	cnt += SNPRINTF_REG("TxOk_lo", 0x64000 + 0x80, D_32BIT);
+	cnt += SNPRINTF_STAT64("TxOk", 0x64000 + 0x80, 0x64000 + 0xA8);
 
 	return cnt;
 }
@@ -1893,15 +1961,16 @@ static int sprint_n20_tx_mac(struct mce_pf *pf, struct mce_hw *hw, char *buf,
 	}
 
 	cnt += SNPRINTF("\n==mac-tx==\n");
-	cnt += SNPRINTF_REG("mac-cfg", 0x64000, Hex_32BIT, D_FIELD("rx-en", 27, 27),
+	cnt += SNPRINTF_REG("mac-cfg", 0x64000, HEX_32BIT, D_FIELD("rx-en", 27, 27),
 		D_FIELD("tx-en", 26, 26), D_FIELD("pause-disable", 20, 20),
 		D_FIELD("pfc-rx-en", 12, 12), D_FIELD("pfc-tx-en", 11, 11),
 		D_FIELD("pause-stop-en", 10, 10), D_FIELD("pause-en", 9, 9),
 		D_FIELD("jumbo-en", 6, 6), D_FIELD("truncate-en", 5, 5),
 		D_FIELD("mac-loopback", 3, 3));
 
-	cnt += SNPRINTF_REG("txOct", 0x64000 + 0x100, D_32BIT);
-	cnt += SNPRINTF_REG("txErrs", 0x64000 + 0x104, D_32BIT);
+	/* 64-bit counters: low word first (latches), high word second */
+	cnt += SNPRINTF_STAT64("txOct", 0x64000 + 0x100, 0x64000 + 0x140);
+	cnt += SNPRINTF_STAT64("txErrs", 0x64000 + 0x104, 0x64000 + 0x144);
 	cnt += SNPRINTF_REG("PauseTx", 0x64000 + 0x90, D_32BIT);
 	cnt += SNPRINTF_REG("vlanOk", 0x64000 + 0xA0, D_32BIT);
 	cnt += SNPRINTF_REG("PFC0", 0x64000 + 0xC0 + 4 * 0, D_32BIT);
@@ -1912,12 +1981,10 @@ static int sprint_n20_tx_mac(struct mce_pf *pf, struct mce_hw *hw, char *buf,
 	cnt += SNPRINTF_REG("PFC5", 0x64000 + 0xC0 + 4 * 5, D_32BIT);
 	cnt += SNPRINTF_REG("PFC6", 0x64000 + 0xC0 + 4 * 6, D_32BIT);
 
-	cnt += SNPRINTF_REG("TxOk_hi", 0x64000 + 0xA8, D_32BIT);
-	cnt += SNPRINTF_REG("TxOk_lo", 0x64000 + 0x80, D_32BIT);
+	cnt += SNPRINTF_STAT64("TxOk", 0x64000 + 0x80, 0x64000 + 0xA8);
 
 	cnt += SNPRINTF("\n");
-	cnt += SNPRINTF_REG("RxOk_hi", 0x64000 + 0xAC, D_32BIT);
-	cnt += SNPRINTF_REG("RxOk_lo", 0x64000 + 0x84, D_32BIT);
+	cnt += SNPRINTF_STAT64("RxOk", 0x64000 + 0x84, 0x64000 + 0xAC);
 
 	return cnt;
 }
@@ -2138,17 +2205,16 @@ int fd_query_rule_show(struct mce_pf *pf, struct mce_hw *hw, char *buf,
 		       int buf_sz)
 {
 	int ret = 0;
-
-	ret += sprintf(buf + ret,
-		       "not support tc clsflower, cannot query fdir rule!\n");
+	ret += sprintf(buf + ret, "print query fdir rules in dmesg!\n");
+	mce_fdir_flow_query_tc_flower_fltr(pf);
 	return ret;
 }
 
 int mce_debugfs_queue_write(struct mce_pf *pf, struct mce_hw *hw, char *buf,
 			    size_t count)
 {
-	int queue_start = 0, queue_end, cnt = 0;
 	struct device *dev = mce_pf_to_dev(pf);
+	int queue_start = 0, queue_end, cnt = 0;
 
 	/* echo "1 2 > /sys/kernel/debug/mcepf/xxxx/[tx_states|rx_queue_state|tx_queue_state]" */
 	cnt = sscanf(buf, "%d %d", &queue_start, &queue_end);
@@ -2158,11 +2224,12 @@ int mce_debugfs_queue_write(struct mce_pf *pf, struct mce_hw *hw, char *buf,
 			"Usage: \"queue <start_queue:0~127> <queue_end:0~127>\"");
 		return -EINVAL;
 	}
+	pr_info("%s: queue from:%d  to:%d\n", __func__, queue_start, queue_end);
 	pf->debugfs_queue_start = queue_start;
 	pf->debugfs_queue_end = queue_end;
 	pf->debugfs_queue_setted = 1;
 
-	return count;
+	return 0;
 }
 
 int debugfs_tx_states_show(struct mce_pf *pf, struct mce_hw *hw, char *buf,
@@ -2211,21 +2278,21 @@ int tc_states_show(struct mce_pf *pf, struct mce_hw *hw, char *buf,
 		cnt += SNPRINTF("\tDSCP is disabled\n");
 
 	for (i = 0; i < 8; i++) {
-		cnt += SNPRINTF("\tdscp-%02u: %u, "
-			 "dscp-%02u: %u, "
-			 "dscp-%02u: %u, "
-			 "dscp-%02u: %u, "
-			 "dscp-%02u: %u, "
-			 "dscp-%02u: %u, "
-			 "dscp-%02u: %u, "
-			 "dscp-%02u: %u\n",
-			 ((i * 8) + 0), dcb->dscp_map[(i * 8) + 0],
-			 ((i * 8) + 1), dcb->dscp_map[(i * 8) + 1],
-			 ((i * 8) + 2), dcb->dscp_map[(i * 8) + 2],
-			 ((i * 8) + 3), dcb->dscp_map[(i * 8) + 3],
-			 ((i * 8) + 4), dcb->dscp_map[(i * 8) + 4],
-			 ((i * 8) + 5), dcb->dscp_map[(i * 8) + 5],
-			 ((i * 8) + 6), dcb->dscp_map[(i * 8) + 6],
+		cnt += SNPRINTF("\tdscp-%02u: %u, ",
+			 ((i * 8) + 0), dcb->dscp_map[(i * 8) + 0]);
+		cnt += SNPRINTF("dscp-%02u: %u, ",
+			 ((i * 8) + 1), dcb->dscp_map[(i * 8) + 1]);
+		cnt += SNPRINTF("dscp-%02u: %u, ",
+			 ((i * 8) + 2), dcb->dscp_map[(i * 8) + 2]);
+		cnt += SNPRINTF("dscp-%02u: %u, ",
+			 ((i * 8) + 3), dcb->dscp_map[(i * 8) + 3]);
+		cnt += SNPRINTF("dscp-%02u: %u, ",
+			 ((i * 8) + 4), dcb->dscp_map[(i * 8) + 4]);
+		cnt += SNPRINTF("dscp-%02u: %u, ",
+			 ((i * 8) + 5), dcb->dscp_map[(i * 8) + 5]);
+		cnt += SNPRINTF("dscp-%02u: %u, ",
+			 ((i * 8) + 6), dcb->dscp_map[(i * 8) + 6]);
+		cnt += SNPRINTF("dscp-%02u: %u\n",
 			 ((i * 8) + 7), dcb->dscp_map[(i * 8) + 7]);
 	}
 
@@ -2289,13 +2356,13 @@ int tc_states_show(struct mce_pf *pf, struct mce_hw *hw, char *buf,
 
 		switch (etscfg->tsatable[i]) {
 		case IEEE_8021QAZ_TSA_ETS:
-			strcpy(tsa, "ets");
+			strscpy(tsa, "ets", sizeof(tsa));
 			break;
 		case IEEE_8021QAZ_TSA_STRICT:
-			strcpy(tsa, "sp");
+			strscpy(tsa, "sp", sizeof(tsa));
 			break;
 		default:
-			strcpy(tsa, "xxx");
+			strscpy(tsa, "xxx", sizeof(tsa));
 			break;
 		}
 
@@ -2321,12 +2388,10 @@ int tc_states_show(struct mce_pf *pf, struct mce_hw *hw, char *buf,
 
 		for (j = 0; j < tccfg->tc_qgs[t]; j++) {
 			k = j + qg_base;
-			cnt += SNPRINTF("\t\tqueue_group: %-3u "
-				 "q_cnt: %-3u "
-				 "minrate: %-3u(Mb) "
-				 "maxrate: %-3u(Mb)\n",
-				 k, tccfg->qg_qs[k], tccfg->min_rate[k],
-				 tccfg->max_rate[k]);
+			cnt += SNPRINTF("\t\tqueue_group: %-3u ", k);
+			cnt += SNPRINTF("q_cnt: %-3u ", tccfg->qg_qs[k]);
+			cnt += SNPRINTF("minrate: %-3u(Mb) ", tccfg->min_rate[k]);
+			cnt += SNPRINTF("maxrate: %-3u(Mb)\n", tccfg->max_rate[k]);
 		}
 		qg_base += tccfg->tc_qgs[t];
 	}
@@ -2343,10 +2408,11 @@ int hwpfc_states_show(struct mce_pf *pf, struct mce_hw *hw, char *buf,
 	int i;
 
 	/* show fifo status */
-	if (test_bit(MCE_PFC_EN, dcb->flags))
+	if (test_bit(MCE_PFC_EN, dcb->flags)) {
 		cnt += SNPRINTF("\tPFC is enabled\n");
-	else
+	} else {
 		cnt += SNPRINTF("\tPFC is disabled\n");
+	}
 	cnt += SNPRINTF("Debug pfc :\n");
 
 	val = rd32(hw, N20_ETH_PAUSE_CTRL);
@@ -2398,7 +2464,6 @@ int hwpfc_states_show(struct mce_pf *pf, struct mce_hw *hw, char *buf,
 	}
 	/* show queue to pfc map */
 	for (i = 0; i < MAX_RING_CNT; i++) {
-		/* not so good */
 		val = rd32(hw, N20_DMA_REG_TX_PRIO_LVL + 0x100 * i);
 		cnt += SNPRINTF("hw idx %d, map to pfc %d(0x%x) with %s\n", i,
 				val & 0xff, val & 0xff,
@@ -2508,7 +2573,6 @@ int hwets_states_show(struct mce_pf *pf, struct mce_hw *hw, char *buf,
 	}
 
 	for (i = 0; i < pf->max_pf_txqs; i++) {
-		/* not so good */
 		val = rd32(hw, N20_DMA_REG_TX_PRIO_LVL + 0x100 * i);
 		cnt += SNPRINTF("hw idx %d, map to tc %d with %s\n", i,
 			 fls((val & 0xff0000) >> 16) - 1,

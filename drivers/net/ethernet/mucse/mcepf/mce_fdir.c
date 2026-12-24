@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0
-/* Copyright (c) 2024-2026 Mucse Corporation. */
+/* Copyright(c) 2024 - 2026 Mucse Corporation. */
 
 #include "mce.h"
 #include "mce_fdir.h"
@@ -38,13 +38,13 @@ static void mce_fdir_restore_tcpsyc_fltrs(struct mce_hw *hw)
 		return;
 
 	mce_for_each_pf_vf_id(pf, vfid)
-		hw->vf.ops->set_vf_rqa_tcp_sync_remapping(hw, vfid, &vf->vfinfo[vfid].tcpsync);
+		hw->vf.ops->set_vf_rqa_tcp_sync_remapping(hw, vfid,
+							&vf->vfinfo[vfid].tcpsync);
 }
 
 /**
- * mce_fdir_del_fltrs - Delete Flow Director filters.
+ * mce_fdir_del_fltrs
  * @hw: pointer to hardware structure
- * @del_fltr_node: whether to remove filter nodes from the list
  *
  * Returns void
  */
@@ -54,6 +54,7 @@ void mce_fdir_del_fltrs(struct mce_hw *hw, bool del_fltr_node)
 
 	mutex_lock(&hw->fdir_fltr_lock);
 	list_for_each_entry_safe(rule, tmp, &hw->fdir_list_head, fltr_node) {
+		// hw->ops->del_ntuple_filter(hw, rule);
 		mce_handle_acl_filter(hw, rule, false);
 		if (del_fltr_node) {
 			list_del(&rule->fltr_node);
@@ -66,7 +67,7 @@ void mce_fdir_del_fltrs(struct mce_hw *hw, bool del_fltr_node)
 }
 
 /**
- * mce_fdir_restore_fltr - Restore Flow Director filters.
+ * mce_fdir_restore_fltr
  * @hw: pointer to hardware structure
  *
  * Returns void
@@ -107,7 +108,7 @@ mce_fdir_find_fltr_by_idx(struct mce_hw *hw, u32 fltr_idx)
  * @a: a Flow Director filter data structure
  * @b: a Flow Director filter data structure
  *
- * Returns: true if the filters match
+ * Returns true if the filters match
  */
 static bool mce_fdir_comp_rules(struct mce_fdir_fltr *a,
 				struct mce_fdir_fltr *b)
@@ -142,7 +143,7 @@ static bool mce_fdir_comp_rules(struct mce_fdir_fltr *a,
 		if (a->ip.v6.dst_port == b->ip.v6.dst_port &&
 		    a->ip.v6.src_port == b->ip.v6.src_port &&
 		    !(memcmp(a->ip.v6.dst_ip, b->ip.v6.dst_ip,
-			     (4 * sizeof(__be32)))) &&
+			     4 * sizeof(__be32))) &&
 		    !(memcmp(a->ip.v6.src_ip, b->ip.v6.src_ip,
 			     (4 * sizeof(__be32))))) {
 			ret = true;
@@ -172,7 +173,7 @@ static bool mce_fdir_comp_rules(struct mce_fdir_fltr *a,
  * @hw: hardware data structure
  * @input: Flow Director filter data structure
  *
- * Returns: true if the filter is found in the list
+ * Returns true if the filter is found in the list
  */
 bool mce_fdir_is_dup_fltr(struct mce_hw *hw,
 			  struct mce_fdir_fltr *input)

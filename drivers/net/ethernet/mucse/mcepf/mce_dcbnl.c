@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0
-/* Copyright (c) 2024-2026 Mucse Corporation. */
+/* Copyright(c) 2024 - 2026 Mucse Corporation. */
 
 #include "mce.h"
 #include "mce_dcbnl.h"
@@ -9,6 +9,8 @@
 #define MCE_DCB_HW_CHG_RST (0) /* DCB configuration changed with reset */
 #define MCE_DCB_NO_HW_CHG  (1) /* DCB configuration did not change */
 #define MCE_DCB_HW_CHG (2) /* DCB configuration changed, no reset */
+
+static void wait_all_tx_done(struct mce_vsi *vsi);
 
 static int mce_dcbnl_validate_ets(struct net_device *netdev,
 				  struct ieee_ets *ets)
@@ -51,20 +53,133 @@ static int mce_dcbnl_validate_ets(struct net_device *netdev,
 	return 0;
 }
 
+int mce_dcbnl_set_tc_rate_limit(struct net_device *netdev,
+				const u32 *max_rate)
+{
+	u32 max_limit = MCE_SCHED_MAX_BW / 1000;
+	struct mce_netdev_priv *np;
+	struct mce_dcb *dcb;
+	struct mce_vsi *vsi;
+	struct mce_pf *pf;
+	bool mqprio;
+	int err = 0;
+	int i;
+
+	np = netdev_priv(netdev);
+	vsi = np->vsi;
+	pf = vsi->back;
+	dcb = pf->dcb;
+
+	if (test_bit(MCE_NEEDS_RESTART, pf->state))
+		return -EIO;
+	if (test_bit(MCE_FLAG_PF_RESET_ENA, pf->flags) ||
+	    test_and_set_bit(MCE_CFG_BUSY, pf->state))
+		return -EBUSY;
+
+	mutex_lock(&dcb->dcb_mutex);
+	mqprio = test_bit(MCE_MQPRIO_CHANNEL, dcb->flags);
+	if ((!mqprio && (!test_bit(MCE_DCB_EN, dcb->flags) ||
+			 !test_bit(MCE_ETS_EN, dcb->flags))) ||
+	    !dcb->cur_tccfg.tc_cnt) {
+		netdev_err(netdev,
+			   "TC rate limits require active DCB TC scheduling\n");
+		err = -EOPNOTSUPP;
+		goto unlock;
+	}
+	if (test_bit(MCE_FLAG_SRIOV_ENA, pf->flags) ||
+	    test_bit(MCE_FLAG_PF_RESET_ENA, pf->flags)) {
+		err = -EBUSY;
+		goto unlock;
+	}
+	if (test_bit(MCE_NEEDS_RESTART, pf->state)) {
+		err = -EIO;
+		goto unlock;
+	}
+
+	for (i = 0; i < IEEE_8021QAZ_MAX_TCS; i++) {
+		if (max_rate[i] > max_limit) {
+			netdev_err(netdev,
+				   "TC %d max rate exceeds %u Mbps\n",
+				   i, max_limit);
+			err = -EINVAL;
+			goto unlock;
+		}
+		if (max_rate[i] &&
+		    !test_bit(i, dcb->cur_etscfg.etc_state)) {
+			netdev_err(netdev,
+				   "TC %d is not active in the current schedule\n",
+				   i);
+			err = -EINVAL;
+			goto unlock;
+		}
+	}
+
+	if (!memcmp(dcb->tc_max_rate, max_rate,
+		    sizeof(dcb->tc_max_rate)))
+		goto unlock;
+
+	set_bit(MCE_DCB_IN_PROGRESS, pf->state);
+	wait_all_tx_done(vsi);
+	netif_tx_disable(netdev);
+	memcpy(dcb->tc_max_rate, max_rate,
+	       sizeof(dcb->tc_max_rate));
+	if (mqprio) {
+		mce_dcb_calculate_tc_max_rates(dcb, &dcb->cur_tccfg,
+					       &dcb->cur_etscfg);
+		mce_dcb_calculate_tc_max_rates(dcb, &dcb->new_tccfg,
+					       &dcb->new_etscfg);
+	} else {
+		mce_dcb_calculate_tc_rates(dcb, &dcb->cur_tccfg,
+					   &dcb->cur_etscfg,
+					   pf->hw.qos.link_speed);
+		mce_dcb_calculate_tc_rates(dcb, &dcb->new_tccfg,
+					   &dcb->new_etscfg,
+					   pf->hw.qos.link_speed);
+	}
+	pf->hw.ops->set_qg_rate(&pf->hw, dcb);
+	clear_bit(MCE_DCB_IN_PROGRESS, pf->state);
+	netif_tx_start_all_queues(netdev);
+unlock:
+	mutex_unlock(&dcb->dcb_mutex);
+	clear_bit(MCE_CFG_BUSY, pf->state);
+	if (!err)
+		mce_dcb_set_tools_control(pf, true);
+	return err;
+}
+
+int mce_dcbnl_get_tc_rate_limit(struct net_device *netdev, u32 *max_rate)
+{
+	struct mce_netdev_priv *np;
+	struct mce_dcb *dcb;
+	struct mce_vsi *vsi;
+	struct mce_pf *pf;
+
+	np = netdev_priv(netdev);
+	vsi = np->vsi;
+	pf = vsi->back;
+	dcb = pf->dcb;
+
+	mutex_lock(&dcb->dcb_mutex);
+	memcpy(max_rate, dcb->tc_max_rate,
+	       sizeof(dcb->tc_max_rate));
+	mutex_unlock(&dcb->dcb_mutex);
+
+	return 0;
+}
+
 /**
  * mce_dcbnl_getets - retrieve local ETS configuration
  * @netdev: the relevant netdev
  * @ets: struct to hold ETS configuration
- * Returns: The result of the operation.
  */
 int mce_dcbnl_getets(struct net_device *netdev,
 		     struct ieee_ets *ets)
 {
 	struct mce_netdev_priv *np = netdev_priv(netdev);
-	struct mce_ets_cfg *etscfg = NULL;
 	struct mce_vsi *vsi = np->vsi;
 	struct mce_pf *pf = vsi->back;
 	struct mce_dcb *dcb = pf->dcb;
+	struct mce_ets_cfg *etscfg = NULL;
 	u8 i = 0;
 
 	if (!test_bit(MCE_DCB_EN, dcb->flags))
@@ -89,21 +204,20 @@ int mce_dcbnl_getets(struct net_device *netdev,
  * mce_dcbnl_getets - set IEEE ETS configuration
  * @netdev: pointer to relevant netdev
  * @ets: struct to hold ETS configuration
- * Returns: The result of the operation.
  */
 static int mce_dcbnl_setets(struct net_device *netdev,
 			    struct ieee_ets *ets)
 {
 	struct mce_netdev_priv *np = netdev_priv(netdev);
-	struct mce_ets_cfg *etscfg = NULL;
 	struct mce_vsi *vsi = np->vsi;
 	struct mce_pf *pf = vsi->back;
 	struct mce_dcb *dcb = pf->dcb;
 	bool old_ets = test_bit(MCE_ETS_EN, dcb->flags);
+	struct mce_ets_cfg *etscfg = NULL;
 	bool ets_default_flag = false;
-	struct iidc_event *event;
 	int err = 0;
 	u8 i = 0;
+	struct iidc_event *event;
 
 	if (!test_bit(MCE_DCB_EN, dcb->flags))
 		return -EOPNOTSUPP;
@@ -196,23 +310,21 @@ static int mce_dcbnl_setets(struct net_device *netdev,
  * mce_dcbnl_getpfc - retrieve local IEEE PFC config
  * @netdev: pointer to netdev struct
  * @pfc: struct to hold PFC info
- * Returns: The result of the operation.
  */
 int mce_dcbnl_getpfc(struct net_device *netdev,
 		     struct ieee_pfc *pfc)
 {
 	struct mce_netdev_priv *np = netdev_priv(netdev);
-	struct mce_pfc_cfg *pfccfg = NULL;
 	struct mce_vsi *vsi = np->vsi;
 	struct mce_pf *pf = vsi->back;
 	struct mce_dcb *dcb = pf->dcb;
+	struct mce_pfc_cfg *pfccfg = NULL;
 
 	if (!test_bit(MCE_DCB_EN, dcb->flags))
 		return -EOPNOTSUPP;
 
 	pfccfg = &dcb->cur_pfccfg;
 	pfc->pfc_cap = MCE_MAX_PRIORITY;
-	/* fpga only support 4tcs */
 	pfc->pfc_en = pfccfg->pfcena;
 
 	return 0;
@@ -276,17 +388,16 @@ static void update_pause_mode(struct mce_pf *pf, bool pfc_en)
  * mce_dcbnl_setpfc - set local IEEE PFC config
  * @netdev: pointer to relevant netdev
  * @pfc: pointer to struct holding PFC config
- * Returns: The result of the operation.
  */
 static int mce_dcbnl_setpfc(struct net_device *netdev,
 			    struct ieee_pfc *pfc)
 {
 	struct mce_netdev_priv *np = netdev_priv(netdev);
-	struct mce_pfc_cfg *new_pfccfg = NULL;
-	struct mce_pfc_cfg *cur_pfccfg = NULL;
 	struct mce_vsi *vsi = np->vsi;
 	struct mce_pf *pf = vsi->back;
 	struct mce_dcb *dcb = pf->dcb;
+	struct mce_pfc_cfg *new_pfccfg = NULL;
+	struct mce_pfc_cfg *cur_pfccfg = NULL;
 	struct mce_tc_cfg *tccfg = &dcb->cur_tccfg;
 	bool pfc_default_flag = false;
 	struct iidc_event *event;
@@ -321,8 +432,8 @@ static int mce_dcbnl_setpfc(struct net_device *netdev,
 
 			if (min_queue > vsi->num_txq_real) {
 				netdev_err(netdev,
-					   "tc %d queue %d, cannot support pfc need %d\n", i,
-					   vsi->num_txq_real, min_queue);
+					   "tc %d queue %d, cannot support pfc need %d\n",
+					   i, vsi->num_txq_real, min_queue);
 				return -EINVAL;
 			}
 		}
@@ -366,7 +477,6 @@ static int mce_dcbnl_setpfc(struct net_device *netdev,
 
 	set_bit(MCE_DCB_IN_PROGRESS, pf->state);
 	wait_all_tx_done(vsi);
-	/* wait all tx done */
 	netif_tx_disable(netdev);
 	if (pfc->pfc_cap) {
 		new_pfccfg->pfccap = pfc->pfc_cap;
@@ -378,10 +488,11 @@ static int mce_dcbnl_setpfc(struct net_device *netdev,
 	new_pfccfg->pfcena = pfc->pfc_en;
 
 	pfc_default_flag = is_default_pfccfg(new_pfccfg);
-	if (pfc_default_flag)
+	if (pfc_default_flag) {
 		clear_bit(MCE_PFC_EN, dcb->flags);
-	else
+	} else {
 		set_bit(MCE_PFC_EN, dcb->flags);
+	}
 	if (!test_bit(MCE_FLAG_RX_BUFFER_MANUALLY, pf->flags)) {
 		if (memcmp(new_pfccfg, cur_pfccfg, sizeof(*new_pfccfg)) == 0) {
 			mutex_unlock(&dcb->dcb_mutex);
@@ -402,9 +513,8 @@ static int mce_dcbnl_setpfc(struct net_device *netdev,
 	mce_dcb_update_swpfccfg(dcb);
 
 	if (test_bit(MCE_PFC_EN, dcb->flags) || pfc_default_flag) {
-		memcpy(&dcb->cur_pfccfg, &dcb->new_pfccfg,
-		       sizeof(dcb->cur_pfccfg));
-		/* strore os setup */
+		mce_dcb_update_cur_pfccfg(dcb);
+		/* store os setup */
 		memcpy(&dcb->pfc_os, pfc, sizeof(struct ieee_pfc));
 		/* store new pfc value */
 		/* if ets open, we should not memcpy */
@@ -436,7 +546,6 @@ static int mce_dcbnl_setpfc(struct net_device *netdev,
  * mce_dcbnl_setapp - set local IEEE App config
  * @netdev: relevant netdev struct
  * @app: struct to hold app config info
- * Returns: The result of the operation.
  */
 static int mce_dcbnl_setapp(struct net_device *netdev,
 			    struct dcb_app *app)
@@ -494,7 +603,6 @@ setapp_out:
  * @app: struct to hold app too delete
  *
  * Will not delete first application required by the FW
- * Returns: The result of the operation.
  */
 static int mce_dcbnl_delapp(struct net_device *netdev,
 			    struct dcb_app *app)
@@ -553,7 +661,6 @@ delapp_out:
 /**
  * mce_dcbnl_getstate - get DCB enabled state
  * @netdev: pointer to netdev struct
- * Returns: The result of the operation.
  */
 static u8 mce_dcbnl_getstate(struct net_device *netdev)
 {
@@ -572,8 +679,6 @@ static u8 mce_dcbnl_getstate(struct net_device *netdev)
 /**
  * mce_dcbnl_setstate - get DCB enabled state
  * @netdev: pointer to netdev struct
- * @state: requested DCB state
- * Returns: The result of the operation.
  */
 static u8 mce_dcbnl_setstate(struct net_device *netdev, u8 state)
 {
@@ -581,8 +686,6 @@ static u8 mce_dcbnl_setstate(struct net_device *netdev, u8 state)
 	struct mce_vsi *vsi = np->vsi;
 	struct mce_pf *pf = vsi->back;
 	struct mce_dcb *dcb = pf->dcb;
-
-	/* not support dcb in sriov mode on */
 
 	if (!!state == test_bit(MCE_DCB_EN, dcb->flags))
 		return MCE_DCB_NO_HW_CHG;
@@ -600,8 +703,7 @@ static u8 mce_dcbnl_setstate(struct net_device *netdev, u8 state)
 			clear_bit(MCE_PFC_EN, dcb->flags);
 			/* clean pfc info */
 			update_pause_mode(pf, false);
-			mce_dcb_pfc_default(&dcb->cur_pfccfg);
-			mce_dcb_pfc_default(&dcb->new_pfccfg);
+			mce_dcb_pfc_reset(dcb);
 			mce_dcb_update_hwpfccfg(dcb);
 		}
 		if (test_bit(MCE_ETS_EN, dcb->flags)) {
@@ -839,7 +941,7 @@ static void mce_dcbnl_get_pg_tc_cfg_rx(struct net_device *netdev,
 }
 
 /**
- * mce_dcbnl_set_pg_tc_cfg_rx - Configure the CEE priority group traffic class for Rx.
+ * mce_dcbnl_set_pg_tc_cfg_rx
  * @netdev: relevant netdev struct
  * @prio: corresponding user priority
  * @prio_type: the traffic priority type
@@ -887,7 +989,7 @@ static void mce_dcbnl_get_pg_bwg_cfg_rx(struct net_device *netdev,
 }
 
 /**
- * mce_dcbnl_set_pg_bwg_cfg_rx - Configure the CEE PG bandwidth group for Rx.
+ * mce_dcbnl_set_pg_bwg_cfg_rx
  * @netdev: the corresponding netdev
  * @pgid: corresponding TC
  * @bw_pct: BW percentage for given TC
@@ -982,16 +1084,15 @@ static void mce_dcbnl_set_pfc_cfg(struct net_device *netdev,
 /**
  * mce_dcbnl_cee_set_all - Commit CEE DCB settings to HW
  * @netdev: the corresponding netdev
- * Returns: The result of the operation.
  */
 static u8 mce_dcbnl_cee_set_all(struct net_device *netdev)
 {
 	struct mce_netdev_priv *np = netdev_priv(netdev);
-	struct mce_ets_cfg *etscfg = NULL;
-	struct mce_pfc_cfg *pfccfg = NULL;
 	struct mce_vsi *vsi = np->vsi;
 	struct mce_pf *pf = vsi->back;
 	struct mce_dcb *dcb = pf->dcb;
+	struct mce_ets_cfg *etscfg = NULL;
+	struct mce_pfc_cfg *pfccfg = NULL;
 	struct mce_tc_cfg *tccfg = &dcb->new_tccfg;
 	bool ets_default_flag = false;
 	bool pfc_default_flag = false;
@@ -1006,8 +1107,9 @@ static u8 mce_dcbnl_cee_set_all(struct net_device *netdev)
 	if (!(dcb->dcbx_cap & DCB_CAP_DCBX_VER_CEE))
 		return MCE_DCB_NO_HW_CHG;
 
-	if ((!memcmp(&dcb->cur_etscfg, &dcb->new_etscfg, sizeof(dcb->cur_etscfg))) &&
-	    (!memcmp(&dcb->cur_pfccfg, &dcb->new_pfccfg, sizeof(dcb->cur_pfccfg)))) {
+	if (!memcmp(&dcb->cur_etscfg, &dcb->new_etscfg,
+		    sizeof(dcb->cur_etscfg)) &&
+	    mce_dcb_pfc_cfg_equal(dcb)) {
 		return 0;
 	}
 
@@ -1047,8 +1149,7 @@ static u8 mce_dcbnl_cee_set_all(struct net_device *netdev)
 	mce_dcb_update_swpfccfg(dcb);
 
 	if (test_bit(MCE_PFC_EN, dcb->flags) || pfc_default_flag) {
-		memcpy(&dcb->cur_pfccfg, pfccfg,
-		       sizeof(dcb->cur_pfccfg));
+		mce_dcb_update_cur_pfccfg(dcb);
 		memcpy(&dcb->cur_tccfg, &dcb->new_tccfg,
 		       sizeof(dcb->cur_tccfg));
 	}
@@ -1058,8 +1159,6 @@ static u8 mce_dcbnl_cee_set_all(struct net_device *netdev)
 	/* if ets or pfc open we should update tc info */
 	/* others close it */
 	if (test_bit(MCE_ETS_EN, dcb->flags) || test_bit(MCE_PFC_EN, dcb->flags)) {
-		/* update me later */
-		/* now fixed */
 		tccfg->ntc_cnt = MCE_MAX_TC_CNT;
 	} else {
 		tccfg->ntc_cnt = 0;
@@ -1076,7 +1175,6 @@ out:
  * @netdev: pointer to netdev struct
  * @capid: the capability type
  * @cap: the capability value
- * Returns: The result of the operation.
  */
 static u8 mce_dcbnl_get_cap(struct net_device *netdev,
 			    int capid, u8 *cap)
@@ -1124,12 +1222,12 @@ static u8 mce_dcbnl_get_cap(struct net_device *netdev,
 }
 
 /**
- * mce_dcbnl_setnumtcs - Get max number of traffic classes supported
+ * mce_dcbnl_setnumtcs - Set max number of traffic classes supported
  * @netdev: pointer to netdev struct
  * @tcid: TC ID
  * @num: total number of TCs supported by the adapter
  *
- * Return: the total number of TCs supported
+ * Return the total number of TCs supported
  */
 static int mce_dcbnl_setnumtcs(struct net_device *netdev,
 			       int __always_unused tcid, u8 num)
@@ -1158,14 +1256,11 @@ static int mce_dcbnl_setnumtcs(struct net_device *netdev,
  * @tcid: TC ID
  * @num: total number of TCs supported by the adapter
  *
- * Return: the total number of TCs supported
+ * Return the total number of TCs supported
  */
 static int mce_dcbnl_getnumtcs(struct net_device *netdev,
 			       int __always_unused tcid, u8 *num)
 {
-/*  */
-/*  */
-
 	*num = MCE_MAX_TC_CNT;
 	return 0;
 }
@@ -1175,18 +1270,17 @@ static int mce_dcbnl_getnumtcs(struct net_device *netdev,
  * @netdev: pointer to netdev struct
  * @idtype: the App selector
  * @id: the App ethtype or port number
- * Returns: The result of the operation.
  */
 static int mce_dcbnl_getapp(struct net_device *netdev, u8 idtype, u16 id)
 {
-	struct dcb_app app = {
-		.selector = idtype,
-		.protocol = id,
-	};
 	struct mce_netdev_priv *np = netdev_priv(netdev);
 	struct mce_vsi *vsi = np->vsi;
 	struct mce_pf *pf = vsi->back;
 	struct mce_dcb *dcb = pf->dcb;
+	struct dcb_app app = {
+		.selector = idtype,
+		.protocol = id,
+	};
 
 	if (!test_bit(MCE_DCB_EN, dcb->flags))
 		return -EOPNOTSUPP;
@@ -1203,7 +1297,6 @@ static int mce_dcbnl_getapp(struct net_device *netdev, u8 idtype, u16 id)
 /**
  * mce_dcbnl_getpfcstate - get CEE PFC mode
  * @netdev: pointer to netdev struct
- * Returns: The result of the operation.
  */
 static u8 mce_dcbnl_getpfcstate(struct net_device *netdev)
 {
@@ -1222,7 +1315,6 @@ static u8 mce_dcbnl_getpfcstate(struct net_device *netdev)
 /**
  * mce_dcbnl_getdcbx - retrieve current DCBX capability
  * @netdev: pointer to the netdev struct
- * Returns: The result of the operation.
  */
 static u8 mce_dcbnl_getdcbx(struct net_device *netdev)
 {
@@ -1243,7 +1335,6 @@ static u8 mce_dcbnl_getdcbx(struct net_device *netdev)
  * mce_dcbnl_setdcbx - set required DCBX capability
  * @netdev: the corresponding netdev
  * @mode: required mode
- * Returns: The result of the operation.
  */
 static u8 mce_dcbnl_setdcbx(struct net_device *netdev, u8 mode)
 {
@@ -1355,8 +1446,8 @@ void mce_recover_dcb(struct mce_pf *pf)
 	struct net_device *netdev = vsi->netdev;
 	const struct dcbnl_rtnl_ops *dcbnl_ops = netdev->dcbnl_ops;
 	struct mce_dcb *dcb = pf->dcb;
-	struct mce_pfc_cfg *pfccfg_bk = &dcb->backup_pfccfg;
 	struct mce_pfc_cfg *pfccfg = &dcb->cur_pfccfg;
+	struct mce_pfc_cfg *pfccfg_bk = &dcb->backup_pfccfg;
 	struct mce_hw *hw = &pf->hw;
 	int dcb_tools = 0;
 	int i;
@@ -1392,8 +1483,6 @@ void mce_recover_dcb(struct mce_pf *pf)
 
 	if (dcb_tools)
 		set_bit(MCE_FLAG_DCB_TOOLS, dcb->flags);
-	/* mabye should echo vf */
-	mce_reset_vf(netdev);
 }
 
 void mce_force_close_dcb(struct mce_pf *pf)
@@ -1413,10 +1502,9 @@ void mce_force_close_dcb(struct mce_pf *pf)
 			/* backup rx buffer setup */
 			/* we close pfc, should recover pause */
 			pf->fc.req_mode = pf->fc.old_mode;
-				memcpy(&dcb->backup_pfccfg, &dcb->cur_pfccfg,
-				       sizeof(struct mce_pfc_cfg));
-			mce_dcb_pfc_default(&dcb->cur_pfccfg);
-			mce_dcb_pfc_default(&dcb->new_pfccfg);
+			memcpy(&dcb->backup_pfccfg, &dcb->cur_pfccfg,
+			       sizeof(struct mce_pfc_cfg));
+			mce_dcb_pfc_reset(dcb);
 			mce_dcb_update_hwpfccfg(dcb);
 		}
 		if (test_bit(MCE_ETS_EN, dcb->flags)) {

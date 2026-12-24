@@ -1,13 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0
-/* Copyright (c) 2024-2026 Mucse Corporation. */
+/* Copyright(c) 2024 - 2026 Mucse Corporation. */
 
 #include "mce_lib.h"
 #include "mce_txrx_lib.h"
 #include "mce_repr.h"
-#include <net/geneve.h>
-#include <net/vxlan.h>
-
-#define MCE_VXLAN_GPE_UDP_PORT 8472
+#include <linux/bpf_trace.h>
+#include <net/xdp.h>
 
 int mce_create_txring(struct mce_vsi *vsi, int index)
 {
@@ -48,12 +46,7 @@ static void mce_set_tx_ctx(struct mce_ring *tx_ring)
 
 static void mce_cfg_xps_tx_ring(struct mce_ring *ring)
 {
-	struct mce_vsi *vsi = ring->vsi;
-
 	if (!ring->q_vector || !ring->netdev)
-		return;
-
-	if (vsi->back->dcb->cur_tccfg.tc_cnt > 1)
 		return;
 
 	if (test_and_set_bit(MCE_TX_XPS_INIT_DONE, ring->xps_state))
@@ -84,7 +77,6 @@ void mce_vsi_reapply_xps(struct mce_vsi *vsi)
 /**
  * mce_vsi_cfg_txq - Configure single Tx queue
  * @tx_ring: Tx ring to be configured
- * Returns: The result of the operation.
  */
 static int mce_vsi_cfg_txq(struct mce_ring *tx_ring)
 {
@@ -102,18 +94,20 @@ static int mce_vsi_cfg_txq(struct mce_ring *tx_ring)
  * @tx_rings: Tx ring array to be configured
  * @count: number of Tx ring array elements
  *
- * Return: 0 on success and a negative value on error
+ * Return 0 on success and a negative value on error
  * Configure the Tx VSI for operation.
  */
-static int mce_vsi_cfg_txqs(struct mce_vsi *vsi, struct mce_ring **tx_rings,
-			    u16 count)
+static int mce_vsi_cfg_txqs(struct mce_vsi *vsi,
+			    struct mce_ring **tx_rings, u16 count)
 {
 	u16 q_idx = 0;
 	int err = 0;
 
 	for (q_idx = 0; q_idx < count; q_idx++) {
-		if (!tx_rings[q_idx]->q_vector)
+		if (!tx_rings[q_idx]->q_vector) {
+			//printk("%s skip tx queue %d\n", __func__, q_idx);
 			continue;
+		}
 		err = mce_vsi_cfg_txq(tx_rings[q_idx]);
 		if (err)
 			goto err_cfg_txqs;
@@ -127,7 +121,7 @@ err_cfg_txqs:
  * mce_vsi_cfg_lan_txqs - Configure the VSI for Tx
  * @vsi: the VSI being configured
  *
- * Return: 0 on success and a negative value on error
+ * Return 0 on success and a negative value on error
  * Configure the Tx VSI for operation.
  */
 static int mce_vsi_cfg_lan_txqs(struct mce_vsi *vsi)
@@ -139,7 +133,7 @@ static int mce_vsi_cfg_lan_txqs(struct mce_vsi *vsi)
  * mce_setup_tx_ring - Allocate the Tx descriptors
  * @tx_ring: the Tx ring to set up
  *
- * Return: 0 on success, negative on error
+ * Return 0 on success, negative on error
  */
 int mce_setup_tx_ring(struct mce_ring *tx_ring)
 {
@@ -162,8 +156,8 @@ int mce_setup_tx_ring(struct mce_ring *tx_ring)
 	tx_ring->size =
 		ALIGN(tx_ring->count * sizeof(struct mce_desc), PAGE_SIZE);
 #endif
-	tx_ring->desc = dmam_alloc_coherent(dev, tx_ring->size, &tx_ring->dma,
-					    GFP_KERNEL);
+	tx_ring->desc = dmam_alloc_coherent(dev, tx_ring->size,
+					    &tx_ring->dma, GFP_KERNEL);
 	if (!tx_ring->desc) {
 		dev_err(dev,
 			"Unable to allocate memory for the Tx descriptor ring, size=%d\n",
@@ -187,15 +181,15 @@ err:
  * mce_vsi_setup_tx_rings - Allocate VSI Tx queue resources
  * @vsi: VSI having resources allocated
  *
- * Return: 0 on success, negative on failure
+ * Return 0 on success, negative on failure
  */
 int mce_vsi_setup_tx_rings(struct mce_vsi *vsi)
 {
 	int i, err = 0, q_idx_os = 0;
 
 	if (!vsi->num_txq) {
-		dev_err(mce_pf_to_dev(vsi->back), "VSI %d has 0 Tx queues\n",
-			vsi->idx);
+		dev_err(mce_pf_to_dev(vsi->back),
+			"VSI %d has 0 Tx queues\n", vsi->idx);
 		return -EINVAL;
 	}
 
@@ -205,8 +199,13 @@ int mce_vsi_setup_tx_rings(struct mce_vsi *vsi)
 		if (!vsi->tx_rings[i])
 			continue;
 		tx_ring = vsi->tx_rings[i];
-		if (!tx_ring->q_vector)
+		if (!tx_ring->q_vector) {
+			//printk("%s skip tx queue %d\n", __func__, i);
 			continue;
+		}
+
+		if (!tx_ring)
+			return -EINVAL;
 
 		if (vsi->netdev)
 			tx_ring->netdev = vsi->netdev;
@@ -243,7 +242,7 @@ static inline void disable_txring_irq(struct mce_ring *tx_ring)
 	hw->ops->disable_txring_irq(tx_ring);
 }
 
-void mce_start_tx_ring(struct mce_ring *tx_ring)
+static inline void mce_start_tx_ring(struct mce_ring *tx_ring)
 {
 	struct mce_vsi *vsi = tx_ring->vsi;
 	struct mce_hw *hw = &vsi->back->hw;
@@ -325,7 +324,8 @@ static void mce_unmap_and_free_tx_buf(struct mce_ring *ring,
 		dev_kfree_skb_any(tx_buf->skb);
 
 		if (dma_unmap_len(tx_buf, len))
-			dma_unmap_single(ring->dev, dma_unmap_addr(tx_buf, dma),
+			dma_unmap_single(ring->dev,
+					 dma_unmap_addr(tx_buf, dma),
 					 dma_unmap_len(tx_buf, len),
 					 DMA_TO_DEVICE);
 	} else if (dma_unmap_len(tx_buf, len)) {
@@ -360,7 +360,8 @@ void mce_clean_tx_ring(struct mce_ring *tx_ring)
 	for (i = 0; i < tx_ring->count; i++)
 		mce_unmap_and_free_tx_buf(tx_ring, &tx_ring->tx_buf[i]);
 
-	memset(tx_ring->tx_buf, 0, sizeof(*tx_ring->tx_buf) * tx_ring->count);
+	memset(tx_ring->tx_buf, 0,
+	       sizeof(*tx_ring->tx_buf) * tx_ring->count);
 
 	/* Zero out the descriptor ring */
 	memset(tx_ring->desc, 0, tx_ring->size);
@@ -388,8 +389,8 @@ void mce_free_tx_ring(struct mce_ring *tx_ring)
 	tx_ring->tx_buf = NULL;
 
 	if (tx_ring->desc) {
-		dmam_free_coherent(tx_ring->dev, tx_ring->size, tx_ring->desc,
-				   tx_ring->dma);
+		dmam_free_coherent(tx_ring->dev, tx_ring->size,
+				   tx_ring->desc, tx_ring->dma);
 		tx_ring->desc = NULL;
 	}
 }
@@ -434,7 +435,7 @@ void mce_enable_vec_txrxs_irq(struct mce_q_vector *vector)
  * mce_xmit_desc_count - calculate number of Tx descriptors needed
  * @skb: send buffer
  *
- * Returns: number of data descriptors needed for this skb.
+ * Returns number of data descriptors needed for this skb.
  */
 static u32 mce_xmit_desc_count(struct sk_buff *skb)
 {
@@ -448,7 +449,7 @@ static u32 mce_xmit_desc_count(struct sk_buff *skb)
  * @tx_ring: the ring to be checked
  * @size: the size buffer we want to assure is available
  *
- * Returns: -EBUSY if a stop is needed, else 0
+ * Returns -EBUSY if a stop is needed, else 0
  */
 static int __mce_maybe_stop_tx(struct mce_ring *tx_ring, unsigned int size)
 {
@@ -471,7 +472,7 @@ static int __mce_maybe_stop_tx(struct mce_ring *tx_ring, unsigned int size)
  * @tx_ring: the ring to be checked
  * @size:    the size buffer we want to assure is available
  *
- * Returns: 0 if stop is not needed
+ * Returns 0 if stop is not needed
  */
 static int mce_maybe_stop_tx(struct mce_ring *tx_ring, u32 size)
 {
@@ -483,14 +484,14 @@ static int mce_maybe_stop_tx(struct mce_ring *tx_ring, u32 size)
 
 /* only support 3 vlan */
 static int __get_vlan_headers_nums(struct mce_pf *pf, struct sk_buff *skb,
-				   struct mce_tx_desc_ctx *tmp_desc,
+				   struct mce_tx_desc *tmp_desc,
 				   bool vtag_present, __be16 protocol)
 {
-	struct vlan_ethhdr *vethhdr, _vethhdr;
 	struct vlan_hdr *vhdr, _vhdr;
+	struct vlan_ethhdr *vethhdr, _vethhdr;
 
-	u16 vlan0 = 0, vlan1 = 0;
 	__be16 v_protocol;
+	u16 vlan0 = 0, vlan1 = 0;
 	int num = 0, i;
 
 	if (vtag_present) {
@@ -507,7 +508,7 @@ static int __get_vlan_headers_nums(struct mce_pf *pf, struct sk_buff *skb,
 			num++;
 			i++;
 			vlan1 = ntohs(vethhdr->h_vlan_TCI);
-			tmp_desc->vlan1 = vlan1;
+			tmp_desc->vlan1 = cpu_to_le16(vlan1);
 			if (v_protocol == htons(ETH_P_8021Q))
 				SET_MAC_VLAN_CTRL_INNER_TYPE(tmp_desc->mac_vlan_ctl, 0);
 			else
@@ -535,7 +536,8 @@ static int __get_vlan_headers_nums(struct mce_pf *pf, struct sk_buff *skb,
 		/* next protocol */
 		v_protocol = vhdr->h_vlan_encapsulated_proto;
 		if (__VLAN_ALLOWED(v_protocol)) {
-			vhdr = skb_header_pointer(skb, ETH_HLEN + VLAN_HLEN * i,
+			vhdr = skb_header_pointer(skb,
+						  ETH_HLEN + VLAN_HLEN * i,
 						  sizeof(_vhdr), &_vhdr);
 			if (!vhdr)
 				goto out_drop;
@@ -560,7 +562,8 @@ out_drop:
 
 static void mce_tx_prepare_vlan(struct mce_ring *tx_ring,
 				struct mce_tx_buf *first,
-				struct mce_tx_desc_ctx *tmp_desc, struct mce_pf *pf)
+				struct mce_tx_desc *tmp_desc,
+				struct mce_pf *pf)
 {
 	struct sk_buff *skb = first->skb;
 	__be16 protocol = skb->protocol;
@@ -589,6 +592,7 @@ static void mce_tx_prepare_vlan(struct mce_ring *tx_ring,
 	if (skb_vlan_tag_present(skb)) {
 		tmp_desc->vlan0 = skb_vlan_tag_get(skb);
 		protocol = skb->vlan_proto;
+		// protocol = vlan_get_protocol(skb);
 		switch (protocol) {
 		case htons(ETH_P_8021Q):
 			SET_CMD_VLAN_OUTER_TYPE(tmp_desc->cmd, 0);
@@ -623,8 +627,8 @@ static void mce_tx_prepare_vlan(struct mce_ring *tx_ring,
 
 static __sum16 cal_pseudo_2(u16 *data, int len)
 {
-	u32 sum = 0;
 	int i;
+	u32 sum = 0;
 
 	for (i = 0; i < len / 2; i++)
 		sum += *(data + i);
@@ -644,27 +648,27 @@ static __sum16 cal_pseudo_2(u16 *data, int len)
  * @tmp_desc: current descriptor information
  * @pf: board private structure
  *
- * Returns: 0 or error (negative) if TSO can't happen, 1 otherwise.
+ * Returns 0 or error (negative) if TSO can't happen, 1 otherwise.
  */
-static int mce_tso(struct mce_tx_buf *first, struct mce_tx_desc_ctx *tmp_desc,
+static int mce_tso(struct mce_tx_buf *first, struct mce_tx_desc *tmp_desc,
 		   struct mce_pf *pf)
 {
-	union {
-		struct tcphdr *tcp;
-		struct udphdr *udp;
-		unsigned char *hdr;
-	} l4;
+	struct sk_buff *skb = first->skb;
+	u32 paylen = 0;
+	u8 l4_start = 0;
+	u8 header_len = 0;
+	struct per_head header;
+	struct per_head_v6 header_v6;
 	union {
 		struct iphdr *v4;
 		struct ipv6hdr *v6;
 		unsigned char *hdr;
 	} ip;
-	struct sk_buff *skb = first->skb;
-	struct per_head_v6 header_v6;
-	struct per_head header;
-	u8 header_len = 0;
-	u8 l4_start = 0;
-	u32 paylen = 0;
+	union {
+		struct tcphdr *tcp;
+		struct udphdr *udp;
+		unsigned char *hdr;
+	} l4;
 
 	if (skb->ip_summed != CHECKSUM_PARTIAL)
 		return 0;
@@ -695,7 +699,8 @@ static int mce_tso(struct mce_tx_buf *first, struct mce_tx_desc_ctx *tmp_desc,
 	     SKB_GSO_IPXIP4 | SKB_GSO_IPXIP6 |
 	     SKB_GSO_UDP_TUNNEL | SKB_GSO_UDP_TUNNEL_CSUM)) {
 		if (!(skb_shinfo(skb)->gso_type & SKB_GSO_PARTIAL) &&
-		    (skb_shinfo(skb)->gso_type & SKB_GSO_UDP_TUNNEL_CSUM)) {
+		    (skb_shinfo(skb)->gso_type &
+		     SKB_GSO_UDP_TUNNEL_CSUM)) {
 			l4.udp->len = 0;
 			/* determine offset of outer transport header */
 			l4_start = (u8)(l4.hdr - skb->data);
@@ -706,14 +711,14 @@ static int mce_tso(struct mce_tx_buf *first, struct mce_tx_desc_ctx *tmp_desc,
 
 			SET_CMD_L4_CHK_OFLD(tmp_desc->cmd);
 		} else if (skb_shinfo(skb)->gso_type &
-			   (SKB_GSO_UDP_TUNNEL | SKB_GSO_UDP_TUNNEL_CSUM)) {
+			   (SKB_GSO_UDP_TUNNEL |
+			    SKB_GSO_UDP_TUNNEL_CSUM)) {
 			l4.udp->len = 0;
 			if (ip.v4->version == 4) {
 				header.proto = htons(IPPROTO_UDP);
 				header.resv = 0;
-				l4.udp->check =
-					cal_pseudo_2((u16 *)&header,
-						     sizeof(struct per_head));
+				l4.udp->check = cal_pseudo_2((u16 *)&header,
+							     sizeof(struct per_head));
 			} else {
 				header_v6.proto = htons(IPPROTO_UDP);
 				header_v6.resv = 0;
@@ -771,7 +776,7 @@ static int mce_tso(struct mce_tx_buf *first, struct mce_tx_desc_ctx *tmp_desc,
 	first->bytecount += (first->gso_segs - 1) * header_len;
 	first->bytecount_fifo += (first->gso_segs - 1) * header_len;
 	first->head_size = header_len;
-	pf->is_checksummed = true;
+	pf->is_checksumed = true;
 
 	SET_CMD_TSO(tmp_desc->cmd);
 
@@ -784,26 +789,25 @@ static int mce_tso(struct mce_tx_buf *first, struct mce_tx_desc_ctx *tmp_desc,
  * @tmp_desc: current descriptor information
  * @pf: board private structure
  *
- * Returns: The result of the operation.
  */
-static int mce_tx_csum(struct sk_buff *skb, struct mce_tx_desc_ctx *tmp_desc,
+static int mce_tx_csum(struct sk_buff *skb, struct mce_tx_desc *tmp_desc,
 		       struct mce_pf *pf)
 {
-	union {
-		struct tcphdr *tcp;
-		struct udphdr *udp;
-		unsigned char *hdr;
-	} l4;
+	u8 l4_proto = 0;
+	u8 *exthdr = NULL;
+	u32 tunnel = OUTTER_TYPE;
+	int ret = 0;
+	__be16 frag_off;
 	union {
 		struct iphdr *v4;
 		struct ipv6hdr *v6;
 		unsigned char *hdr;
 	} ip;
-	u32 tunnel = OUTTER_TYPE;
-	u8 *exthdr = NULL;
-	u8 l4_proto = 0;
-	__be16 frag_off;
-	int ret = 0;
+	union {
+		struct tcphdr *tcp;
+		struct udphdr *udp;
+		unsigned char *hdr;
+	} l4;
 
 	if (skb->ip_summed != CHECKSUM_PARTIAL)
 		return 0;
@@ -816,9 +820,9 @@ static int mce_tx_csum(struct sk_buff *skb, struct mce_tx_desc_ctx *tmp_desc,
 			       (ip.hdr - skb->data) - pf->priv_h.len);
 	else
 		SET_L2_HDR_LEN(tmp_desc->outer_hdr_len,
-			       (ip.hdr - skb->data)); /* outer l2 hdr len */
+			       (ip.hdr - skb->data)); // outer l2 hdr len
 	SET_L3_HDR_LEN(tmp_desc->outer_hdr_len,
-		       (l4.hdr - ip.hdr)); /* outer l3 hdr len */
+		       (l4.hdr - ip.hdr)); // outer l3 hdr len
 
 	if (ip.v4->version == 4) {
 		SET_CMD_L3_TYPE(tmp_desc->cmd, L3TYPE_IPv4);
@@ -845,17 +849,27 @@ static int mce_tx_csum(struct sk_buff *skb, struct mce_tx_desc_ctx *tmp_desc,
 			/* outer l4 type */
 			SET_CMD_L4_TYPE(tmp_desc->cmd, L4TYPE_UDP);
 			switch (l4.udp->dest) {
+#if IS_ENABLED(CONFIG_VXLAN)
+#ifndef IANA_VXLAN_GPE_UDP_PORT
+#define IANA_VXLAN_GPE_UDP_PORT 4790
+#endif
+#define VXLAN_GPE_UDP_PORT (8472)
+
 			case htons(IANA_VXLAN_UDP_PORT):
 			case htons(IANA_VXLAN_GPE_UDP_PORT):
-			case htons(MCE_VXLAN_GPE_UDP_PORT):
+			case htons(VXLAN_GPE_UDP_PORT):
 				tunnel = INNER_VXLAN;
 				break;
+#endif
+#if IS_ENABLED(CONFIG_GENEVE)
 			case htons(GENEVE_UDP_PORT):
 				tunnel = INNER_GENEVE;
 				break;
+#endif
 			default:
 				/* others try to use software */
-				return skb_checksum_help(skb);
+				skb_checksum_help(skb);
+				return 0;
 			}
 			SET_CMD_TUNNEL_TYPE(tmp_desc->cmd, tunnel);
 			break;
@@ -867,7 +881,7 @@ static int mce_tx_csum(struct sk_buff *skb, struct mce_tx_desc_ctx *tmp_desc,
 			if (CMD_TSO_STATUS(tmp_desc->cmd) == 1)
 				return -1;
 
-			goto unknown_type;
+			goto unknow_type;
 		}
 
 		/* reset pointers to inner headers */
@@ -930,17 +944,17 @@ static int mce_tx_csum(struct sk_buff *skb, struct mce_tx_desc_ctx *tmp_desc,
 		SET_L4_HDR_LEN(tmp_desc->l4_hdr_len, 12);
 		break;
 	default:
-		goto unknown_type;
+		goto unknow_type;
 	}
 
 	if (tunnel != OUTTER_TYPE)
 		SET_CMD_INNER_L4_CHK_OFLD(tmp_desc->cmd);
 	else
 		SET_CMD_L4_CHK_OFLD(tmp_desc->cmd);
-	pf->is_checksummed = true;
+	pf->is_checksumed = true;
 	return 0;
 
-unknown_type:
+unknow_type:
 	SET_L2_HDR_LEN(tmp_desc->inner_hdr_len, 0);
 	SET_L3_HDR_LEN(tmp_desc->inner_hdr_len, 0);
 	SET_L4_HDR_LEN(tmp_desc->l4_hdr_len, 0);
@@ -949,23 +963,24 @@ unknown_type:
 	SET_TUNNEL_HDR_LEN(tmp_desc->l4_hdr_len, 0);
 	SET_INNER_L3_TYPE(tmp_desc->priv_inner_type, L3TYPE_RES);
 	SET_INNER_L4_TYPE(tmp_desc->priv_inner_type, L4TYPE_RES);
-	return skb_checksum_help(skb);
+	skb_checksum_help(skb);
+	return 0;
 }
 
 static u16 cal_fifo_depth(struct mce_tx_buf *first)
 {
-	int packet_len;
 	u16 depth = 0;
+	int packet_len;
 #define ALIGN_SIZE (64)
 
 	if (first->gso_size) {
-		packet_len =
-			first->head_size + first->gso_size + first->vlan_size;
+		packet_len = first->head_size + first->gso_size +
+			     first->vlan_size;
 		depth = ((packet_len + ALIGN_SIZE - 1) / ALIGN_SIZE) *
 			(first->gso_segs - 1);
 		/* the last packet */
-		packet_len =
-			first->bytecount_fifo % (packet_len - first->vlan_size);
+		packet_len = first->bytecount_fifo %
+			     (packet_len - first->vlan_size);
 		if (!packet_len)
 			packet_len = first->head_size + first->gso_size +
 				     first->vlan_size;
@@ -981,6 +996,22 @@ static u16 cal_fifo_depth(struct mce_tx_buf *first)
 	return depth;
 }
 
+static void __maybe_unused pirnt_desc(u8 *buf, int size)
+{
+	int i;
+
+	for (i = 0; i < size; i = i + 16) {
+		pr_info("%02x: %02x %02x %02x %02x %02x %02x %02x %02x\n"
+			"%02x: %02x %02x %02x %02x %02x %02x %02x %02x\n",
+			i, *(buf + i), *(buf + i + 1), *(buf + i + 2),
+			*(buf + i + 3), *(buf + i + 4), *(buf + i + 5),
+			*(buf + i + 6), *(buf + i + 7),
+			i + 8, *(buf + i + 8), *(buf + i + 9),
+			*(buf + i + 10), *(buf + i + 11), *(buf + i + 12),
+			*(buf + i + 13), *(buf + i + 14), *(buf + i + 15));
+	}
+}
+
 /**
  * mce_tx_map - Build the Tx descriptor
  * @first: first buffer info buffer to use
@@ -993,28 +1024,33 @@ static u16 cal_fifo_depth(struct mce_tx_buf *first)
  * it and the length into the transmit descriptor.
  */
 static void mce_tx_map(struct mce_tx_buf *first, struct mce_ring *tx_ring,
-		       struct mce_tx_desc_ctx *tmp_desc, struct mce_repr *repr)
+		       struct mce_tx_desc *tmp_desc, struct mce_repr *repr)
 {
-	struct mce_tx_desc *tx_desc = NULL;
-	struct mce_vsi *vsi = tx_ring->vsi;
 	struct sk_buff *skb = first->skb;
 	struct mce_tx_buf *tx_buf = NULL;
+	struct mce_tx_desc *tx_desc = NULL;
+	struct mce_vsi *vsi = tx_ring->vsi;
 	struct mce_pf *pf = vsi->back;
+	//struct mce_hw *hw = &pf->hw;
 	skb_frag_t *frag = NULL;
-	u16 i = tx_ring->next_to_use;
 	dma_addr_t dma = 0;
 	u32 data_len = 0;
 	u32 size = 0;
+	u16 i = tx_ring->next_to_use;
 	bool kick;
 
+	/* calculate tx whole_depth for hw */
+	// mce_print_skb_data(skb);
 	data_len = skb->data_len;
 	size = skb_headlen(skb);
 	tx_desc = MCE_TX_DESC(tx_ring, i);
 	tx_buf = first;
 	dma = dma_map_single(tx_ring->dev, skb->data, size, DMA_TO_DEVICE);
 	first->fifo_depth = cal_fifo_depth(first);
-	if (test_bit(MCE_PFC_EN, pf->dcb->flags))
-		tx_ring->ring_stats->tx_stats.tx_pfc_count += first->fifo_depth;
+	if (test_bit(MCE_PFC_EN, pf->dcb->flags)) {
+		tx_ring->ring_stats->tx_stats.tx_pfc_count +=
+			first->fifo_depth;
+	}
 	if (first->gso_size)
 		tx_ring->ring_stats->tx_stats.tx_tso_count++;
 
@@ -1032,7 +1068,7 @@ static void mce_tx_map(struct mce_tx_buf *first, struct mce_ring *tx_ring,
 			tx_desc->data_len =
 				cpu_to_le16(MCE_MAX_DATA_PER_TXD & 0xffff);
 			mce_buid_ctob(tx_desc, tmp_desc);
-			tx_desc->vlan2 = cpu_to_le16(first->fifo_depth);
+			tx_desc->vlan2 = first->fifo_depth;
 			tx_desc++;
 			i++;
 			if (i == tx_ring->count) {
@@ -1047,17 +1083,20 @@ static void mce_tx_map(struct mce_tx_buf *first, struct mce_ring *tx_ring,
 		}
 
 		tx_desc->data_len = cpu_to_le16(size & 0xffff);
-		if (pf->priv_h.en && pf->is_checksummed) {
-			SET_MAC_VLAN_CTRL_PRIV_HDR(tmp_desc->mac_vlan_ctl, 1);
-			SET_TSO_SEG_NUM(tmp_desc->priv_inner_type,
+		mce_buid_ctob(tx_desc, tmp_desc);
+		tx_desc->vlan2 = first->fifo_depth;
+		if (pf->priv_h.en && pf->is_checksumed) {
+			SET_MAC_VLAN_CTRL_PRIV_HDR(tx_desc->mac_vlan_ctl,
+						   1);
+			SET_TSO_SEG_NUM(tx_desc->priv_inner_type,
 					pf->priv_h.len);
 		}
-		mce_buid_ctob(tx_desc, tmp_desc);
-		tx_desc->vlan2 = cpu_to_le16(first->fifo_depth);
 
 		if (likely(!data_len))
 			break;
 
+		//printk("222\n");
+		//pirnt_desc((u8 *)tx_desc, sizeof(struct mce_tx_desc));
 		tx_desc++;
 		i++;
 		if (i == tx_ring->count) {
@@ -1075,29 +1114,41 @@ static void mce_tx_map(struct mce_tx_buf *first, struct mce_ring *tx_ring,
 
 	if (test_bit(MCE_FLAG_MBX_CTRL_ENA, pf->flags)) {
 		SET_CMD_MBX_CTRL(tmp_desc->cmd);
-		SET_CMD_MBX_RING_IDX(tmp_desc->mss, pf->mbx_ring_id);
+		SET_CMD_MBX_RING_IDX(tx_desc->mss, pf->mbx_ring_id);
 		SET_CMD_RPU(tmp_desc->cmd);
 	}
 
 	if (test_bit(MCE_FLAG_MBX_DATA_ENA, pf->flags)) {
 		SET_CMD_MBX_DATA(tmp_desc->cmd);
-		SET_CMD_MBX_RING_IDX(tmp_desc->mss, pf->mbx_ring_id);
+		SET_CMD_MBX_RING_IDX(tx_desc->mss, pf->mbx_ring_id);
 		SET_CMD_RPU(tmp_desc->cmd);
 	}
 
 	if (repr) {
 		SET_CMD_MBX_CTRL(tmp_desc->cmd);
-		SET_CMD_MBX_RING_IDX(tmp_desc->mss, repr->dft_ring_id);
+		SET_CMD_MBX_RING_IDX(tx_desc->mss, repr->dft_ring_id);
 		SET_CMD_RPU(tmp_desc->cmd);
 	}
 
+	/* only for test ptp tx intr */
+	if (pf->mac_misc_irq & BIT(MCE_MAC_MISC_IRQ_PTP))
+		SET_CMD_PTP(tmp_desc->cmd);
 	SET_CMD_EOP(tmp_desc->cmd);
 	SET_CMD_RS(tmp_desc->cmd);
-	mce_buid_ctob(tx_desc, tmp_desc);
+	tx_desc->cmd = cpu_to_le32(tmp_desc->cmd);
 	i++;
 	if (i == tx_ring->count)
 		i = 0;
 
+	//printk("333\n");
+	//pirnt_desc((u8 *)tx_desc, sizeof(struct mce_tx_desc));
+	//printk("[debug] Tx: ring-%u, next_to_clean-%03u next_to_use-%03u, "
+	//	 "queue_state %lx\n",
+	//	 tx_ring->q_index,
+	//	 tx_ring->next_to_clean,
+	//	 i,
+	//	 txring_txq(tx_ring)->state);
+	//pirnt_desc((u8 *)tx_desc, sizeof(struct mce_tx_desc));
 #ifdef MCE_DEBUG
 	pr_info("[debug] Tx: ring-%u, next_to_clean-%03u next_to_use-%03u, queue_state %lx\n",
 		tx_ring->q_index, tx_ring->next_to_clean, i,
@@ -1132,7 +1183,6 @@ static void mce_tx_map(struct mce_tx_buf *first, struct mce_ring *tx_ring,
 	if (kick) {
 		/* notify HW of packet */
 		raw_wr32(tx_ring->next_to_use, tx_ring->tail);
-		/* writel() provides the required MMIO ordering on this kernel. */
 	}
 
 	return;
@@ -1172,7 +1222,7 @@ static bool mce_xmit_check_intr_drop(struct mce_pf *pf,
 		}
 		if (time_after(jiffies, tx_ring->tx_timeout_jiffies.jiffies)) {
 			/* timeout */
-			/* confirm all data is kicked to hw */
+			// confirm all data is kicked to hw
 			raw_wr32(tx_ring->next_to_use, tx_ring->tail);
 
 			hw->ops->set_txring_trig_intr(tx_ring);
@@ -1190,15 +1240,15 @@ static bool mce_xmit_check_intr_drop(struct mce_pf *pf,
 static bool check_sctp_no_padding(struct sk_buff *skb)
 {
 	union {
-		struct tcphdr *tcp;
-		struct udphdr *udp;
-		unsigned char *hdr;
-	} l4;
-	union {
 		struct iphdr *v4;
 		struct ipv6hdr *v6;
 		unsigned char *hdr;
 	} ip;
+	union {
+		struct tcphdr *tcp;
+		struct udphdr *udp;
+		unsigned char *hdr;
+	} l4;
 	bool no_padding = false;
 	__be16 frag_off;
 	u8 l4_proto = 0;
@@ -1234,28 +1284,25 @@ static bool check_sctp_no_padding(struct sk_buff *skb)
  * @netdev: network interface device structure
  * @repr: mce repr struct
  *
- * Returns: NETDEV_TX_OK if sent, else an error code
+ * Returns NETDEV_TX_OK if sent, else an error code
  */
 netdev_tx_t __mce_hard_start_xmit(struct sk_buff *skb,
 				  struct net_device *netdev,
 				  struct mce_repr *repr)
 {
 	struct mce_netdev_priv *np = netdev_priv(netdev);
-	struct mce_tx_desc_ctx tx_ctx = {};
+	struct mce_vsi *vsi = np->vsi;
 	struct mce_ring *tx_ring = NULL;
 	struct mce_tx_buf *first = NULL;
-	struct mce_vsi *vsi = np->vsi;
-	int q_base = vsi->num_tc_offset;
+	struct mce_tx_desc tmp_desc = {};
 	struct mce_pf *pf = vsi->back;
 	struct mce_dcb *dcb = pf->dcb;
 	struct mce_ets_cfg *etscfg = &dcb->cur_etscfg;
-	struct sk_buff *priv_h_skb;
 	u32 count = 0;
-	u8 *priv_data;
+	int q_base = vsi->num_tc_offset;
 	int tc = 0;
-#if IS_REACHABLE(CONFIG_PTP_1588_CLOCK)
-	bool ptp_tx = false;
-#endif
+	struct sk_buff *priv_h_skb;
+	u8 *priv_data;
 
 	if (!netif_carrier_ok(netdev)) {
 		dev_kfree_skb_any(skb);
@@ -1291,16 +1338,19 @@ netdev_tx_t __mce_hard_start_xmit(struct sk_buff *skb,
 
 	if (pf->priv_h.en) {
 		if (skb_headroom(skb) < pf->priv_h.len) {
-			priv_h_skb = skb_realloc_headroom(skb, pf->priv_h.len);
+			priv_h_skb =
+				skb_realloc_headroom(skb, pf->priv_h.len);
 			if (!priv_h_skb) {
 				dev_kfree_skb_any(skb);
-				netdev_err(netdev, "priv realloc skb failed\n");
+				netdev_err(netdev,
+					   "priv realloc skb failed\n");
 				return NETDEV_TX_OK;
 			}
 			dev_kfree_skb(skb);
 			skb = priv_h_skb;
 		}
 		priv_data = (u8 *)skb_push(skb, pf->priv_h.len);
+		// strscpy(priv_data, pf->priv_h.priv_header, pf->priv_h.len);
 		memcpy(priv_data, pf->priv_h.priv_header, pf->priv_h.len);
 	}
 
@@ -1312,7 +1362,7 @@ netdev_tx_t __mce_hard_start_xmit(struct sk_buff *skb,
 	if (test_bit(MCE_ETS_EN, dcb->flags))
 		tc = etscfg->prio_table[skb->priority & TC_BITMASK];
 
-	/* Add the traffic-class queue offset. */
+	// should add tc base
 	tx_ring = vsi->tx_rings[skb->queue_mapping % vsi->num_txq_real +
 				tc * q_base];
 	if (!tx_ring) {
@@ -1324,9 +1374,13 @@ netdev_tx_t __mce_hard_start_xmit(struct sk_buff *skb,
 	if (mce_xmit_check_intr_drop(pf, tx_ring))
 		return NETDEV_TX_BUSY;
 
+#if __DEBUG_SKB_DUMP
+	mce_tx_skb_dump(skb, true);
+#endif
 	count = mce_xmit_desc_count(skb);
 	if (mce_maybe_stop_tx(tx_ring, count)) {
-		netdev_err(netdev, "tx_ring[%u] full\n", skb->queue_mapping);
+		netdev_err(netdev, "tx_ring[%u] full\n",
+			   skb->queue_mapping);
 		++(tx_ring->ring_stats->tx_stats.tx_busy);
 		return NETDEV_TX_BUSY;
 	}
@@ -1343,59 +1397,64 @@ netdev_tx_t __mce_hard_start_xmit(struct sk_buff *skb,
 	first->gso_size = skb_shinfo(skb)->gso_size;
 	first->vlan_size = 0;
 	first->gso_segs = 1;
+	//first->prio = skb->priority & 0x7;
+
 	/* if vlan offload priority is ? */
 
-	mce_tx_prepare_vlan(tx_ring, first, &tx_ctx, pf);
+	mce_tx_prepare_vlan(tx_ring, first, &tmp_desc, pf);
 
 	if (test_bit(MCE_PFC_EN, pf->dcb->flags)) {
+		//struct mce_pfc_cfg *cur_pfccfg = &(pf->dcb->cur_pfccfg);
 		/* if not dscp mode, we should check vlan prio */
 		/* if not vlan, we use prio 0 */
-		SET_CMD_PRIO_ID(tx_ctx.cmd, skb->priority & 0x7);
-		SET_CMD_ENABLE_PRIO(tx_ctx.cmd);
+		//if (!(test_bit(MCE_DSCP_EN, pf->dcb->flags))) {
+		//	if (tmp_desc.vlan0)
+		//		first->prio = (tmp_desc.vlan0 >> 13) & 0x7;
+		//	else
+		//		first->prio = 0;
+		//}
+		//printk("set prio %d\n", first->prio);
+		SET_CMD_PRIO_ID(tmp_desc.cmd, skb->priority & 0x7);
+		// only enable if this prio-pfc en
+		//if (cur_pfccfg->pfcena & (1 << skb->priority))
+		SET_CMD_ENABLE_PRIO(tmp_desc.cmd);
 	}
 
 	skb_tx_timestamp(skb);
-
-#if IS_REACHABLE(CONFIG_PTP_1588_CLOCK)
+#if IS_ENABLED(CONFIG_PTP_1588_CLOCK)
 	if (unlikely(skb_shinfo(skb)->tx_flags & SKBTX_HW_TSTAMP) &&
-	    (pf->flags2 & MCE_FLAG2_PTP_ENABLED) && pf->ptp_tx_en) {
-		if (!test_and_set_bit_lock(MCE_PTP_TX_IN_PROGRESS, pf->state)) {
+	    pf->flags2 & MCE_FLAG2_PTP_ENABLED && pf->ptp_tx_en) {
+		if (!test_and_set_bit_lock(MCE_PTP_TX_IN_PROGRESS,
+					   pf->state)) {
 			skb_shinfo(skb)->tx_flags |= SKBTX_IN_PROGRESS;
-			SET_CMD_PTP(tx_ctx.cmd);
+			SET_CMD_PTP(tmp_desc.cmd);
+			// fix me later
+			//tx_flags |= RNP_TXD_FLAG_PTP;
 			pf->ptp_tx_skb = skb_get(skb);
 			pf->tx_hwtstamp_start = jiffies;
-			ptp_tx = true;
+			schedule_work(&pf->tx_hwtstamp_work);
+			//printk("it is ptp packet\n");
 			netdev_logd(LOG_PTP_WORK,
 				    "%s tx ptp packet jiffies:%ld\n", __func__,
 				    pf->tx_hwtstamp_start);
 		} else {
 			netdev_dbg(tx_ring->netdev, "ptp_tx_skb miss\n");
+			netdev_logd(LOG_PTP_WORK, "%sptp_tx_skb miss\n",
+				    __func__);
 		}
 	}
 #endif
-
 	/* set up TSO offload */
-	if (mce_tso(first, &tx_ctx, pf) < 0)
+	if (mce_tso(first, &tmp_desc, pf) < 0)
 		goto tx_drop;
 
-	if (mce_tx_csum(skb, &tx_ctx, pf) < 0)
+	if (mce_tx_csum(skb, &tmp_desc, pf) < 0)
 		goto tx_drop;
-	mce_tx_map(first, tx_ring, &tx_ctx, repr);
-#if IS_REACHABLE(CONFIG_PTP_1588_CLOCK)
-	if (ptp_tx)
-		schedule_delayed_work(&pf->tx_hwtstamp_work, 0);
-#endif
+	mce_tx_map(first, tx_ring, &tmp_desc, repr);
 
 	return NETDEV_TX_OK;
 
 tx_drop:
-#if IS_REACHABLE(CONFIG_PTP_1588_CLOCK)
-	if (ptp_tx) {
-		dev_kfree_skb_any(pf->ptp_tx_skb);
-		pf->ptp_tx_skb = NULL;
-		clear_bit_unlock(MCE_PTP_TX_IN_PROGRESS, pf->state);
-	}
-#endif
 	dev_kfree_skb_any(skb);
 	tx_ring->ring_stats->tx_stats.tx_drop++;
 	return NETDEV_TX_OK;
@@ -1412,18 +1471,18 @@ netdev_tx_t mce_start_xmit(struct sk_buff *skb, struct net_device *netdev)
  * @tx_ring: Tx ring to clean
  * @napi_budget: Used to determine if we are in netpoll
  *
- * Returns: true if there's any budget left (e.g. the clean is finished)
+ * Returns true if there's any budget left (e.g. the clean is finished)
  */
 bool mce_clean_tx_irq(struct mce_ring *tx_ring, int napi_budget)
 {
 	unsigned int total_bytes = 0, total_pkts = 0;
+	unsigned int clean_cnt = 0;
 	struct mce_vsi *vsi = tx_ring->vsi;
 	struct mce_tx_desc *tx_desc = NULL;
 	struct mce_desc *head_desc = NULL;
 	struct mce_tx_buf *tx_buf = NULL;
-	u16 i = tx_ring->next_to_clean;
-	unsigned int clean_cnt = 0;
 	u32 head_val = 0;
+	u16 i = tx_ring->next_to_clean;
 
 	netdev_txq_bql_complete_prefetchw(txring_txq(tx_ring));
 
@@ -1472,7 +1531,8 @@ bool mce_clean_tx_irq(struct mce_ring *tx_ring, int napi_budget)
 	mce_update_tx_ring_stats(tx_ring, total_pkts, total_bytes);
 
 #ifndef MCE_IGNORE_BQL
-	netdev_tx_completed_queue(txring_txq(tx_ring), total_pkts, total_bytes);
+	netdev_tx_completed_queue(txring_txq(tx_ring), total_pkts,
+				  total_bytes);
 #endif
 #define TX_WAKE_THRESHOLD ((s16)(MAX_SKB_FRAGS * 2))
 	if (unlikely(total_pkts && netif_carrier_ok(tx_ring->netdev) &&
@@ -1489,6 +1549,7 @@ bool mce_clean_tx_irq(struct mce_ring *tx_ring, int napi_budget)
 		}
 	}
 
+	//return clean_cnt >= napi_budget ? false : true;
 	return total_pkts == 0;
 }
 #else
@@ -1497,22 +1558,23 @@ bool mce_clean_tx_irq(struct mce_ring *tx_ring, int napi_budget)
  * @tx_ring: Tx ring to clean
  * @napi_budget: Used to determine if we are in netpoll
  *
- * Returns: true if there's any budget left (e.g. the clean is finished)
+ * Returns true if there's any budget left (e.g. the clean is finished)
  */
 bool mce_clean_tx_irq(struct mce_ring *tx_ring, int napi_budget)
 {
 	unsigned int total_bytes = 0, total_pkts = 0;
 	unsigned int budget = MCE_DFLT_IRQ_WORK;
 	struct mce_vsi *vsi = tx_ring->vsi;
+	int i = tx_ring->next_to_clean;
 	struct mce_tx_desc *tx_desc = NULL;
 	struct mce_tx_buf *tx_buf = NULL;
-	s16 i = tx_ring->next_to_clean;
+	//struct mce_pf *pf = vsi->back;
 
 	netdev_txq_bql_complete_prefetchw(txring_txq(tx_ring));
 
 	tx_buf = &tx_ring->tx_buf[i];
 	tx_desc = MCE_TX_DESC(tx_ring, i);
-	i -= tx_ring->count;
+	i -= (int)tx_ring->count;
 
 	prefetch(&vsi->state);
 
@@ -1524,8 +1586,7 @@ bool mce_clean_tx_irq(struct mce_ring *tx_ring, int napi_budget)
 			break;
 
 		/* follow the guidelines of other drivers */
-		if (tx_buf->skb)
-			prefetchw(&tx_buf->skb->users);
+		prefetchw(&tx_buf->skb->users);
 
 		smp_rmb(); /* prevent any other reads prior to eop_desc */
 
@@ -1540,22 +1601,16 @@ bool mce_clean_tx_irq(struct mce_ring *tx_ring, int napi_budget)
 		total_pkts += tx_buf->gso_segs;
 
 		/* free the skb */
-		if (tx_buf->skb) {
-			napi_consume_skb(tx_buf->skb, napi_budget);
-			tx_buf->skb = NULL;
-		}
+		napi_consume_skb(tx_buf->skb, napi_budget);
 
-	/* unmap skb header data */
-		if (dma_unmap_len(tx_buf, len)) {
-			dma_unmap_single(tx_ring->dev,
-					 dma_unmap_addr(tx_buf, dma),
-					 dma_unmap_len(tx_buf, len),
-					 DMA_TO_DEVICE);
-			/* clear tx_buf data */
-			tx_buf->skb = NULL;
-			dma_unmap_len_set(tx_buf, len, 0);
-			dma_unmap_addr_set(tx_buf, dma, 0);
-		}
+		/* unmap skb header data */
+		dma_unmap_single(tx_ring->dev, dma_unmap_addr(tx_buf, dma),
+				 dma_unmap_len(tx_buf, len),
+				 DMA_TO_DEVICE);
+		/* clear tx_buf data */
+		tx_buf->skb = NULL;
+		dma_unmap_len_set(tx_buf, len, 0);
+		dma_unmap_addr_set(tx_buf, dma, 0);
 
 		/* unmap remaining buffers */
 		while (tx_desc != eop_desc) {
@@ -1563,7 +1618,7 @@ bool mce_clean_tx_irq(struct mce_ring *tx_ring, int napi_budget)
 			tx_desc++;
 			i++;
 			if (unlikely(!i)) {
-				i -= tx_ring->count;
+				i -= (int)tx_ring->count;
 				tx_buf = tx_ring->tx_buf;
 				tx_desc = MCE_TX_DESC(tx_ring, 0);
 			}
@@ -1584,7 +1639,7 @@ bool mce_clean_tx_irq(struct mce_ring *tx_ring, int napi_budget)
 		tx_desc++;
 		i++;
 		if (unlikely(!i)) {
-			i -= tx_ring->count;
+			i -= (int)tx_ring->count;
 			tx_buf = tx_ring->tx_buf;
 			tx_desc = MCE_TX_DESC(tx_ring, 0);
 		}
@@ -1595,12 +1650,13 @@ bool mce_clean_tx_irq(struct mce_ring *tx_ring, int napi_budget)
 		budget--;
 	} while (likely(budget));
 
-	i += tx_ring->count;
+	i += (int)tx_ring->count;
 	tx_ring->next_to_clean = i;
 
 	mce_update_tx_ring_stats(tx_ring, total_pkts, total_bytes);
 #ifndef MCE_IGNORE_BQL
-	netdev_tx_completed_queue(txring_txq(tx_ring), total_pkts, total_bytes);
+	netdev_tx_completed_queue(txring_txq(tx_ring), total_pkts,
+				  total_bytes);
 #endif
 #define TX_WAKE_THRESHOLD ((s16)(MAX_SKB_FRAGS * 2))
 	if (unlikely(total_pkts && netif_carrier_ok(tx_ring->netdev) &&
@@ -1617,6 +1673,7 @@ bool mce_clean_tx_irq(struct mce_ring *tx_ring, int napi_budget)
 	}
 
 	return total_pkts == 0;
+	//return !!budget;
 }
 #endif /* MCE_TX_WB_COAL */
 
@@ -1624,7 +1681,7 @@ bool mce_clean_tx_irq(struct mce_ring *tx_ring, int napi_budget)
  * mce_vsi_start_all_tx_rings - start/enable all of a VSI's Rx rings
  * @vsi: the VSI whose rings are to be enabled
  *
- * Returns: 0 on success and a negative value on error
+ * Returns 0 on success and a negative value on error
  */
 int mce_vsi_start_all_tx_rings(struct mce_vsi *vsi)
 {
@@ -1633,8 +1690,10 @@ int mce_vsi_start_all_tx_rings(struct mce_vsi *vsi)
 	mce_for_each_txq_new(vsi, q_idx) {
 		if (!vsi->tx_rings[q_idx])
 			continue;
-		if (!vsi->tx_rings[q_idx]->q_vector)
+		if (!vsi->tx_rings[q_idx]->q_vector) {
+			//printk("%s skip tx queue %d\n", __func__, q_idx);
 			continue;
+		}
 		mce_start_tx_ring(vsi->tx_rings[q_idx]);
 		mce_update_tx_dim(vsi->tx_rings[q_idx]);
 	}
@@ -1668,15 +1727,14 @@ void mce_destroy_rxring(struct mce_vsi *vsi, int index)
 	}
 }
 
-static unsigned int mce_rx_offset(struct mce_ring *rx_ring);
-
 static void mce_set_rx_ctx(struct mce_ring *rx_ring)
 {
 	struct mce_vsi *vsi = rx_ring->vsi;
 	struct mce_hw *hw = &vsi->back->hw;
 
-	if (!rx_ring)
+	if (!rx_ring) {
 		return;
+	}
 
 	hw->ops->set_rxring_ctx(rx_ring, hw);
 
@@ -1685,15 +1743,13 @@ static void mce_set_rx_ctx(struct mce_ring *rx_ring)
 		mce_clear_ring_build_skb_ena(rx_ring);
 	else
 		mce_set_ring_build_skb_ena(rx_ring);
-
-	rx_ring->rx_offset = mce_rx_offset(rx_ring);
 }
 
 /**
  * mce_rx_offset - Return expected offset into page to access data
  * @rx_ring: Ring we are requesting offset of
  *
- * Returns: the offset value for ring into the data buffer.
+ * Returns the offset value for ring into the data buffer.
  */
 static unsigned int mce_rx_offset(struct mce_ring *rx_ring)
 {
@@ -1702,57 +1758,12 @@ static unsigned int mce_rx_offset(struct mce_ring *rx_ring)
 	return 0;
 }
 
-static __maybe_unused unsigned int mce_rx_truesize(struct mce_ring *rx_ring)
-{
-#if (PAGE_SIZE < 8192)
-	return mce_rx_pg_size(rx_ring) / 2;
-#else
-	unsigned int truesize;
-
-	truesize = SKB_DATA_ALIGN(sizeof(struct skb_shared_info)) +
-		   SKB_DATA_ALIGN(rx_ring->rx_buf_len + mce_rx_offset(rx_ring));
-	if (rx_ring->vsi->back->cline_size == MCE_SMP_CACHE_LINE_RESIZE)
-		truesize = ALIGN(truesize, MCE_SMP_CACHE_LINE_RESIZE);
-
-	return truesize;
-#endif
-}
-
-static __maybe_unused bool mce_use_page_pool(struct mce_ring *rx_ring)
-{
-	return false;
-}
-
-static int mce_create_rx_page_pool(struct mce_ring *rx_ring)
-{
-	return 0;
-}
-
-static __maybe_unused void mce_put_rx_pp_frag_cache(struct mce_ring *rx_ring,
-						    bool allow_direct);
-
-static void mce_destroy_rx_page_pool(struct mce_ring *rx_ring)
-{
-}
-
-static __maybe_unused void mce_put_rx_pp_frag_cache(struct mce_ring *rx_ring,
-						    bool allow_direct)
-{
-}
-
-static __maybe_unused bool mce_alloc_rx_pp_buf(struct mce_ring *rx_ring,
-					       struct mce_rx_buf *bi,
-					       unsigned int truesize)
-{
-	return false;
-}
-
 /**
  * mce_alloc_mapped_page - recycle or make a new page
  * @rx_ring: ring to use
  * @bi: rx_buf struct to modify
  *
- * Returns: true if the page was successfully allocated or
+ * Returns true if the page was successfully allocated or
  * reused.
  */
 static bool mce_alloc_mapped_page(struct mce_ring *rx_ring,
@@ -1776,15 +1787,17 @@ static bool mce_alloc_mapped_page(struct mce_ring *rx_ring,
 	}
 
 	/* map page for use */
-	dma = dma_map_page_attrs(rx_ring->dev, page, 0, mce_rx_pg_size(rx_ring),
-				 DMA_FROM_DEVICE, MCE_RX_DMA_ATTR);
+	dma = dma_map_page_attrs(rx_ring->dev, page, 0,
+				 mce_rx_pg_size(rx_ring), DMA_FROM_DEVICE,
+				 MCE_RX_DMA_ATTR);
 
 	/* if mapping failed free memory back to system since
 	 * there isn't much point in holding memory we can't use
 	 */
 	if (dma_mapping_error(rx_ring->dev, dma)) {
-		dev_err(rx_ring->dev, "%s: DMA mapping failed on rx ring %u",
-			__func__, rx_ring->q_index);
+		dev_err(rx_ring->dev,
+			"%s: DMA mapping failed on rx ring %u", __func__,
+			rx_ring->q_index);
 		__free_pages(page, mce_rx_pg_order(rx_ring));
 		rx_ring->ring_stats->rx_stats.alloc_page_failed++;
 		return false;
@@ -1792,9 +1805,9 @@ static bool mce_alloc_mapped_page(struct mce_ring *rx_ring,
 
 	bi->dma = dma;
 	bi->page = page;
-	bi->page_offset = rx_ring->rx_offset;
-	rx_ring->ring_stats->rx_stats.alloc_page_ok++;
-	bi->pagecnt_bias = 1;
+	bi->page_offset = mce_rx_offset(rx_ring);
+	page_ref_add(page, USHRT_MAX - 1);
+	bi->pagecnt_bias = USHRT_MAX;
 	bi->repr_sport = MCE_REPR_PF_BASE_PORT;
 
 	return true;
@@ -1816,9 +1829,8 @@ static bool mce_alloc_mapped_page(struct mce_ring *rx_ring,
 static void mce_alloc_rx_bufs(struct mce_ring *rx_ring, u16 cleaned_count)
 {
 	struct mce_rx_desc_down *rx_desc = NULL;
-	u16 ntu = rx_ring->next_to_use;
 	struct mce_rx_buf *bi = NULL;
-
+	u16 ntu = rx_ring->next_to_use;
 	/* do nothing if no valid netdev defined */
 	if (!rx_ring->netdev || !cleaned_count)
 		return;
@@ -1828,18 +1840,16 @@ static void mce_alloc_rx_bufs(struct mce_ring *rx_ring, u16 cleaned_count)
 	bi = &rx_ring->rx_buf[ntu];
 
 	do {
-		if (mce_ring_has_page_pool(rx_ring)) {
-		} else {
-			/* if we fail here, we have work remaining */
-			if (!mce_alloc_mapped_page(rx_ring, bi))
-				break;
+		/* if we fail here, we have work remaining */
+		if (!mce_alloc_mapped_page(rx_ring, bi))
+			break;
 
-			/* sync the buffer for use by the device */
-			dma_sync_single_range_for_device(rx_ring->dev, bi->dma,
-							 bi->page_offset,
-							 rx_ring->rx_buf_len,
-							 DMA_FROM_DEVICE);
-		}
+		/* sync the buffer for use by the device */
+		dma_sync_single_range_for_device(rx_ring->dev, bi->dma,
+						 bi->page_offset,
+						 rx_ring->rx_buf_len,
+						 DMA_FROM_DEVICE);
+
 		/* Refresh the desc even if buffer_addrs didn't change
 		 * because each write-back erases this info.
 		 */
@@ -1860,8 +1870,7 @@ static void mce_alloc_rx_bufs(struct mce_ring *rx_ring, u16 cleaned_count)
 	if (rx_ring->next_to_use != ntu) {
 		WRITE_ONCE(rx_ring->next_to_use, ntu);
 		WRITE_ONCE(rx_ring->next_to_alloc, ntu);
-		/* Ensure RX descriptors are visible before updating the hardware tail. */
-		wmb();
+		wmb(); /* ensure ring updates are visible before ringing the tail */
 		raw_wr32(rx_ring->next_to_use, rx_ring->tail);
 	}
 }
@@ -1870,12 +1879,11 @@ static void mce_alloc_rx_bufs(struct mce_ring *rx_ring, u16 cleaned_count)
  * mce_vsi_cfg_rxq - Configure an Rx queue
  * @ring: the ring being configured
  *
- * Return: 0 on success and a negative value on error.
+ * Return 0 on success and a negative value on error.
  */
-int mce_vsi_cfg_rxq(struct mce_ring *ring)
+static int mce_vsi_cfg_rxq(struct mce_ring *ring)
 {
 	u16 num_bufs = MCE_DESC_UNUSED(ring);
-	int err;
 
 	if (!ring)
 		return -EFAULT;
@@ -1883,9 +1891,6 @@ int mce_vsi_cfg_rxq(struct mce_ring *ring)
 	ring->rx_buf_len = ring->vsi->rx_buf_len;
 
 	mce_set_rx_ctx(ring);
-	err = mce_create_rx_page_pool(ring);
-	if (err)
-		return err;
 
 	mce_alloc_rx_bufs(ring, num_bufs);
 
@@ -1896,7 +1901,7 @@ int mce_vsi_cfg_rxq(struct mce_ring *ring)
  * mce_vsi_cfg_rxqs - Configure the VSI for Rx
  * @vsi: the VSI being configured
  *
- * Return: 0 on success and a negative value on error
+ * Return 0 on success and a negative value on error
  * Configure the Rx VSI for operation.
  */
 static int mce_vsi_cfg_rxqs(struct mce_vsi *vsi)
@@ -1922,7 +1927,7 @@ static int mce_vsi_cfg_rxqs(struct mce_vsi *vsi)
  * mce_setup_rx_ring - Allocate the Rx descriptors
  * @rx_ring: the Rx ring to set up
  *
- * Return: 0 on success, negative on error
+ * Return 0 on success, negative on error
  */
 int mce_setup_rx_ring(struct mce_ring *rx_ring)
 {
@@ -1940,8 +1945,8 @@ int mce_setup_rx_ring(struct mce_ring *rx_ring)
 	/* round up to nearest page */
 	rx_ring->size =
 		ALIGN(rx_ring->count * sizeof(struct mce_desc), PAGE_SIZE);
-	rx_ring->desc = dmam_alloc_coherent(dev, rx_ring->size, &rx_ring->dma,
-					    GFP_KERNEL);
+	rx_ring->desc = dmam_alloc_coherent(dev, rx_ring->size,
+					    &rx_ring->dma, GFP_KERNEL);
 	if (!rx_ring->desc) {
 		dev_err(dev,
 			"Unable to allocate memory for the Rx descriptor ring, size=%d\n",
@@ -1964,15 +1969,15 @@ err:
  * mce_vsi_setup_rx_rings - Allocate VSI Rx queue resources
  * @vsi: VSI having resources allocated
  *
- * Return: 0 on success, negative on failure
+ * Return 0 on success, negative on failure
  */
 int mce_vsi_setup_rx_rings(struct mce_vsi *vsi)
 {
 	int i, err = 0, q_idx_os = 0;
 
 	if (!vsi->num_rxq) {
-		dev_err(mce_pf_to_dev(vsi->back), "VSI %d has 0 Rx queues\n",
-			vsi->idx);
+		dev_err(mce_pf_to_dev(vsi->back),
+			"VSI %d has 0 Rx queues\n", vsi->idx);
 		return -EINVAL;
 	}
 
@@ -2017,7 +2022,7 @@ static inline void disable_rxring_irq(struct mce_ring *rx_ring)
 	hw->ops->disable_rxring_irq(rx_ring);
 }
 
-void mce_start_rx_ring(struct mce_ring *rx_ring)
+static inline void mce_start_rx_ring(struct mce_ring *rx_ring)
 {
 	struct mce_vsi *vsi = rx_ring->vsi;
 	struct mce_hw *hw = &vsi->back->hw;
@@ -2072,15 +2077,18 @@ void mce_clean_rx_ring(struct mce_ring *rx_ring)
 					      DMA_FROM_DEVICE);
 
 		/* free resources associated with mapping */
-		dma_unmap_page_attrs(dev, rx_buf->dma, mce_rx_pg_size(rx_ring),
+		dma_unmap_page_attrs(dev, rx_buf->dma,
+				     mce_rx_pg_size(rx_ring),
 				     DMA_FROM_DEVICE, MCE_RX_DMA_ATTR);
-		__page_frag_cache_drain(rx_buf->page, rx_buf->pagecnt_bias);
+		__page_frag_cache_drain(rx_buf->page,
+					rx_buf->pagecnt_bias);
 
 		rx_buf->page = NULL;
 		rx_buf->page_offset = 0;
 	}
 
-	memset(rx_ring->rx_buf, 0, sizeof(*rx_ring->rx_buf) * rx_ring->count);
+	memset(rx_ring->rx_buf, 0,
+	       sizeof(*rx_ring->rx_buf) * rx_ring->count);
 
 	/* Zero out the descriptor ring */
 	memset(rx_ring->desc, 0, rx_ring->size);
@@ -2099,13 +2107,12 @@ void mce_clean_rx_ring(struct mce_ring *rx_ring)
 void mce_free_rx_ring(struct mce_ring *rx_ring)
 {
 	mce_clean_rx_ring(rx_ring);
-	mce_destroy_rx_page_pool(rx_ring);
 	devm_kfree(rx_ring->dev, rx_ring->rx_buf);
 	rx_ring->rx_buf = NULL;
 
 	if (rx_ring->desc) {
-		dmam_free_coherent(rx_ring->dev, rx_ring->size, rx_ring->desc,
-				   rx_ring->dma);
+		dmam_free_coherent(rx_ring->dev, rx_ring->size,
+				   rx_ring->desc, rx_ring->dma);
 		rx_ring->desc = NULL;
 	}
 }
@@ -2128,7 +2135,8 @@ void mce_enable_vec_rxs_irq(struct mce_q_vector *vector)
 	}
 }
 
-static inline struct mce_rx_buf *mce_rx_buf(struct mce_ring *rx_ring, u32 idx)
+static inline struct mce_rx_buf *mce_rx_buf(struct mce_ring *rx_ring,
+					    u32 idx)
 {
 	return &rx_ring->rx_buf[idx];
 }
@@ -2142,24 +2150,22 @@ static inline struct mce_rx_buf *mce_rx_buf(struct mce_ring *rx_ring, u32 idx)
  *
  * This function will pull an Rx buffer from the ring and synchronize it
  * for use by the CPU.
- * Returns: The result of the operation.
  */
 static struct mce_rx_buf *mce_get_rx_buf(struct mce_ring *rx_ring,
 					 struct sk_buff **skb,
 					 const unsigned int size,
 					 int *rx_buf_pgcnt)
 {
-	bool is_pp = mce_ring_has_page_pool(rx_ring);
 	struct mce_rx_buf *rx_buf;
 
 	rx_buf = mce_rx_buf(rx_ring, rx_ring->next_to_clean);
+	*rx_buf_pgcnt =
 #if (PAGE_SIZE < 8192)
-	*rx_buf_pgcnt = is_pp ? 0 : page_count(rx_buf->page);
+		page_count(rx_buf->page);
 #else
-	*rx_buf_pgcnt = 0;
+		0;
 #endif
-	if (!is_pp)
-		prefetchw(rx_buf->page);
+	prefetchw(rx_buf->page);
 	*skb = rx_buf->skb;
 
 	if (!size)
@@ -2169,8 +2175,8 @@ static struct mce_rx_buf *mce_get_rx_buf(struct mce_ring *rx_ring,
 				      rx_buf->page_offset, size,
 				      DMA_FROM_DEVICE);
 
-	if (!mce_ring_has_page_pool(rx_ring))
-		rx_buf->pagecnt_bias--;
+	/* We have pulled a buffer for use, so decrement pagecnt_bias */
+	rx_buf->pagecnt_bias--;
 
 	return rx_buf;
 }
@@ -2208,11 +2214,12 @@ static void mce_rx_buf_adjust_pg_offset(struct mce_rx_buf *rx_buf,
  * It will just attach the page as a frag to the skb.
  * The function will then update the page offset.
  */
-static void mce_add_rx_frag(struct mce_ring *rx_ring, struct mce_rx_buf *rx_buf,
-			    struct sk_buff *skb, unsigned int size)
+static void mce_add_rx_frag(struct mce_ring *rx_ring,
+			    struct mce_rx_buf *rx_buf, struct sk_buff *skb,
+			    unsigned int size)
 {
 #if (PAGE_SIZE >= 8192)
-	unsigned int truesize = SKB_DATA_ALIGN(size + rx_ring->rx_offset);
+	unsigned int truesize = SKB_DATA_ALIGN(size + mce_rx_offset(rx_ring));
 
 	if (rx_ring->vsi->back->cline_size == MCE_SMP_CACHE_LINE_RESIZE)
 		truesize = ALIGN(truesize, MCE_SMP_CACHE_LINE_RESIZE);
@@ -2222,15 +2229,11 @@ static void mce_add_rx_frag(struct mce_ring *rx_ring, struct mce_rx_buf *rx_buf,
 
 	if (!size)
 		return;
-	if (mce_ring_has_page_pool(rx_ring))
-		truesize = rx_buf->truesize;
 	skb_add_rx_frag(skb, skb_shinfo(skb)->nr_frags, rx_buf->page,
 			rx_buf->page_offset, size, truesize);
-	if (mce_ring_has_page_pool(rx_ring)) {
-	} else {
-		/* page is being used so we must update the page offset */
-		mce_rx_buf_adjust_pg_offset(rx_buf, truesize);
-	}
+
+	/* page is being used so we must update the page offset */
+	mce_rx_buf_adjust_pg_offset(rx_buf, truesize);
 }
 
 /**
@@ -2241,7 +2244,6 @@ static void mce_add_rx_frag(struct mce_ring *rx_ring, struct mce_rx_buf *rx_buf,
  *
  * This function builds an skb around an existing Rx buffer, taking care
  * to set up the skb correctly and avoid any memcpy overhead.
- * Returns: The result of the operation.
  */
 static struct sk_buff *mce_build_skb(struct mce_ring *rx_ring,
 				     struct mce_rx_buf *rx_buf,
@@ -2250,6 +2252,7 @@ static struct sk_buff *mce_build_skb(struct mce_ring *rx_ring,
 	struct mce_netdev_priv *np = netdev_priv(rx_ring->netdev);
 	struct mce_vsi *vsi = np->vsi;
 	struct mce_pf *pf = vsi->back;
+	u8 metasize = xdp->data - xdp->data_meta;
 	struct sk_buff *skb;
 #if (PAGE_SIZE < 8192)
 	unsigned int truesize = mce_rx_pg_size(rx_ring) / 2;
@@ -2261,13 +2264,13 @@ static struct sk_buff *mce_build_skb(struct mce_ring *rx_ring,
 	if (rx_ring->vsi->back->cline_size == MCE_SMP_CACHE_LINE_RESIZE)
 		truesize = ALIGN(truesize, MCE_SMP_CACHE_LINE_RESIZE);
 #endif
+	/* Prefetch first cache line of first page. If xdp->data_meta
+	 * is unused, this points exactly as xdp->data, otherwise we
+	 * likely have a consumer accessing first few bytes of meta
+	 * data, and then actual data.
+	 */
+	net_prefetch(xdp->data_meta);
 
-	if (mce_ring_has_page_pool(rx_ring))
-		truesize = rx_buf->truesize;
-
-	net_prefetch(xdp->data);
-
-	/* napi_build_skb uses NAPI's per-CPU cache to avoid cold kmem_cache alloc */
 	skb = build_skb(xdp->data_hard_start, truesize);
 	if (unlikely(!skb))
 		return NULL;
@@ -2282,11 +2285,12 @@ static struct sk_buff *mce_build_skb(struct mce_ring *rx_ring,
 	/* update pointers within the skb to store the data */
 	skb_reserve(skb, xdp->data - xdp->data_hard_start);
 	__skb_put(skb, xdp->data_end - xdp->data);
+	if (metasize)
+		skb_metadata_set(skb, metasize);
 	if (pf->priv_h.en)
 		skb_pull(skb, pf->priv_h.len);
 	/* buffer is used by skb, update page_offset */
-	if (!mce_ring_has_page_pool(rx_ring))
-		mce_rx_buf_adjust_pg_offset(rx_buf, truesize);
+	mce_rx_buf_adjust_pg_offset(rx_buf, truesize);
 
 	return skb;
 }
@@ -2301,10 +2305,9 @@ static struct sk_buff *mce_build_skb(struct mce_ring *rx_ring,
  * motivation of doing this is to only perform one pull for IPv4 TCP
  * packets so that we can do basic things like calculating the gso_size
  * based on the average data per packet.
- *
- * Returns: The result of the operation.
- */
-static unsigned int mce_get_headlen(unsigned char *data, unsigned int max_len)
+ **/
+static unsigned int mce_get_headlen(unsigned char *data,
+				    unsigned int max_len)
 {
 	union {
 		unsigned char *network;
@@ -2315,8 +2318,8 @@ static unsigned int mce_get_headlen(unsigned char *data, unsigned int max_len)
 		struct iphdr *ipv4;
 		struct ipv6hdr *ipv6;
 	} hdr;
-	u8 nexthdr = 0; /* default to not TCP */
 	__be16 protocol;
+	u8 nexthdr = 0; /* default to not TCP */
 	u8 hlen;
 
 	/* this should never happen, but better safe than sorry */
@@ -2341,7 +2344,8 @@ static unsigned int mce_get_headlen(unsigned char *data, unsigned int max_len)
 
 	/* handle L3 protocols */
 	if (protocol == htons(ETH_P_IP)) {
-		if ((hdr.network - data) > (max_len - sizeof(struct iphdr)))
+		if ((hdr.network - data) >
+		    (max_len - sizeof(struct iphdr)))
 			return max_len;
 
 		/* access ihl as a u8 to avoid unaligned access on ia64 */
@@ -2355,7 +2359,8 @@ static unsigned int mce_get_headlen(unsigned char *data, unsigned int max_len)
 		if (!(hdr.ipv4->frag_off & htons(IP_OFFSET)))
 			nexthdr = hdr.ipv4->protocol;
 	} else if (protocol == htons(ETH_P_IPV6)) {
-		if ((hdr.network - data) > (max_len - sizeof(struct ipv6hdr)))
+		if ((hdr.network - data) >
+		    (max_len - sizeof(struct ipv6hdr)))
 			return max_len;
 
 		/* record next protocol */
@@ -2370,7 +2375,8 @@ static unsigned int mce_get_headlen(unsigned char *data, unsigned int max_len)
 
 	/* finally sort out TCP/UDP */
 	if (nexthdr == IPPROTO_TCP) {
-		if ((hdr.network - data) > (max_len - sizeof(struct tcphdr)))
+		if ((hdr.network - data) >
+		    (max_len - sizeof(struct tcphdr)))
 			return max_len;
 
 		/* access doff as a u8 to avoid unaligned access on ia64 */
@@ -2382,13 +2388,15 @@ static unsigned int mce_get_headlen(unsigned char *data, unsigned int max_len)
 
 		hdr.network += hlen;
 	} else if (nexthdr == IPPROTO_UDP) {
-		if ((hdr.network - data) > (max_len - sizeof(struct udphdr)))
+		if ((hdr.network - data) >
+		    (max_len - sizeof(struct udphdr)))
 			return max_len;
 
 		hdr.network += sizeof(struct udphdr);
 	}
 
-	/* If everything has gone correctly hdr.network should be the
+	/*
+	 * If everything has gone correctly hdr.network should be the
 	 * data section of the packet and will be the end of the header.
 	 * If not then it probably represents the end of the last recognized
 	 * header.
@@ -2408,7 +2416,6 @@ static unsigned int mce_get_headlen(unsigned char *data, unsigned int max_len)
  * This function allocates an skb. It then populates it with the page
  * data from the current receive descriptor, taking care to set up the
  * skb correctly.
- * Returns: The result of the operation.
  */
 static struct sk_buff *mce_construct_skb(struct mce_ring *rx_ring,
 					 struct mce_rx_buf *rx_buf,
@@ -2449,27 +2456,24 @@ static struct sk_buff *mce_construct_skb(struct mce_ring *rx_ring,
 #else
 		unsigned int truesize = mce_rx_pg_size(rx_ring) / 2;
 #endif
-		if (mce_ring_has_page_pool(rx_ring))
-			truesize = rx_buf->truesize;
 		skb_add_rx_frag(skb, 0, rx_buf->page,
-				rx_buf->page_offset + headlen, size, truesize);
-		if (!mce_ring_has_page_pool(rx_ring))
-			mce_rx_buf_adjust_pg_offset(rx_buf, truesize);
+				rx_buf->page_offset + headlen, size,
+				truesize);
+		/* buffer is used by skb, update page_offset */
+		mce_rx_buf_adjust_pg_offset(rx_buf, truesize);
 	} else {
-		/* For page_pool, the page is returned via mce_put_rx_buf
-		 * calling page_pool_put_page. For legacy path, reset bias
-		 * back to rx_buf since data was copied into skb's linear
-		 * part with no fragment attached.
+		/* buffer is unused, reset bias back to rx_buf; data was copied
+		 * onto skb's linear part so there's no need for adjusting
+		 * page offset and we can reuse this buffer as-is
 		 */
-		if (!mce_ring_has_page_pool(rx_ring))
-			rx_buf->pagecnt_bias++;
+		rx_buf->pagecnt_bias++;
 	}
 
 	return skb;
 }
 
 /**
- * mce_inc_ntc - Advance the next_to_clean index
+ * mce_inc_ntc: Advance the next_to_clean index
  * @rx_ring: Rx ring
  **/
 static void mce_inc_ntc(struct mce_ring *rx_ring)
@@ -2484,63 +2488,52 @@ static void mce_inc_ntc(struct mce_ring *rx_ring)
 /**
  * mce_page_is_reserved - check if reuse is possible
  * @page: page struct to check
- * Returns: The result of the operation.
  */
 static bool mce_page_is_reserved(struct page *page)
 {
-	return (page_to_nid(page) != numa_mem_id()) || page_is_pfmemalloc(page);
+	return (page_to_nid(page) != numa_mem_id()) ||
+	       page_is_pfmemalloc(page);
 }
 
 /**
  * mce_can_reuse_rx_page - Determine if page can be reused for another Rx
- * @rx_ring: Rx descriptor ring containing the buffer
  * @rx_buf: buffer containing the page
  * @rx_buf_pgcnt: rx_buf page refcount pre xdp_do_redirect() call
- * @rx_buf_len: length of the Rx buffer
  *
  * If page is reusable, we have a green light for calling mce_reuse_rx_page,
  * which will assign the current buffer to the buffer that next_to_alloc is
  * pointing to; otherwise, the DMA mapping needs to be destroyed and
  * page freed
- * Returns: The result of the operation.
  */
-static bool mce_can_reuse_rx_page(struct mce_ring *rx_ring,
-				  struct mce_rx_buf *rx_buf, int rx_buf_pgcnt,
+static bool mce_can_reuse_rx_page(struct mce_rx_buf *rx_buf, int rx_buf_pgcnt,
 				  u16 rx_buf_len)
 {
 	unsigned int pagecnt_bias = rx_buf->pagecnt_bias;
 	struct page *page = rx_buf->page;
 
 	/* avoid re-using remote pages */
-	if (unlikely(mce_page_is_reserved(page))) {
-		rx_ring->ring_stats->rx_stats.page_reuse_reserved++;
+	if (unlikely(mce_page_is_reserved(page)))
 		return false;
-	}
 
 #if (PAGE_SIZE < 8192)
 	/* if we are only owner of page we can reuse it */
-	if (unlikely((rx_buf_pgcnt - pagecnt_bias) > 1)) {
-		rx_ring->ring_stats->rx_stats.page_reuse_refcnt++;
+	if (unlikely((rx_buf_pgcnt - pagecnt_bias) > 1))
 		return false;
-	}
 #else
 #define MCE_LAST_OFFSET (SKB_WITH_OVERHEAD(PAGE_SIZE) - rx_buf_len)
-	if (rx_buf->page_offset > MCE_LAST_OFFSET) {
-		rx_ring->ring_stats->rx_stats.page_reuse_offset++;
+	if (rx_buf->page_offset > MCE_LAST_OFFSET)
 		return false;
-	}
 #endif /* PAGE_SIZE < 8192) */
 
 	/* If we have drained the page fragment pool we need to update
 	 * the pagecnt_bias and page count so that we fully restock the
 	 * number of references the driver holds.
 	 */
-	if (likely(!pagecnt_bias)) {
-		get_page(page);
-		rx_buf->pagecnt_bias = 1;
+	if (unlikely(pagecnt_bias == 1)) {
+		page_ref_add(page, USHRT_MAX - 1);
+		rx_buf->pagecnt_bias = USHRT_MAX;
 	}
 
-	rx_ring->ring_stats->rx_stats.page_reuse_ok++;
 	return true;
 }
 
@@ -2583,24 +2576,24 @@ static void mce_reuse_rx_page(struct mce_ring *rx_ring,
  * of the rx_buf. It will either recycle the buffer or unmap it and free
  * the associated resources.
  */
-static void mce_put_rx_buf(struct mce_ring *rx_ring, struct mce_rx_buf *rx_buf,
-			   int rx_buf_pgcnt)
+static void mce_put_rx_buf(struct mce_ring *rx_ring,
+			   struct mce_rx_buf *rx_buf, int rx_buf_pgcnt)
 {
 	mce_inc_ntc(rx_ring);
 
 	if (!rx_buf)
 		return;
 
-	if (mce_can_reuse_rx_page(rx_ring, rx_buf, rx_buf_pgcnt,
-				  rx_ring->rx_buf_len)) {
+	if (mce_can_reuse_rx_page(rx_buf, rx_buf_pgcnt, rx_ring->rx_buf_len)) {
 		/* hand second half of page back to the ring */
 		mce_reuse_rx_page(rx_ring, rx_buf);
 	} else {
 		/* we are not reusing the buffer so unmap it */
 		dma_unmap_page_attrs(rx_ring->dev, rx_buf->dma,
-				     mce_rx_pg_size(rx_ring), DMA_FROM_DEVICE,
-				     MCE_RX_DMA_ATTR);
-		__page_frag_cache_drain(rx_buf->page, rx_buf->pagecnt_bias);
+				     mce_rx_pg_size(rx_ring),
+				     DMA_FROM_DEVICE, MCE_RX_DMA_ATTR);
+		__page_frag_cache_drain(rx_buf->page,
+					rx_buf->pagecnt_bias);
 	}
 
 	/* clear contents of buffer_info */
@@ -2616,12 +2609,12 @@ static void mce_put_rx_buf(struct mce_ring *rx_ring, struct mce_rx_buf *rx_buf,
  *
  * If the buffer is an EOP buffer, this function exits returning false,
  * otherwise return true indicating that this is in fact a non-EOP buffer.
- * Returns: The result of the operation.
  */
 static bool mce_is_non_eop(struct mce_ring *rx_ring,
-			   struct mce_rx_desc_up *rx_desc, struct sk_buff *skb)
+			   struct mce_rx_desc_up *rx_desc,
+			   struct sk_buff *skb)
 {
-	if (le32_to_cpu(rx_desc->cmd) & MCE_RXD_CMD_EOP)
+	if ((rx_desc->cmd & cpu_to_le32(MCE_RXD_CMD_EOP)))
 		return false;
 
 	/* place skb in next buffer to be received */
@@ -2633,12 +2626,13 @@ static bool mce_is_non_eop(struct mce_ring *rx_ring,
 
 #if IS_ENABLED(CONFIG_NET_DEVLINK)
 static int mce_repr_get_port_from_packet(struct mce_pf *pf,
-					 struct mce_rx_desc_up *rx_desc)
+					 struct mce_rx_desc_up *rx_desc,
+					 struct mce_rx_buf *rx_buf)
 {
-	int repr_port = GET_RD_REPR_SRC_PORT(le16_to_cpu(rx_desc->vlan_tpid));
+	int repr_port;
 
-	if (pf->switchdev.is_running && repr_port >= 0 &&
-	    repr_port < MCE_MAX_VF_NUM && repr_port != MCE_REPR_PF_BASE_PORT)
+	repr_port = GET_RD_REPR_SRC_PORT(rx_desc->vlan_tpid);
+	if (pf->switchdev.is_running && repr_port != MCE_REPR_PF_BASE_PORT)
 		return repr_port;
 	return -1;
 }
@@ -2654,19 +2648,19 @@ static int mce_repr_get_port_from_packet(struct mce_pf *pf,
  * expensive overhead for IOMMU access this provides a means of avoiding
  * it by maintaining the mapping of the page to the system.
  *
- * Returns: amount of work completed
+ * Returns amount of work completed
  */
 int mce_clean_rx_irq(struct mce_ring *rx_ring, int budget)
 {
-	struct mce_netdev_priv *np = netdev_priv(rx_ring->netdev);
 	unsigned int total_rx_bytes = 0, total_rx_pkts = 0;
 	u16 cleaned_count = MCE_DESC_UNUSED(rx_ring);
+	struct xdp_buff xdp;
+	struct mce_netdev_priv *np = netdev_priv(rx_ring->netdev);
 	struct mce_vsi *vsi = np->vsi;
 	struct mce_pf __maybe_unused *pf = vsi->back;
-	struct xdp_buff xdp;
 #if IS_ENABLED(CONFIG_NET_DEVLINK)
 	int repr_port;
-#endif
+#endif /* CONFIG_NET_DEVLINK */
 
 	/* start the loop to process Rx packets bounded by 'budget' */
 	while (likely(total_rx_pkts < (unsigned int)budget)) {
@@ -2689,15 +2683,15 @@ int mce_clean_rx_irq(struct mce_ring *rx_ring, int budget)
 		 * which is always zero because packet split isn't used, if the
 		 * hardware wrote DD then it will be non-zero
 		 */
-		if (!(le32_to_cpu(rx_desc->cmd) & MCE_RXD_CMD_DD))
+		if (!(rx_desc->cmd & cpu_to_le32(MCE_RXD_CMD_DD)))
 			break;
 
 #ifdef MCE_DEBUG
 		pr_info("[debug] Rx: ring-%u, next_to_clean-%03u next_to_use-%03u\n",
 			rx_ring->q_index, rx_ring->next_to_clean,
 			rx_ring->next_to_use);
-		print_hex_dump(KERN_CONT, "rx desc: ", DUMP_PREFIX_OFFSET, 16,
-			       1, rx_desc, 32, true);
+		print_hex_dump(KERN_CONT, "rx desc: ", DUMP_PREFIX_OFFSET,
+			       16, 1, rx_desc, 32, true);
 #endif
 
 		/* This memory barrier is needed to keep us from reading
@@ -2707,46 +2701,46 @@ int mce_clean_rx_irq(struct mce_ring *rx_ring, int budget)
 		dma_rmb();
 
 		size = le16_to_cpu(rx_desc->data_len);
-		rx_buf = mce_get_rx_buf(rx_ring, &skb, size, &rx_buf_pgcnt);
+		rx_buf =
+			mce_get_rx_buf(rx_ring, &skb, size, &rx_buf_pgcnt);
 #if IS_ENABLED(CONFIG_NET_DEVLINK)
-		repr_port = mce_repr_get_port_from_packet(pf, rx_desc);
-		if (rx_buf && repr_port >= 0)
+		repr_port =
+			mce_repr_get_port_from_packet(pf, rx_desc, rx_buf);
+		if (repr_port >= 0)
 			rx_buf->repr_sport = repr_port;
-#endif
+#endif /* CONFIG_NET_DEVLINK */
 		if (!size) {
 			xdp.data = NULL;
 			xdp.data_end = NULL;
 			xdp.data_hard_start = NULL;
+			xdp.data_meta = NULL;
 		} else {
 			xdp.data = page_address(rx_buf->page) +
 				   rx_buf->page_offset;
 			xdp.data_hard_start =
-				xdp.data - rx_ring->rx_offset;
+				xdp.data - mce_rx_offset(rx_ring);
+			xdp.data_meta = xdp.data;
 			xdp.data_end = xdp.data + size;
 		}
 
 		if (skb) {
 			mce_add_rx_frag(rx_ring, rx_buf, skb, size);
 		} else if (likely(xdp.data)) {
-			if (mce_ring_uses_build_skb(rx_ring))
+			if (mce_ring_uses_build_skb(rx_ring)) {
 				skb = mce_build_skb(rx_ring, rx_buf, &xdp);
-			else
-				skb = mce_construct_skb(rx_ring, rx_buf, &xdp);
+			} else {
+				skb = mce_construct_skb(rx_ring, rx_buf,
+							&xdp);
+			}
 		}
 		/* exit if we failed to retrieve a buffer */
 		if (!skb) {
 			rx_ring->ring_stats->rx_stats.alloc_buf_failed++;
-			if (rx_buf) {
-				/* Restore pagecnt_bias for legacy path.
-				 * page_pool path doesn't need this.
-				 */
-				if (!mce_ring_has_page_pool(rx_ring))
-					rx_buf->pagecnt_bias++;
-			}
+			if (rx_buf)
+				rx_buf->pagecnt_bias++;
 			break;
 		}
-
-#if IS_REACHABLE(CONFIG_PTP_1588_CLOCK)
+#if IS_ENABLED(CONFIG_PTP_1588_CLOCK)
 		if (pf->ptp_rx_en && (pf->flags2 & MCE_FLAG2_PTP_ENABLED))
 			mce_ptp_get_rx_hwstamp(pf, rx_desc, skb);
 #endif
@@ -2764,16 +2758,18 @@ int mce_clean_rx_irq(struct mce_ring *rx_ring, int budget)
 		}
 
 #if IS_ENABLED(CONFIG_NET_DEVLINK)
+		/* handle repr packets */
 		if (pf->switchdev.is_running && repr_port >= 0) {
-			mce_repr_rx_packet(pf, repr_port, rx_ring, rx_desc, skb);
+			rcu_read_lock();
+			mce_repr_rx_packet(pf, repr_port, rx_ring, rx_desc,
+					   skb);
+			rcu_read_unlock();
 			continue;
 		}
-#endif
+#endif /* CONFIG_NET_DEVLINK */
 		total_rx_bytes += skb->len;
 		total_rx_pkts++;
-		skb = mce_process_skb_fields(rx_ring, rx_desc, skb);
-		if (!skb)
-			continue;
+		mce_process_skb_fields(rx_ring, rx_desc, skb);
 		/* send completed skb up the stack */
 		napi_gro_receive(&rx_ring->q_vector->napi, skb);
 		/* probably a little skewed due to removing CRC */
@@ -2791,7 +2787,7 @@ int mce_clean_rx_irq(struct mce_ring *rx_ring, int budget)
  * mce_vsi_start_all_rx_rings - start/enable all of a VSI's Rx rings
  * @vsi: the VSI whose rings are to be enabled
  *
- * Returns: 0 on success and a negative value on error
+ * Returns 0 on success and a negative value on error
  */
 int mce_vsi_start_all_rx_rings(struct mce_vsi *vsi)
 {
@@ -2811,7 +2807,7 @@ int mce_vsi_start_all_rx_rings(struct mce_vsi *vsi)
  * mce_vsi_cfg - Setup the VSI
  * @vsi: the VSI being configured
  *
- * Return: 0 on success and negative value on error
+ * Return 0 on success and negative value on error
  */
 int mce_vsi_cfg(struct mce_vsi *vsi)
 {

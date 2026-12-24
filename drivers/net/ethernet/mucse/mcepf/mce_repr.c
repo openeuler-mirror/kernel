@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0
-/* Copyright (c) 2024-2026 Mucse Corporation. */
+/* Copyright(c) 2024 - 2026 Mucse Corporation. */
 
 #include "mce.h"
 #include "mce_eswitch.h"
@@ -11,16 +11,19 @@
 #include "mce_lib.h"
 #include "mce_repr.h"
 #include "mce_txrx_lib.h"
+#include <linux/bpf_trace.h>
+#include <net/xdp.h>
 
 int mce_repr_poll(struct napi_struct *napi, int weight)
 {
-	struct mce_q_vector *q_vector;
+#if IS_ENABLED(CONFIG_NET_DEVLINK)
+	struct mce_q_vector *q_vector = NULL;
+	struct sk_buff *skb;
 	struct mce_repr *repr;
 	struct list_head head;
-	struct sk_buff *skb;
 	bool need_resched;
-	u64 read_index;
 	int spent = 0;
+	u64 read_index;
 
 	q_vector = container_of(napi, struct mce_q_vector, napi);
 	repr = q_vector->repr;
@@ -28,62 +31,65 @@ int mce_repr_poll(struct napi_struct *napi, int weight)
 	spin_lock_bh(&repr->rx_lock);
 	read_index = repr->write_index;
 	while (spent < weight && !list_empty(&repr->rx_list)) {
-		skb = list_first_entry(&repr->rx_list, struct sk_buff, list);
+		skb = list_first_entry(&repr->rx_list, struct sk_buff,
+				       list);
 		list_del(&skb->list);
 		list_add_tail(&skb->list, &head);
 		spent++;
 	}
 	spin_unlock_bh(&repr->rx_lock);
 
+	/* Receive all skb */
 	netif_receive_skb_list(&head);
-	if (spent < weight && napi_complete_done(napi, spent)) {
-		spin_lock_bh(&repr->rx_lock);
-		repr->read_index = read_index;
-		need_resched = repr->write_index != read_index;
-		spin_unlock_bh(&repr->rx_lock);
-		if (need_resched)
-			napi_schedule(&repr->q_vector->napi);
-	}
-
+	if (spent < weight)
+		if (napi_complete_done(napi, spent)) {
+			spin_lock_bh(&repr->rx_lock);
+			repr->read_index = read_index;
+			/* If write_index advanced while we were doing the
+			 * RX, then storing our read_index won't re-prime the
+			 * fake-interrupt.  In that case, we need to schedule
+			 * NAPI again to consume the additional packet(s).
+			 */
+			need_resched = repr->write_index != read_index;
+			spin_unlock_bh(&repr->rx_lock);
+			if (need_resched)
+				napi_schedule(&repr->q_vector->napi);
+		}
 	return spent;
+#endif /* HAVE_SKB_LIST */
+	return weight;
 }
 
+#if IS_ENABLED(CONFIG_NET_DEVLINK)
 static netdev_tx_t mce_repr_port_start_xmit(struct sk_buff *skb,
 					    struct net_device *dev)
 {
-	struct mce_netdev_priv *np;
-	struct mce_repr *repr;
-	struct mce_vsi *vsi;
-	struct mce_pf *pf;
+	struct mce_netdev_priv *np = netdev_priv(dev);
+	struct mce_repr *repr = np->repr;
+	struct mce_pf *pf = repr->vfinfo->pf;
+	struct mce_vsi *vsi = mce_get_main_vsi(pf);
 	netdev_tx_t rc;
 
-	np = netdev_priv(dev);
-	repr = np->repr;
-	pf = repr->vfinfo->pf;
-	vsi = mce_get_main_vsi(pf);
 	netif_tx_lock(vsi->netdev);
 	rc = __mce_hard_start_xmit(skb, vsi->netdev, repr);
 	netif_tx_unlock(vsi->netdev);
 	return rc;
 }
+#endif /* CONFIG_NET_DEVLINK */
 
-/* The receive helpers below are kept separate from the PF path because a
- * representor has its own statistics, checksum state and pseudo-ring. */
 static void __maybe_unused mce_repr_rx_hash(struct mce_repr *repr,
 					    struct mce_rx_desc_up *rx_desc,
-						    struct sk_buff *skb)
+					    struct sk_buff *skb)
 {
 	enum pkt_hash_types hash_type = PKT_HASH_TYPE_NONE;
 	u32 hash = 0;
-	u32 cmd;
 
 	if (!(repr->netdev->features & NETIF_F_RXHASH))
 		return;
 
 	hash = le32_to_cpu(rx_desc->rss_hash);
-	cmd = le32_to_cpu(rx_desc->cmd);
 
-	switch (GET_RD_O_L3_TYPE(cmd)) {
+	switch (GET_RD_O_L3_TYPE(rx_desc->cmd)) {
 	case L3TYPE_IPv4:
 	case L3TYPE_IPv6:
 		hash_type = PKT_HASH_TYPE_L3;
@@ -91,7 +97,7 @@ static void __maybe_unused mce_repr_rx_hash(struct mce_repr *repr,
 		break;
 	}
 
-	switch (GET_RD_O_L4_TYPE(cmd)) {
+	switch (GET_RD_O_L4_TYPE(rx_desc->cmd)) {
 	case L4TYPE_UDP:
 	case L4TYPE_TCP:
 	case L4TYPE_SCTP:
@@ -108,9 +114,6 @@ static void __maybe_unused
 mce_repr_process_rx_csum(struct mce_repr *repr, struct mce_rx_desc_up *rx_desc,
 			 struct sk_buff *skb)
 {
-	u16 err_cmd = le16_to_cpu(rx_desc->err_cmd);
-	u32 cmd = le32_to_cpu(rx_desc->cmd);
-
 	/* Start with CHECKSUM_NONE and by default csum_level = 0 */
 	skb->ip_summed = CHECKSUM_NONE;
 	skb_checksum_none_assert(skb);
@@ -122,22 +125,22 @@ mce_repr_process_rx_csum(struct mce_repr *repr, struct mce_rx_desc_up *rx_desc,
 		return;
 	}
 
-	if (GET_RD_ERR(err_cmd)) {
+	if (GET_RD_ERR(rx_desc->err_cmd)) {
 		repr->stats.rx_csum_err++;
 		return;
 	}
 
-	switch (GET_RD_TUNNEL_TYPE(cmd)) {
+	switch (GET_RD_TUNNEL_TYPE(rx_desc->cmd)) {
 	case INNER_VXLAN:
 	case INNER_GRE:
 	case INNER_GENEVE:
-		skb->encapsulation = 1;
+		skb->csum_level = 1;
 		break;
 	default:
 		break;
 	}
 
-	switch (GET_RD_O_L4_TYPE(cmd)) {
+	switch (GET_RD_O_L4_TYPE(rx_desc->cmd)) {
 	case L4TYPE_UDP:
 	case L4TYPE_TCP:
 	case L4TYPE_SCTP:
@@ -148,92 +151,89 @@ mce_repr_process_rx_csum(struct mce_repr *repr, struct mce_rx_desc_up *rx_desc,
 	}
 }
 
-static __maybe_unused struct sk_buff *
-mce_process_rx_vlan(struct mce_pf *pf, struct mce_repr *repr,
-		    struct mce_rx_desc_up *rx_desc, struct sk_buff *skb)
+static void __maybe_unused mce_process_rx_vlan(struct mce_pf *pf,
+					       struct mce_repr *repr,
+					       struct mce_rx_desc_up *rx_desc,
+					       struct sk_buff *skb)
 {
-	u8 vlan_strip = GET_RD_VLAN_STRIP(le16_to_cpu(rx_desc->err_cmd));
-	u8 vlan_valid = GET_RD_VLAN_VALID(le32_to_cpu(rx_desc->cmd));
-	__be16 proto;
-	u16 vlan_tpid = le16_to_cpu(rx_desc->vlan_tpid);
-	u16 vlan_tag0 = le16_to_cpu(rx_desc->vlan_tag0);
-	u16 vlan_tag1 = le16_to_cpu(rx_desc->vlan_tag1);
+	// struct net_device *netdev = repr->netdev;
+	u8 vlan_valid = GET_RD_VLAN_VALID(rx_desc->cmd);
+	u8 vlan_strip = GET_RD_VLAN_STRIP(rx_desc->err_cmd);
+	u16 proto;
+	bool ret = true;
 
 	if (!vlan_valid || !vlan_strip)
-		return skb;
+		return;
 
 	if (MCE_INSERT_VLAN_CNT(pf))
-		return skb;
+		return;
 
 	switch (vlan_strip) {
 	case 1:
-		if (GET_RD_VLAN_TPID_OUTER_TYPE(vlan_tpid) ==
+		if (GET_RD_VLAN_TPID_OUTER_TYPE(rx_desc->vlan_tpid) ==
 		    MCE_VLAN_TYPE_8100)
 			__vlan_hwaccel_put_tag(skb, htons(ETH_P_8021Q),
-					       vlan_tag0);
+					       rx_desc->vlan_tag0);
 		else
 			__vlan_hwaccel_put_tag(skb, htons(ETH_P_8021AD),
-					       vlan_tag0);
+					       rx_desc->vlan_tag0);
 		break;
 	case 2:
-		if (GET_RD_VLAN_TPID_MIDDLE_TYPE(vlan_tpid) ==
+		if (GET_RD_VLAN_TPID_MIDDLE_TYPE(rx_desc->vlan_tpid) ==
 		    MCE_VLAN_TYPE_8100)
 			proto = htons(ETH_P_8021Q);
 		else
 			proto = htons(ETH_P_8021AD);
 		skb = vlan_insert_tag_set_proto(skb, proto,
-						vlan_tag1);
+						rx_desc->vlan_tag1);
 		if (!skb) {
 			net_err_ratelimited("strip:2 failed to insert middle VLAN tag\n");
+			ret = false;
 			break;
 		}
 
-		if (GET_RD_VLAN_TPID_OUTER_TYPE(vlan_tpid) ==
+		if (GET_RD_VLAN_TPID_OUTER_TYPE(rx_desc->vlan_tpid) ==
 		    MCE_VLAN_TYPE_8100)
 			__vlan_hwaccel_put_tag(skb, htons(ETH_P_8021Q),
-					       vlan_tag0);
+					       rx_desc->vlan_tag0);
 		else
 			__vlan_hwaccel_put_tag(skb, htons(ETH_P_8021AD),
-					       vlan_tag0);
+					       rx_desc->vlan_tag0);
 		break;
 	default:
+		ret = false;
 		break;
 	}
-
-	return skb;
 }
 
+#if IS_ENABLED(CONFIG_NET_DEVLINK)
 void mce_repr_rx_packet(struct mce_pf *pf, int repr_port,
 			struct mce_ring *rx_ring,
 			struct mce_rx_desc_up *rx_desc,
 			struct sk_buff *skb)
 {
-	struct vf_info *vfinfo;
-	struct mce_repr *repr;
-	struct mce_vf *vf;
+	struct mce_vf *vf = mce_pf_to_vf(pf);
+	struct vf_info *vfinfo = &vf->vfinfo[repr_port];
+	struct mce_repr *repr = vfinfo->repr;
 	bool primed;
 
-	vf = mce_pf_to_vf(pf);
-	vfinfo = &vf->vfinfo[repr_port];
-	repr = vfinfo->repr;
 	if (!(repr->netdev->flags & IFF_UP))
-		goto drop;
+		return;
 
 	if (repr->write_index - READ_ONCE(repr->read_index) >
 	    repr->rx_pring_size) {
+		repr->stats.rx_dropped++;
 		if (net_ratelimit())
 			netdev_info(repr->netdev,
 				    "nodesc-dropped packet of length %u\n",
 				    skb->len);
-		goto drop;
+		return;
 	}
 
 	mce_repr_rx_hash(repr, rx_desc, skb);
 	mce_repr_process_rx_csum(repr, rx_desc, skb);
-	skb = mce_process_rx_vlan(pf, repr, rx_desc, skb);
-	if (!skb)
-		goto drop;
-
+	mce_process_rx_vlan(pf, repr, rx_desc, skb);
+	/* modifies the skb - consumes the enet header */
 	skb->protocol = eth_type_trans(skb, repr->netdev);
 
 	spin_lock_bh(&repr->rx_lock);
@@ -246,11 +246,43 @@ void mce_repr_rx_packet(struct mce_pf *pf, int repr_port,
 	repr->stats.rx_packets++;
 	if (primed)
 		napi_schedule(&repr->q_vector->napi);
-	return;
+}
+#endif /* CONFIG_NET_DEVLINK */
 
-drop:
-	dev_kfree_skb_any(skb);
-	repr->stats.rx_dropped++;
+/**
+ * mce_repr_get_sw_port_id - get port ID associated with representor
+ * @repr: pointer to port representor
+ */
+static int mce_repr_get_sw_port_id(struct mce_repr *repr)
+{
+	return repr->vfinfo->pf->hw.port_info->lport;
+}
+
+/**
+ * mce_repr_get_phys_port_name - get phys port name
+ * @netdev: pointer to port representor netdev
+ * @buf: write here port name
+ * @len: max length of buf
+ */
+static int mce_repr_get_phys_port_name(struct net_device *netdev,
+				       char *buf, size_t len)
+{
+	struct mce_netdev_priv *np = netdev_priv(netdev);
+	struct mce_repr *repr = np->repr;
+	int res;
+
+#if IS_ENABLED(CONFIG_NET_DEVLINK)
+	/* Devlink port is registered and devlink core is taking care of name formatting. */
+	if (repr->vfinfo->devlink_port.devlink)
+		return -EOPNOTSUPP;
+#endif /* CONFIG_NET_DEVLINK */
+
+	res = snprintf(buf, len, "pf%dvfr%d",
+		       mce_repr_get_sw_port_id(repr),
+		       repr->vfinfo->lan_vsi_idx);
+	if (res <= 0)
+		return -EOPNOTSUPP;
+	return 0;
 }
 
 static int mce_repr_open(struct net_device *netdev)
@@ -272,7 +304,6 @@ static int mce_repr_stop(struct net_device *netdev)
 /**
  * mce_netdev_to_repr - Get port representor for given netdevice
  * @netdev: pointer to port representor netdev
- * Returns: The result of the operation.
  */
 struct mce_repr *mce_netdev_to_repr(struct net_device *netdev)
 {
@@ -281,8 +312,25 @@ struct mce_repr *mce_netdev_to_repr(struct net_device *netdev)
 	return np->repr;
 }
 
-static void mce_repr_get_stats64(struct net_device *dev,
-				 struct rtnl_link_stats64 *stats)
+#if IS_ENABLED(CONFIG_NET_DEVLINK)
+static struct devlink_port __maybe_unused *
+mce_repr_get_devlink_port(struct net_device *netdev)
+{
+	struct mce_repr *repr = mce_netdev_to_repr(netdev);
+
+	return &repr->vfinfo->devlink_port;
+}
+#endif /* CONFIG_NET_DEVLINK && HAVE_DEVLINK_PORT_ATTR_PCI_VF */
+
+static int mce_repr_get_phys_port_id(struct net_device *net_dev,
+				     struct netdev_phys_item_id *ppid)
+{
+	return -EOPNOTSUPP;
+}
+
+static
+	void mce_repr_get_stats64(struct net_device *dev,
+				  struct rtnl_link_stats64 *stats)
 {
 	struct mce_netdev_priv *np = netdev_priv(dev);
 	struct mce_repr *repr = np->repr;
@@ -295,13 +343,13 @@ static void mce_repr_get_stats64(struct net_device *dev,
 	stats->tx_errors = repr->stats.tx_errors;
 }
 
-#if IS_ENABLED(CONFIG_NET_CLS_FLOWER)
-static int mce_repr_setup_tc_cls_flower(struct mce_repr *repr,
-					struct flow_cls_offload *flower)
+static int __maybe_unused mce_repr_setup_tc_cls_flower(struct mce_repr *repr,
+						       struct flow_cls_offload *flower)
 {
 	switch (flower->command) {
 	case FLOW_CLS_REPLACE:
-		return mce_add_cls_flower(repr->netdev, repr->src_vsi, flower);
+		return mce_add_cls_flower(repr->netdev, repr->src_vsi,
+					  flower);
 	case FLOW_CLS_DESTROY:
 		return mce_del_cls_flower(repr->src_vsi, flower);
 	default:
@@ -309,97 +357,60 @@ static int mce_repr_setup_tc_cls_flower(struct mce_repr *repr,
 	}
 }
 
-static int mce_repr_setup_tc_block_cb(enum tc_setup_type type,
-				      void *type_data, void *cb_priv)
+static int __maybe_unused mce_repr_setup_tc_block_cb(enum tc_setup_type type,
+						     void *type_data,
+						     void *cb_priv)
 {
 	struct flow_cls_offload *flower = type_data;
 	struct mce_netdev_priv *np = cb_priv;
 
-	if (type == TC_SETUP_CLSFLOWER)
+	switch (type) {
+	case TC_SETUP_CLSFLOWER:
 		return mce_repr_setup_tc_cls_flower(np->repr, flower);
-	return -EOPNOTSUPP;
+	default:
+		return -EOPNOTSUPP;
+	}
 }
 
 static LIST_HEAD(mce_repr_block_cb_list);
 
-static int mce_repr_setup_tc(struct net_device *netdev,
-			     enum tc_setup_type type, void *type_data)
+#if IS_ENABLED(CONFIG_NET_DEVLINK)
+static int
+mce_repr_setup_tc(struct net_device *netdev, enum tc_setup_type type,
+		  void *type_data)
 {
 	struct mce_netdev_priv *np = netdev_priv(netdev);
 
 	switch (type) {
-	case TC_SETUP_CLSFLOWER:
-		return mce_repr_setup_tc_cls_flower(np->repr, type_data);
 	case TC_SETUP_BLOCK:
-		return flow_block_cb_setup_simple(type_data,
-						  &mce_repr_block_cb_list,
-						  mce_repr_setup_tc_block_cb, np, np,
-						  true);
+		return flow_block_cb_setup_simple((struct flow_block_offload *)type_data,
+						 &mce_repr_block_cb_list,
+			mce_repr_setup_tc_block_cb, np, np, true);
 	default:
 		return -EOPNOTSUPP;
 	}
 }
 #endif
 
-#if IS_ENABLED(CONFIG_NET_DEVLINK)
-static int mce_repr_get_sw_port_id(struct mce_repr *repr)
-{
-	return repr->vfinfo->pf->hw.port_info->lport;
-}
-
-static int mce_repr_get_phys_port_name(struct net_device *netdev,
-				       char *buf, size_t len)
-{
-	struct mce_netdev_priv *np = netdev_priv(netdev);
-	struct mce_repr *repr = np->repr;
-	int res;
-
-	if (repr->vfinfo->devlink_port.devlink)
-		return -EOPNOTSUPP;
-
-	res = snprintf(buf, len, "pf%dvfr%d", mce_repr_get_sw_port_id(repr),
-		       repr->vfinfo->lan_vsi_idx);
-	if (res <= 0 || res >= len)
-		return -EOPNOTSUPP;
-	return 0;
-}
-
-static int mce_repr_get_phys_port_id(struct net_device __always_unused *netdev,
-				     struct netdev_phys_item_id __always_unused *ppid)
-{
-	return -EOPNOTSUPP;
-}
-
-static struct devlink_port *mce_repr_get_devlink_port(struct net_device *netdev)
-{
-	struct mce_repr *repr = mce_netdev_to_repr(netdev);
-
-	return &repr->vfinfo->devlink_port;
-}
-#endif
-
 static const struct net_device_ops mce_repr_netdev_ops = {
-#if IS_ENABLED(CONFIG_NET_DEVLINK)
 	.ndo_get_phys_port_id = mce_repr_get_phys_port_id,
 	.ndo_get_phys_port_name = mce_repr_get_phys_port_name,
-#endif
 	.ndo_get_stats64 = mce_repr_get_stats64,
 	.ndo_open = mce_repr_open,
 	.ndo_stop = mce_repr_stop,
-#if IS_ENABLED(CONFIG_NET_CLS_FLOWER)
-	.ndo_setup_tc = mce_repr_setup_tc,
-#endif
 #if IS_ENABLED(CONFIG_NET_DEVLINK)
 	.ndo_start_xmit = mce_repr_port_start_xmit,
 	.ndo_get_devlink_port = mce_repr_get_devlink_port,
-#endif
+	.ndo_setup_tc = mce_repr_setup_tc,
+#endif /* CONFIG_NET_DEVLINK */
+// .ndo_has_offload_stats = mce_repr_ndo_has_offload_stats,
+// .ndo_get_offload_stats = mce_repr_ndo_get_offload_stats,
 };
 
 /**
  * mce_is_port_repr_netdev - Check if a given netdevice is a port representor
  * netdev
  * @netdev: pointer to netdev
- * Returns: The result of the operation.
  */
 bool mce_is_port_repr_netdev(struct net_device *netdev)
 {
@@ -408,8 +419,7 @@ bool mce_is_port_repr_netdev(struct net_device *netdev)
 
 /**
  * mce_repr_reg_netdev - register port representor netdev
- * @repr: port representor to register
- * Returns: The result of the operation.
+ * @netdev: pointer to port representor netdev
  */
 static int mce_repr_reg_netdev(struct mce_repr *repr)
 {
@@ -418,6 +428,8 @@ static int mce_repr_reg_netdev(struct mce_repr *repr)
 
 	if (is_valid_ether_addr(vfinfo->vf_mac_addr)) {
 		eth_hw_addr_random(netdev);
+		//eth_hw_addr_set(netdev, vfinfo->vf_mac_addr);
+		//ether_addr_copy(netdev->perm_addr, vfinfo->vf_mac_addr);
 	} else {
 		netdev_warn(netdev,
 			    "vf id:%d Invalid MAC address in list; "
@@ -428,6 +440,7 @@ static int mce_repr_reg_netdev(struct mce_repr *repr)
 
 	netdev->netdev_ops = &mce_repr_netdev_ops;
 	mce_set_ethtool_repr_ops(netdev);
+
 	netdev->hw_features |= NETIF_F_HW_TC;
 
 	netif_carrier_off(netdev);
@@ -441,9 +454,9 @@ static int mce_repr_add(struct mce_pf *pf, int vfid)
 	struct mce_vf *vf = mce_pf_to_vf(pf);
 	struct mce_q_vector *q_vector;
 	struct mce_netdev_priv *np;
-	struct vf_info *vfinfo;
 	struct mce_repr *repr;
 	struct mce_vsi *vsi;
+	struct vf_info *vfinfo;
 	int err = 0;
 
 	vsi = mce_get_vf_vsi(pf, vfid);
@@ -488,6 +501,8 @@ static int mce_repr_add(struct mce_pf *pf, int vfid)
 	repr->netdev->max_mtu = MCE_MAX_MTU;
 #endif /* CONFIG_NET_DEVLINK */
 	SET_NETDEV_DEV(repr->netdev, mce_pf_to_dev(pf));
+#if IS_ENABLED(CONFIG_NET_DEVLINK)
+#endif /* CONFIG_NET_DEVLINK */
 	err = mce_repr_reg_netdev(repr);
 	if (err)
 		goto err_netdev;
@@ -513,8 +528,7 @@ err_alloc:
 
 /**
  * mce_repr_rem - remove representor from VF
- * @pf: PF containing the representor
- * @vfid: VF identifier
+ * @vf: pointer to VF structure
  */
 static void mce_repr_rem(struct mce_pf *pf, int vfid)
 {
@@ -545,19 +559,21 @@ void mce_repr_rem_from_all_vfs(struct mce_pf *pf)
 {
 	int i = 0;
 
+	// lockdep_assert_held(&pf->vfs.table_lock);
 	mce_for_each_vf_id(pf, i)
 		mce_repr_rem(pf, i);
+
 }
 
 /**
  * mce_repr_add_for_all_vfs - add port representor for all VFs
  * @pf: pointer to PF structure
- * Returns: The result of the operation.
  */
 int mce_repr_add_for_all_vfs(struct mce_pf *pf)
 {
 	int err, i = 0;
 
+	// lockdep_assert_held(&pf->vfs.table_lock);
 	mce_for_each_vf_id(pf, i) {
 		err = mce_repr_add(pf, i);
 		if (err)

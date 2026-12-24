@@ -1,11 +1,11 @@
 /* SPDX-License-Identifier: GPL-2.0 */
-/* Copyright (c) 2024-2026 Mucse Corporation. */
+/* Copyright(c) 2024 - 2026 Mucse Corporation. */
 
 #ifndef _MCE_TC_LIB_H_
 #define _MCE_TC_LIB_H_
 #include "mce_type.h"
 
-#if IS_ENABLED(CONFIG_NET_CLS_FLOWER)
+#include <net/pkt_cls.h>        /* struct flow_cls_offload, struct tc_cls_flower_offload */
 #define MCE_TC_FLWR_FIELD_DST_MAC BIT(0)
 #define MCE_TC_FLWR_FIELD_SRC_MAC BIT(1)
 #define MCE_TC_FLWR_FIELD_VLAN BIT(2)
@@ -24,24 +24,16 @@
 #define MCE_TC_FLWR_FIELD_ENC_SRC_L4_PORT BIT(15)
 #define MCE_TC_FLWR_FIELD_ENC_DST_MAC BIT(16)
 #define MCE_TC_FLWR_FIELD_ETH_TYPE_ID BIT(17)
-#if IS_ENABLED(CONFIG_NET_CLS_FLOWER)
 #define MCE_TC_FLWR_FIELD_IP_TOS BIT(19)
 #define MCE_TC_FLWR_FIELD_IP_TTL BIT(20)
-#endif /* CONFIG_NET_CLS_FLOWER */
-#if IS_ENABLED(CONFIG_NET_CLS_FLOWER)
 #define MCE_TC_FLWR_FIELD_ENC_IP_TOS BIT(21)
 #define MCE_TC_FLWR_FIELD_ENC_IP_TTL BIT(22)
-#endif /* CONFIG_NET_CLS_FLOWER */
 #define MCE_TC_FLWR_FIELD_ZERO_DST_MAC BIT(23)
 #define MCE_TC_FLWR_FIELD_ZERO_ENC_DST_MAC BIT(24)
 #define MCE_TC_FLWR_FIELD_CVLAN BIT(25)
 #define MCE_TC_FLWR_FIELD_VLAN_PRIO BIT(27)
-#if IS_ENABLED(CONFIG_NET_CLS_FLOWER)
 #define MCE_TC_FLWR_FIELD_CVLAN_PRIO BIT(28)
-#endif /* CONFIG_NET_CLS_FLOWER */
-#if IS_ENABLED(CONFIG_NET_CLS_FLOWER)
 #define MCE_TC_FLWR_FIELD_VLAN_TPID BIT(29)
-#endif /* CONFIG_NET_CLS_FLOWER */
 #define MCE_TC_FLWR_FIELD_FLAGS_IS_FRAGMENT BIT(30)
 #define MCE_TC_FLWR_FIELD_IPSEC_SPI BIT(31)
 
@@ -63,18 +55,14 @@
 #define MCE_TC_FLOWER_MASK_16 0xFFFF
 #define MCE_TC_FLOWER_VNI_MAX 0xFFFFFFU
 
-#if IS_ENABLED(CONFIG_NET_CLS_FLOWER)
 #define MCE_IPV6_HDR_TC_OFFSET 20
 #define MCE_IPV6_HDR_TC_MASK GENMASK(27, 20)
-#endif /* CONFIG_NET_CLS_FLOWER */
 
-#if IS_ENABLED(CONFIG_NET_CLS_FLOWER)
 struct mce_indr_block_priv {
 	struct net_device *netdev;
 	struct mce_netdev_priv *np;
 	struct list_head list;
 };
-#endif /* CONFIG_NET_CLS_FLOWER */
 
 struct mce_tc_flower_action {
 	/* forward action specific params */
@@ -98,9 +86,7 @@ struct mce_tc_flower_action {
 struct mce_tc_vlan_hdr {
 	__be16 vlan_id; /* Only last 12 bits valid */
 	__be16 vlan_prio; /* Only first 3 bits valid (valid values: 0..7) */
-#if IS_ENABLED(CONFIG_NET_CLS_FLOWER)
 	__be16 vlan_tpid;
-#endif /* CONFIG_NET_CLS_FLOWER */
 };
 
 struct mce_tc_pppoe_hdr {
@@ -169,11 +155,6 @@ enum mce_eswitch_fltr_direction {
 	MCE_ESWITCH_FLTR_EGRESS,
 };
 
-enum mce_fdir_rule_owner {
-	MCE_FDIR_RULE_OWNER_TC,
-	MCE_FDIR_RULE_OWNER_ARFS,
-};
-
 struct mce_tc_flower_fltr {
 	struct hlist_node tc_flower_node;
 
@@ -206,7 +187,6 @@ struct mce_tc_flower_fltr {
 	bool ipsec_en;
 	bool parsed_inner;
 	enum mce_flow_module f_module;
-	enum mce_fdir_rule_owner fdir_owner;
 	struct mce_tc_flower_action action;
 
 	/* cache ptr which is used wherever needed to communicate netlink
@@ -222,18 +202,16 @@ int mce_add_tc_flower_adv_fltr(struct mce_vsi *vsi,
 
 struct mce_vsi *mce_locate_vsi_using_queue(struct mce_vsi *vsi,
 					   int queue);
-#if IS_ENABLED(CONFIG_NET_CLS_FLOWER)
 int mce_tc_tun_get_type(struct net_device *tunnel_dev,
 			struct flow_rule *rule,
 			struct mce_tc_flower_fltr *fltr);
-#endif /* CONFIG_NET_CLS_FLOWER */
-int mce_add_cls_flower(struct net_device *netdev, struct mce_vsi *vsi,
-		       struct flow_cls_offload *cls_flower);
+int
+mce_add_cls_flower(struct net_device *netdev, struct mce_vsi *vsi,
+		   struct flow_cls_offload *cls_flower);
 int mce_del_cls_flower(struct mce_vsi *vsi,
 		       struct flow_cls_offload *cls_flower);
 int mce_fdir_flow_query_tc_flower_fltr(struct mce_pf *pf);
 void *mce_get_engine_handle(struct mce_pf *pf, enum mce_flow_module type);
 int mce_init_flow_engine(struct mce_pf *pf, enum mce_flow_module module);
 void mce_deinit_flow_engine(struct mce_pf *pf, enum mce_flow_module module);
-#endif /* CONFIG_NET_CLS_FLOWER */
 #endif /* _MCE_TC_LIB_H_ */

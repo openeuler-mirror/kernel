@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0
-/* Copyright (c) 2024-2026 Mucse Corporation. */
+/* Copyright(c) 2024 - 2026 Mucse Corporation. */
 
 #include "../mce.h"
 #include "../mce_lib.h"
@@ -8,7 +8,6 @@
 #include "mce_hw_fdir.h"
 #include "../mce_fdir_flow.h"
 
-#if IS_ENABLED(CONFIG_NET_CLS_FLOWER)
 
 int n20_fd_update_entry_table(struct mce_hw *hw, int loc, u32 *meta)
 {
@@ -220,7 +219,7 @@ int n20_fd_init_hw(struct mce_hw *hw, struct mce_fdir_handle *fdir_handle)
 
 	/* init hw age engine */
 	wr32(hw, MCE_FDIR_RULE_AGE, MCE_FDIR_AGE_EN);
-	msleep(100);
+	mdelay(100);
 #define MCE_AUTO_AGE_TM (10)
 	reg = MCE_AUTO_AGE_TM << MCE_FDIR_AGE_TM_VAL_S |
 	      MCE_FDIR_AGE_AUTO_EN;
@@ -256,4 +255,3 @@ int n20_fd_clear_hw(struct mce_hw *hw)
 		hw->ops->fd_update_hash_table(hw, false, 0, i);
 	return 0;
 }
-#endif /* CONFIG_NET_CLS_FLOWER */

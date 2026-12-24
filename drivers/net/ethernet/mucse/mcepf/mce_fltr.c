@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0
-/* Copyright (c) 2024-2026 Mucse Corporation. */
+/* Copyright(c) 2024 - 2026 Mucse Corporation. */
 
 #include "mce.h"
 #include "mce_fltr.h"
@@ -148,8 +148,8 @@ void mce_clear_mac_hash_list(struct mce_hw *hw,
 			     enum mce_mac_addr_type mac_type)
 {
 	struct mce_mac_hnode *entry;
-	struct hlist_head *hash_tb;
 	struct hlist_node *tmp;
+	struct hlist_head *hash_tb;
 	int i;
 
 	hash_tb = (mac_type == MCE_MAC_ADDR_UC) ? hw->uc_hash_tb :
@@ -171,7 +171,6 @@ void mce_clear_mac_hash_list(struct mce_hw *hw,
  * mce_add_uc_filter - Add an address for unicast filtering
  * @netdev: the net device on which the sync is happening
  * @addr: MAC address to sync
- * Returns: The result of the operation.
  */
 int mce_add_uc_filter(struct net_device *netdev, const u8 *addr)
 {
@@ -187,7 +186,6 @@ int mce_add_uc_filter(struct net_device *netdev, const u8 *addr)
  * mce_del_uc_filter - Del an address for unicast filtering
  * @netdev: the net device on which the sync is happening
  * @addr: MAC address to sync
- * Returns: The result of the operation.
  */
 int mce_del_uc_filter(struct net_device *netdev, const u8 *addr)
 {
@@ -203,7 +201,6 @@ int mce_del_uc_filter(struct net_device *netdev, const u8 *addr)
  * mce_add_mc_filter - Add an address for multicast filtering
  * @netdev: the net device on which the sync is happening
  * @addr: MAC address to sync
- * Returns: The result of the operation.
  */
 int mce_add_mc_filter(struct net_device *netdev, const u8 *addr)
 {
@@ -224,7 +221,6 @@ int mce_add_mc_filter(struct net_device *netdev, const u8 *addr)
  * mce_del_mc_filter - Del an address for multicast filtering
  * @netdev: the net device on which the sync is happening
  * @addr: MAC address to sync
- * Returns: The result of the operation.
  */
 int mce_del_mc_filter(struct net_device *netdev, const u8 *addr)
 {

@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0 */
-/* Copyright (c) 2024-2026 Mucse Corporation. */
+/* Copyright(c) 2024 - 2026 Mucse Corporation. */
 
 #ifndef MCE_DEBUGFS_REGS_H
 #define MCE_DEBUGFS_REGS_H
@@ -30,4 +30,4 @@ int hwpfc_states_show(struct mce_pf *pf, struct mce_hw *hw, char *buf,
 int hwets_states_show(struct mce_pf *pf, struct mce_hw *hw, char *buf,
 		      int buf_sz);
 
-#endif /* MCE_DEBUGFS_REGS_H */
+#endif //MCE_DEBUGFS_REGS_H

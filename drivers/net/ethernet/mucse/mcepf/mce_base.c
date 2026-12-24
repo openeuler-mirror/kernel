@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0
-/* Copyright (c) 2024-2026 Mucse Corporation. */
+/* Copyright(c) 2024 - 2026 Mucse Corporation. */
 
 #include "mce_base.h"
 #include "mce_lib.h"
@@ -15,9 +15,9 @@ static int speed_map[] = {
 	SPEED_100,
 	SPEED_1000,
 	SPEED_10000,
-	25000,
+	SPEED_25000,
 	SPEED_40000,
-	100000,
+	SPEED_100000,
 };
 
 bool is_eth_carrier_ok(struct mce_hw *hw)
@@ -47,7 +47,7 @@ int speed_zip_to_bit3(int speed)
 
 int speed_unzip(int speed_3bit)
 {
-	if (speed_3bit > ARRAY_SIZE(speed_map))
+	if (speed_3bit >= ARRAY_SIZE(speed_map))
 		return 0;
 	return speed_map[speed_3bit];
 }
@@ -103,7 +103,6 @@ void mce_vsi_free_q_vectors(struct mce_vsi *vsi)
  *
  * We allocate one q_vector and set default value for ITR setting associated
  * with this q_vector. If allocation fails we return -ENOMEM.
- * Returns: The result of the operation.
  */
 static int mce_vsi_alloc_q_vector(struct mce_vsi *vsi, u16 v_idx)
 {
@@ -156,12 +155,12 @@ static int mce_vsi_alloc_q_vector(struct mce_vsi *vsi, u16 v_idx)
 	if (vsi->netdev) {
 #if IS_ENABLED(CONFIG_NET_DEVLINK)
 		if (vsi->type == MCE_VSI_SWITCHDEV_VF)
-			netif_napi_add(vsi->netdev, &q_vector->napi,
-				       mce_repr_poll, NAPI_POLL_WEIGHT);
+			mce_netif_napi_add(vsi->netdev, &q_vector->napi,
+					   mce_repr_poll);
 		else
 #endif
-			netif_napi_add(vsi->netdev, &q_vector->napi,
-				       mce_napi_poll, NAPI_POLL_WEIGHT);
+			mce_netif_napi_add(vsi->netdev, &q_vector->napi,
+					   mce_napi_poll);
 	}
 
 	/* tie q_vector and VSI together */
@@ -176,7 +175,6 @@ static int mce_vsi_alloc_q_vector(struct mce_vsi *vsi, u16 v_idx)
  *
  * We allocate one q_vector per queue interrupt. If allocation fails we
  * return -ENOMEM.
- * Returns: The result of the operation.
  */
 int mce_vsi_alloc_q_vectors(struct mce_vsi *vsi)
 {
@@ -207,15 +205,50 @@ err_out:
 	return err;
 }
 
-u32 mce_rdma_rd32(struct mce_hw *hw, u32 off)
+// #define DEBUG_SHOW
+u32 mce_rd32(struct mce_hw *hw, u32 off)
 {
-	struct device *dev = &hw->pdev->dev;
-	u8 __iomem *addr = NULL;
+	u8 __iomem *addr = READ_ONCE(hw->eth_bar_base);
 	u32 value = 0;
 
-#ifdef DEBUG_SHOW
-	dev_info(dev, "rdma: try to read %x\n", off);
-#endif
+	if (unlikely(!(addr)))
+		return ~value;
+
+	value = readl(addr + off);
+	if (!(~value)) {
+		// check me later
+		//hw->eth_bar_base = NULL;
+		//dev_info(dev, "nic: maybe pcie link lost\n");
+	} else {
+		//dev_info(dev, "%s reg 0x%x : 0x%x\n", __func__, off, value);
+	}
+
+	return value;
+}
+
+void mce_wr32(struct mce_hw *hw, u32 off, u32 val)
+{
+	u8 __iomem *addr = NULL;
+	struct device *dev = &hw->pdev->dev;
+
+	if (!hw->eth_bar_base)
+		return;
+	addr = READ_ONCE(hw->eth_bar_base);
+
+	if (addr) {
+		writel((val), (void *)(addr + off));
+	} else {
+		dev_info(dev, "nic: write after pcie lost\n");
+		//dev_info(dev, "%s reg 0x%x : 0x%x\n", __func__, off, val);
+	}
+}
+
+u32 mce_rdma_rd32(struct mce_hw *hw, u32 off)
+{
+	u8 __iomem *addr = NULL;
+	struct device *dev = &hw->pdev->dev;
+	u32 value = 0;
+
 	if (!hw->rdma_bar_base)
 		return 0;
 
@@ -225,24 +258,34 @@ u32 mce_rdma_rd32(struct mce_hw *hw, u32 off)
 		hw->rdma_bar_base = NULL;
 		dev_info(dev, "rdma: pcie link lost\n");
 	} else {
+		//dev_info(dev, "%s reg 0x%x : 0x%x\n", __func__, off, value);
 	}
 
-#ifdef DEBUG_SHOW
-	dev_info(dev, "rdma: read ok %x\n", value);
-#endif
 	return value;
 }
 
+/**
+ * mce_rdma_rd64 - read one 64-bit RDMA statistics counter
+ * @hw: hardware structure
+ * @off: offset of the low word, the high word sits at @off + 4
+ *
+ * The RDMA statistics block is a snapshot pair like the MAC counters: the
+ * low word read latches the high word, the high word read returns it and
+ * releases the latch (see n20_rd_stat64() in mce_n20/mce_hw_n20.c). The
+ * two 32-bit reads below must keep that order and happen exactly once per
+ * sample, otherwise the high word can be one carry behind and the counter
+ * comes out 2^32 too small.
+ *
+ * Do not collapse this into a readq(): apart from changing the register
+ * semantics it would also bypass the per-read PCIe link loss detection.
+ */
 u64 mce_rdma_rd64(struct mce_hw *hw, u32 off)
 {
-	struct device *dev = &hw->pdev->dev;
 	u8 __iomem *addr;
-	u64 value_64 = 0;
+	struct device *dev = &hw->pdev->dev;
 	u32 value = 0;
+	u64 value_64 = 0;
 
-#ifdef DEBUG_SHOW
-	dev_info(dev, "rdma64: try to read %x\n", off);
-#endif
 	if (!hw->rdma_bar_base)
 		return 0;
 	addr = READ_ONCE(hw->rdma_bar_base);
@@ -254,37 +297,31 @@ u64 mce_rdma_rd64(struct mce_hw *hw, u32 off)
 		hw->rdma_bar_base = NULL;
 		dev_info(dev, "rdma64: pcie link lost\n");
 	} else {
+		//dev_info(dev, "%s reg 0x%x : 0x%x\n", __func__, off, value);
 	}
 	value_64 = value;
-	if (unlikely(!(addr)))
-		return ~value;
 
 	value = readl(addr + off + 4);
 	if (!(~value)) {
 		hw->rdma_bar_base = NULL;
 		dev_info(dev, "rdma64: pcie link lost\n");
 	} else {
+		//dev_info(dev, "%s reg 0x%x : 0x%x\n", __func__, off, value);
 	}
 	value_64 |= (((u64)value) << 32);
-#ifdef DEBUG_SHOW
-	dev_info(dev, "rdma64: read ok %x\n", value);
-#endif
 	return value_64;
 }
 
 void mce_rdma_wr32(struct mce_hw *hw, u32 off, u32 val)
 {
-	struct device *dev = &hw->pdev->dev;
 	u8 __iomem *addr;
+	struct device *dev = &hw->pdev->dev;
 
 	if (!hw->rdma_bar_base)
 		return;
 	addr = READ_ONCE(hw->rdma_bar_base);
-#ifdef DEBUG_SHOW
-	dev_info(dev, "rdma: try to write %x %x\n", off, val);
-#endif
 	if (addr)
-		writel(val, addr + off);
+		writel((val), (void *)(addr + off));
 	else
 		dev_info(dev, "no rdma bar\n");
 }

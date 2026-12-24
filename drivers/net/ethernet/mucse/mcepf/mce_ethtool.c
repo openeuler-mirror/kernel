@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0
-/* Copyright (c) 2024-2026 Mucse Corporation. */
+/* Copyright(c) 2024 - 2026 Mucse Corporation. */
 
 #include <linux/uaccess.h>
 #include <linux/firmware.h>
@@ -17,7 +17,6 @@
 #include "mce_dcb.h"
 #include "mce_repr.h"
 #include "mce_fwchnl.h"
-#include "mce_arfs.h"
 
 /* EEPROM byte offsets */
 #define SFF_MODULE_ID_OFFSET 0x00
@@ -29,6 +28,13 @@
 #define SFF_MODULE_ID_QSFP 0xc
 #define SFF_MODULE_ID_QSFP_PLUS 0xd
 #define SFF_MODULE_ID_QSFP28 0x11
+
+#ifndef ETH_MODULE_SFF_8636_MAX_LEN
+#define ETH_MODULE_SFF_8636_MAX_LEN 640
+#endif
+#ifndef ETH_MODULE_SFF_8436_MAX_LEN
+#define ETH_MODULE_SFF_8436_MAX_LEN 640
+#endif
 
 #define MCE_SFF_8636_V1_3 0x03
 
@@ -67,12 +73,6 @@ static const struct mce_stats mce_gstrings_ofld_stats[] = {
 	MCE_OFLD_STAT("rx_multicast", ofld_stats.rx_multicast),
 	MCE_OFLD_STAT("rx_broadcast", ofld_stats.rx_broadcast),
 	MCE_OFLD_STAT("rx_miss_drop", ofld_stats.rx_miss_drop),
-	MCE_OFLD_STAT("rx_page_alloc_ok", rx_page_alloc_ok),
-	MCE_OFLD_STAT("rx_page_failed", rx_page_failed),
-	MCE_OFLD_STAT("rx_page_reuse_ok", rx_page_reuse_ok),
-	MCE_OFLD_STAT("rx_page_reuse_reserved", rx_page_reuse_reserved),
-	MCE_OFLD_STAT("rx_page_reuse_refcnt", rx_page_reuse_refcnt),
-	MCE_OFLD_STAT("rx_page_reuse_offset", rx_page_reuse_offset),
 	MCE_OFLD_STAT("tx_inserted_vlan", ofld_stats.tx_inserted_vlan),
 	MCE_OFLD_STAT("rx_stripped_vlan", ofld_stats.rx_stripped_vlan),
 	MCE_OFLD_STAT("rx_csum_err", ofld_stats.rx_csum_err),
@@ -192,6 +192,7 @@ static const struct mce_stats mce_gstrings_txq_stats[] = {
 #endif
 	MCE_QUEUE_STAT("inserted_vlan", tx_stats.inserted_vlan),
 	MCE_QUEUE_STAT("drop", tx_stats.tx_drop),
+	//MCE_QUEUE_STAT("pfc_count", tx_stats.tx_pfc_count),
 	MCE_QUEUE_STAT("xmit_intr_count", tx_stats.xmit_intr_drop),
 	MCE_QUEUE_STAT("poll_intr_count", tx_stats.poll_intr_drop),
 	MCE_QUEUE_STAT("period_intr_count", tx_stats.period_intr_drop),
@@ -208,15 +209,6 @@ static const struct mce_stats mce_gstrings_rxq_stats[] = {
 	MCE_QUEUE_STAT("broadcast", rx_stats.broadcast),
 #endif
 	MCE_QUEUE_STAT("miss_drop", rx_stats.miss_drop),
-	MCE_QUEUE_STAT("pp_alloc_ok", rx_stats.pp_alloc_ok),
-	MCE_QUEUE_STAT("pp_alloc_fail", rx_stats.pp_alloc_fail),
-	MCE_QUEUE_STAT("pp_recycle", rx_stats.pp_recycle),
-	MCE_QUEUE_STAT("pp_put", rx_stats.pp_put),
-	MCE_QUEUE_STAT("pp_re_poll", rx_stats.pp_re_poll),
-	MCE_QUEUE_STAT("page_reuse_ok", rx_stats.page_reuse_ok),
-	MCE_QUEUE_STAT("page_reuse_reserved", rx_stats.page_reuse_reserved),
-	MCE_QUEUE_STAT("page_reuse_refcnt", rx_stats.page_reuse_refcnt),
-	MCE_QUEUE_STAT("page_reuse_offset", rx_stats.page_reuse_offset),
 	MCE_QUEUE_STAT("stripped_vlan", rx_stats.stripped_vlan),
 	MCE_QUEUE_STAT("csum_err", rx_stats.csum_err),
 	MCE_QUEUE_STAT("csum_unnecessary", rx_stats.csum_unnecessary),
@@ -225,19 +217,25 @@ static const struct mce_stats mce_gstrings_rxq_stats[] = {
 
 #define MCE_RXQ_STATS_LEN ARRAY_SIZE(mce_gstrings_rxq_stats)
 
+static bool mce_stat_ring_active(struct mce_ring **rings, u16 index)
+{
+	return rings && rings[index] && rings[index]->q_vector;
+}
+
 static int mce_q_stats_len(struct net_device *netdev)
 {
 	struct mce_netdev_priv *np = netdev_priv(netdev);
-	struct mce_pf *pf = mce_netdev_to_pf(netdev);
-	struct mce_dcb *dcb = pf->dcb;
+	struct mce_vsi *vsi = np->vsi;
 	int total_slen = 0;
+	int i;
 
-	if (test_bit(MCE_DCB_EN, dcb->flags))
-		total_slen += np->vsi->num_txq * (MCE_TXQ_STATS_LEN);
-	else
-		total_slen += np->vsi->num_txq_real * (MCE_TXQ_STATS_LEN);
+	for (i = 0; i < vsi->alloc_txq; i++)
+		if (mce_stat_ring_active(vsi->tx_rings, i))
+			total_slen += MCE_TXQ_STATS_LEN;
 
-	total_slen += np->vsi->num_rxq * (MCE_RXQ_STATS_LEN);
+	for (i = 0; i < vsi->alloc_rxq; i++)
+		if (mce_stat_ring_active(vsi->rx_rings, i))
+			total_slen += MCE_RXQ_STATS_LEN;
 
 	return total_slen;
 }
@@ -287,6 +285,7 @@ static void mce_phy_type_to_ethtool(struct net_device *netdev,
 	struct mce_vsi *vsi = np->vsi;
 	struct mce_port_info *pi;
 	struct mce_hw *hw;
+	bool speed_more_10 = false;
 	int i;
 
 	hw = &vsi->back->hw;
@@ -299,6 +298,11 @@ static void mce_phy_type_to_ethtool(struct net_device *netdev,
 	for (i = 0; i < ARRAY_SIZE(phy_type_lkup); i++) {
 		if ((pi->sup_module_type & phy_type_lkup[i].module_type) &&
 		    (pi->sup_speed_list & phy_type_lkup[i].hw_link_speed)) {
+			/* if >= 10G supported, fec is supported */
+			if (phy_type_lkup[i].hw_link_speed >=
+			    MCE_FW_LINK_SPEED_10GB)
+				speed_more_10 = true;
+
 			linkmode_set_bit(phy_type_lkup[i].link_mode,
 					 ks->link_modes.supported);
 		}
@@ -308,6 +312,25 @@ static void mce_phy_type_to_ethtool(struct net_device *netdev,
 			linkmode_set_bit(phy_type_lkup[i].link_mode,
 					 ks->link_modes.advertising);
 	}
+
+	if (speed_more_10) {
+		linkmode_set_bit(ETHTOOL_LINK_MODE_FEC_NONE_BIT,
+				 ks->link_modes.supported);
+		linkmode_set_bit(ETHTOOL_LINK_MODE_FEC_RS_BIT,
+				 ks->link_modes.supported);
+		linkmode_set_bit(ETHTOOL_LINK_MODE_FEC_BASER_BIT,
+				 ks->link_modes.supported);
+	}
+
+	if (hw->fw_stat.stat0.active_fec == ST_FEC_BASER)
+		linkmode_set_bit(ETHTOOL_LINK_MODE_FEC_BASER_BIT,
+				 ks->link_modes.advertising);
+	else if (hw->fw_stat.stat0.active_fec == ST_FEC_RS)
+		linkmode_set_bit(ETHTOOL_LINK_MODE_FEC_RS_BIT,
+				 ks->link_modes.advertising);
+	else
+		linkmode_set_bit(ETHTOOL_LINK_MODE_FEC_NONE_BIT,
+				 ks->link_modes.advertising);
 }
 
 static bool mce_get_link_duplex(struct mce_hw *hw)
@@ -362,14 +385,13 @@ static int mce_setup_autoneg(struct mce_hw *hw,
 
 static bool mce_check_force_speed_valid(struct mce_hw *hw, u32 speed)
 {
-	if (READ_ONCE(hw->disable_40_100g_card_25g_and_below)) {
-		if (hw->max_speed == SPEED_100000)
-			return speed == SPEED_100000 || speed == SPEED_40000;
+#if MCE_FW_FORCE_REMOVE_40_100G_SUB_SPEED
+	if (hw->max_speed == SPEED_100000)
+		return speed == SPEED_100000 || speed == SPEED_40000;
 
-		if (hw->max_speed == SPEED_40000)
-			return speed == SPEED_40000;
-	}
-
+	if (hw->max_speed == SPEED_40000)
+		return speed == SPEED_40000;
+#else /* MCE_FW_FORCE_REMOVE_40_100G_SUB_SPEED */
 	if (hw->max_speed == SPEED_100000)
 		return speed == SPEED_100000 || speed == SPEED_40000 ||
 		       speed == SPEED_25000 || speed == SPEED_10000 ||
@@ -378,6 +400,8 @@ static bool mce_check_force_speed_valid(struct mce_hw *hw, u32 speed)
 	if (hw->max_speed == SPEED_40000)
 		return speed == SPEED_40000 || speed == SPEED_25000 ||
 		       speed == SPEED_10000 || speed == SPEED_1000;
+
+#endif /* MCE_FW_FORCE_REMOVE_40_100G_SUB_SPEED */
 
 	if (hw->max_speed == SPEED_25000)
 		return speed == SPEED_25000 || speed == SPEED_10000 ||
@@ -449,11 +473,14 @@ static void mce_get_settings_link_up(struct ethtool_link_ksettings *ks,
 	mce_phy_type_to_ethtool(netdev, ks);
 
 	switch (pi->link_speed) {
-	case SPEED_25000:
-		ks->base.speed = SPEED_25000;
+	case SPEED_100000:
+		ks->base.speed = SPEED_100000;
 		break;
 	case SPEED_40000:
 		ks->base.speed = SPEED_40000;
+		break;
+	case SPEED_25000:
+		ks->base.speed = SPEED_25000;
 		break;
 	case SPEED_10000:
 		ks->base.speed = SPEED_10000;
@@ -476,6 +503,7 @@ static void mce_get_settings_link_up(struct ethtool_link_ksettings *ks,
 
 	ks->base.duplex = mce_get_link_duplex(hw);
 
+	/* remove link partner advertising */
 	netdev_logd(LOG_LINK_INFO,
 		    "%s an:0x%x speed:%d duplex:0x%x fc.current_mode:0x%x\n",
 		    __func__, mce_get_link_autoneg(hw), pi->link_speed,
@@ -608,7 +636,6 @@ static int mce_get_link_ksettings(struct net_device *netdev,
  *
  * Set speed/duplex per media_types advertised/forced
  * ethtool -s ethX speed xx autoneg off
- * Returns: The result of the operation.
  */
 static int mce_set_link_ksettings(struct net_device *netdev,
 				  const struct ethtool_link_ksettings *ks)
@@ -636,12 +663,6 @@ static int mce_set_link_ksettings(struct net_device *netdev,
 		__func__, netdev->name, copy_ks.base.speed, copy_ks.base.port,
 		copy_ks.base.duplex, copy_ks.base.autoneg,
 		copy_ks.base.phy_address);
-	if (autoneg == AUTONEG_DISABLE &&
-	    !mce_check_force_speed_valid(hw, copy_ks.base.speed)) {
-		netdev_info(netdev, "Force speed %u is not supported.\n",
-			    copy_ks.base.speed);
-		return -EINVAL;
-	}
 
 	/* Get link modes supported by hardware.*/
 	mce_get_link_ksettings(netdev, &safe_ks);
@@ -657,7 +678,7 @@ static int mce_set_link_ksettings(struct net_device *netdev,
 			   __ETHTOOL_LINK_MODE_MASK_NBITS)) {
 		netdev_info(netdev,
 			    "The selected speed is not supported by the current media.\n");
-		if (logd_if(LOG_LINK_INFO)) {
+		logd_if(LOG_LINK_INFO, {
 			int bit_idx;
 
 			for_each_set_bit(bit_idx,
@@ -667,7 +688,7 @@ static int mce_set_link_ksettings(struct net_device *netdev,
 			for_each_set_bit(bit_idx, safe_ks.link_modes.supported,
 					 __ETHTOOL_LINK_MODE_MASK_NBITS)
 				netdev_info(netdev, "safe %d\n", bit_idx);
-		}
+		});
 		err = -EOPNOTSUPP;
 		goto done;
 	}
@@ -736,11 +757,10 @@ static void mce_get_drvinfo(struct net_device *netdev,
 	struct mce_netdev_priv *np = netdev_priv(netdev);
 	struct mce_vsi *vsi = np->vsi;
 	struct mce_hw *hw = &vsi->back->hw;
-
-	unsigned char *pxe_version __maybe_unused =
-		(unsigned char *)&hw->fw_stat.pxe_version;
 	unsigned char *fw_version __maybe_unused =
 		(unsigned char *)&hw->fw_stat.fw_version;
+	unsigned char *pxe_version __maybe_unused =
+		(unsigned char *)&hw->fw_stat.pxe_version;
 
 	strscpy(drvinfo->driver, DRIVER_NAME, sizeof(drvinfo->driver));
 
@@ -766,7 +786,7 @@ static void mce_get_drvinfo(struct net_device *netdev,
 	drvinfo->n_stats = MCE_ALL_STATS_LEN(netdev);
 }
 
-/* ethtool eth2 |grep Wake-on */
+/* ethtool eth2 | grep Wake-on */
 static void mce_get_wol(struct net_device *netdev, struct ethtool_wolinfo *wol)
 {
 	struct mce_netdev_priv *np = netdev_priv(netdev);
@@ -806,7 +826,8 @@ static int mce_set_wol(struct net_device *netdev, struct ethtool_wolinfo *wol)
 	return 0;
 }
 
-/* ethtool -r ethX
+/*
+ * ethtool -r ethX
  * restart autoneg
  */
 static int mce_nway_reset_autoneg(struct net_device *netdev)
@@ -839,7 +860,7 @@ static bool mce_reg_test(struct mce_hw *hw)
 	return !((rd32(hw, 0x70000) & 0xfff00000) == 0x20200000);
 }
 
-/* ethtool --test  ethX */
+/* ethtool --test ethX */
 static void mce_diag_test(struct net_device *netdev,
 			  struct ethtool_test *eth_test, u64 *data)
 {
@@ -892,9 +913,9 @@ static void mce_get_strings(struct net_device *netdev, u32 stringset, u8 *data)
 	struct mce_netdev_priv *np = netdev_priv(netdev);
 	struct mce_vsi *vsi = np->vsi;
 	struct mce_hw *hw = &vsi->back->hw;
-	u8 *p = data;
 	u32 i = 0;
 	u32 j = 0;
+	u8 *p = data;
 
 	switch (stringset) {
 	case ETH_SS_TEST:
@@ -926,9 +947,7 @@ static void mce_get_strings(struct net_device *netdev, u32 stringset, u8 *data)
 		}
 #endif /* MCE_MAC_STATS_EN */
 		mce_for_each_txq_new(vsi, i) {
-			if (!vsi->tx_rings[i])
-				continue;
-			if (!vsi->tx_rings[i]->q_vector)
+			if (!mce_stat_ring_active(vsi->tx_rings, i))
 				continue;
 			for (j = 0; j < MCE_TXQ_STATS_LEN; j++) {
 				snprintf(p, ETH_GSTRING_LEN, "txq_%u(%u)_%s",
@@ -939,7 +958,7 @@ static void mce_get_strings(struct net_device *netdev, u32 stringset, u8 *data)
 		}
 
 		mce_for_each_rxq_new(vsi, i) {
-			if (!vsi->rx_rings[i]->q_vector)
+			if (!mce_stat_ring_active(vsi->rx_rings, i))
 				continue;
 			for (j = 0; j < MCE_RXQ_STATS_LEN; j++) {
 				snprintf(p, ETH_GSTRING_LEN, "rxq_%u_%s", i,
@@ -947,22 +966,18 @@ static void mce_get_strings(struct net_device *netdev, u32 stringset, u8 *data)
 				p += ETH_GSTRING_LEN;
 			}
 		}
-
 		break;
 	case ETH_SS_PRIV_FLAGS: {
 		hw->ops->update_fw_stat(hw);
 		for (i = 0; i < MCE_PRIV_FLAG_ARRAY_SIZE; i++) {
 			if (mce_gstrings_priv_flags[i].bitno ==
 				    MCE_FLAG_FORCE_LINK_ENA &&
-				    hw->fw_stat.stat0.force_link_cap ==
+			    hw->fw_stat.stat0.force_link_cap ==
 				    FOCE_LINK_UP_ON_CLOSE_CAP) {
-				/* "force-link-up-on-close", */
-				snprintf(p, ETH_GSTRING_LEN, "%s", "link-up-on-close");
-				p += ETH_GSTRING_LEN;
+				/* "force-link-up-on-close" */
+				ethtool_puts(&p, "link-up-on-close");
 			} else {
-				snprintf(p, ETH_GSTRING_LEN, "%s",
-					 mce_gstrings_priv_flags[i].name);
-				p += ETH_GSTRING_LEN;
+				ethtool_puts(&p, mce_gstrings_priv_flags[i].name);
 			}
 		}
 		break;
@@ -972,6 +987,14 @@ static void mce_get_strings(struct net_device *netdev, u32 stringset, u8 *data)
 		break;
 	}
 }
+
+#ifndef ETH_MODULE_SFF_8636_MAX_LEN
+#define ETH_MODULE_SFF_8636_MAX_LEN 640
+#endif
+
+#ifndef ETH_MODULE_SFF_8436_LEN
+#define ETH_MODULE_SFF_8436_LEN 640
+#endif
 
 /* ethtool -m ethX */
 static int mce_get_sfp_module_info(struct net_device *netdev,
@@ -1011,7 +1034,9 @@ static int mce_get_sfp_module_info(struct net_device *netdev,
 		break;
 	case SFF_MODULE_ID_QSFP_PLUS:
 		/* Check if firmware supports reading module EEPROM. */
-		rc = mce_read_sfp_module_eeprom(hw, 0xA0, SFF_MODULE_REVISION_ADDR, &ext_type, 1);
+		rc = mce_read_sfp_module_eeprom(hw, 0xA0,
+						SFF_MODULE_REVISION_ADDR,
+						&ext_type, 1);
 		if (rc)
 			return -EIO;
 
@@ -1036,67 +1061,6 @@ static int mce_get_sfp_module_info(struct net_device *netdev,
 	return 0;
 }
 
-/* SFF-8636/8436 (QSFP/QSFP+/QSFP28) paged memory access:
- *   - page0 = 256 bytes: Lower Page 00h via 0xA0[0-127], Upper Page 00h
- *     via 0xA2[128-255] (page select 0)
- *   - page1/2/3 = 128 bytes each via 0xA2[128-255], selected through the
- *     page-select register at 0xA0[127].
- * The 0xA2 register window is always 128-255.
- */
-#define MCE_QSFP_PAGE0_LEN  256
-#define MCE_QSFP_LOWER_LEN  128
-#define MCE_QSFP_PAGE_LEN   128
-#define MCE_QSFP_PAGE_SEL   127
-#define MCE_QSFP_REG_OFFSET 128
-
-static int mce_get_qsfp_module_eeprom(struct mce_hw *hw, u16 start,
-				      u16 length, u8 *data)
-{
-	int left = length;
-	int page, reg_in_page, cnt, rc;
-	int offset = start;
-	u8 orig_page;
-
-	memset(data, 0, length);
-
-	rc = mce_read_sfp_module_eeprom(hw, 0xA0, MCE_QSFP_PAGE_SEL,
-					&orig_page, 1);
-	if (rc)
-		return rc;
-
-	while (left > 0) {
-		if (offset < MCE_QSFP_LOWER_LEN) {
-			cnt = min(left, MCE_QSFP_LOWER_LEN - offset);
-			rc = mce_read_sfp_module_eeprom(hw, 0xA0, offset,
-							data, cnt);
-		} else {
-			/* read 128-255 */
-			page = (offset - MCE_QSFP_LOWER_LEN) /
-			       MCE_QSFP_PAGE_LEN;
-			reg_in_page = MCE_QSFP_REG_OFFSET;
-			cnt = min(left, MCE_QSFP_PAGE_LEN);
-
-			rc = mce_write_sfp_module_eeprom(hw, 0xA0,
-							 MCE_QSFP_PAGE_SEL,
-							 page);
-			if (rc)
-				goto out_restore;
-			rc = mce_read_sfp_module_eeprom(hw, 0xA0, reg_in_page,
-							data, cnt);
-		}
-		if (rc)
-			goto out_restore;
-
-		offset += cnt;
-		data += cnt;
-		left -= cnt;
-	}
-
-out_restore:
-	mce_write_sfp_module_eeprom(hw, 0xA0, MCE_QSFP_PAGE_SEL, orig_page);
-	return rc;
-}
-
 /* ethtool -m ethX */
 static int mce_get_sfp_module_eeprom(struct net_device *netdev,
 				     struct ethtool_eeprom *eeprom, u8 *data)
@@ -1105,33 +1069,13 @@ static int mce_get_sfp_module_eeprom(struct net_device *netdev,
 	struct mce_hw *hw = &np->vsi->back->hw;
 
 	u16 start = eeprom->offset, length = eeprom->len;
-	u8 module_id;
-	int rc;
-
-	rc = mce_read_sfp_module_eeprom(hw, 0xA0, SFF_MODULE_ID_OFFSET,
-					&module_id, 1);
-	if (rc)
-		return rc;
-
-	/* QSFP family requires paged (banked) upper-memory access. */
-	switch (module_id) {
-	case SFF_MODULE_ID_QSFP:
-	case SFF_MODULE_ID_QSFP_PLUS:
-	case SFF_MODULE_ID_QSFP28:
-		if (start >= ETH_MODULE_SFF_8436_MAX_LEN)
-			return -EINVAL;
-		if (start + length > ETH_MODULE_SFF_8436_MAX_LEN)
-			length = ETH_MODULE_SFF_8436_MAX_LEN - start;
-		return mce_get_qsfp_module_eeprom(hw, start, length, data);
-	default:
-		break;
-	}
+	int rc = 0;
 
 	memset(data, 0, eeprom->len);
 
-	/* SFF/SFF-8472: linear 0xA0 (0-255) then 0xA2 (256-511). */
+	/* Read A0 portion of the EEPROM */
 	if (start < ETH_MODULE_SFF_8436_LEN) {
-		if (start + length > ETH_MODULE_SFF_8436_LEN)
+		if (start + eeprom->len > ETH_MODULE_SFF_8436_LEN)
 			length = ETH_MODULE_SFF_8436_LEN - start;
 		rc = mce_read_sfp_module_eeprom(hw, 0xA0, start, data, length);
 		if (rc)
@@ -1141,6 +1085,7 @@ static int mce_get_sfp_module_eeprom(struct net_device *netdev,
 		length = eeprom->len - length;
 	}
 
+	/* Read A2 portion of the EEPROM */
 	if (length) {
 		start -= ETH_MODULE_SFF_8436_LEN;
 		rc = mce_read_sfp_module_eeprom(hw, 0xA2, start, data, length);
@@ -1234,9 +1179,7 @@ static void mce_get_ethtool_stats(struct net_device *netdev,
 	rcu_read_lock();
 
 	mce_for_each_txq_new(vsi, j) {
-		if (!vsi->tx_rings[j])
-			continue;
-		if (!vsi->tx_rings[j]->q_vector)
+		if (!mce_stat_ring_active(vsi->tx_rings, j))
 			continue;
 		tx_ring = READ_ONCE(vsi->tx_rings[j]);
 		if (tx_ring && tx_ring->ring_stats) {
@@ -1256,7 +1199,7 @@ static void mce_get_ethtool_stats(struct net_device *netdev,
 	}
 
 	mce_for_each_rxq_new(vsi, j) {
-		if (!vsi->rx_rings[j]->q_vector)
+		if (!mce_stat_ring_active(vsi->rx_rings, j))
 			continue;
 		rx_ring = READ_ONCE(vsi->rx_rings[j]);
 		if (rx_ring && rx_ring->ring_stats) {
@@ -1287,7 +1230,7 @@ static void mce_get_ethtool_stats(struct net_device *netdev,
  * array.
  * ethtool --show-private ethX
  *
- * Returns: a u32 bitmap of flags.
+ * Returns a u32 bitmap of flags.
  */
 static u32 mce_get_priv_flags(struct net_device *netdev)
 {
@@ -1325,7 +1268,6 @@ static u32 mce_get_priv_flags(struct net_device *netdev)
  * @flags: bit flags to be set
  *
  * ethtool --set-private ethX <x>  <v>
- * Returns: The result of the operation.
  */
 static int mce_set_priv_flags(struct net_device *netdev, u32 flags)
 {
@@ -1335,11 +1277,23 @@ static int mce_set_priv_flags(struct net_device *netdev, u32 flags)
 	struct mce_hw *hw = &pf->hw;
 	DECLARE_BITMAP(orig_flags, MCE_PF_FLAGS_NBITS);
 	DECLARE_BITMAP(change_flags, MCE_PF_FLAGS_NBITS);
-	bool on;
 	u32 i;
+	bool on;
 
 	if (flags > BIT(MCE_PRIV_FLAG_ARRAY_SIZE))
 		return -EINVAL;
+	for (i = 0; i < MCE_PRIV_FLAG_ARRAY_SIZE; i++) {
+		const struct mce_priv_flag *priv_flag;
+
+		priv_flag = &mce_gstrings_priv_flags[i];
+		if (priv_flag->bitno != MCE_FLAG_PF_DCB_TOOLS)
+			continue;
+
+		on = test_bit(MCE_FLAG_PF_DCB_TOOLS, pf->flags);
+		if (!!(flags & BIT(i)) != on)
+			return -EOPNOTSUPP;
+		break;
+	}
 
 	bitmap_copy(orig_flags, pf->flags, MCE_PF_FLAGS_NBITS);
 
@@ -1348,6 +1302,8 @@ static int mce_set_priv_flags(struct net_device *netdev, u32 flags)
 		const struct mce_priv_flag *priv_flag;
 
 		priv_flag = &mce_gstrings_priv_flags[i];
+		if (priv_flag->bitno == MCE_FLAG_PF_DCB_TOOLS)
+			continue;
 
 		if (flags & BIT(i))
 			set_bit(priv_flag->bitno, pf->flags);
@@ -1473,11 +1429,9 @@ static int mce_set_priv_flags(struct net_device *netdev, u32 flags)
 		if (on) {
 			set_bit(MCE_DSCP_EN, pf->dcb->flags);
 			mce_set_vf_dscp(netdev, true);
-			/* echo all vf status */
 		} else {
 			clear_bit(MCE_DSCP_EN, pf->dcb->flags);
 			mce_set_vf_dscp(netdev, false);
-			/* echo all vf status */
 		}
 		/* if change mode should echo to mrdma? */
 
@@ -1549,16 +1503,6 @@ static int mce_set_priv_flags(struct net_device *netdev, u32 flags)
 			}
 		}
 	}
-	if (test_bit(MCE_FLAG_PF_DCB_TOOLS, change_flags)) {
-		struct mce_dcb *dcb = pf->dcb;
-
-		on = !!test_bit(MCE_FLAG_PF_DCB_TOOLS, pf->flags);
-		if (on)
-			set_bit(MCE_FLAG_DCB_TOOLS, dcb->flags);
-		else
-			clear_bit(MCE_FLAG_DCB_TOOLS, dcb->flags);
-	}
-
 	if (test_bit(MCE_FLAG_PFC_RR_MODE, change_flags)) {
 		on = !!test_bit(MCE_FLAG_PFC_RR_MODE, pf->flags);
 
@@ -1767,7 +1711,7 @@ static int mce_set_rxnfc(struct net_device *netdev, struct ethtool_rxnfc *cmd)
  * @netdev: network interface device structure
  * ethtool --show-rxfh  ethX
  *
- * Returns: the table size.
+ * Returns the table size.
  */
 static u32 mce_get_rxfh_key_size(struct net_device __always_unused *netdev)
 {
@@ -1782,7 +1726,7 @@ static u32 mce_get_rxfh_key_size(struct net_device __always_unused *netdev)
  * mce_get_rxfh_indir_size - get the Rx flow hash indirection table size
  * @netdev: network interface device structure
  *
- * Returns: the table size.
+ * Returns the table size.
  */
 static u32 mce_get_rxfh_indir_size(struct net_device *netdev)
 {
@@ -1801,7 +1745,6 @@ static int mce_get_rxfh(struct net_device *netdev, u32 *indir, u8 *key,
 
 	if (hfunc)
 		*hfunc = hw->rss_hfunc;
-
 	if (!indir)
 		return 0;
 
@@ -1810,10 +1753,11 @@ static int mce_get_rxfh(struct net_device *netdev, u32 *indir, u8 *key,
 		return -ENOMEM;
 
 	for (i = 0; i < pf->rss_tb_size; i++) {
-		if (netdev->features & NETIF_F_RXHASH)
+		if (netdev->features & NETIF_F_RXHASH) {
 			indir[i] = (u32)(hw->rss_table[i]);
-		else
+		} else {
 			indir[i] = 0;
+		}
 	}
 
 	if (key) {
@@ -1824,6 +1768,16 @@ static int mce_get_rxfh(struct net_device *netdev, u32 *indir, u8 *key,
 	return 0;
 }
 
+/**
+ * mce_set_rxfh - set the Rx flow hash indirection table
+ * @netdev: network interface device structure
+ * @indir: indirection table
+ * @key: hash key
+ * @hfunc: hash function
+ *
+ * Returns -EINVAL if the table specifies an invalid queue ID, otherwise
+ * returns 0 after programming the table.
+ */
 static int mce_set_rxfh(struct net_device *netdev, const u32 *indir,
 			const u8 *key, const u8 hfunc)
 {
@@ -1831,9 +1785,12 @@ static int mce_set_rxfh(struct net_device *netdev, const u32 *indir,
 	struct mce_vsi *vsi = mce_get_main_vsi(pf);
 	struct mce_hw *hw = &pf->hw;
 
-	if (hfunc != ETH_RSS_HASH_NO_CHANGE && hfunc != hw->rss_hfunc) {
-		if (hfunc != ETH_RSS_HASH_TOP && hfunc != ETH_RSS_HASH_XOR)
-			return -EOPNOTSUPP;
+	if (hfunc != ETH_RSS_HASH_NO_CHANGE &&
+	    (hfunc != ETH_RSS_HASH_TOP && hfunc != ETH_RSS_HASH_XOR)) {
+		return -EOPNOTSUPP;
+	}
+
+	if (hfunc && hfunc != hw->rss_hfunc) {
 		hw->rss_hfunc = hfunc;
 		hw->ops->set_rss_hash(hw, netdev->features);
 	}
@@ -1847,8 +1804,9 @@ static int mce_set_rxfh(struct net_device *netdev, const u32 *indir,
 	if (indir) {
 		int i;
 
-		for (i = 0; i < pf->rss_tb_size; i++)
+		for (i = 0; i < pf->rss_tb_size; i++) {
 			hw->rss_table[i] = (u16)(indir[i]);
+		}
 		mce_set_rss_table(hw, PFINFO_IDX, vsi->num_rxq);
 	}
 
@@ -1861,7 +1819,6 @@ static int mce_set_rxfh(struct net_device *netdev, const u32 *indir,
  *
  * Go through all queue vectors and count ones that have both Rx and Tx ring
  * attached
- * Returns: The result of the operation.
  */
 static u32 mce_get_combined_cnt(struct mce_vsi *vsi)
 {
@@ -1878,7 +1835,7 @@ static int mce_get_max_queue_msix_cnt(struct mce_pf *pf)
  * @dev: network interface device structure
  * @ch: ethtool channel data structure
  *
- * ethtool -l ethX
+ *  ethtool -l ethX
  */
 static void mce_get_channels(struct net_device *dev,
 			     struct ethtool_channels *ch)
@@ -1892,8 +1849,8 @@ static void mce_get_channels(struct net_device *dev,
 	ch->max_rx = pf->max_pf_rxqs / pf->num_max_tc;
 	ch->max_tx = pf->max_pf_txqs / pf->num_max_tc;
 
-	ch->max_tx = mce_get_max_queue_msix_cnt(pf);
-	ch->max_rx = ch->max_tx;
+	ch->max_rx = mce_get_max_queue_msix_cnt(pf);
+	ch->max_tx = ch->max_rx;
 	ch->max_combined = min_t(int, ch->max_rx, ch->max_tx);
 
 	if (test_bit(MCE_FLAG_SRIOV_ENA, pf->flags))
@@ -1917,28 +1874,40 @@ static void mce_get_channels(struct net_device *dev,
  * @dev: network interface device structure
  * @ch: ethtool channel data structure
  * ethtool -L ethX
- * Returns: The result of the operation.
  */
 static int mce_set_channels(struct net_device *dev, struct ethtool_channels *ch)
 {
 	struct mce_netdev_priv *np = netdev_priv(dev);
 	struct mce_vsi *vsi = np->vsi;
 	struct mce_pf *pf = vsi->back;
-	struct mce_dcb *dcb = pf->dcb;
 	struct mce_hw *hw = &pf->hw;
 	int new_rx = 0, new_tx = 0;
+	u32 curr_combined;
+	struct mce_dcb *dcb = pf->dcb;
 	bool old_ets = false;
 	bool old_pfc = false;
-	u32 curr_combined;
+#ifdef CONFIG_DCB
 	int dcb_tool = 0;
+#endif
 
-	if (pf->hw.fdir_active_fltr) {
-		netdev_err(dev, "Cannot set channels when etype or ntuple filters are active\n");
+	/*
+	 * SR-IOV reconfiguration closes and rebuilds the PF VSI while dropping
+	 * RTNL between phases.  Do not let ethtool -L program queue/DCB state
+	 * against that transitional VSI.
+	 */
+	if (test_bit(MCE_FLAG_SRIOV_DOING, pf->flags)) {
+		netdev_err(dev,
+			   "Cannot set channels while SR-IOV is being reconfigured\n");
+		return -EBUSY;
+	}
+
+	if (!hlist_empty(&pf->tc_flower_fltr_list)) {
+		netdev_err(dev, "Cannot set channels when fdir flow filters are active\n");
 		return -EOPNOTSUPP;
 	}
 
-	if (mce_has_arfs_active_fltrs(pf)) {
-		netdev_err(dev, "Cannot set channels when aRFS filters are active\n");
+	if (pf->hw.fdir_active_fltr) {
+		netdev_err(dev, "Cannot set channels when etype or ntuple filters are active\n");
 		return -EOPNOTSUPP;
 	}
 
@@ -2012,9 +1981,9 @@ static int mce_set_channels(struct net_device *dev, struct ethtool_channels *ch)
 		mce_dcb_tc_default(&dcb->new_tccfg);
 		mce_dcb_ets_default(&dcb->cur_etscfg);
 		mce_dcb_ets_default(&dcb->new_etscfg);
-		mce_dcb_pfc_default(&dcb->cur_pfccfg);
-		mce_dcb_pfc_default(&dcb->new_pfccfg);
+		mce_dcb_pfc_reset(dcb);
 		/* set default */
+
 		/* clean hw setup */
 		mce_dcb_update_hwpfccfg(pf->dcb);
 		mce_dcb_update_hwetscfg(pf->dcb);
@@ -2043,10 +2012,10 @@ static int mce_set_channels(struct net_device *dev, struct ethtool_channels *ch)
 	return 0;
 }
 
-static void mce_get_ringparam(struct net_device *netdev,
-			      struct ethtool_ringparam *ring,
-			      struct kernel_ethtool_ringparam __always_unused *kernel_ring,
-			      struct netlink_ext_ack __always_unused *extack)
+static void
+mce_get_ringparam(struct net_device *netdev, struct ethtool_ringparam *ring,
+		  struct kernel_ethtool_ringparam __always_unused *kernel_rp,
+		  struct netlink_ext_ack __always_unused *extack)
 {
 	struct mce_netdev_priv *np = netdev_priv(netdev);
 	struct mce_vsi *vsi = np->vsi;
@@ -2064,10 +2033,10 @@ static void mce_get_ringparam(struct net_device *netdev,
 	ring->rx_jumbo_pending = 0;
 }
 
-static int mce_set_ringparam(struct net_device *netdev,
-			     struct ethtool_ringparam *ring,
-			     struct kernel_ethtool_ringparam __always_unused *kernel_ring,
-			     struct netlink_ext_ack __always_unused *extack)
+static int
+mce_set_ringparam(struct net_device *netdev, struct ethtool_ringparam *ring,
+		  struct kernel_ethtool_ringparam __always_unused *kernel_rp,
+		  struct netlink_ext_ack __always_unused *extack)
 {
 	struct mce_netdev_priv *np = netdev_priv(netdev);
 	struct mce_ring *tx_rings = NULL;
@@ -2273,8 +2242,6 @@ static u32 mce_get_msglevel(struct net_device *netdev)
  * ethtool -s ethX msglvl xx
  * ethtool -s ethX msglvl <type> on|off
  * ethtool -s eth2 msglvl probe off
- * @netdev: network interface device structure
- * @data: new message level
  */
 static void mce_set_msglevel(struct net_device *netdev, u32 data)
 {
@@ -2330,15 +2297,16 @@ static int mce_get_eeprom_len(struct net_device *netdev)
 	return EEPROM_MAX_SIZE;
 }
 
-/* ethtool -e ethX
+/*
+ * ethtool -e ethX
  * ethtool -e eth2 offset 0   length 16
  */
 static int mce_get_eeprom(struct net_device *netdev,
 			  struct ethtool_eeprom *eeprom, u8 *data)
 {
 	struct mce_netdev_priv *np = netdev_priv(netdev);
-	int offset = eeprom->offset, len = eeprom->len;
 	struct mce_hw *hw = &np->vsi->back->hw;
+	int offset = eeprom->offset, len = eeprom->len;
 
 	if (offset >= EEPROM_MAX_SIZE || (offset + len) > EEPROM_MAX_SIZE)
 		return -EINVAL;
@@ -2352,7 +2320,6 @@ static int mce_get_eeprom(struct net_device *netdev,
  * @pause: return Tx/Rx flow control status
  *
  * ethtool -A ethX rx on txon autoneg on
- * Returns: The result of the operation.
  */
 static int mce_set_pauseparam(struct net_device *netdev,
 			      struct ethtool_pauseparam *pause)
@@ -2360,8 +2327,8 @@ static int mce_set_pauseparam(struct net_device *netdev,
 	struct mce_netdev_priv *np = netdev_priv(netdev);
 	struct mce_vsi *vsi = np->vsi;
 	struct mce_pf *pf = (struct mce_pf *)(vsi->back);
-	struct mce_flow_control *fc = &pf->fc;
 	struct mce_hw *hw = &pf->hw;
+	struct mce_flow_control *fc = &pf->fc;
 	u32 is_an;
 
 	/* Changing the port's flow control is not supported
@@ -2388,9 +2355,8 @@ static int mce_set_pauseparam(struct net_device *netdev,
 	/* If we have link and don't have autoneg */
 	if (!test_bit(MCE_DOWN, pf->state)) {
 		/* Send message that it might not necessarily work*/
-		netdev_info(netdev, "Autoneg did not complete so changing "
-				    "settings may not result in an actual "
-				    "change.\n");
+		netdev_info(netdev, "Autoneg did not complete so changing settings\n");
+		netdev_info(netdev, "may not result in an actual change.\n");
 	}
 
 	/* PFC enabled so report LFC as off */
@@ -2512,8 +2478,10 @@ __maybe_unused static int mce_get_dump_data(struct net_device *netdev,
 	struct mce_hw *hw = &np->vsi->back->hw;
 	int ret;
 
-	ret = mce_mbx_get_dump(hw, dump->flag, buffer, dump->len, &dump->flag,
-			       &dump->version);
+	if (dump->len > INT_MAX)
+		return -EINVAL;
+	ret = mce_mbx_get_dump(hw, dump->flag, buffer, (int)dump->len,
+			       &dump->flag, &dump->version);
 	if (ret < 0)
 		return ret;
 	dump->len = ret;
@@ -2534,15 +2502,14 @@ __maybe_unused static int mce_set_dump(struct net_device *netdev,
 
 static int mce_get_coalesce(struct net_device *netdev,
 			    struct ethtool_coalesce *ec,
-			    struct kernel_ethtool_coalesce __always_unused *kernel_coal,
-			    struct netlink_ext_ack __always_unused *extack)
+			    struct kernel_ethtool_coalesce __maybe_unused *kec,
+			    struct netlink_ext_ack __maybe_unused *extack)
 {
 	struct mce_netdev_priv *np = netdev_priv(netdev);
 	struct mce_vsi *vsi = np->vsi;
 	struct mce_ring_container *rx = &vsi->q_vectors[0]->rx;
 	struct mce_ring_container *tx = &vsi->q_vectors[0]->tx;
 	struct mce_ring_container *rc;
-	/* ethtool -C ethX */
 
 	if (rx->dim_params.mode == ITR_STATIC) {
 		ec->use_adaptive_rx_coalesce = ITR_STATIC;
@@ -2589,19 +2556,29 @@ static int mce_get_coalesce(struct net_device *netdev,
 	return 0;
 }
 
+/**
+ * mce_set_coalesce - set coalesce settings for all queues
+ * @netdev: pointer to the netdev associated with this query
+ * @ec: ethtool structure to read the requested coalesce settings
+ * @kec: kernel coalesce parameter
+ * @extack: kernel extack parameter
+ *
+ * Return 0 on success, negative otherwise.
+ */
 static int mce_set_coalesce(struct net_device *netdev,
 			    struct ethtool_coalesce *ec,
-			    struct kernel_ethtool_coalesce __always_unused *kernel_coal,
-			    struct netlink_ext_ack __always_unused *extack)
+			    struct kernel_ethtool_coalesce __maybe_unused *kec,
+			    struct netlink_ext_ack __maybe_unused *extack)
 {
 	struct mce_netdev_priv *np = netdev_priv(netdev);
-	u32 tx_usecs = 0, tx_frames = 0;
-	u32 rx_usecs = 0, rx_frames = 0;
 	struct mce_vsi *vsi = np->vsi;
-	struct mce_q_vector *q_vector = vsi->q_vectors[0];
 	struct mce_pf *pf = (struct mce_pf *)(vsi->back);
 	struct mce_hw_operations *hw_ops = pf->hw.ops;
+	struct mce_q_vector *q_vector = vsi->q_vectors[0];
+	struct mce_ring_container *rc;
 	struct mce_ring *ring;
+	u32 tx_usecs = 0, tx_frames = 0;
+	u32 rx_usecs = 0, rx_frames = 0;
 	int i = 0;
 	u32 value;
 
@@ -2612,6 +2589,8 @@ static int mce_set_coalesce(struct net_device *netdev,
 	}
 
 	if (q_vector->rx.dim_params.mode == ITR_SW_DYNAMIC) {
+		rc = &vsi->q_vectors[0]->rx;
+
 		if (ec->rx_max_coalesced_frames_irq ||
 		    ec->rx_max_coalesced_frames ||
 		    ec->rx_coalesce_usecs)
@@ -2620,6 +2599,8 @@ static int mce_set_coalesce(struct net_device *netdev,
 	}
 
 	if (q_vector->tx.dim_params.mode == ITR_SW_DYNAMIC) {
+		rc = &vsi->q_vectors[0]->tx;
+
 		if (ec->tx_max_coalesced_frames_irq ||
 		    ec->tx_max_coalesced_frames ||
 		    ec->tx_coalesce_usecs)
@@ -2698,34 +2679,30 @@ static int mce_get_ts_info(struct net_device *dev, struct ethtool_ts_info *info)
 	struct mce_vsi *vsi = np->vsi;
 	struct mce_pf *pf = vsi->back;
 
-	if (!IS_REACHABLE(CONFIG_PTP_1588_CLOCK) ||
-	    !(pf->flags2 & MCE_FLAG2_PTP_ENABLED))
+	if (!(pf->flags2 & MCE_FLAG2_PTP_ENABLED))
 		return ethtool_op_get_ts_info(dev, info);
+#if IS_ENABLED(CONFIG_PTP_1588_CLOCK)
+	if (pf->ptp_clock)
+		info->phc_index = ptp_clock_index(pf->ptp_clock);
+	else
+		info->phc_index = -1;
 
-#if IS_REACHABLE(CONFIG_PTP_1588_CLOCK)
-	info->phc_index = pf->ptp_clock ? ptp_clock_index(pf->ptp_clock) : -1;
-	info->so_timestamping = SOF_TIMESTAMPING_TX_HARDWARE |
-		SOF_TIMESTAMPING_RX_HARDWARE |
-		SOF_TIMESTAMPING_RX_SOFTWARE |
-		SOF_TIMESTAMPING_TX_SOFTWARE |
-		SOF_TIMESTAMPING_SOFTWARE |
-		SOF_TIMESTAMPING_RAW_HARDWARE;
-	info->tx_types = BIT(HWTSTAMP_TX_OFF) | BIT(HWTSTAMP_TX_ON);
+	info->so_timestamping =
+		SOF_TIMESTAMPING_TX_HARDWARE | SOF_TIMESTAMPING_RX_HARDWARE |
+		SOF_TIMESTAMPING_RX_SOFTWARE | SOF_TIMESTAMPING_TX_SOFTWARE |
+		SOF_TIMESTAMPING_SOFTWARE | SOF_TIMESTAMPING_RAW_HARDWARE;
+
+	info->tx_types = (1 << HWTSTAMP_TX_OFF) | (1 << HWTSTAMP_TX_ON);
+
 	info->rx_filters = BIT(HWTSTAMP_FILTER_NONE) |
-		BIT(HWTSTAMP_FILTER_PTP_V1_L4_EVENT) |
-		BIT(HWTSTAMP_FILTER_PTP_V1_L4_SYNC) |
-		BIT(HWTSTAMP_FILTER_PTP_V1_L4_DELAY_REQ) |
-		BIT(HWTSTAMP_FILTER_PTP_V2_L4_SYNC) |
-		BIT(HWTSTAMP_FILTER_PTP_V2_L4_EVENT) |
-		BIT(HWTSTAMP_FILTER_PTP_V2_L2_EVENT) |
-		BIT(HWTSTAMP_FILTER_PTP_V2_L2_SYNC) |
-		BIT(HWTSTAMP_FILTER_PTP_V2_L2_DELAY_REQ) |
-		BIT(HWTSTAMP_FILTER_PTP_V2_L4_DELAY_REQ) |
-		BIT(HWTSTAMP_FILTER_PTP_V2_EVENT) |
-		BIT(HWTSTAMP_FILTER_PTP_V2_SYNC) |
-		BIT(HWTSTAMP_FILTER_PTP_V2_DELAY_REQ) |
-		BIT(HWTSTAMP_FILTER_NTP_ALL) |
-		BIT(HWTSTAMP_FILTER_ALL);
+			   BIT(HWTSTAMP_FILTER_PTP_V2_L4_SYNC) |
+			   BIT(HWTSTAMP_FILTER_PTP_V2_L4_EVENT) |
+			   /* 802.AS1 */
+			   BIT(HWTSTAMP_FILTER_PTP_V2_L2_EVENT) |
+			   BIT(HWTSTAMP_FILTER_PTP_V2_L2_SYNC) |
+			   BIT(HWTSTAMP_FILTER_PTP_V2_L2_DELAY_REQ) |
+			   BIT(HWTSTAMP_FILTER_PTP_V2_L4_DELAY_REQ) |
+			   BIT(HWTSTAMP_FILTER_ALL);
 #endif
 	return 0;
 }
@@ -2780,7 +2757,11 @@ static int mce_flash_firmware_from_file(struct net_device *dev,
 		return rc;
 	}
 
-	rc = mce_flash_firmware(pf, region, fw->data, fw->size);
+	if (fw->size > INT_MAX) {
+		release_firmware(fw);
+		return -EINVAL;
+	}
+	rc = mce_flash_firmware(pf, region, fw->data, (int)fw->size);
 	release_firmware(fw);
 	return rc;
 }
@@ -2792,7 +2773,7 @@ static int mce_flash_device(struct net_device *dev, struct ethtool_flash *flash)
 	struct mce_vsi *vsi = np->vsi;
 	struct mce_pf *pf = vsi->back;
 
-	return mce_flash_firmware_from_file(dev, pf, flash->region,
+	return mce_flash_firmware_from_file(dev, pf, (int)flash->region,
 					    flash->data);
 }
 
@@ -2875,8 +2856,8 @@ static void mce_repr_get_drvinfo(struct net_device *dev,
 
 static void mce_repr_get_ringparam(struct net_device *netdev,
 				   struct ethtool_ringparam *ring,
-				   struct kernel_ethtool_ringparam __always_unused *kernel_ring,
-				   struct netlink_ext_ack __always_unused *extack)
+	struct kernel_ethtool_ringparam __always_unused *kernel_rp,
+	struct netlink_ext_ack __always_unused *extack)
 {
 	struct mce_netdev_priv *np = netdev_priv(netdev);
 	struct mce_repr *repr = np->repr;
@@ -2887,8 +2868,8 @@ static void mce_repr_get_ringparam(struct net_device *netdev,
 
 static int mce_repr_set_ringparam(struct net_device *netdev,
 				  struct ethtool_ringparam *ring,
-				  struct kernel_ethtool_ringparam __always_unused *kernel_ring,
-				  struct netlink_ext_ack __always_unused *extack)
+	struct kernel_ethtool_ringparam __always_unused *kernel_rp,
+	struct netlink_ext_ack __always_unused *extack)
 {
 	struct mce_netdev_priv *np = netdev_priv(netdev);
 	struct mce_repr *repr = np->repr;

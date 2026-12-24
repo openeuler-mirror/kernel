@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0
-/* Copyright (c) 2024-2026 Mucse Corporation. */
+/* Copyright(c) 2024 - 2026 Mucse Corporation. */
 
 #include "mce.h"
 #include "mce_lib.h"
@@ -66,6 +66,7 @@ static void mce_net_dim(struct mce_q_vector *q_vector)
 
 static __maybe_unused void mce_poll_check_intr_drop(struct mce_q_vector *q_vector)
 {
+	struct mce_ring_tx_timeout_jiffies *tx_timeout_jiffies;
 	struct mce_vsi *vsi = q_vector->vsi;
 	struct mce_hw *hw = &vsi->back->hw;
 	struct mce_q_vector *p_q_vector;
@@ -85,12 +86,16 @@ static __maybe_unused void mce_poll_check_intr_drop(struct mce_q_vector *q_vecto
 			continue;
 		/* check timeout */
 		mce_rc_for_each_ring(tx_ring, q_vector->tx) {
+			tx_timeout_jiffies = &tx_ring->tx_timeout_jiffies;
 			if (!tx_ring->tx_timeout_jiffies.start)
 				continue;
 			if (!time_after(jiffies,
 					tx_ring->tx_timeout_jiffies.jiffies))
 				continue;
 			/* timeout */
+			//if (tx_timeout_jiffies->next_to_clean_old ==
+			//	    tx_ring->next_to_clean &&
+			//   !tx_ring->tx_timeout_jiffies.start)
 			hw->ops->set_txring_trig_intr(tx_ring);
 			tx_ring->ring_stats->tx_stats.poll_intr_drop++;
 			if (time_after(jiffies,
@@ -108,7 +113,7 @@ static __maybe_unused void mce_poll_check_intr_drop(struct mce_q_vector *q_vecto
  *
  * This function will clean all queues associated with a q_vector.
  *
- * Returns: the amount of work done
+ * Returns the amount of work done
  */
 int mce_napi_poll(struct napi_struct *napi, int budget)
 {
@@ -125,10 +130,10 @@ int mce_napi_poll(struct napi_struct *napi, int budget)
 	 * budget and be more aggressive about cleaning up the Tx descriptors.
 	 */
 	set_bit(MCE_Q_VECTOR_POLLING, q_vector->state);
-	mce_rc_for_each_ring(ring, q_vector->tx) {
+	mce_rc_for_each_ring(ring, q_vector->tx)
 		clean_complete = mce_clean_tx_irq(ring, budget);
-	}
 
+	// mce_poll_check_intr_drop(q_vector);
 	/* Handle case where we are called by netpoll with a budget of 0 */
 	if (unlikely(budget <= 0))
 		return budget;
@@ -145,8 +150,9 @@ int mce_napi_poll(struct napi_struct *napi, int budget)
 		budget_per_ring = budget;
 
 	mce_rc_for_each_ring(ring, q_vector->rx) {
-		int cleaned = mce_clean_rx_irq(ring, budget_per_ring);
+		int cleaned;
 
+		cleaned = mce_clean_rx_irq(ring, budget_per_ring);
 		work_done += cleaned;
 		if (cleaned >= budget_per_ring)
 			clean_complete = false;
@@ -173,7 +179,6 @@ int mce_napi_poll(struct napi_struct *napi, int budget)
 			/* Return budget-1 so that polling stops */
 			return budget - 1;
 		}
-		mce_net_dim(q_vector);
 		return budget;
 	}
 
@@ -196,9 +201,7 @@ int mce_napi_poll(struct napi_struct *napi, int budget)
 		 * service task.
 		 */
 		/* write tx rx once togater */
-#ifndef THREAD_POLL
 		mce_enable_vec_txrxs_irq(q_vector);
-#endif
 	}
 	clear_bit(MCE_Q_VECTOR_POLLING, q_vector->state);
 
@@ -209,61 +212,40 @@ int mce_napi_poll(struct napi_struct *napi, int budget)
  * mce_get_irq_num - get system irq number based on index from driver
  * @pf: board private structure
  * @idx: driver irq index
- * Returns: The result of the operation.
  */
 int mce_get_irq_num(struct mce_pf *pf, int idx)
 {
 	if (pf->pcie_irq_mode == MCE_PCIE_IRQ_MODE_MSIX) {
-		if (!pf->msix_entries)
-			return -EINVAL;
-
-		return pf->msix_entries[idx].vector;
+		return pci_irq_vector(pf->pdev, idx);
 	}
 	return pf->pdev->irq;
 }
 
-static int mce_alloc_msix_entries(struct mce_pf *pf, u16 num_entries)
+static int mce_alloc_and_fill_msix_entries(struct mce_pf *pf, int nvec)
 {
-	u16 i;
+	int i;
 
-	pf->msix_entries = devm_kcalloc(mce_pf_to_dev(pf), num_entries,
-					sizeof(*pf->msix_entries), GFP_KERNEL);
+	pf->msix_entries = kcalloc(nvec, sizeof(*pf->msix_entries), GFP_KERNEL);
 	if (!pf->msix_entries)
 		return -ENOMEM;
 
-	for (i = 0; i < num_entries; i++)
+	for (i = 0; i < nvec; i++) {
 		pf->msix_entries[i].entry = i;
+		pf->msix_entries[i].vector = mce_get_irq_num(pf, i);
+	}
 
 	return 0;
 }
 
-static void mce_free_msix_entries(struct mce_pf *pf)
-{
-	devm_kfree(mce_pf_to_dev(pf), pf->msix_entries);
-	pf->msix_entries = NULL;
-}
-
 static int mce_ena_msix(struct mce_pf *pf, int nvec)
 {
-	int vectors;
-	int err;
-
-	err = mce_alloc_msix_entries(pf, nvec);
-	if (err)
-		return err;
-
-	vectors = pci_enable_msix_range(pf->pdev, pf->msix_entries,
-					MCE_MIN_MSIX, nvec);
-	if (vectors < 0)
-		mce_free_msix_entries(pf);
-
-	return vectors;
+	return pci_alloc_irq_vectors(pf->pdev, MCE_MIN_MSIX, nvec,
+				     PCI_IRQ_MSIX);
 }
 
 static void mce_dis_msix(struct mce_pf *pf)
 {
-	mce_free_msix_entries(pf);
-	pci_disable_msix(pf->pdev);
+	pci_free_irq_vectors(pf->pdev);
 }
 
 static void mce_dis_msi(struct mce_pf *pf)
@@ -274,8 +256,8 @@ static void mce_dis_msi(struct mce_pf *pf)
 static int mce_ena_msix_range(struct mce_pf *pf)
 {
 	int needed = mce_normalize_cpu_count(num_online_cpus(), pf);
-	int err = -ENOSPC;
 	int v_actual = 0;
+	int err = -ENOSPC;
 
 	needed = min_t(int, needed, pf->max_pf_txqs);
 	pf->rdma_irq_base = pf->num_mbox_irqs + needed;
@@ -320,7 +302,6 @@ static struct mce_res_tracker *mce_alloc_res_tracker(struct mce_pf *pf,
 /**
  * mce_init_interrupt_scheme - Determine proper interrupt scheme
  * @pf: board private structure to initialize
- * Returns: The result of the operation.
  */
 int mce_init_interrupt_scheme(struct mce_pf *pf)
 {
@@ -328,64 +309,84 @@ int mce_init_interrupt_scheme(struct mce_pf *pf)
 
 	if (pf->pcie_irq_mode == MCE_PCIE_IRQ_MODE_MSIX) {
 		if (!test_bit(MCE_FLAG_IRQ_MSIX_CAPABLE, pf->flags)) {
-			err = -EPERM;
-			pf->pcie_irq_mode = MCE_PCIE_IRQ_MODE_MSI;
+			err = -EOPNOTSUPP;
 			dev_warn(mce_pf_to_dev(pf),
-				 "no msix capable, try msi mode\n");
-			goto msi_mode;
-		}
+				 "no MSI-X capability, try MSI mode\n");
+			pf->pcie_irq_mode = MCE_PCIE_IRQ_MODE_MSI;
+		} else {
+			vectors = mce_ena_msix_range(pf);
+			if (vectors >= 0) {
+				/*
+				 * pf->msix_entries is used in idc and needs
+				 * to be filled on kernels with the new IRQ
+				 * allocation API.
+				 */
+				if (mce_alloc_and_fill_msix_entries(pf,
+								   vectors)) {
+					mce_dis_msix(pf);
+					return -ENOMEM;
+				}
+				pf->irq_tracker =
+					mce_alloc_res_tracker(pf, vectors);
+				if (!pf->irq_tracker) {
+					mce_dis_msix(pf);
+					return -ENOMEM;
+				}
+				set_bit(MCE_FLAG_IRQ_MSIX_ENA, pf->flags);
+				goto out;
+			}
 
-		vectors = mce_ena_msix_range(pf);
-		if (vectors < 0) {
 			err = vectors;
-			pf->pcie_irq_mode = MCE_PCIE_IRQ_MODE_MSI;
 			dev_warn(mce_pf_to_dev(pf),
-				 "Failed to enable MSI-X vectors, try msi mode\n");
-			goto msi_mode;
+				 "Failed to enable MSI-X vectors, try MSI mode\n");
+			pf->pcie_irq_mode = MCE_PCIE_IRQ_MODE_MSI;
 		}
-
-		pf->irq_tracker = mce_alloc_res_tracker(pf, vectors);
-		if (!pf->irq_tracker) {
-			mce_dis_msix(pf);
-			return -ENOMEM;
-		}
-		set_bit(MCE_FLAG_IRQ_MSIX_ENA, pf->flags);
-		goto out;
-	}
-
-msi_mode:
-	if (!test_bit(MCE_FLAG_IRQ_MSI_CAPABLE, pf->flags)) {
-		dev_warn(mce_pf_to_dev(pf), "no msi capable, exit\n");
-		goto out;
 	}
 
 	if (pf->pcie_irq_mode == MCE_PCIE_IRQ_MODE_MSI) {
-		err = pci_enable_msi(pf->pdev);
-		if (err) {
-			dev_warn(mce_pf_to_dev(pf),
-				 "Failed to enable MSI interrupt, falling back to legacy\n");
-			set_bit(MCE_FLAG_IRQ_LEGACY_ENA, pf->flags);
-			pf->pcie_irq_mode = MCE_PCIE_IRQ_MODE_LEGACY;
-		} else {
-			vectors = MCE_PCIE_IRQ_MODE_NO_MSIX_MAX_VECTORS;
-			pf->irq_tracker = mce_alloc_res_tracker(pf, vectors);
-			if (!pf->irq_tracker) {
-				mce_dis_msi(pf);
-				return -ENOMEM;
+		if (test_bit(MCE_FLAG_IRQ_MSI_CAPABLE, pf->flags)) {
+			err = pci_enable_msi(pf->pdev);
+			if (!err) {
+				vectors = MCE_PCIE_IRQ_MODE_NO_MSIX_MAX_VECTORS;
+				pf->irq_tracker =
+					mce_alloc_res_tracker(pf, vectors);
+				if (!pf->irq_tracker) {
+					mce_dis_msi(pf);
+					return -ENOMEM;
+				}
+				set_bit(MCE_FLAG_IRQ_MSI_ENA, pf->flags);
+				goto out;
 			}
-			set_bit(MCE_FLAG_IRQ_MSI_ENA, pf->flags);
+
+			dev_warn(mce_pf_to_dev(pf),
+				 "Failed to enable MSI interrupt, try legacy mode\n");
+		} else {
+			err = -EOPNOTSUPP;
+			dev_warn(mce_pf_to_dev(pf),
+				 "no MSI capability, try legacy mode\n");
 		}
+
+		pf->pcie_irq_mode = MCE_PCIE_IRQ_MODE_LEGACY;
 	}
+
+	if (pf->pcie_irq_mode != MCE_PCIE_IRQ_MODE_LEGACY)
+		return err ? err : -EINVAL;
+
+	if (!test_bit(MCE_FLAG_IRQ_LEGACY_CAPABLE, pf->flags)) {
+		dev_err(mce_pf_to_dev(pf),
+			"no usable interrupt mode is available\n");
+		return err ? err : -EOPNOTSUPP;
+	}
+
+	vectors = MCE_PCIE_IRQ_MODE_NO_MSIX_MAX_VECTORS;
+	pf->irq_tracker = mce_alloc_res_tracker(pf, vectors);
+	if (!pf->irq_tracker)
+		return -ENOMEM;
+
+	set_bit(MCE_FLAG_IRQ_LEGACY_ENA, pf->flags);
+	err = 0;
 
 out:
-	if (pf->pcie_irq_mode == MCE_PCIE_IRQ_MODE_LEGACY) {
-		vectors = MCE_PCIE_IRQ_MODE_NO_MSIX_MAX_VECTORS;
-		pf->irq_tracker = mce_alloc_res_tracker(pf, vectors);
-		if (!pf->irq_tracker)
-			return -ENOMEM;
-		set_bit(MCE_FLAG_IRQ_LEGACY_ENA, pf->flags);
-	}
-
 	pf->num_msix_cnt = vectors;
 	pf->num_avail_msix = vectors;
 	pf->irq_tracker->num_entries = vectors;
@@ -399,10 +400,22 @@ out:
  */
 void mce_clear_interrupt_scheme(struct mce_pf *pf)
 {
+	struct mce_hw *hw = &pf->hw;
+
+	if (hw->ops && hw->ops->set_irq_legacy_en)
+		hw->ops->set_irq_legacy_en(hw, false, 0);
+	if (hw->ops && hw->ops->set_misc_irq_mask)
+		hw->ops->set_misc_irq_mask(hw, MCE_MAC_MISC_IRQ_ALL, true);
+
+	kfree(pf->msix_entries);
+	pf->msix_entries = NULL;
+
 	if (test_bit(MCE_FLAG_IRQ_MSIX_ENA, pf->flags))
 		mce_dis_msix(pf);
 	else if (test_bit(MCE_FLAG_IRQ_MSI_ENA, pf->flags))
 		mce_dis_msi(pf);
+
+	pci_intx(pf->pdev, 0);
 
 	if (pf->irq_tracker) {
 		devm_kfree(mce_pf_to_dev(pf), pf->irq_tracker);
@@ -419,7 +432,7 @@ void mce_clear_interrupt_scheme(struct mce_pf *pf)
  * the stale MSI-X state, re-reads the MSI-X table BAR/offset, re-enables
  * MSI-X at the PCI level, and rebuilds the irq_tracker and msix_entries.
  *
- * Returns: 0 on success, negative on failure.
+ * Returns 0 on success, negative on failure.
  */
 int mce_reinit_pcie_msix(struct mce_pf *pf)
 {
@@ -463,8 +476,8 @@ void mce_napi_add(struct mce_vsi *vsi)
 		return;
 
 	mce_for_each_q_vector(vsi, v_idx)
-		netif_napi_add(vsi->netdev, &vsi->q_vectors[v_idx]->napi,
-			       mce_napi_poll, NAPI_POLL_WEIGHT);
+		mce_netif_napi_add(vsi->netdev, &vsi->q_vectors[v_idx]->napi,
+				   mce_napi_poll);
 }
 
 /**
@@ -534,7 +547,6 @@ void mce_irq_clear_affinity(struct mce_pf *pf, int irq_num)
  * @vsi: the VSI being configured
  * @basename: name for the vector
  * @vector_id: index of the vector in VSI
- * Returns: The result of the operation.
  */
 static int mce_vsi_req_single_irq_msix(struct mce_vsi *vsi, char *basename,
 				       u16 vector_id)
@@ -543,10 +555,10 @@ static int mce_vsi_req_single_irq_msix(struct mce_vsi *vsi, char *basename,
 	struct mce_pf *pf = vsi->back;
 	struct mce_hw *hw = &pf->hw;
 	int base = vsi->base_vector;
-	unsigned long irq_flags = 0;
 	u16 rx_irq_idx, tx_irq_idx;
 	struct device *dev;
 	int irq_num, err;
+	unsigned long irq_flags = 0;
 
 	mce_vsi_get_q_vector_q_base(vsi, vector_id, &tx_irq_idx, &rx_irq_idx);
 
@@ -607,7 +619,6 @@ static int mce_vsi_req_single_irq_msix(struct mce_vsi *vsi, char *basename,
  * mce_vsi_req_irq_msix - get MSI-X vectors from the OS for the VSI
  * @vsi: the VSI being configured
  * @basename: name for the vector
- * Returns: The result of the operation.
  */
 int mce_vsi_req_irq_msix(struct mce_vsi *vsi, char *basename)
 {
@@ -617,26 +628,6 @@ int mce_vsi_req_irq_msix(struct mce_vsi *vsi, char *basename)
 	int vector, err;
 	int irq_num;
 
-#ifdef THREAD_POLL
-	struct cpumask *mask;
-
-	mask = kmalloc(sizeof(*mask), GFP_KERNEL);
-	if (!mask)
-		return -ENOMEM;
-	vsi->mce_poll_thread =
-		kthread_run(mce_poll_thread_handler, vsi, "mce_threadpoll");
-	cpumask_clear(mask);
-	cpumask_set_cpu(2, mask);
-	set_cpus_allowed_ptr(vsi->mce_poll_thread, mask);
-	if (!vsi->mce_poll_thread) {
-		netdev_err(vsi->netdev, "mce threadpoll run failed\n");
-		kfree(mask);
-		return -EIO;
-	}
-	kfree(mask);
-	return 0;
-#endif
-
 	dev = mce_pf_to_dev(pf);
 	mce_for_each_q_vector(vsi, vector) {
 		err = mce_vsi_req_single_irq_msix(vsi, basename, vector);
@@ -644,18 +635,17 @@ int mce_vsi_req_irq_msix(struct mce_vsi *vsi, char *basename)
 			goto free_q_irqs;
 	}
 
-	err = mce_set_cpu_rx_rmap(vsi);
-	if (err) {
-		netdev_err(vsi->netdev, "Failed to setup CPU RMAP on VSI %u: %pe\n",
-			   vsi->idx, ERR_PTR(err));
-		goto free_q_irqs;
-	}
+	// err = mce_set_cpu_rx_rmap(vsi);
+	// if (err) {
+	//	netdev_err(vsi->netdev, "Failed to setup CPU RMAP on VSI %u: %pe\n",
+	//		   vsi->idx, ERR_PTR(err));
+	//	goto free_q_irqs;
+	// }
 
 	vsi->irqs_ready = true;
 	return 0;
 
 free_q_irqs:
-	mce_free_cpu_rx_rmap(vsi);
 	while (vector) {
 		vector--;
 		irq_num = mce_get_irq_num(pf, base + vector);

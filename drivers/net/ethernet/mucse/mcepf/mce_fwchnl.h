@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0 */
-/* Copyright (c) 2024-2026 Mucse Corporation. */
+/* Copyright(c) 2024 - 2026 Mucse Corporation. */
 
 #ifndef __MCE_FWCHNL_H__
 #define __MCE_FWCHNL_H__
@@ -74,7 +74,7 @@ struct port_abilities {
 	unsigned int rdma_disabled : 1;
 	unsigned int rpu_en : 1;
 	unsigned int ncsi_en : 1;
-} __packed __aligned(4);
+} __attribute__((packed, aligned(4)));
 
 union mbx_fw_cmd_req_data {
 	int data[0];
@@ -122,7 +122,7 @@ union mbx_fw_cmd_req_data {
 
 	struct {
 		int cmd;
-		int partition;
+		int partion;
 		int bytes;
 		unsigned int ddr_lo;
 		unsigned int ddr_hi;
@@ -276,7 +276,7 @@ union mbx_fw_cmd_req_data {
 		unsigned int nr_lane;
 	} phy_statistics;
 
-} __packed __aligned(4);
+} __attribute__((packed, aligned(4)));
 
 /* firmware -> driver */
 union mbx_fw_cmd_resp_data {
@@ -316,7 +316,7 @@ union mbx_fw_cmd_resp_data {
 		signed char v[2][4][6];
 	} port_flash_si;
 
-} __packed __aligned(4);
+} __attribute__((packed, aligned(4)));
 
 enum MBX_ID;
 int mce_fw_get_capability(struct mce_hw *hw, struct port_abilities *ablity);
@@ -364,9 +364,9 @@ int mce_mbx_set_fec(struct mce_hw *hw, enum FEC_TYPE fec_type);
 int mce_fw_set_led(struct mce_hw *hw, enum LED_ACTION action);
 int mce_mbx_set_phy_func(struct mce_hw *hw, int func, int arg0, int arg1);
 
-int mce_mbx_set_dump(struct mce_hw *hw, int dump_v);
-int mce_mbx_get_dump(struct mce_hw *hw, int dump_v, void *buf, int buflen,
-		     int *flag, int *version);
+int mce_mbx_set_dump(struct mce_hw *hw, u32 dump_v);
+int mce_mbx_get_dump(struct mce_hw *hw, u32 dump_v, void *buf, int buflen,
+		     u32 *flag, u32 *version);
 
 #define EEPROM_MAX_SIZE (1 * 1024 * 1024)
 int mce_mbx_dump_eeprom(struct mce_hw *hw, int offset, char *buf, int bytes);

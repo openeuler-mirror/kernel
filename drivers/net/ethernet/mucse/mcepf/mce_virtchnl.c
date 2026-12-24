@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0
-/* Copyright (c) 2024-2026 Mucse Corporation. */
+/* Copyright(c) 2024 - 2026 Mucse Corporation. */
 
 #include "mce.h"
 #include "mce_virtchnl.h"
@@ -114,12 +114,14 @@ static int mce_vf_reset_msg(struct mce_hw *hw, u32 vfid, struct mbx_req *req,
 			    struct mbx_resp *resp, struct vf_info *vfinfo)
 {
 	struct mce_pf *pf = container_of(hw, struct mce_pf, hw);
+	//struct mce_vsi *vsi = mce_get_main_vsi(pf);
 	struct net_device *netdev = mce_get_main_net_dev(pf);
-	u8 *mac_addr = (u8 *)(&resp->data[F_VF_MAC_ADDR]);
+	struct mce_vf *vf = mce_pf_to_vf(pf);
 	unsigned char *vf_mac = vfinfo->vf_mac_addr;
 	struct mce_port_info *pi = hw->port_info;
-	struct mce_vf *vf = mce_pf_to_vf(pf);
+	u8 *mac_addr = (u8 *)(&resp->data[F_VF_MAC_ADDR]);
 	struct mce_dcb *dcb = pf->dcb;
+	//struct mce_tc_cfg *tccfg = &(dcb->cur_tccfg);
 	u32 t_data = 0;
 
 	/* Clear VF IPv4 address on driver reload */
@@ -143,33 +145,55 @@ static int mce_vf_reset_msg(struct mce_hw *hw, u32 vfid, struct mbx_req *req,
 	if (vfinfo->pf_vlan_proto == ETH_P_8021AD)
 		resp->data[F_VF_RESET_VLAN] |= BIT(31);
 	t_data = pi->link_speed;
-	t_data |= MCE_PF_LINK_UP;
+	switch (vfinfo->link_state) {
+	case mce_link_state_on:
+		t_data |= MCE_PF_LINK_UP;
+		break;
+	case mce_link_state_off:
+		t_data = 0;
+		break;
+	case mce_link_state_auto:
+		t_data |= (pi->link_up ? MCE_PF_LINK_UP : 0);
+		break;
+	default:
+		t_data = 0;
+		break;
+	}
 	resp->data[F_VF_RESET_LINK_ST] = t_data;
 	resp->data[F_VF_RESET_AXI_MHZ] = hw->axi_mhz;
 	resp->data[F_VF_NR_PF] = hw->nr_pf;
 	resp->data[F_VF_STATE] = 0;
 	if (netdev->features & NETIF_F_RXFCS)
 		resp->data[F_VF_STATE] |= BIT(VF_FCS_BIT);
+	//resp->data[F_VF_FCS_STATE] = !!(netdev->features & NETIF_F_RXFCS);
 	if (vfinfo->spoofchk_enabled)
 		resp->data[F_VF_STATE] |= BIT(VF_SPOOF_BIT);
+	//resp->data[F_VF_SPOOF_STATE] = !!(vfinfo->spoofchk_enabled);
 	if (vfinfo->trusted)
 		resp->data[F_VF_STATE] |= BIT(VF_TRUST_BIT);
+	//resp->data[F_VF_TRUST_STATE] = !!(vfinfo->trusted);
 	if (hw->rdma_bar_base)
 		resp->data[F_VF_STATE] |= BIT(VF_RDMA_BIT);
+	//resp->data[F_VF_RDMA_STATE] = !!(hw->rdma_bar_base);
 	if (test_bit(MCE_DSCP_EN, dcb->flags))
 		resp->data[F_VF_STATE] |= BIT(VF_DSCP_BIT);
 
 	if (test_bit(MCE_PFC_EN, dcb->flags)) {
 		resp->data[F_VF_STATE] |= BIT(VF_PFC_BIT);
 		/* copy pfc setup */
+		//memcpy((u8 *)&resp->data[F_VF_PFC_BASE], tccfg->pfc_txq_base[0], 8);
+		//memcpy((u8 *)&resp->data[F_VF_PFC_COUNT], tccfg->pfc_txq_count[0], 8);
 	}
+	//resp->data[F_VF_VALID_PRIO] = vsi->valid_prio;
+	//resp->data[F_VF_PFC_STATE] = !!(test_bit(MCE_PFC_EN, dcb->flags));
 	resp->cmd.arg_cnts = F_VF_RESET_RESP_CNT;
 
 	ether_addr_copy(vf->t_info.macaddr, vf_mac);
 
 	if (!pf->switchdev.is_running) {
 		vf->t_info.bcmc_bitmap = MCE_F_SET;
-		mce_vf_set_veb_misc_rule(hw, vfid, VEB_POLICY_TYPE_UC_ADD_MACADDR_WITH_ACT);
+		mce_vf_set_veb_misc_rule(hw, vfid,
+					 VEB_POLICY_TYPE_UC_ADD_MACADDR_WITH_ACT);
 	}
 
 	hw->ops->update_pf_stat(hw);
@@ -184,6 +208,7 @@ static int mce_vf_qos_msg(struct mce_hw *hw, struct mbx_req *req,
 	struct mce_vsi *vsi = mce_get_main_vsi(pf);
 	struct mce_dcb *dcb = pf->dcb;
 	struct mce_tc_cfg *tccfg = &dcb->cur_tccfg;
+	//u32 t_data = 0;
 
 	/* copy pfc setup */
 	memcpy((u8 *)&resp->data[F_VF_PFC_BASE], tccfg->pfc_txq_base[0], 16);
@@ -213,8 +238,8 @@ static int mce_vf_dscp_msg(struct mce_hw *hw, struct mbx_req *req,
 
 static int mce_vc_set_vlan(struct mce_pf *pf, int vfid, unsigned int *msg)
 {
-	int add = msg[0];
-	int vid = msg[1];
+	bool add = !!msg[0];
+	u16 vid = (u16)msg[1];
 	int err = 0;
 
 	if (vid) {
@@ -228,7 +253,14 @@ static int mce_vc_set_vlan(struct mce_pf *pf, int vfid, unsigned int *msg)
 
 static int mce_vc_set_vlan_strip(struct mce_pf *pf, int vfid, unsigned int *msg)
 {
-	/* VF VLAN stripping is not implemented yet. */
+	bool vlan_strip_on;
+	int vlan;
+	u32 data;
+
+	data = msg[0];
+	vlan_strip_on = !!(data >> 31);
+	vlan = (int)(data & 0xffff);
+	// hw->vf.ops->set_vf_vlan_strip(hw, vfid, vlan_strip_on);
 	return 0;
 }
 
@@ -316,7 +348,7 @@ static int mce_vc_notify_ring_cnt(struct mce_hw *hw, int vfid,
 {
 	struct mce_pf *pf = container_of(hw, struct mce_pf, hw);
 	struct mce_vf *vf = mce_pf_to_vf(pf);
-	int ring_cnt = msg[0];
+	u16 ring_cnt = (u16)msg[0];
 
 	if (mce_check_vf_redir_filters_active(&vf->vfinfo[vfid]))
 		return -1;
@@ -359,18 +391,18 @@ static int mce_vc_set_ipv4_addr(struct mce_pf *pf, int vfid, unsigned int *msg)
 
 void mce_mbx_vf_req_isr(struct mce_mbx_info *mbx, struct mbx_req *req)
 {
-	struct vf_info *vfinfo = mbx->vfinfo;
-	enum MBX_REQ_STAT stat = RESP_OR_ACK;
-	int opcode = req->cmd.opcode;
 	struct mce_hw *hw = mbx->hw;
 	struct mce_pf *pf = container_of(hw, struct mce_pf, hw);
 	struct mbx_resp resp = {};
+	int opcode = req->cmd.opcode;
+	struct vf_info *vfinfo = mbx->vfinfo;
+	enum MBX_REQ_STAT stat = RESP_OR_ACK;
 	int vfid = mbx->nr_vf;
 	int err;
 
 	resp.cmd.v = req->cmd.v;
 	resp.cmd.err_code = 0;
-	resp.cmd.flag_no_resp = 1; /* default no resp */
+	resp.cmd.flag_no_resp = 1; // default no resp
 
 	if (test_bit(MCE_REMOVED, pf->state) ||
 	    test_bit(MCE_FLAG_PF_RESET_ENA, pf->flags)) {
@@ -426,7 +458,7 @@ void mce_mbx_vf_req_isr(struct mce_mbx_info *mbx, struct mbx_req *req)
 		break;
 	case MCE_VF_CHECK_IPV4_ADDR_CONFLICT:
 		err = mce_vc_check_ipv4_conflict_with_vf(pf, vfid,
-							 (__force __be32)req->data[0]);
+							 req->data[0]);
 		if (err >= 0)
 			stat = HAS_ERR;
 		break;
@@ -469,6 +501,8 @@ quit:
 void mce_mbx_vf_event_req_isr(struct mce_mbx_info *mbx, int event_id)
 {
 	struct vf_info *vfinfo = mbx->vfinfo;
+	// struct mce_hw *hw = mbx->hw;
+	// int vfid = mbx->nr_vf;
 
 	mbx_logd(LOG_MBX_IN_REQ, "%s: event_id:%d\n", mbx->name, event_id);
 
@@ -480,6 +514,7 @@ void mce_mbx_vf_event_req_isr(struct mce_mbx_info *mbx, int event_id)
 		vfinfo->init_done = false;
 		vfinfo->vf_ipv4_addr = 0;
 		/* reboot no need clear, vf will clear all vlan by self through mbx */
+		// mce_vf_clear_all_vlan_and_restore_pf_vlan(hw, vfid);
 		break;
 	}
 }

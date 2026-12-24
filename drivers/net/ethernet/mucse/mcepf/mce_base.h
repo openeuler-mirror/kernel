@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0 */
-/* Copyright (c) 2024-2026 Mucse Corporation. */
+/* Copyright(c) 2024 - 2026 Mucse Corporation. */
 
 #ifndef _MCE_BASE_H_
 #define _MCE_BASE_H_
@@ -13,6 +13,8 @@
 
 int mce_vsi_alloc_q_vectors(struct mce_vsi *vsi);
 void mce_vsi_free_q_vectors(struct mce_vsi *vsi);
+u32 mce_rd32(struct mce_hw *hw, u32 off);
+void mce_wr32(struct mce_hw *hw, u32 off, u32 val);
 u32 mce_rdma_rd32(struct mce_hw *hw, u32 off);
 u64 mce_rdma_rd64(struct mce_hw *hw, u32 off);
 void mce_rdma_wr32(struct mce_hw *hw, u32 off, u32 val);

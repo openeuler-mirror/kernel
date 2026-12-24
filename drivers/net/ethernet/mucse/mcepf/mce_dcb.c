@@ -1,16 +1,21 @@
 // SPDX-License-Identifier: GPL-2.0
-/* Copyright (c) 2024-2026 Mucse Corporation. */
+/* Copyright(c) 2024 - 2026 Mucse Corporation. */
 
 #include "mce.h"
 #include "mce_dcb.h"
 #include "mce_n20/mce_hw_n20.h"
 /**
  * mce_dcb_tc_default - Set the default configuration for the tc
- * @tccfg: traffic class configuration to initialize
  */
 void mce_dcb_tc_default(struct mce_tc_cfg *tccfg)
 {
 	memset(tccfg, 0, sizeof(*tccfg));
+}
+
+static void mce_dcb_pfc_ctrl_default(struct mce_pfc_cfg *pfccfg)
+{
+	pfccfg->pfccap = MCE_MAX_PRIORITY;
+	pfccfg->pfcena = 0;
 }
 
 void mce_dcb_pfc_default(struct mce_pfc_cfg *pfccfg)
@@ -21,17 +26,16 @@ void mce_dcb_pfc_default(struct mce_pfc_cfg *pfccfg)
 	u32 val;
 	int i;
 
-	pfccfg->pfccap = MCE_MAX_PRIORITY;
-	pfccfg->pfcena = 0;
+	mce_dcb_pfc_ctrl_default(pfccfg);
 	/* setup default head and tail */
 	val = 0;
 	head = 0;
 	tail = N20_FIFO0_DFT_DEEP - 1;
 	MODIFY_BITFIELD(val, head, 16, 16);
 	MODIFY_BITFIELD(val, tail, 16, 0);
-	pfccfg->fifo_head[0] = head;
-	pfccfg->fifo_tail[0] = tail;
-	pfccfg->fifo_depth[0] = tail - head + 1;
+	pfccfg->fifo_head[0] = (int)head;
+	pfccfg->fifo_tail[0] = (int)tail;
+	pfccfg->fifo_depth[0] = (int)(tail - head + 1);
 	/* Configure the size of space used for FIFO 1-7 */
 	for (i = 1; i < 8; i++) {
 		u32 tmp_deep = 16;
@@ -41,15 +45,27 @@ void mce_dcb_pfc_default(struct mce_pfc_cfg *pfccfg)
 		MODIFY_BITFIELD(val, head, 16, 16);
 		MODIFY_BITFIELD(val, tail, 16, 0);
 
-		pfccfg->fifo_head[i] = head;
-		pfccfg->fifo_tail[i] = tail;
-		pfccfg->fifo_depth[i] = tail - head + 1;
+		pfccfg->fifo_head[i] = (int)head;
+		pfccfg->fifo_tail[i] = (int)tail;
+		pfccfg->fifo_depth[i] = (int)(tail - head + 1);
+	}
+}
+
+void mce_dcb_pfc_reset(struct mce_dcb *dcb)
+{
+	struct mce_pf *pf = dcb->back;
+
+	if (test_bit(MCE_FLAG_RX_BUFFER_MANUALLY, pf->flags)) {
+		mce_dcb_pfc_ctrl_default(&dcb->cur_pfccfg);
+		mce_dcb_pfc_ctrl_default(&dcb->new_pfccfg);
+	} else {
+		mce_dcb_pfc_default(&dcb->cur_pfccfg);
+		mce_dcb_pfc_default(&dcb->new_pfccfg);
 	}
 }
 
 /**
  * mce_dcb_ets_default - Set the default configuration for the ets
- * @etscfg: ETS configuration to initialize
  */
 void mce_dcb_ets_default(struct mce_ets_cfg *etscfg)
 {
@@ -77,6 +93,32 @@ void mce_dcb_ets_default(struct mce_ets_cfg *etscfg)
 
 #ifdef CONFIG_DCB
 
+bool mce_dcb_pfc_cfg_equal(struct mce_dcb *dcb)
+{
+	struct mce_pf *pf = dcb->back;
+	size_t compare_size;
+
+	if (test_bit(MCE_FLAG_RX_BUFFER_MANUALLY, pf->flags))
+		compare_size = sizeof(struct mce_pfc_cfg_v1);
+	else
+		compare_size = sizeof(dcb->cur_pfccfg);
+
+	return !memcmp(&dcb->cur_pfccfg, &dcb->new_pfccfg,
+		       compare_size);
+}
+
+void mce_dcb_update_cur_pfccfg(struct mce_dcb *dcb)
+{
+	struct mce_pf *pf = dcb->back;
+
+	if (test_bit(MCE_FLAG_RX_BUFFER_MANUALLY, pf->flags))
+		memcpy(&dcb->cur_pfccfg, &dcb->new_pfccfg,
+		       sizeof(struct mce_pfc_cfg_v1));
+	else
+		memcpy(&dcb->cur_pfccfg, &dcb->new_pfccfg,
+		       sizeof(dcb->cur_pfccfg));
+}
+
 bool is_default_etscfg(struct mce_ets_cfg *etscfg)
 {
 	u8 i = 0;
@@ -100,19 +142,99 @@ bool is_default_etscfg(struct mce_ets_cfg *etscfg)
 	return true;
 }
 
+void mce_dcb_calculate_tc_max_rates(struct mce_dcb *dcb,
+				    struct mce_tc_cfg *tccfg,
+				    const struct mce_ets_cfg *etscfg)
+{
+	u16 qg_base = 0;
+	int local_tc;
+
+	memset(tccfg->max_rate, 0, sizeof(tccfg->max_rate));
+
+	for (local_tc = 0; local_tc < tccfg->tc_cnt; local_tc++) {
+		u16 qg_count = tccfg->tc_qgs[local_tc];
+		u32 tc_max_rate = 0;
+		int tc_id, qg;
+
+		for (tc_id = 0; tc_id < MCE_MAX_TC_CNT; tc_id++) {
+			if (test_bit(tc_id, etscfg->etc_state) &&
+			    tccfg->etc_tc[tc_id] == local_tc) {
+				tc_max_rate = dcb->tc_max_rate[tc_id];
+				break;
+			}
+		}
+
+		if (!qg_count)
+			continue;
+
+		/* Set each QG's ceiling independently. */
+		for (qg = 0; qg < qg_count; qg++) {
+			tccfg->max_rate[qg_base + qg] = tc_max_rate;
+			if (tc_max_rate)
+				tccfg->min_rate[qg_base + qg] =
+					min(tccfg->min_rate[qg_base + qg],
+					    tc_max_rate);
+		}
+
+		qg_base += qg_count;
+	}
+}
+
+void mce_dcb_calculate_tc_rates(struct mce_dcb *dcb,
+				struct mce_tc_cfg *tccfg,
+				const struct mce_ets_cfg *etscfg,
+				u32 link_speed)
+{
+	u16 qg_base = 0;
+	u32 rate_rem;
+	int local_tc;
+
+	memset(tccfg->min_rate, 0, sizeof(tccfg->min_rate));
+	mce_dcb_calculate_tc_max_rates(dcb, tccfg, etscfg);
+
+	for (local_tc = 0; local_tc < tccfg->tc_cnt; local_tc++) {
+		u16 qg_count = tccfg->tc_qgs[local_tc];
+		int qg;
+
+		if (!qg_count)
+			continue;
+
+		rate_rem = (u32)tccfg->tc_bw[local_tc] * (link_speed / 100);
+		for (qg = 0; qg < qg_count; qg++) {
+			u32 max_rate = tccfg->max_rate[qg_base + qg];
+			u16 qg_index = qg_base + qg;
+			u32 min_rate;
+
+			if (tccfg->tc_bw[local_tc]) {
+				min_rate = DIV_ROUND_UP(rate_rem,
+						qg_count - qg);
+				rate_rem -= min_rate;
+			} else {
+				min_rate = max_t(int, link_speed / 25, 10);
+			}
+			if (max_rate)
+				min_rate = min(min_rate, max_rate);
+
+			tccfg->min_rate[qg_index] = min_rate;
+		}
+
+		qg_base += qg_count;
+	}
+}
+
 int mce_dcb_update_swetscfg(struct mce_dcb *dcb)
 {
-	struct mce_ets_cfg *etscfg = &dcb->new_etscfg;
-	struct mce_tc_cfg *tccfg = &dcb->new_tccfg;
 	struct mce_pf *pf = dcb->back;
-	struct mce_vsi *vsi = mce_get_main_vsi(pf);
 	struct mce_hw *hw = &pf->hw;
-	bool pfc_info_update = false;
-	u16 i = 0, j = 0, k = 0;
+	struct mce_vsi *vsi = mce_get_main_vsi(pf);
+	struct mce_tc_cfg *tccfg = &dcb->new_tccfg;
+	struct mce_ets_cfg *etscfg = &dcb->new_etscfg;
 	bool flag = false;
 	u16 txq_rem = 0;
-	int qg_base = 0;
 	u16 q_base = 0;
+	u16 i = 0, j = 0, k = 0;
+	bool pfc_info_update = false;
+	int qg_base = 0;
 
 	if (!test_bit(MCE_ETS_EN, dcb->flags)) {
 		bool tmp_flag = false;
@@ -123,7 +245,8 @@ int mce_dcb_update_swetscfg(struct mce_dcb *dcb)
 			       &dcb->cur_pfccfg,
 			       sizeof(dcb->cur_pfccfg));
 			mce_dcb_update_swpfccfg(dcb);
-			/* update pfc config to hw */
+			mce_dcb_calculate_tc_rates(dcb, tccfg, etscfg,
+						   hw->qos.link_speed);
 			tmp_flag = true;
 		}
 
@@ -184,7 +307,6 @@ int mce_dcb_update_swetscfg(struct mce_dcb *dcb)
 
 	/* ets used tc number */
 	tccfg->tc_cnt = etscfg->curtcs;
-	/* fixme */
 	tccfg->ntc_cnt = etscfg->curtcs;
 
 	/* Map TCS used by ets to the local device and
@@ -233,8 +355,8 @@ int mce_dcb_update_swetscfg(struct mce_dcb *dcb)
 		struct mce_pfc_cfg *pfccfg = &dcb->cur_pfccfg;
 
 		for (i = 0; i < tccfg->tc_cnt; i++) {
-			u16 min_queue = 0;
 			u16 prio_cnt = 0;
+			u16 min_queue = 0;
 
 			for (j = 0; j < IEEE_8021QAZ_MAX_TCS; j++) {
 				if ((tccfg->tc_prios_bit[i] & (1 << j)) != 0) {
@@ -253,9 +375,11 @@ int mce_dcb_update_swetscfg(struct mce_dcb *dcb)
 
 			if (min_queue > vsi->num_txq_real) {
 				dev_err(mce_pf_to_dev(pf),
-					"The current number of queues is %u, "
-						"which is not enough %d.(Priority-QG)\n",
-						vsi->num_txq_real, min_queue);
+					"The current number of queues is %u\n",
+					vsi->num_txq_real);
+				dev_err(mce_pf_to_dev(pf),
+					"which is not enough %d.(Priority-QG)\n",
+					min_queue);
 
 				return -EINVAL;
 			}
@@ -304,12 +428,13 @@ int mce_dcb_update_swetscfg(struct mce_dcb *dcb)
 		if (pfc_info_update) {
 			if (tccfg->tc_prios_cnt[i] > qcnt_in_tc) {
 				dev_err(mce_pf_to_dev(pf),
-					"The current number of queues is %u, "
-						"which is not enough.(Priority-Txq)\n",
-						vsi->num_txq);
+					"The current number of queues is %u\n",
+					vsi->num_txq);
 				dev_err(mce_pf_to_dev(pf),
-					"%d tc prios_cnt %d qcnt_in_tc %d\n", i,
-					tccfg->tc_prios_cnt[i], qcnt_in_tc);
+					"which is not enough.(Priority-Txq)\n");
+				dev_info(mce_pf_to_dev(pf),
+					 "%d tc prios_cnt %d qcnt_in_tc %d\n",
+					 i, tccfg->tc_prios_cnt[i], qcnt_in_tc);
 				return -EINVAL;
 			}
 		}
@@ -322,9 +447,9 @@ int mce_dcb_update_swetscfg(struct mce_dcb *dcb)
 		/* for each prio in this tc, found prio base */
 		if (pfc_info_update) {
 			struct mce_pfc_cfg *pfccfg = &dcb->cur_pfccfg;
+			u16 pfc_q_count = 0;
 			u16 pfc_q_rem = qcnt_in_tc;
 			u16 pfc_q_base = q_base;
-			u16 pfc_q_count = 0;
 			u16 pfc_en_c = 0;
 			int z;
 
@@ -365,8 +490,7 @@ int mce_dcb_update_swetscfg(struct mce_dcb *dcb)
 			for (j = 0; j < MCE_MAX_PRIORITY; j++) {
 				/* prio valid in this tc */
 				if (tccfg->tc_prios_bit[i] & (1 << j)) {
-					if ((pfccfg->pfcena & vsi->valid_prio) &
-					    (1 << j)) {
+					if ((pfccfg->pfcena & vsi->valid_prio) & (1 << j)) {
 						tccfg->pfc_txq_base[i][j] =
 							tccfg->pfc_txq_base_temp[z];
 						tccfg->pfc_txq_count[i][j] =
@@ -374,9 +498,9 @@ int mce_dcb_update_swetscfg(struct mce_dcb *dcb)
 						z++;
 					} else if (vsi->valid_prio & (1 << j)) {
 						tccfg->pfc_txq_base[i][j] =
-						tccfg->pfc_txq_base_temp[MCE_MAX_PRIORITY - 1];
+						 tccfg->pfc_txq_base_temp[MCE_MAX_PRIORITY - 1];
 						tccfg->pfc_txq_count[i][j] =
-						tccfg->pfc_txq_count_temp[MCE_MAX_PRIORITY - 1];
+						 tccfg->pfc_txq_count_temp[MCE_MAX_PRIORITY - 1];
 					} else {
 						tccfg->pfc_txq_base[i][j] = 0;
 						tccfg->pfc_txq_count[i][j] = 0;
@@ -390,57 +514,14 @@ int mce_dcb_update_swetscfg(struct mce_dcb *dcb)
 		}
 	}
 
-	/* Set the minimum and maximum bandwidth for each QG.
-	 * The minimum bandwidth of ETS is divided equally into each QG
-	 * by multiplying the current rate by the percentage of the tc.
-	 * ETS has a maximum bandwidth of 0
-	 */
-	for (i = 0; i < MCE_MAX_QGS; i++) {
-		tccfg->min_rate[i] = 0;
-		tccfg->max_rate[i] = 0;
-	}
-	k = 0;
-	/* cal each pg speed setup */
-	/* skip this if in mqprio mode */
-	if (test_bit(MCE_MQPRIO_CHANNEL, dcb->flags))
+	/* Preserve the TC ceiling when ETS weights or QG counts change. */
+	if (test_bit(MCE_MQPRIO_CHANNEL, dcb->flags)) {
+		mce_dcb_calculate_tc_max_rates(dcb, tccfg, etscfg);
 		goto skip_qg;
-	for (i = 0; i < tccfg->tc_cnt; i++) {
-		u32 min_per_qg = 0;
-		u16 qg_per_tc = 0;
-		u32 rate_rem = 0;
-
-		qg_per_tc = tccfg->tc_qgs[i];
-		/* update link speed */
-		hw->qos.link_speed_old = hw->qos.link_speed;
-
-		/* no limit speed */
-		if (tccfg->tc_bw[i] == 0) {
-				/* The maximum bandwidth of the SP type
-				 * is the current rate
-				 */
-			for (j = 0; j < qg_per_tc; j++) {
-				tccfg->min_rate[k] = max_t(int, hw->qos.link_speed / 25, 10);
-				tccfg->max_rate[k] = 0;
-				++k;
-			}
-			continue;
-		}
-
-		/* tccfg->tc_bw[i] in % of link_speed */
-		rate_rem = (u32)(tccfg->tc_bw[i]) *
-				(hw->qos.link_speed / 100);
-		for (j = 0; j < qg_per_tc; j++) {
-			min_per_qg = (u32)DIV_ROUND_UP(rate_rem,
-						(qg_per_tc - j));
-			/* should keep mqprio setup here */
-			/* todo */
-			tccfg->min_rate[k] = min_per_qg;
-			tccfg->max_rate[k] = 0;
-			++k;
-
-			rate_rem -= min_per_qg;
-		}
 	}
+	hw->qos.link_speed_old = hw->qos.link_speed;
+	mce_dcb_calculate_tc_rates(dcb, tccfg, etscfg,
+				   hw->qos.link_speed);
 skip_qg:
 	return 0;
 }
@@ -484,16 +565,16 @@ bool is_default_pfccfg(struct mce_pfc_cfg *pfccfg)
 
 static int mce_dcb_update_swpfccfg_withets(struct mce_dcb *dcb)
 {
-	struct mce_pfc_cfg *pfccfg = &dcb->new_pfccfg;
+	int k, q_base, j, i;
 	struct mce_tc_cfg *tccfg = &dcb->cur_tccfg;
+	struct mce_pfc_cfg *pfccfg = &dcb->new_pfccfg;
 	struct mce_pf *pf = dcb->back;
 	struct mce_vsi *vsi = mce_get_main_vsi(pf);
-	int k, q_base, j, i;
-	u16 pfc_q_count = 0;
-	int tc_prios_cnt_t;
-	u16 pfc_en_c = 0;
-	u16 pfc_q_base;
 	u16 pfc_q_rem;
+	u16 pfc_q_base;
+	u16 pfc_q_count = 0;
+	u16 pfc_en_c = 0;
+	int tc_prios_cnt_t;
 	int z;
 	/* Calculate the number of queues in each priority */
 	k = 0;
@@ -510,9 +591,10 @@ static int mce_dcb_update_swpfccfg_withets(struct mce_dcb *dcb)
 
 		if (tccfg->tc_prios_cnt[i] > qcnt_in_tc) {
 			dev_err(mce_pf_to_dev(pf),
-				"The tc %d queues is %u, need %d "
-				"which is not enough.(Priority-Txq)\n",
+				"The tc %d queues is %u, need %d\n",
 				i, vsi->num_txq_real, tccfg->tc_prios_cnt[i]);
+			dev_err(mce_pf_to_dev(pf),
+				"which is not enough.(Priority-Txq)\n");
 			return -EINVAL;
 		}
 		/* setup q_base and q_cnt */
@@ -587,16 +669,16 @@ static int mce_dcb_update_swpfccfg_withets(struct mce_dcb *dcb)
 
 void mce_dcb_update_swpfccfg(struct mce_dcb *dcb)
 {
-	struct mce_pfc_cfg *pfccfg = &dcb->new_pfccfg;
-	struct mce_tc_cfg *tccfg = &dcb->new_tccfg;
 	struct mce_pf *pf = dcb->back;
 	struct mce_vsi *vsi = mce_get_main_vsi(pf);
-	u16 qcnt_per_prio = 0;
+	struct mce_tc_cfg *tccfg = &dcb->new_tccfg;
+	struct mce_pfc_cfg *pfccfg = &dcb->new_pfccfg;
 	u16 qcnt_base = 0;
 	u16 qcnt_rem  = 0;
 	u16 i = 0, j = 0;
-	int enacnt_t = 0;
+	u16 qcnt_per_prio = 0;
 	int pfc_c;
+	int enacnt_t = 0;
 
 	pfccfg->enacnt = 0;
 	for (i = 0; i < MCE_MAX_PRIORITY; i++) {
@@ -623,7 +705,6 @@ void mce_dcb_update_swpfccfg(struct mce_dcb *dcb)
 		return;
 
 	memset(tccfg, 0, sizeof(*tccfg));
-	/* setup prio_ntc map */
 
 	/* only pfc, we no need to open tc */
 

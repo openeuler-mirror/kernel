@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0 */
-/* Copyright (c) 2024-2026 Mucse Corporation. */
+/* Copyright(c) 2024 - 2026 Mucse Corporation. */
 
 #ifndef _MCE_HW_FDIR_H_
 #define _MCE_HW_FDIR_H_
@@ -10,7 +10,6 @@
 #include "../mce_profile_mask.h"
 #include "mce_hw_n20.h"
 
-#if IS_ENABLED(CONFIG_NET_CLS_FLOWER)
 
 #define _E_FDIR_F(off) ((off) + 0xf0000)
 #define BIT_TO_BYTES(bit) ((bit) / 8)
@@ -115,6 +114,5 @@ int n20_fd_profile_update(struct mce_hw *hw,
 int n20_fd_init_hw(struct mce_hw *hw, struct mce_fdir_handle *fdir_handle);
 int n20_fd_deinit_hw(struct mce_hw *hw);
 int n20_fd_clear_hw(struct mce_hw *hw);
-#endif /* CONFIG_NET_CLS_FLOWER */
 
 #endif /*_MCE_HW_FDIR_H_*/

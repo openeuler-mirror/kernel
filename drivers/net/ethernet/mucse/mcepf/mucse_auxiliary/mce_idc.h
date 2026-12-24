@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0 */
-/* Copyright (c) 2024-2026 Mucse Corporation. */
+/* Copyright(c) 2024 - 2026 Mucse Corporation. */
 
 #ifndef _MCE_IDC_H_
 #define _MCE_IDC_H_
@@ -80,8 +80,8 @@ struct iidc_core_dev_info;
 #define IIDC_MAX_USER_PRIORITY		8
 #define IIDC_MAX_APPS			64
 #define IIDC_MAX_DSCP_MAPPING		64
-#define IIDC_PFC_OFF		0x0
-#define IIDC_PFC_ON		0x1
+#define IIDC_PFC_OFF	0x0
+#define IIDC_PFC_ON	0x1
 #define IIDC_VLAN_PFC_MODE		0x0
 #define IIDC_DSCP_PFC_MODE		0x1
 
@@ -108,12 +108,12 @@ struct iidc_qos_params {
 	u8 vport_relative_bw;
 	u8 vport_priority_type;
 	u32 num_apps;
-	u8 map_mode; /* dscp =1 or pcp = 0 */
+	u8 map_mode; //dscp =1 or pcp = 0
 	struct iidc_dcb_app_info apps[IIDC_MAX_APPS];
 	u8 dscp_map[IIDC_MAX_DSCP_MAPPING];
 	u8 num_tc;
 	u16 valid_prio;
-	u16 pfc_en; /* on or off */
+	u16 pfc_en; //on or off
 };
 
 union iidc_event_info {
@@ -142,7 +142,7 @@ struct iidc_qv_info {
 
 struct iidc_qvlist_info {
 	u32 num_vectors;
-	struct iidc_qv_info qv_info[1];
+	struct iidc_qv_info qv_info[];
 };
 
 struct iidc_vf_port_info {
@@ -288,4 +288,4 @@ struct iidc_auxiliary_drv {
 			  u8 *msg, u16 len);
 };
 
-#endif/* _MCE_IDC_H_ */
+#endif /* _MCE_IDC_H_ */

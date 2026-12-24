@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0 */
-/* Copyright (c) 2024-2026 Mucse Corporation. */
+/* Copyright(c) 2024 - 2026 Mucse Corporation. */
 
 #ifndef _MCE_TXRX_LIB_H_
 #define _MCE_TXRX_LIB_H_
@@ -112,8 +112,7 @@ enum tunnel_type {
 #define GET_RD_VLAN_TPID_OUTER_TYPE(var) (GET_DESC(var, 3, 0))
 #define GET_RD_VLAN_TPID_MIDDLE_TYPE(var) (GET_DESC(var, 3, 3))
 #define GET_RD_VLAN_TPID_INNER_TYPE(var) (GET_DESC(var, 3, 6))
-#define GET_RD_VLAN_TAG2(rx_desc) \
-	(le32_to_cpu((rx_desc)->timestamp_h_vlan_tag2) >> 16)
+#define GET_RD_VLAN_TAG2(rx_desc) ((rx_desc)->timestamp_h_vlan_tag2 >> 16)
 #define GET_RD_REPR_SRC_PORT(var) (GET_DESC(var, 7, 9))
 /* err_cmd */
 #define RD_MAC_ERR BIT(0)
@@ -127,19 +126,20 @@ enum tunnel_type {
 #define RD_RSS_VALID BIT(9)
 #define GET_RD_VLAN_STRIP(var) (GET_DESC(var, 2, 10))
 
-#define GET_RD_VLAN_VALID(var) (GET_DESC(var, 1, 3)) /* cmd */
-#define GET_RD_QINQ_VALID(var) (GET_DESC(var, 3, 4) & (0x5)) /* cmd */
-#define GET_RD_O_L4_TYPE(var) (GET_DESC(var, 4, 9)) /* cmd */
-#define GET_RD_O_L3_TYPE(var) (GET_DESC(var, 2, 7)) /* cmd */
-#define GET_RD_TUNNEL_TYPE(var) (GET_DESC(var, 3, 13)) /* cmd */
+#define GET_RD_VLAN_VALID(var) (GET_DESC(var, 1, 3)) //cmd
+#define GET_RD_QINQ_VALID(var) (GET_DESC(var, 3, 4) & (0x5)) //cmd
+#define GET_RD_O_L4_TYPE(var) (GET_DESC(var, 4, 9)) //cmd
+#define GET_RD_O_L3_TYPE(var) (GET_DESC(var, 2, 7)) //cmd
+#define GET_RD_TUNNEL_TYPE(var) (GET_DESC(var, 3, 13)) //cmd
 
 static inline void mce_buid_ctob(struct mce_tx_desc *b_desc,
-				 const struct mce_tx_desc_ctx *c_desc)
+				 struct mce_tx_desc *c_desc)
 {
 	b_desc->outer_hdr_len = cpu_to_le16(c_desc->outer_hdr_len);
 	b_desc->inner_hdr_len = cpu_to_le16(c_desc->inner_hdr_len);
 	b_desc->vlan0 = cpu_to_le16(c_desc->vlan0);
 	b_desc->vlan1 = cpu_to_le16(c_desc->vlan1);
+	b_desc->vlan2 = cpu_to_le16(c_desc->vlan2);
 	b_desc->mss = cpu_to_le16(c_desc->mss);
 	b_desc->l4_hdr_len = cpu_to_le16(c_desc->l4_hdr_len);
 	b_desc->mac_vlan_ctl = cpu_to_le16(c_desc->mac_vlan_ctl);
@@ -147,8 +147,8 @@ static inline void mce_buid_ctob(struct mce_tx_desc *b_desc,
 	b_desc->cmd = cpu_to_le32(c_desc->cmd);
 }
 
-struct sk_buff *mce_process_skb_fields(struct mce_ring *rx_ring,
-				       struct mce_rx_desc_up *rx_desc,
-				       struct sk_buff *skb);
+void mce_process_skb_fields(struct mce_ring *rx_ring,
+			    struct mce_rx_desc_up *rx_desc,
+			      struct sk_buff *skb);
 
 #endif /*_MCE_TXRX_LIB_H_*/

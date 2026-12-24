@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0
-/* Copyright (c) 2024-2026 Mucse Corporation. */
+/* Copyright(c) 2024 - 2026 Mucse Corporation. */
 
 #include "mce.h"
 #include "mce_fdir.h"
@@ -7,72 +7,55 @@
 #include "mce_pattern.h"
 #include "mce_tc_lib.h"
 
-#if IS_ENABLED(CONFIG_NET_CLS_FLOWER)
-
-static void mce_fdir_update_usage(struct mce_fdir_handle *handle,
-				  struct mce_fdir_filter *filter,
-					  struct mce_tc_flower_fltr *fltr,
-					  bool add)
-{
-	enum mce_fdir_usage_owner owner = MCE_FDIR_USAGE_TC;
-	struct mce_fdir_rule_usage *usage;
-
-	if (!handle || !filter || handle->mode >= MCE_FDIR_MAX_MODE)
-		return;
-
-	if (fltr && fltr->fdir_owner == MCE_FDIR_RULE_OWNER_ARFS)
-		owner = MCE_FDIR_USAGE_ARFS;
-
-	usage = &handle->usage[handle->mode][owner];
-	if (filter->options & (MCE_OPT_IPV6_SIP | MCE_OPT_IPV6_DIP)) {
-		if (add)
-			atomic_inc(&usage->ipv6_cnt);
-		else if (atomic_read(&usage->ipv6_cnt) > 0)
-			atomic_dec(&usage->ipv6_cnt);
-	} else if (filter->options & (MCE_OPT_IPV4_SIP | MCE_OPT_IPV4_DIP)) {
-		if (add)
-			atomic_inc(&usage->ipv4_cnt);
-		else if (atomic_read(&usage->ipv4_cnt) > 0)
-			atomic_dec(&usage->ipv4_cnt);
-	}
-}
-
 /* L2 */
-static enum mce_flow_item_type fdir_compose_eth[] = {
+enum mce_flow_item_type fdir_compose_eth[] = {
 	MCE_FLOW_ITEM_TYPE_ETH,
 	MCE_FLOW_ITEM_TYPE_END,
 };
 
 /* L2 VLAN */
-static enum mce_flow_item_type fdir_compose_eth_vlan[] = {
+enum mce_flow_item_type fdir_compose_eth_vlan[] = {
 	MCE_FLOW_ITEM_TYPE_ETH,
 	MCE_FLOW_ITEM_TYPE_VLAN,
 	MCE_FLOW_ITEM_TYPE_END,
 };
 
+/* L2-inner IPv4 VXLAN */
+enum mce_flow_item_type fdir_compose_eth_inner_ipv4_vxlan[] = {
+	MCE_FLOW_ITEM_TYPE_ETH, MCE_FLOW_ITEM_TYPE_IPV4,
+	MCE_FLOW_ITEM_TYPE_UDP, MCE_FLOW_ITEM_TYPE_VXLAN,
+	MCE_FLOW_ITEM_TYPE_ETH, MCE_FLOW_ITEM_TYPE_END,
+};
+
 /* L2-inner ETH VXLAN */
-static enum mce_flow_item_type fdir_compose_eth_inner_eth_vxlan[] = {
+enum mce_flow_item_type fdir_compose_eth_inner_eth_vxlan[] = {
 	MCE_FLOW_ITEM_TYPE_ETH,	  MCE_FLOW_ITEM_TYPE_UDP,
 	MCE_FLOW_ITEM_TYPE_VXLAN, MCE_FLOW_ITEM_TYPE_ETH,
 	MCE_FLOW_ITEM_TYPE_END,
 };
 
 /* L2-inner ETH GENEVE */
-static enum mce_flow_item_type fdir_compose_eth_inner_eth_geneve[] = {
+enum mce_flow_item_type fdir_compose_eth_inner_eth_geneve[] = {
 	MCE_FLOW_ITEM_TYPE_ETH,	   MCE_FLOW_ITEM_TYPE_UDP,
 	MCE_FLOW_ITEM_TYPE_GENEVE, MCE_FLOW_ITEM_TYPE_ETH,
 	MCE_FLOW_ITEM_TYPE_END,
 };
 
+/* L2-inner ETH-GTPU */
+enum mce_flow_item_type fdir_compose_eth_inner_eth_gtpu[] = {
+	MCE_FLOW_ITEM_TYPE_ETH, MCE_FLOW_ITEM_TYPE_UDP, MCE_FLOW_ITEM_TYPE_GTPU,
+	MCE_FLOW_ITEM_TYPE_ETH, MCE_FLOW_ITEM_TYPE_END,
+};
+
 /* IPV4 */
-static enum mce_flow_item_type fdir_compose_ipv4[] = {
+enum mce_flow_item_type fdir_compose_ipv4[] = {
 	MCE_FLOW_ITEM_TYPE_ETH,
 	MCE_FLOW_ITEM_TYPE_IPV4,
 	MCE_FLOW_ITEM_TYPE_END,
 };
 
 /* IPV4-frag */
-static enum mce_flow_item_type fdir_compose_ipv4_frag[] = {
+enum mce_flow_item_type fdir_compose_ipv4_frag[] = {
 	MCE_FLOW_ITEM_TYPE_ETH,
 	MCE_FLOW_ITEM_TYPE_IPV4,
 	MCE_FLOW_ITEM_TYPE_IPV4_FRAG_EXT,
@@ -80,7 +63,7 @@ static enum mce_flow_item_type fdir_compose_ipv4_frag[] = {
 };
 
 /* IPV4-TCP */
-static enum mce_flow_item_type fdir_compose_ipv4_tcp[] = {
+enum mce_flow_item_type fdir_compose_ipv4_tcp[] = {
 	MCE_FLOW_ITEM_TYPE_ETH,
 	MCE_FLOW_ITEM_TYPE_IPV4,
 	MCE_FLOW_ITEM_TYPE_TCP,
@@ -88,7 +71,7 @@ static enum mce_flow_item_type fdir_compose_ipv4_tcp[] = {
 };
 
 /* IPV4-UDP */
-static enum mce_flow_item_type fdir_compose_ipv4_udp[] = {
+enum mce_flow_item_type fdir_compose_ipv4_udp[] = {
 	MCE_FLOW_ITEM_TYPE_ETH,
 	MCE_FLOW_ITEM_TYPE_IPV4,
 	MCE_FLOW_ITEM_TYPE_UDP,
@@ -96,7 +79,7 @@ static enum mce_flow_item_type fdir_compose_ipv4_udp[] = {
 };
 
 /* IPV4-SCTP */
-static enum mce_flow_item_type fdir_compose_ipv4_sctp[] = {
+enum mce_flow_item_type fdir_compose_ipv4_sctp[] = {
 	MCE_FLOW_ITEM_TYPE_ETH,
 	MCE_FLOW_ITEM_TYPE_IPV4,
 	MCE_FLOW_ITEM_TYPE_SCTP,
@@ -104,7 +87,7 @@ static enum mce_flow_item_type fdir_compose_ipv4_sctp[] = {
 };
 
 /* IPV4-ESP */
-static enum mce_flow_item_type fdir_compose_ipv4_esp[] = {
+enum mce_flow_item_type fdir_compose_ipv4_esp[] = {
 	MCE_FLOW_ITEM_TYPE_ETH,
 	MCE_FLOW_ITEM_TYPE_IPV4,
 	MCE_FLOW_ITEM_TYPE_ESP,
@@ -112,21 +95,21 @@ static enum mce_flow_item_type fdir_compose_ipv4_esp[] = {
 };
 
 /* IPV4-UDP ESP */
-static enum mce_flow_item_type fdir_compose_ipv4_udp_esp[] = {
+enum mce_flow_item_type fdir_compose_ipv4_udp_esp[] = {
 	MCE_FLOW_ITEM_TYPE_ETH, MCE_FLOW_ITEM_TYPE_IPV4,
 	MCE_FLOW_ITEM_TYPE_UDP, MCE_FLOW_ITEM_TYPE_ESP,
 	MCE_FLOW_ITEM_TYPE_END,
 };
 
 /* IPV4-VXLAN */
-static enum mce_flow_item_type fdir_compose_ipv4_vxlan[] = {
+enum mce_flow_item_type fdir_compose_ipv4_vxlan[] = {
 	MCE_FLOW_ITEM_TYPE_ETH, MCE_FLOW_ITEM_TYPE_IPV4,
 	MCE_FLOW_ITEM_TYPE_UDP, MCE_FLOW_ITEM_TYPE_VXLAN,
 	MCE_FLOW_ITEM_TYPE_END,
 };
 
 /* eth-VXLAN no ip support*/
-static enum mce_flow_item_type fdir_compose_eth_vxlan[] = {
+enum mce_flow_item_type fdir_compose_eth_vxlan[] = {
 	MCE_FLOW_ITEM_TYPE_ETH,
 	MCE_FLOW_ITEM_TYPE_UDP,
 	MCE_FLOW_ITEM_TYPE_VXLAN,
@@ -134,14 +117,14 @@ static enum mce_flow_item_type fdir_compose_eth_vxlan[] = {
 };
 
 /* IPV4-GENEVE */
-static enum mce_flow_item_type fdir_compose_ipv4_geneve[] = {
+enum mce_flow_item_type fdir_compose_ipv4_geneve[] = {
 	MCE_FLOW_ITEM_TYPE_ETH, MCE_FLOW_ITEM_TYPE_IPV4,
 	MCE_FLOW_ITEM_TYPE_UDP, MCE_FLOW_ITEM_TYPE_GENEVE,
 	MCE_FLOW_ITEM_TYPE_END,
 };
 
 /* ETH-GENEVE */
-static enum mce_flow_item_type fdir_compose_eth_geneve[] = {
+enum mce_flow_item_type fdir_compose_eth_geneve[] = {
 	MCE_FLOW_ITEM_TYPE_ETH,
 	MCE_FLOW_ITEM_TYPE_UDP,
 	MCE_FLOW_ITEM_TYPE_GENEVE,
@@ -149,7 +132,7 @@ static enum mce_flow_item_type fdir_compose_eth_geneve[] = {
 };
 
 /* IPV4-TCP inner VXLAN */
-static enum mce_flow_item_type fdir_compose_ipv4_tcp_inner_eth_vxlan[] = {
+enum mce_flow_item_type fdir_compose_ipv4_tcp_inner_eth_vxlan[] = {
 	MCE_FLOW_ITEM_TYPE_ETH,	  MCE_FLOW_ITEM_TYPE_UDP,
 	MCE_FLOW_ITEM_TYPE_VXLAN, MCE_FLOW_ITEM_TYPE_ETH,
 	MCE_FLOW_ITEM_TYPE_IPV4,  MCE_FLOW_ITEM_TYPE_TCP,
@@ -157,7 +140,7 @@ static enum mce_flow_item_type fdir_compose_ipv4_tcp_inner_eth_vxlan[] = {
 };
 
 /* IPV4-TCP inner GENEVE */
-static enum mce_flow_item_type fdir_compose_ipv4_tcp_inner_eth_geneve[] = {
+enum mce_flow_item_type fdir_compose_ipv4_tcp_inner_eth_geneve[] = {
 	MCE_FLOW_ITEM_TYPE_ETH,	   MCE_FLOW_ITEM_TYPE_UDP,
 	MCE_FLOW_ITEM_TYPE_GENEVE, MCE_FLOW_ITEM_TYPE_ETH,
 	MCE_FLOW_ITEM_TYPE_IPV4,   MCE_FLOW_ITEM_TYPE_TCP,
@@ -165,14 +148,14 @@ static enum mce_flow_item_type fdir_compose_ipv4_tcp_inner_eth_geneve[] = {
 };
 
 /* IPV4-TCP inner GTPU */
-static enum mce_flow_item_type fdir_compose_ipv4_tcp_inner_eth_gtpu[] = {
+enum mce_flow_item_type fdir_compose_ipv4_tcp_inner_eth_gtpu[] = {
 	MCE_FLOW_ITEM_TYPE_ETH,	 MCE_FLOW_ITEM_TYPE_UDP,
 	MCE_FLOW_ITEM_TYPE_GTPU, MCE_FLOW_ITEM_TYPE_IPV4,
 	MCE_FLOW_ITEM_TYPE_TCP,	 MCE_FLOW_ITEM_TYPE_END,
 };
 
 /* IPV4-UDP inner VXLAN */
-static enum mce_flow_item_type fdir_compose_ipv4_udp_inner_eth_vxlan[] = {
+enum mce_flow_item_type fdir_compose_ipv4_udp_inner_eth_vxlan[] = {
 	MCE_FLOW_ITEM_TYPE_ETH,	  MCE_FLOW_ITEM_TYPE_UDP,
 	MCE_FLOW_ITEM_TYPE_VXLAN, MCE_FLOW_ITEM_TYPE_ETH,
 	MCE_FLOW_ITEM_TYPE_IPV4,  MCE_FLOW_ITEM_TYPE_UDP,
@@ -180,7 +163,7 @@ static enum mce_flow_item_type fdir_compose_ipv4_udp_inner_eth_vxlan[] = {
 };
 
 /* IPV4-UDP inner GENEVE */
-static enum mce_flow_item_type fdir_compose_ipv4_udp_inner_eth_geneve[] = {
+enum mce_flow_item_type fdir_compose_ipv4_udp_inner_eth_geneve[] = {
 	MCE_FLOW_ITEM_TYPE_ETH,	   MCE_FLOW_ITEM_TYPE_UDP,
 	MCE_FLOW_ITEM_TYPE_GENEVE, MCE_FLOW_ITEM_TYPE_ETH,
 	MCE_FLOW_ITEM_TYPE_IPV4,   MCE_FLOW_ITEM_TYPE_UDP,
@@ -188,7 +171,7 @@ static enum mce_flow_item_type fdir_compose_ipv4_udp_inner_eth_geneve[] = {
 };
 
 /* IPV4-UDP inner GTPU */
-static enum mce_flow_item_type fdir_compose_ipv4_udp_inner_eth_gtpu[] = {
+enum mce_flow_item_type fdir_compose_ipv4_udp_inner_eth_gtpu[] = {
 	MCE_FLOW_ITEM_TYPE_ETH,	 MCE_FLOW_ITEM_TYPE_UDP,
 	MCE_FLOW_ITEM_TYPE_GTPU, MCE_FLOW_ITEM_TYPE_ETH,
 	MCE_FLOW_ITEM_TYPE_IPV4, MCE_FLOW_ITEM_TYPE_UDP,
@@ -196,7 +179,7 @@ static enum mce_flow_item_type fdir_compose_ipv4_udp_inner_eth_gtpu[] = {
 };
 
 /* IPV4-SCTP inner VXLAN */
-static enum mce_flow_item_type fdir_compose_ipv4_sctp_inner_eth_vxlan[] = {
+enum mce_flow_item_type fdir_compose_ipv4_sctp_inner_eth_vxlan[] = {
 	MCE_FLOW_ITEM_TYPE_ETH,	  MCE_FLOW_ITEM_TYPE_UDP,
 	MCE_FLOW_ITEM_TYPE_VXLAN, MCE_FLOW_ITEM_TYPE_ETH,
 	MCE_FLOW_ITEM_TYPE_IPV4,  MCE_FLOW_ITEM_TYPE_SCTP,
@@ -204,7 +187,7 @@ static enum mce_flow_item_type fdir_compose_ipv4_sctp_inner_eth_vxlan[] = {
 };
 
 /* IPV4-SCTP inner GENEVE */
-static enum mce_flow_item_type fdir_compose_ipv4_sctp_inner_eth_geneve[] = {
+enum mce_flow_item_type fdir_compose_ipv4_sctp_inner_eth_geneve[] = {
 	MCE_FLOW_ITEM_TYPE_ETH,	   MCE_FLOW_ITEM_TYPE_UDP,
 	MCE_FLOW_ITEM_TYPE_GENEVE, MCE_FLOW_ITEM_TYPE_ETH,
 	MCE_FLOW_ITEM_TYPE_IPV4,   MCE_FLOW_ITEM_TYPE_SCTP,
@@ -212,7 +195,7 @@ static enum mce_flow_item_type fdir_compose_ipv4_sctp_inner_eth_geneve[] = {
 };
 
 /* IPV4-SCTP inner GTPU */
-static enum mce_flow_item_type fdir_compose_ipv4_sctp_inner_eth_gtpu[] = {
+enum mce_flow_item_type fdir_compose_ipv4_sctp_inner_eth_gtpu[] = {
 	MCE_FLOW_ITEM_TYPE_ETH,	 MCE_FLOW_ITEM_TYPE_UDP,
 	MCE_FLOW_ITEM_TYPE_GTPU, MCE_FLOW_ITEM_TYPE_ETH,
 	MCE_FLOW_ITEM_TYPE_IPV4, MCE_FLOW_ITEM_TYPE_SCTP,
@@ -220,7 +203,7 @@ static enum mce_flow_item_type fdir_compose_ipv4_sctp_inner_eth_gtpu[] = {
 };
 
 /* IPV4-ESP inner VXLAN */
-static enum mce_flow_item_type fdir_compose_ipv4_esp_inner_eth_vxlan[] = {
+enum mce_flow_item_type fdir_compose_ipv4_esp_inner_eth_vxlan[] = {
 	MCE_FLOW_ITEM_TYPE_ETH,	  MCE_FLOW_ITEM_TYPE_UDP,
 	MCE_FLOW_ITEM_TYPE_VXLAN, MCE_FLOW_ITEM_TYPE_ETH,
 	MCE_FLOW_ITEM_TYPE_IPV4,  MCE_FLOW_ITEM_TYPE_ESP,
@@ -228,15 +211,23 @@ static enum mce_flow_item_type fdir_compose_ipv4_esp_inner_eth_vxlan[] = {
 };
 
 /* IPV4-ESP inner GENEVE */
-static enum mce_flow_item_type fdir_compose_ipv4_esp_inner_eth_geneve[] = {
+enum mce_flow_item_type fdir_compose_ipv4_esp_inner_eth_geneve[] = {
 	MCE_FLOW_ITEM_TYPE_ETH,	   MCE_FLOW_ITEM_TYPE_UDP,
 	MCE_FLOW_ITEM_TYPE_GENEVE, MCE_FLOW_ITEM_TYPE_ETH,
 	MCE_FLOW_ITEM_TYPE_IPV4,   MCE_FLOW_ITEM_TYPE_ESP,
 	MCE_FLOW_ITEM_TYPE_END,
 };
 
+/* IPV4-ESP inner GTPU */
+enum mce_flow_item_type fdir_compose_ipv4_esp_inner_eth_gtpu[] = {
+	MCE_FLOW_ITEM_TYPE_ETH,	 MCE_FLOW_ITEM_TYPE_UDP,
+	MCE_FLOW_ITEM_TYPE_GTPU, MCE_FLOW_ITEM_TYPE_ETH,
+	MCE_FLOW_ITEM_TYPE_IPV4, MCE_FLOW_ITEM_TYPE_ESP,
+	MCE_FLOW_ITEM_TYPE_END,
+};
+
 /* IPV4-UDP-ESP inner VXLAN */
-static enum mce_flow_item_type fdir_compose_ipv4_udp_esp_inner_eth_vxlan[] = {
+enum mce_flow_item_type fdir_compose_ipv4_udp_esp_inner_eth_vxlan[] = {
 	MCE_FLOW_ITEM_TYPE_ETH,	  MCE_FLOW_ITEM_TYPE_UDP,
 	MCE_FLOW_ITEM_TYPE_VXLAN, MCE_FLOW_ITEM_TYPE_ETH,
 	MCE_FLOW_ITEM_TYPE_IPV4,  MCE_FLOW_ITEM_TYPE_UDP,
@@ -244,22 +235,30 @@ static enum mce_flow_item_type fdir_compose_ipv4_udp_esp_inner_eth_vxlan[] = {
 };
 
 /* IPV4-UDP-ESP inner GENEVE */
-static enum mce_flow_item_type fdir_compose_ipv4_udp_esp_inner_eth_geneve[] = {
+enum mce_flow_item_type fdir_compose_ipv4_udp_esp_inner_eth_geneve[] = {
 	MCE_FLOW_ITEM_TYPE_ETH,	   MCE_FLOW_ITEM_TYPE_UDP,
 	MCE_FLOW_ITEM_TYPE_GENEVE, MCE_FLOW_ITEM_TYPE_ETH,
 	MCE_FLOW_ITEM_TYPE_IPV4,   MCE_FLOW_ITEM_TYPE_UDP,
 	MCE_FLOW_ITEM_TYPE_ESP,	   MCE_FLOW_ITEM_TYPE_END,
 };
 
+/* IPV4-UDP-ESP inner GTPU */
+enum mce_flow_item_type fdir_compose_ipv4_udp_esp_inner_eth_gtpu[] = {
+	MCE_FLOW_ITEM_TYPE_ETH,	 MCE_FLOW_ITEM_TYPE_UDP,
+	MCE_FLOW_ITEM_TYPE_GTPU, MCE_FLOW_ITEM_TYPE_ETH,
+	MCE_FLOW_ITEM_TYPE_IPV4, MCE_FLOW_ITEM_TYPE_UDP,
+	MCE_FLOW_ITEM_TYPE_ESP,	 MCE_FLOW_ITEM_TYPE_END,
+};
+
 /* IPV4 inner VXLAN */
-static enum mce_flow_item_type fdir_compose_ipv4_inner_eth_vxlan[] = {
+enum mce_flow_item_type fdir_compose_ipv4_inner_eth_vxlan[] = {
 	MCE_FLOW_ITEM_TYPE_ETH,	  MCE_FLOW_ITEM_TYPE_UDP,
 	MCE_FLOW_ITEM_TYPE_VXLAN, MCE_FLOW_ITEM_TYPE_ETH,
 	MCE_FLOW_ITEM_TYPE_IPV4,  MCE_FLOW_ITEM_TYPE_END,
 };
 
 /* IPV4-FRAG inner VXLAN */
-static enum mce_flow_item_type fdir_compose_ipv4_frag_inner_eth_vxlan[] = {
+enum mce_flow_item_type fdir_compose_ipv4_frag_inner_eth_vxlan[] = {
 	MCE_FLOW_ITEM_TYPE_ETH,	  MCE_FLOW_ITEM_TYPE_UDP,
 	MCE_FLOW_ITEM_TYPE_VXLAN, MCE_FLOW_ITEM_TYPE_ETH,
 	MCE_FLOW_ITEM_TYPE_IPV4,  MCE_FLOW_ITEM_TYPE_IPV4_FRAG_EXT,
@@ -267,14 +266,14 @@ static enum mce_flow_item_type fdir_compose_ipv4_frag_inner_eth_vxlan[] = {
 };
 
 /* IPV4 inner GENEVE */
-static enum mce_flow_item_type fdir_compose_ipv4_inner_eth_geneve[] = {
+enum mce_flow_item_type fdir_compose_ipv4_inner_eth_geneve[] = {
 	MCE_FLOW_ITEM_TYPE_ETH,	   MCE_FLOW_ITEM_TYPE_UDP,
 	MCE_FLOW_ITEM_TYPE_GENEVE, MCE_FLOW_ITEM_TYPE_ETH,
 	MCE_FLOW_ITEM_TYPE_IPV4,   MCE_FLOW_ITEM_TYPE_END,
 };
 
 /* IPV4-FRAG inner GENEVE */
-static enum mce_flow_item_type fdir_compose_ipv4_frag_inner_eth_geneve[] = {
+enum mce_flow_item_type fdir_compose_ipv4_frag_inner_eth_geneve[] = {
 	MCE_FLOW_ITEM_TYPE_ETH,	   MCE_FLOW_ITEM_TYPE_UDP,
 	MCE_FLOW_ITEM_TYPE_GENEVE, MCE_FLOW_ITEM_TYPE_ETH,
 	MCE_FLOW_ITEM_TYPE_IPV4,   MCE_FLOW_ITEM_TYPE_IPV4_FRAG_EXT,
@@ -282,14 +281,14 @@ static enum mce_flow_item_type fdir_compose_ipv4_frag_inner_eth_geneve[] = {
 };
 
 /* IPV4 inner GTPU */
-static enum mce_flow_item_type fdir_compose_ipv4_inner_eth_gtpu[] = {
+enum mce_flow_item_type fdir_compose_ipv4_inner_eth_gtpu[] = {
 	MCE_FLOW_ITEM_TYPE_ETH,	 MCE_FLOW_ITEM_TYPE_UDP,
 	MCE_FLOW_ITEM_TYPE_GTPU, MCE_FLOW_ITEM_TYPE_ETH,
 	MCE_FLOW_ITEM_TYPE_IPV4, MCE_FLOW_ITEM_TYPE_END,
 };
 
 /* IPV4-FRAG inner GTPU */
-static enum mce_flow_item_type fdir_compose_ipv4_frag_inner_eth_gtpu[] = {
+enum mce_flow_item_type fdir_compose_ipv4_frag_inner_eth_gtpu[] = {
 	MCE_FLOW_ITEM_TYPE_ETH,	 MCE_FLOW_ITEM_TYPE_UDP,
 	MCE_FLOW_ITEM_TYPE_GTPU, MCE_FLOW_ITEM_TYPE_ETH,
 	MCE_FLOW_ITEM_TYPE_IPV4, MCE_FLOW_ITEM_TYPE_IPV4_FRAG_EXT,
@@ -297,14 +296,14 @@ static enum mce_flow_item_type fdir_compose_ipv4_frag_inner_eth_gtpu[] = {
 };
 
 /* IPV4-GTPU */
-static enum mce_flow_item_type fdir_compose_ipv4_gtpu[] = {
+enum mce_flow_item_type fdir_compose_ipv4_gtpu[] = {
 	MCE_FLOW_ITEM_TYPE_ETH, MCE_FLOW_ITEM_TYPE_IPV4,
 	MCE_FLOW_ITEM_TYPE_UDP, MCE_FLOW_ITEM_TYPE_GTPU,
 	MCE_FLOW_ITEM_TYPE_END,
 };
 
 /* ETH-GTPU */
-static enum mce_flow_item_type fdir_compose_eth_gtpu[] = {
+enum mce_flow_item_type fdir_compose_eth_gtpu[] = {
 	MCE_FLOW_ITEM_TYPE_ETH,
 	MCE_FLOW_ITEM_TYPE_UDP,
 	MCE_FLOW_ITEM_TYPE_GTPU,
@@ -312,21 +311,21 @@ static enum mce_flow_item_type fdir_compose_eth_gtpu[] = {
 };
 
 /* IPV6-GTPU */
-static enum mce_flow_item_type fdir_compose_ipv6_gtpu[] = {
+enum mce_flow_item_type fdir_compose_ipv6_gtpu[] = {
 	MCE_FLOW_ITEM_TYPE_ETH, MCE_FLOW_ITEM_TYPE_IPV6,
 	MCE_FLOW_ITEM_TYPE_UDP, MCE_FLOW_ITEM_TYPE_GTPU,
 	MCE_FLOW_ITEM_TYPE_END,
 };
 
 /* IPV4-GTPC */
-static enum mce_flow_item_type fdir_compose_ipv4_gtpc[] = {
+enum mce_flow_item_type fdir_compose_ipv4_gtpc[] = {
 	MCE_FLOW_ITEM_TYPE_ETH, MCE_FLOW_ITEM_TYPE_IPV4,
 	MCE_FLOW_ITEM_TYPE_UDP, MCE_FLOW_ITEM_TYPE_GTPC,
 	MCE_FLOW_ITEM_TYPE_END,
 };
 
 /* ETH-GTPC */
-static enum mce_flow_item_type fdir_compose_eth_gtpc[] = {
+enum mce_flow_item_type fdir_compose_eth_gtpc[] = {
 	MCE_FLOW_ITEM_TYPE_ETH,
 	MCE_FLOW_ITEM_TYPE_UDP,
 	MCE_FLOW_ITEM_TYPE_GTPC,
@@ -334,14 +333,14 @@ static enum mce_flow_item_type fdir_compose_eth_gtpc[] = {
 };
 
 /* IPV6 */
-static enum mce_flow_item_type fdir_compose_ipv6[] = {
+enum mce_flow_item_type fdir_compose_ipv6[] = {
 	MCE_FLOW_ITEM_TYPE_ETH,
 	MCE_FLOW_ITEM_TYPE_IPV6,
 	MCE_FLOW_ITEM_TYPE_END,
 };
 
 /* IPV6_FRAG */
-static enum mce_flow_item_type fdir_compose_ipv6_frag[] = {
+enum mce_flow_item_type fdir_compose_ipv6_frag[] = {
 	MCE_FLOW_ITEM_TYPE_ETH,
 	MCE_FLOW_ITEM_TYPE_IPV6,
 	MCE_FLOW_ITEM_TYPE_IPV6_FRAG_EXT,
@@ -349,7 +348,7 @@ static enum mce_flow_item_type fdir_compose_ipv6_frag[] = {
 };
 
 /* IPV6-TCP */
-static enum mce_flow_item_type fdir_compose_ipv6_tcp[] = {
+enum mce_flow_item_type fdir_compose_ipv6_tcp[] = {
 	MCE_FLOW_ITEM_TYPE_ETH,
 	MCE_FLOW_ITEM_TYPE_IPV6,
 	MCE_FLOW_ITEM_TYPE_TCP,
@@ -357,7 +356,7 @@ static enum mce_flow_item_type fdir_compose_ipv6_tcp[] = {
 };
 
 /* IPV6-UDP */
-static enum mce_flow_item_type fdir_compose_ipv6_udp[] = {
+enum mce_flow_item_type fdir_compose_ipv6_udp[] = {
 	MCE_FLOW_ITEM_TYPE_ETH,
 	MCE_FLOW_ITEM_TYPE_IPV6,
 	MCE_FLOW_ITEM_TYPE_UDP,
@@ -365,7 +364,7 @@ static enum mce_flow_item_type fdir_compose_ipv6_udp[] = {
 };
 
 /* IPV6-SCTP */
-static enum mce_flow_item_type fdir_compose_ipv6_sctp[] = {
+enum mce_flow_item_type fdir_compose_ipv6_sctp[] = {
 	MCE_FLOW_ITEM_TYPE_ETH,
 	MCE_FLOW_ITEM_TYPE_IPV6,
 	MCE_FLOW_ITEM_TYPE_SCTP,
@@ -373,7 +372,7 @@ static enum mce_flow_item_type fdir_compose_ipv6_sctp[] = {
 };
 
 /* IPV6-ESP */
-static enum mce_flow_item_type fdir_compose_ipv6_esp[] = {
+enum mce_flow_item_type fdir_compose_ipv6_esp[] = {
 	MCE_FLOW_ITEM_TYPE_ETH,
 	MCE_FLOW_ITEM_TYPE_IPV6,
 	MCE_FLOW_ITEM_TYPE_ESP,
@@ -381,28 +380,28 @@ static enum mce_flow_item_type fdir_compose_ipv6_esp[] = {
 };
 
 /* IPV6-UDP ESP */
-static enum mce_flow_item_type fdir_compose_ipv6_udp_esp[] = {
+enum mce_flow_item_type fdir_compose_ipv6_udp_esp[] = {
 	MCE_FLOW_ITEM_TYPE_ETH, MCE_FLOW_ITEM_TYPE_IPV6,
 	MCE_FLOW_ITEM_TYPE_UDP, MCE_FLOW_ITEM_TYPE_ESP,
 	MCE_FLOW_ITEM_TYPE_END,
 };
 
 /* IPV6-VXLAN */
-static enum mce_flow_item_type fdir_compose_ipv6_vxlan[] = {
+enum mce_flow_item_type fdir_compose_ipv6_vxlan[] = {
 	MCE_FLOW_ITEM_TYPE_ETH, MCE_FLOW_ITEM_TYPE_IPV6,
 	MCE_FLOW_ITEM_TYPE_UDP, MCE_FLOW_ITEM_TYPE_VXLAN,
 	MCE_FLOW_ITEM_TYPE_END,
 };
 
 /* IPV6-GENEVE */
-static enum mce_flow_item_type fdir_compose_ipv6_geneve[] = {
+enum mce_flow_item_type fdir_compose_ipv6_geneve[] = {
 	MCE_FLOW_ITEM_TYPE_ETH, MCE_FLOW_ITEM_TYPE_IPV6,
 	MCE_FLOW_ITEM_TYPE_UDP, MCE_FLOW_ITEM_TYPE_GENEVE,
 	MCE_FLOW_ITEM_TYPE_END,
 };
 
 /* IPV6-TCP inner VXLAN */
-static enum mce_flow_item_type fdir_compose_ipv6_tcp_inner_eth_vxlan[] = {
+enum mce_flow_item_type fdir_compose_ipv6_tcp_inner_eth_vxlan[] = {
 	MCE_FLOW_ITEM_TYPE_ETH,	  MCE_FLOW_ITEM_TYPE_UDP,
 	MCE_FLOW_ITEM_TYPE_VXLAN, MCE_FLOW_ITEM_TYPE_ETH,
 	MCE_FLOW_ITEM_TYPE_IPV6,  MCE_FLOW_ITEM_TYPE_TCP,
@@ -410,7 +409,7 @@ static enum mce_flow_item_type fdir_compose_ipv6_tcp_inner_eth_vxlan[] = {
 };
 
 /* IPV6-TCP inner GENEVE */
-static enum mce_flow_item_type fdir_compose_ipv6_tcp_inner_eth_geneve[] = {
+enum mce_flow_item_type fdir_compose_ipv6_tcp_inner_eth_geneve[] = {
 	MCE_FLOW_ITEM_TYPE_ETH,	   MCE_FLOW_ITEM_TYPE_UDP,
 	MCE_FLOW_ITEM_TYPE_GENEVE, MCE_FLOW_ITEM_TYPE_ETH,
 	MCE_FLOW_ITEM_TYPE_IPV6,   MCE_FLOW_ITEM_TYPE_TCP,
@@ -418,7 +417,7 @@ static enum mce_flow_item_type fdir_compose_ipv6_tcp_inner_eth_geneve[] = {
 };
 
 /* IPV6-TCP inner GTPU */
-static enum mce_flow_item_type fdir_compose_ipv6_tcp_inner_eth_gtpu[] = {
+enum mce_flow_item_type fdir_compose_ipv6_tcp_inner_eth_gtpu[] = {
 	MCE_FLOW_ITEM_TYPE_ETH,	 MCE_FLOW_ITEM_TYPE_UDP,
 	MCE_FLOW_ITEM_TYPE_GTPU, MCE_FLOW_ITEM_TYPE_ETH,
 	MCE_FLOW_ITEM_TYPE_IPV6, MCE_FLOW_ITEM_TYPE_TCP,
@@ -426,7 +425,7 @@ static enum mce_flow_item_type fdir_compose_ipv6_tcp_inner_eth_gtpu[] = {
 };
 
 /* IPV6-UDP inner VXLAN */
-static enum mce_flow_item_type fdir_compose_ipv6_udp_inner_eth_vxlan[] = {
+enum mce_flow_item_type fdir_compose_ipv6_udp_inner_eth_vxlan[] = {
 	MCE_FLOW_ITEM_TYPE_ETH,	  MCE_FLOW_ITEM_TYPE_UDP,
 	MCE_FLOW_ITEM_TYPE_VXLAN, MCE_FLOW_ITEM_TYPE_ETH,
 	MCE_FLOW_ITEM_TYPE_IPV6,  MCE_FLOW_ITEM_TYPE_UDP,
@@ -434,7 +433,7 @@ static enum mce_flow_item_type fdir_compose_ipv6_udp_inner_eth_vxlan[] = {
 };
 
 /* IPV6-UDP inner GENEVE */
-static enum mce_flow_item_type fdir_compose_ipv6_udp_inner_eth_geneve[] = {
+enum mce_flow_item_type fdir_compose_ipv6_udp_inner_eth_geneve[] = {
 	MCE_FLOW_ITEM_TYPE_ETH,	   MCE_FLOW_ITEM_TYPE_UDP,
 	MCE_FLOW_ITEM_TYPE_GENEVE, MCE_FLOW_ITEM_TYPE_ETH,
 	MCE_FLOW_ITEM_TYPE_IPV6,   MCE_FLOW_ITEM_TYPE_UDP,
@@ -442,7 +441,7 @@ static enum mce_flow_item_type fdir_compose_ipv6_udp_inner_eth_geneve[] = {
 };
 
 /* IPV6-UDP inner GTPU */
-static enum mce_flow_item_type fdir_compose_ipv6_udp_inner_eth_gtpu[] = {
+enum mce_flow_item_type fdir_compose_ipv6_udp_inner_eth_gtpu[] = {
 	MCE_FLOW_ITEM_TYPE_ETH,	 MCE_FLOW_ITEM_TYPE_UDP,
 	MCE_FLOW_ITEM_TYPE_GTPU, MCE_FLOW_ITEM_TYPE_ETH,
 	MCE_FLOW_ITEM_TYPE_IPV6, MCE_FLOW_ITEM_TYPE_UDP,
@@ -450,7 +449,7 @@ static enum mce_flow_item_type fdir_compose_ipv6_udp_inner_eth_gtpu[] = {
 };
 
 /* IPV6-SCTP inner VXLAN */
-static enum mce_flow_item_type fdir_compose_ipv6_sctp_inner_eth_vxlan[] = {
+enum mce_flow_item_type fdir_compose_ipv6_sctp_inner_eth_vxlan[] = {
 	MCE_FLOW_ITEM_TYPE_ETH,	  MCE_FLOW_ITEM_TYPE_UDP,
 	MCE_FLOW_ITEM_TYPE_VXLAN, MCE_FLOW_ITEM_TYPE_ETH,
 	MCE_FLOW_ITEM_TYPE_IPV6,  MCE_FLOW_ITEM_TYPE_SCTP,
@@ -458,7 +457,7 @@ static enum mce_flow_item_type fdir_compose_ipv6_sctp_inner_eth_vxlan[] = {
 };
 
 /* IPV6-SCTP inner GENEVE */
-static enum mce_flow_item_type fdir_compose_ipv6_sctp_inner_eth_geneve[] = {
+enum mce_flow_item_type fdir_compose_ipv6_sctp_inner_eth_geneve[] = {
 	MCE_FLOW_ITEM_TYPE_ETH,	   MCE_FLOW_ITEM_TYPE_UDP,
 	MCE_FLOW_ITEM_TYPE_GENEVE, MCE_FLOW_ITEM_TYPE_ETH,
 	MCE_FLOW_ITEM_TYPE_IPV6,   MCE_FLOW_ITEM_TYPE_SCTP,
@@ -466,7 +465,7 @@ static enum mce_flow_item_type fdir_compose_ipv6_sctp_inner_eth_geneve[] = {
 };
 
 /* IPV6-SCTP inner GTPU */
-static enum mce_flow_item_type fdir_compose_ipv6_sctp_inner_eth_gtpu[] = {
+enum mce_flow_item_type fdir_compose_ipv6_sctp_inner_eth_gtpu[] = {
 	MCE_FLOW_ITEM_TYPE_ETH,	 MCE_FLOW_ITEM_TYPE_UDP,
 	MCE_FLOW_ITEM_TYPE_GTPU, MCE_FLOW_ITEM_TYPE_ETH,
 	MCE_FLOW_ITEM_TYPE_IPV6, MCE_FLOW_ITEM_TYPE_SCTP,
@@ -474,7 +473,7 @@ static enum mce_flow_item_type fdir_compose_ipv6_sctp_inner_eth_gtpu[] = {
 };
 
 /* IPV6-ESP inner VXLAN */
-static enum mce_flow_item_type fdir_compose_ipv6_esp_inner_eth_vxlan[] = {
+enum mce_flow_item_type fdir_compose_ipv6_esp_inner_eth_vxlan[] = {
 	MCE_FLOW_ITEM_TYPE_ETH,	  MCE_FLOW_ITEM_TYPE_UDP,
 	MCE_FLOW_ITEM_TYPE_VXLAN, MCE_FLOW_ITEM_TYPE_ETH,
 	MCE_FLOW_ITEM_TYPE_IPV6,  MCE_FLOW_ITEM_TYPE_ESP,
@@ -482,15 +481,23 @@ static enum mce_flow_item_type fdir_compose_ipv6_esp_inner_eth_vxlan[] = {
 };
 
 /* IPV6-ESP inner GENEVE */
-static enum mce_flow_item_type fdir_compose_ipv6_esp_inner_eth_geneve[] = {
+enum mce_flow_item_type fdir_compose_ipv6_esp_inner_eth_geneve[] = {
 	MCE_FLOW_ITEM_TYPE_ETH,	   MCE_FLOW_ITEM_TYPE_UDP,
 	MCE_FLOW_ITEM_TYPE_GENEVE, MCE_FLOW_ITEM_TYPE_ETH,
 	MCE_FLOW_ITEM_TYPE_IPV6,   MCE_FLOW_ITEM_TYPE_ESP,
 	MCE_FLOW_ITEM_TYPE_END,
 };
 
+/* IPV6-ESP inner GTPU */
+enum mce_flow_item_type fdir_compose_ipv6_esp_inner_eth_gtpu[] = {
+	MCE_FLOW_ITEM_TYPE_ETH,	 MCE_FLOW_ITEM_TYPE_UDP,
+	MCE_FLOW_ITEM_TYPE_GTPU, MCE_FLOW_ITEM_TYPE_ETH,
+	MCE_FLOW_ITEM_TYPE_IPV6, MCE_FLOW_ITEM_TYPE_ESP,
+	MCE_FLOW_ITEM_TYPE_END,
+};
+
 /* IPV6-UDP-ESP inner VXLAN */
-static enum mce_flow_item_type fdir_compose_ipv6_udp_esp_inner_eth_vxlan[] = {
+enum mce_flow_item_type fdir_compose_ipv6_udp_esp_inner_eth_vxlan[] = {
 	MCE_FLOW_ITEM_TYPE_ETH,	  MCE_FLOW_ITEM_TYPE_UDP,
 	MCE_FLOW_ITEM_TYPE_VXLAN, MCE_FLOW_ITEM_TYPE_ETH,
 	MCE_FLOW_ITEM_TYPE_IPV6,  MCE_FLOW_ITEM_TYPE_UDP,
@@ -498,22 +505,30 @@ static enum mce_flow_item_type fdir_compose_ipv6_udp_esp_inner_eth_vxlan[] = {
 };
 
 /* IPV6-UDP-ESP inner GENEVE */
-static enum mce_flow_item_type fdir_compose_ipv6_udp_esp_inner_eth_geneve[] = {
+enum mce_flow_item_type fdir_compose_ipv6_udp_esp_inner_eth_geneve[] = {
 	MCE_FLOW_ITEM_TYPE_ETH,	   MCE_FLOW_ITEM_TYPE_UDP,
 	MCE_FLOW_ITEM_TYPE_GENEVE, MCE_FLOW_ITEM_TYPE_ETH,
 	MCE_FLOW_ITEM_TYPE_IPV6,   MCE_FLOW_ITEM_TYPE_UDP,
 	MCE_FLOW_ITEM_TYPE_ESP,	   MCE_FLOW_ITEM_TYPE_END,
 };
 
+/* IPV6-UDP-ESP inner GTPU */
+enum mce_flow_item_type fdir_compose_ipv6_udp_esp_inner_eth_gtpu[] = {
+	MCE_FLOW_ITEM_TYPE_ETH,	 MCE_FLOW_ITEM_TYPE_UDP,
+	MCE_FLOW_ITEM_TYPE_GTPU, MCE_FLOW_ITEM_TYPE_ETH,
+	MCE_FLOW_ITEM_TYPE_IPV6, MCE_FLOW_ITEM_TYPE_UDP,
+	MCE_FLOW_ITEM_TYPE_ESP,	 MCE_FLOW_ITEM_TYPE_END,
+};
+
 /* inner IPV6-VXLAN */
-static enum mce_flow_item_type fdir_compose_ipv6_inner_eth_vxlan[] = {
+enum mce_flow_item_type fdir_compose_ipv6_inner_eth_vxlan[] = {
 	MCE_FLOW_ITEM_TYPE_ETH,	  MCE_FLOW_ITEM_TYPE_UDP,
 	MCE_FLOW_ITEM_TYPE_VXLAN, MCE_FLOW_ITEM_TYPE_ETH,
 	MCE_FLOW_ITEM_TYPE_IPV6,  MCE_FLOW_ITEM_TYPE_END,
 };
 
 /* inner IPV6-VXLAN frag*/
-static enum mce_flow_item_type fdir_compose_ipv6_frag_inner_eth_vxlan[] = {
+enum mce_flow_item_type fdir_compose_ipv6_frag_inner_eth_vxlan[] = {
 	MCE_FLOW_ITEM_TYPE_ETH,	  MCE_FLOW_ITEM_TYPE_UDP,
 	MCE_FLOW_ITEM_TYPE_VXLAN, MCE_FLOW_ITEM_TYPE_ETH,
 	MCE_FLOW_ITEM_TYPE_IPV6,  MCE_FLOW_ITEM_TYPE_IPV6_FRAG_EXT,
@@ -521,14 +536,14 @@ static enum mce_flow_item_type fdir_compose_ipv6_frag_inner_eth_vxlan[] = {
 };
 
 /* inner IPV6-GENEVE */
-static enum mce_flow_item_type fdir_compose_ipv6_inner_eth_geneve[] = {
+enum mce_flow_item_type fdir_compose_ipv6_inner_eth_geneve[] = {
 	MCE_FLOW_ITEM_TYPE_ETH,	   MCE_FLOW_ITEM_TYPE_UDP,
 	MCE_FLOW_ITEM_TYPE_GENEVE, MCE_FLOW_ITEM_TYPE_ETH,
 	MCE_FLOW_ITEM_TYPE_IPV6,   MCE_FLOW_ITEM_TYPE_END,
 };
 
 /* inner IPV6-GENEVE frag */
-static enum mce_flow_item_type fdir_compose_ipv6_frag_inner_eth_geneve[] = {
+enum mce_flow_item_type fdir_compose_ipv6_frag_inner_eth_geneve[] = {
 	MCE_FLOW_ITEM_TYPE_ETH,	   MCE_FLOW_ITEM_TYPE_UDP,
 	MCE_FLOW_ITEM_TYPE_GENEVE, MCE_FLOW_ITEM_TYPE_ETH,
 	MCE_FLOW_ITEM_TYPE_IPV6,   MCE_FLOW_ITEM_TYPE_IPV6_FRAG_EXT,
@@ -536,14 +551,14 @@ static enum mce_flow_item_type fdir_compose_ipv6_frag_inner_eth_geneve[] = {
 };
 
 /* inner IPV6-GTPU */
-static enum mce_flow_item_type fdir_compose_ipv6_inner_eth_gtpu[] = {
+enum mce_flow_item_type fdir_compose_ipv6_inner_eth_gtpu[] = {
 	MCE_FLOW_ITEM_TYPE_ETH,	 MCE_FLOW_ITEM_TYPE_UDP,
 	MCE_FLOW_ITEM_TYPE_GTPU, MCE_FLOW_ITEM_TYPE_ETH,
 	MCE_FLOW_ITEM_TYPE_IPV6, MCE_FLOW_ITEM_TYPE_END,
 };
 
 /* inner IPV6-GTPU frag */
-static enum mce_flow_item_type fdir_compose_ipv6_frag_inner_eth_gtpu[] = {
+enum mce_flow_item_type fdir_compose_ipv6_frag_inner_eth_gtpu[] = {
 	MCE_FLOW_ITEM_TYPE_ETH,	 MCE_FLOW_ITEM_TYPE_UDP,
 	MCE_FLOW_ITEM_TYPE_GTPU, MCE_FLOW_ITEM_TYPE_ETH,
 	MCE_FLOW_ITEM_TYPE_IPV6, MCE_FLOW_ITEM_TYPE_IPV6_FRAG_EXT,
@@ -551,7 +566,7 @@ static enum mce_flow_item_type fdir_compose_ipv6_frag_inner_eth_gtpu[] = {
 };
 
 /* IPV6-GTPC */
-static enum mce_flow_item_type fdir_compose_ipv6_gtpc[] = {
+enum mce_flow_item_type fdir_compose_ipv6_gtpc[] = {
 	MCE_FLOW_ITEM_TYPE_ETH, MCE_FLOW_ITEM_TYPE_IPV6,
 	MCE_FLOW_ITEM_TYPE_UDP, MCE_FLOW_ITEM_TYPE_GTPC,
 	MCE_FLOW_ITEM_TYPE_END,
@@ -885,9 +900,9 @@ mce_meta_to_fdir_rule(struct mce_hw *hw,
 		      struct mce_fdir_handle *handle, u16 meta_num,
 			bool is_ipv6, bool is_tunnel)
 {
-	struct mce_fdir_filter *filter = NULL;
 	union mce_fdir_pattern *lkup_pattern;
 	struct mce_lkup_meta *meta;
+	struct mce_fdir_filter *filter = NULL;
 	int i = 0;
 
 	filter = kzalloc(sizeof(*filter), GFP_KERNEL);
@@ -909,6 +924,8 @@ mce_meta_to_fdir_rule(struct mce_hw *hw,
 				meta->hdr.ipv4_meta.src_addr;
 			lkup_pattern->formatted.dst_addr[0] =
 				meta->hdr.ipv4_meta.dst_addr;
+			lkup_pattern->formatted.protocol =
+				meta->hdr.ipv4_meta.protocol;
 			lkup_pattern->formatted.protocol =
 				meta->hdr.ipv4_meta.protocol;
 			lkup_pattern->formatted.ip_tos =
@@ -1049,8 +1066,8 @@ static u64 mce_fdir_hl_cal_key(struct mce_fdir_handle *handle,
 			       union mce_fdir_pattern *lkup_pattern)
 {
 	int size = sizeof(union mce_fdir_pattern), i;
-	u8 *pdata = (u8 *)lkup_pattern;
 	u64 cal_key = 0;
+	u8 *pdata = (u8 *)lkup_pattern;
 
 	for (i = 0; i < size; i++)
 		cal_key += pdata[i];
@@ -1127,6 +1144,9 @@ static int mce_get_valid_entry_loc(struct mce_fdir_handle *handle,
 		}
 	}
 
+	// if (find_loc)
+	//	 pr_info("debug:%s get loc:%d\n", __func__, *loc);
+
 	if (!find_loc)
 		return -ENOMEM;
 	return 0;
@@ -1173,17 +1193,14 @@ static void __shift_bits_right(u16 *array, int len, int shift)
 	u16 array_out[128];
 	int i;
 
-	shift %= 16;
-	if (!shift || !len)
-		return;
-
-	memset(array_out, 0, sizeof(array_out));
-	for (i = 0; i < len - 1; i++) {
+	shift = shift % 16;
+	memset(array_out, 0, len);
+	for (i = 0; i < len; i++) {
 		array_out[i] = array[i] >> shift;
-		array_out[i] |= array[i + 1] << (16 - shift);
+		if (array[i + 1] & 0x001)
+			array_out[i] |= BIT(15);
 	}
-	array_out[len - 1] = array[len - 1] >> shift;
-	memcpy(array, array_out, len * sizeof(*array));
+	memcpy(array, array_out, len * 2);
 }
 
 static void mce_hash_data_encode(struct mce_hw_rule_inset *hw_inset,
@@ -1216,9 +1233,9 @@ static u32 mce_inset_compute_hash(struct mce_fdir_handle *handle,
 	union mce_ext_seg ext_seg;
 	u32 hash_result = 0;
 	u16 first_seg = 0;
-	u16 i = 0, j = 0;
 	u16 end_seg = 0;
 	u16 *ext = NULL;
+	u16 i = 0, j = 0;
 	u16 loc;
 
 	memset(&fdir_key, 0, sizeof(fdir_key));
@@ -1235,6 +1252,34 @@ static u32 mce_inset_compute_hash(struct mce_fdir_handle *handle,
 		hash_data.word_stream[20] = vport_id << 6 | profile_id;
 		hash_data.word_stream[20] |= hw_inset->keys.tun_type << 13;
 	}
+#define __DEBUG_FD_HASH__ (0)
+#if __DEBUG_FD_HASH__
+	{
+		u32 *p_ext_key = (u32 *)&hw_inset->keys.inset_ex;
+		u32 *p_key = (u32 *)&hw_inset->keys.inset;
+
+		pr_info("hash_data 0x%.2x\n", p_key[0]);
+		pr_info("hash_data 0x%.2x\n", p_key[1]);
+		pr_info("hash_data 0x%.2x\n", p_key[2]);
+		pr_info("hash_data 0x%.2x\n", p_key[3]);
+		pr_info("hash_data 0x%.2x\n", p_ext_key[0]);
+		pr_info("hash_data 0x%.2x\n", p_ext_key[1]);
+		pr_info("hash_data 0x%.2x\n", p_ext_key[2]);
+		pr_info("hash_data 0x%.2x\n", p_ext_key[3]);
+		pr_info("hash_data 0x%.2x\n", p_ext_key[4]);
+		pr_info("hash_data 0x%.2x\n", p_ext_key[5]);
+	}
+	pr_info("profile_id 0x%.2x tun_type:0x%x vport:0x%x\n",
+		hash_data.rev, hw_inset->keys.tun_type, vport_id);
+#endif
+
+#define __DEBUG_FD_HASH_OTHER__ (0)
+#if __DEBUG_FD_HASH_OTHER__
+	for (i = 0; i < 21; i++)
+		pr_info("0x%.4x ", hash_data.word_stream[20 - i]);
+	pr_info("\n");
+#endif
+
 	first_seg = (hash_data.word_stream[20]) & GENMASK(15, 1);
 	end_seg = (hash_data.word_stream[0] & GENMASK(14, 0));
 	for (i = 0; i < 21; i++)
@@ -1242,6 +1287,12 @@ static u32 mce_inset_compute_hash(struct mce_fdir_handle *handle,
 	ext_seg.word_stream[0] = first_seg;
 	ext_seg.word_stream[22] = end_seg;
 	__shift_bits_right((u16 *)&ext_seg, sizeof(ext_seg) / 2, 1);
+
+#if __DEBUG_FD_HASH_OTHER__
+	for (i = 0; i < 23; i++)
+		pr_info("%.4x ", ext_seg.word_stream[22 - i]);
+	pr_info("\n");
+#endif
 
 	for (i = 0; i <= 350; i++) {
 		ext = (u16 *)&ext_seg;
@@ -1251,6 +1302,33 @@ static u32 mce_inset_compute_hash(struct mce_fdir_handle *handle,
 			hash_result ^= ext[0];
 		__shift_bits_right((u16 *)&ext_seg, sizeof(ext_seg) / 2,
 				   1);
+#if __DEBUG_FD_HASH_OTHER__
+		pr_info("0x%.4x", ext[22]);
+		pr_info(" %.4x", ext[21]);
+		pr_info(" %.4x", ext[20]);
+		pr_info(" %.4x", ext[19]);
+		pr_info(" %.4x", ext[18]);
+		pr_info(" %.4x", ext[17]);
+		pr_info(" %.4x", ext[16]);
+		pr_info(" %.4x", ext[15]);
+		pr_info(" %.4x", ext[14]);
+		pr_info(" %.4x", ext[13]);
+		pr_info(" %.4x", ext[12]);
+		pr_info(" %.4x", ext[11]);
+		pr_info(" %.4x", ext[10]);
+		pr_info(" %.4x", ext[9]);
+		pr_info(" %.4x", ext[8]);
+		pr_info(" %.4x", ext[7]);
+		pr_info(" %.4x", ext[6]);
+		pr_info(" %.4x", ext[5]);
+		pr_info(" %.4x", ext[4]);
+		pr_info(" %.4x", ext[3]);
+		pr_info(" %.4x", ext[2]);
+		pr_info(" %.4x", ext[1]);
+		pr_info(" %.4x", ext[0]);
+		pr_info("\n");
+		pr_info("hash_result 0x%.2x\n", hash_result);
+#endif
 	}
 
 	fd_logd(LOG_FDIR_INFO, "fdir:mode:%d hash_result:0x%x\n", handle->mode,
@@ -1300,7 +1378,7 @@ mce_fdir_find_insert_node(struct mce_fdir_hash_entry *hash_entry,
 	struct mce_fdir_node *it, *tmp = NULL;
 	u8 bit_num = 0;
 
-	list_for_each_entry_safe(it, tmp, &hash_entry->node_entries,
+	list_for_each_entry_safe(it, tmp, &hash_entry->node_entrys,
 				 entry) {
 		bit_num = __user_popcount(it->node_info.bit_used);
 		if (bit_num < max_entry)
@@ -1313,9 +1391,9 @@ static void mce_fdir_exact_encap_node(struct mce_fdir_filter *filter,
 				      struct mce_fdir_node *node,
 					bool new_node)
 {
-	union mce_exact_atr_input *input = &node->exact_meta;
-	struct mce_hw_rule_inset *inset = &filter->hw_inset;
 	struct mce_node_info *node_info = &node->node_info;
+	struct mce_hw_rule_inset *inset = &filter->hw_inset;
+	union mce_exact_atr_input *input = &node->exact_meta;
 	int i = 0;
 
 	if (new_node) {
@@ -1338,7 +1416,6 @@ static void mce_fdir_exact_encap_node(struct mce_fdir_filter *filter,
 			input->v4.entry[i].port = inset->port;
 			input->v4.entry[i].inset = inset->keys.inset;
 			input->v4.entry[i].e_vld = 1;
-			input->v4.end = 1;
 			input->v4.next_fd_ptr = 0xfff;
 		}
 		node_info->key[0].hw_inset = filter->hw_inset.keys;
@@ -1363,7 +1440,8 @@ static void mce_fdir_exact_encap_node(struct mce_fdir_filter *filter,
 				input->v4.entry[i].inset =
 					inset->keys.inset;
 
-				node_info->key[i].hw_inset = inset->keys;
+				node_info->key[i].hw_inset.inset =
+					inset->keys.inset;
 				node_info->bit_used |= BIT(i);
 				node_info->key[i].used = 1;
 				break;
@@ -1380,18 +1458,19 @@ static int mce_fdir_exact_insert_entry(struct mce_pf *pf,
 					 int vport,
 					 struct mce_fdir_filter *filter)
 {
+	struct mce_hw *hw = &pf->hw;
 	struct mce_fdir_node *node = NULL, *first_node;
 	struct mce_fdir_hash_entry *hash_node;
 	struct mce_fdir_node *cur = NULL;
 	bool is_ipv6 = filter->is_ipv6;
-	struct mce_hw *hw = &pf->hw;
 	u16 first_bit = 0;
 
 	hash_node = mce_fdir_find_hash_entry(handle, filter->fdirhash,
 					     filter->is_ipv6);
 	if (hash_node) {
 		if (!is_ipv6)
-			cur = mce_fdir_find_insert_node(hash_node, MCE_EXACT_NODE_MAX_ENTRY);
+			cur = mce_fdir_find_insert_node(hash_node,
+							MCE_EXACT_NODE_MAX_ENTRY);
 		if (!cur) {
 			if (mce_get_valid_entry_loc(handle, &filter->loc))
 				return -EBUSY;
@@ -1400,7 +1479,7 @@ static int mce_fdir_exact_insert_entry(struct mce_pf *pf,
 			if (!node)
 				return -ENOMEM;
 
-			first_node = list_last_entry(&hash_node->node_entries,
+			first_node = list_last_entry(&hash_node->node_entrys,
 						     struct mce_fdir_node, entry);
 			first_bit = first_node->loc;
 			if (is_ipv6) {
@@ -1416,9 +1495,10 @@ static int mce_fdir_exact_insert_entry(struct mce_pf *pf,
 			hw->ops->fd_update_entry_table(hw, first_bit,
 				first_node->exact_meta.dword_stream);
 			filter->hash_child = 1;
+			hash_node->nb_child++;
 			mce_fdir_exact_encap_node(filter, node, 1);
 			list_add_tail(&node->entry,
-				      &hash_node->node_entries);
+				      &hash_node->node_entrys);
 			mce_set_fdir_entry_bit(handle, filter->loc);
 		} else {
 			filter->loc = cur->loc;
@@ -1426,6 +1506,7 @@ static int mce_fdir_exact_insert_entry(struct mce_pf *pf,
 			mce_fdir_exact_encap_node(filter, node, 0);
 		}
 		filter->hash_child = 1;
+		hash_node->nb_child++;
 	} else {
 		if (mce_get_valid_entry_loc(handle, &filter->loc))
 			return -EBUSY;
@@ -1442,8 +1523,8 @@ static int mce_fdir_exact_insert_entry(struct mce_pf *pf,
 		mce_fdir_add_hash_entry(handle, hash_node, is_ipv6);
 		mce_fdir_exact_encap_node(filter, node, 1);
 		mce_set_fdir_entry_bit(handle, filter->loc);
-		INIT_LIST_HEAD(&hash_node->node_entries);
-		list_add_tail(&node->entry, &hash_node->node_entries);
+		INIT_LIST_HEAD(&hash_node->node_entrys);
+		list_add_tail(&node->entry, &hash_node->node_entrys);
 	}
 	return 0;
 }
@@ -1452,10 +1533,10 @@ static void mce_fdir_sign_encap_node(struct mce_fdir_filter *filter,
 				     struct mce_fdir_node *node,
 				       bool new_node)
 {
-	struct mce_hw_rule_inset *inset = &filter->hw_inset;
 	struct mce_node_info *node_info = &node->node_info;
+	struct mce_hw_rule_inset *inset = &filter->hw_inset;
 	union mce_sign_atr_input *input = &node->sign_meta;
-	u8 *sign_hash = (u8 *)&filter->signhash;
+	u8 *sign_hash = (uint8_t *)&filter->signhash;
 	int i = 0;
 
 	if (new_node) {
@@ -1507,15 +1588,16 @@ static int mce_fdir_sign_insert_entry(struct mce_pf *pf,
 				      struct mce_fdir_filter *filter)
 {
 	struct mce_fdir_node *node = NULL, *first_node;
-	struct mce_fdir_hash_entry *hash_node;
 	struct mce_hw *hw = &pf->hw;
+	struct mce_fdir_hash_entry *hash_node;
 	struct mce_fdir_node *cur;
 	u16 first_bit = 0;
 
 	hash_node = mce_fdir_find_hash_entry(handle, filter->fdirhash,
 					     filter->is_ipv6);
 	if (hash_node) {
-		cur = mce_fdir_find_insert_node(hash_node, MCE_SIGN_NODE_MAX_ENTRY);
+		cur = mce_fdir_find_insert_node(hash_node,
+						MCE_SIGN_NODE_MAX_ENTRY);
 		if (!cur) {
 			/* add a new node */
 			/* edit last node to the new node and last noed end = 0 */
@@ -1525,22 +1607,22 @@ static int mce_fdir_sign_insert_entry(struct mce_pf *pf,
 			node = kzalloc(sizeof(*node), GFP_KERNEL);
 			if (!node)
 				return -ENOMEM;
-			first_node = list_last_entry(&hash_node->node_entries,
+			first_node = list_last_entry(&hash_node->node_entrys,
 						     struct mce_fdir_node, entry);
 			first_bit = first_node->loc;
 			first_node->sign_meta.next_fd_ptr = filter->loc;
-			first_node->sign_meta.end = 0;
+			first_node->sign_meta.end = 1;
 			/* edit node filter->entry */
 			hw->ops->fd_update_entry_table(hw, first_bit,
 				first_node->sign_meta.dword_stream);
 			node->is_ipv6 = filter->is_ipv6;
 			mce_fdir_sign_encap_node(filter, node, 1);
 			list_add_tail(&node->entry,
-				      &hash_node->node_entries);
+				      &hash_node->node_entrys);
 			mce_set_fdir_entry_bit(handle, filter->loc);
 		} else {
 			/* a node can insert a entry */
-			/* redirect filter->mce_fdir[0]
+			/* redit filter->mce_fdir[0]
 			 * add new entry to the node entry
 			 */
 			filter->loc = cur->loc;
@@ -1548,6 +1630,7 @@ static int mce_fdir_sign_insert_entry(struct mce_pf *pf,
 			mce_fdir_sign_encap_node(filter, node, 0);
 		}
 		filter->hash_child = 1;
+		hash_node->nb_child++;
 	} else {
 		if (mce_get_valid_entry_loc(handle, &filter->loc))
 			return -EBUSY;
@@ -1565,8 +1648,8 @@ static int mce_fdir_sign_insert_entry(struct mce_pf *pf,
 					filter->is_ipv6);
 		mce_fdir_sign_encap_node(filter, node, 1);
 		mce_set_fdir_entry_bit(handle, filter->loc);
-		INIT_LIST_HEAD(&hash_node->node_entries);
-		list_add_tail(&node->entry, &hash_node->node_entries);
+		INIT_LIST_HEAD(&hash_node->node_entrys);
+		list_add_tail(&node->entry, &hash_node->node_entrys);
 	}
 	return 0;
 }
@@ -1671,14 +1754,15 @@ static int mce_fdir_flow_create(struct mce_pf *pf, void *p_filter,
 {
 	struct mce_fdir_filter *filter = (struct mce_fdir_filter *)p_filter;
 	struct mce_fdir_handle *handle = NULL;
-	struct mce_hw_profile *profile = NULL;
+	struct mce_flow_engine_module *flow_engine;
 	struct mce_fdir_filter *find = NULL;
+	struct mce_hw_profile *profile = NULL;
+	u32 field_mask_options = 0;
 	struct mce_hw *hw = &pf->hw;
-	u64 field_mask_options = 0;
-	bool new_profile = false;
 	int ret = 0;
-	u16 prof_id;
+	bool new_profile = false;
 
+	flow_engine = pf->flow_engine[MCE_FLOW_FDIR];
 	handle = (struct mce_fdir_handle *)mce_get_engine_handle(pf, MCE_FLOW_FDIR);
 	filter->lkup_pattern.formatted.tun_type = fltr->tunnel_sw_type;
 	filter->key = mce_fdir_hl_cal_key(handle, &filter->lkup_pattern);
@@ -1727,8 +1811,8 @@ static int mce_fdir_flow_create(struct mce_pf *pf, void *p_filter,
 		/* need to check bitmask rule is conflict with file_mask rule */
 		kfree(filter);
 		dev_err(hw->dev,
-			"fdir profile field_bitmask is enable will conflict"
-			" whit field mask so don't allow user set it");
+			"fdir profile field_bitmask is enable will conflict\n"
+			"whit field mask so don't allow user set it\n");
 		return -EINVAL;
 	}
 
@@ -1751,8 +1835,8 @@ static int mce_fdir_flow_create(struct mce_pf *pf, void *p_filter,
 			kfree(filter->mask_info);
 			kfree(filter);
 			dev_err(hw->dev,
-				"fdir filter field_mask is conflict with "
-				"old profile it is all mask!\n");
+				"fdir filter field_mask is conflict with old profile\n"
+				"it is all mask!\n");
 			return -EINVAL;
 		}
 		field_mask_options =
@@ -1771,7 +1855,7 @@ static int mce_fdir_flow_create(struct mce_pf *pf, void *p_filter,
 			return -EINVAL;
 		}
 		hw->ops->fd_profile_field_bitmask_update(hw, profile->profile_id,
-								field_mask_options);
+						      field_mask_options);
 		profile->mask_info = filter->mask_info;
 		profile->bitmask_options = field_mask_options;
 	}
@@ -1789,7 +1873,7 @@ no_mask_handle:
 		filter->signhash = mce_inset_compute_hash(handle, &filter->hw_inset,
 							  filter->profile_id,
 							  /*vport->attr.vport_id*/ 0,
-							  MCE_ATR_SIGNATURE_HASH_KEY);
+			MCE_ATR_SIGNATURE_HASH_KEY);
 		filter->signhash &= MCE_SIGN_HASH_VALID_BIT;
 	}
 	ret = mce_fdir_insert_entry(pf, handle, /*vport*/ 0, filter);
@@ -1800,10 +1884,10 @@ no_mask_handle:
 	profile->ref_cnt++;
 	if (filter->mask_info)
 		filter->mask_info->ref_cnt++;
-	mce_fdir_update_usage(handle, filter, fltr, true);
 	return 0;
 mat_res_out_range:
-	prof_id = filter->profile_id;
+{
+	u16 prof_id = filter->profile_id;
 
 	if (filter->mask_info) {
 		kfree(filter->mask_info->field_bitmask);
@@ -1818,10 +1902,12 @@ mat_res_out_range:
 	return -1;
 }
 
+}
+
 static int mce_fdir_flow_engine_init(struct mce_pf *pf, void **handle)
 {
-	struct mce_fdir_handle *fdir_handle;
 	struct mce_hw *hw = &pf->hw;
+	struct mce_fdir_handle *fdir_handle;
 
 	fdir_handle =
 		kzalloc(sizeof(struct mce_fdir_handle), GFP_KERNEL);
@@ -1852,13 +1938,13 @@ static int mce_fdir_flow_engine_init(struct mce_pf *pf, void **handle)
 static void mce_fdir_flow_engine_deinit(struct mce_pf *pf,
 					enum mce_flow_module module)
 {
-	struct mce_fdir_hash_entry *hash_node, *hash_tmp;
-	struct mce_fdir_node *node, *node_tmp;
 	struct mce_fdir_handle *handle;
 	struct mce_fdir_filter *filter;
+	struct mce_fdir_hash_entry *hash_node, *hash_tmp;
+	struct mce_fdir_node *node, *node_tmp;
 	struct mce_hw_profile *profile;
-	struct mce_hw *hw = &pf->hw;
 	struct hlist_node *tmp;
+	struct mce_hw *hw = &pf->hw;
 	int bkt;
 	int i;
 
@@ -1885,7 +1971,7 @@ static void mce_fdir_flow_engine_deinit(struct mce_pf *pf,
 	list_for_each_entry_safe(hash_node, hash_tmp,
 				 &handle->hash_node_v4_list, entry) {
 		list_for_each_entry_safe(node, node_tmp,
-					 &hash_node->node_entries, entry) {
+					 &hash_node->node_entrys, entry) {
 			list_del(&node->entry);
 			kfree(node);
 		}
@@ -1897,7 +1983,7 @@ static void mce_fdir_flow_engine_deinit(struct mce_pf *pf,
 	list_for_each_entry_safe(hash_node, hash_tmp,
 				 &handle->hash_node_v6_list, entry) {
 		list_for_each_entry_safe(node, node_tmp,
-					 &hash_node->node_entries, entry) {
+					 &hash_node->node_entrys, entry) {
 			list_del(&node->entry);
 			kfree(node);
 		}
@@ -1938,44 +2024,13 @@ static int mce_fdir_flow_restore(struct mce_pf *pf,
 				 struct mce_tc_flower_fltr *fltr)
 {
 	struct mce_fdir_filter *filter = fltr->filter;
-	struct mce_fdir_hash_entry *hash_node;
-	struct mce_fdir_handle *handle;
-	struct mce_fdir_node *node;
-	struct mce_hw *hw = &pf->hw;
-	u32 *data = NULL;
+	struct mce_fdir_handle *handle = NULL;
 
 	handle = (struct mce_fdir_handle *)mce_get_engine_handle(pf,
 								 MCE_FLOW_FDIR);
-	hash_node = mce_fdir_find_hash_entry(handle, filter->fdirhash,
-					     filter->is_ipv6);
-	if (WARN_ON(!hash_node))
-		return -ENOENT;
-
-	list_for_each_entry(node, &hash_node->node_entries, entry) {
-		if (node->loc != filter->loc)
-			continue;
-
-		if (handle->mode == MCE_FDIR_SIGN_M_MODE)
-			data = node->sign_meta.dword_stream;
-		else
-			data = node->exact_meta.dword_stream;
-		hw->ops->fd_update_entry_table(hw, node->loc, data);
-
-		if (list_is_first(&node->entry, &hash_node->node_entries)) {
-			if (handle->mode == MCE_FDIR_EXACT_M_MODE &&
-			    filter->is_ipv6)
-				hw->ops->fd_update_ex_hash_table(hw, true, node->loc,
-							 filter->fdirhash);
-			else
-				hw->ops->fd_update_hash_table(hw, true, node->loc,
-						      filter->fdirhash);
-		}
-
-		mce_fdir_restore_hw_profile(pf, handle, filter);
-		return 0;
-	}
-
-	return -ENOENT;
+	mce_edit_hw_rule(pf, handle, filter);
+	mce_fdir_restore_hw_profile(pf, handle, filter);
+	return 0;
 }
 
 static struct mce_fdir_node *
@@ -1984,7 +2039,7 @@ mce_exact_search_node(struct mce_fdir_hash_entry *hash_node,
 {
 	struct mce_fdir_node *it;
 
-	list_for_each_entry(it, &hash_node->node_entries, entry) {
+	list_for_each_entry(it, &hash_node->node_entrys, entry) {
 		if (it->loc == filter->loc)
 			return it;
 	}
@@ -1998,7 +2053,7 @@ mce_fdir_sign_search_node(struct mce_fdir_hash_entry *hash_node,
 	struct mce_fdir_node *it;
 	int i = 0;
 
-	list_for_each_entry(it, &hash_node->node_entries, entry) {
+	list_for_each_entry(it, &hash_node->node_entrys, entry) {
 		if (it->loc == filter->loc) {
 			for (i = 0; i < MCE_SIGN_NODE_MAX_ENTRY; i++) {
 				if (it->node_info.key[i].sign_hash ==
@@ -2020,39 +2075,17 @@ static void mce_clear_fdir_entry_bit(struct mce_fdir_handle *handle,
 	handle->entry_bitmap[rank] &= ~(1 << cow);
 }
 
-static void mce_fdir_update_hash_head(struct mce_pf *pf,
-				      struct mce_fdir_handle *handle,
-				      struct mce_fdir_filter *filter,
-				      bool enable, u16 loc)
-{
-	struct mce_hw *hw = &pf->hw;
-
-	if (handle->mode == MCE_FDIR_EXACT_M_MODE && filter->is_ipv6) {
-		hw->ops->fd_update_ex_hash_table(hw, enable, loc,
-						 filter->fdirhash);
-		return;
-	}
-
-	if (!enable && handle->mode == MCE_FDIR_SIGN_M_MODE) {
-		hw->ops->fd_clear_sign_rule(hw, filter->fdirhash);
-		return;
-	}
-
-	hw->ops->fd_update_hash_table(hw, enable, loc, filter->fdirhash);
-}
-
 static void mce_fdir_exact_remove_entry(struct mce_pf *pf,
 					struct mce_fdir_handle *handle,
-					int vport,
-					struct mce_fdir_filter *filter)
+					  int vport,
+					  struct mce_fdir_filter *filter)
 {
-	struct mce_fdir_hash_entry *hash_node;
-	struct mce_fdir_node *next = NULL;
-	struct mce_fdir_node *pre = NULL;
-	struct mce_fdir_node *it;
+	struct mce_fdir_hash_entry *hash_node = NULL;
 	struct mce_hw *hw = &pf->hw;
-	bool first, last;
-	int i;
+	struct mce_fdir_node /**node = NULL,*/ * it = NULL;
+	struct mce_fdir_node *next = NULL, *pre = NULL;
+	bool find = false;
+	int i = 0;
 
 	hash_node = mce_fdir_find_hash_entry(handle, filter->fdirhash,
 					     filter->is_ipv6);
@@ -2063,133 +2096,216 @@ static void mce_fdir_exact_remove_entry(struct mce_pf *pf,
 	if (WARN_ON(!it))
 		return;
 
-	if (!filter->is_ipv6) {
-		for (i = 0; i < MCE_EXACT_NODE_MAX_ENTRY; i++) {
-			if (!it->node_info.key[i].used)
-				continue;
-			if (memcmp(&it->node_info.key[i].hw_inset,
-				   &filter->hw_inset.keys,
-				   sizeof(filter->hw_inset.keys)))
-				continue;
-
+	for (i = 0; i < MCE_EXACT_NODE_MAX_ENTRY; i++) {
+		if (!memcmp(&it->node_info.key[i].hw_inset,
+			    &filter->hw_inset.keys,
+			    sizeof(filter->hw_inset.keys))) {
+			find = 1;
 			memset(&it->node_info.key[i], 0,
-			       sizeof(it->node_info.key[i]));
+			       sizeof(struct mce_node_key));
 			memset(&it->exact_meta.v4.entry[i], 0,
 			       sizeof(it->exact_meta.v4.entry[i]));
+			it->node_info.key[i].used = 0;
 			it->node_info.bit_used &= ~BIT(i);
 			break;
 		}
-		if (WARN_ON(i == MCE_EXACT_NODE_MAX_ENTRY))
-			return;
-
-		if (it->node_info.bit_used) {
-			hw->ops->fd_update_entry_table(hw, it->loc,
-						      it->exact_meta.dword_stream);
-			return;
-		}
 	}
 
-	first = list_is_first(&it->entry, &hash_node->node_entries);
-	last = list_is_last(&it->entry, &hash_node->node_entries);
-	if (!first)
-		pre = list_prev_entry(it, entry);
-	if (!last)
-		next = list_next_entry(it, entry);
+	if (WARN_ON(!find))
+		return;
 
-	if (pre) {
-		if (pre->is_ipv6) {
-			pre->exact_meta.v6.next_fd_ptr = next ? next->loc : 0x1fff;
-			pre->exact_meta.v6.end = !next;
-		} else {
-			pre->exact_meta.v4.next_fd_ptr = next ? next->loc : 0x1fff;
-			pre->exact_meta.v4.end = !next;
-		}
-		hw->ops->fd_update_entry_table(hw, pre->loc,
-					      pre->exact_meta.dword_stream);
-	} else if (next) {
-		mce_fdir_update_hash_head(pf, handle, filter, true, next->loc);
-	} else {
-		mce_fdir_update_hash_head(pf, handle, filter, false, 0);
+	next = list_next_entry(it, entry);
+	pre = list_prev_entry(it, entry);
+	memcpy(&filter->data, &it->exact_meta, sizeof(filter->data));
+	if (filter->is_ipv6 || it->node_info.bit_used == 0) {
+		filter->clear_node = 1;
+		list_del(&it->entry);
+		memset(it, 0, sizeof(*it));
+		memset(&filter->data, 0, sizeof(filter->data));
+		hash_node->nb_child--;
+		kfree(it);
 	}
 
-	hw->ops->fd_update_entry_table(hw, it->loc, NULL);
-	mce_clear_fdir_entry_bit(handle, it->loc);
-	list_del(&it->entry);
-	kfree(it);
+	if (filter->clear_node) {
+		if (!list_empty(&hash_node->node_entrys)) {
+			if (pre) {
+				if (!next) {
+					if (pre->is_ipv6) {
+						pre->exact_meta.v6.next_fd_ptr =
+							0x1fff;
+						pre->exact_meta.v6.end = 1;
+					} else {
+						pre->exact_meta.v4.next_fd_ptr =
+							0x1fff;
+						pre->exact_meta.v4.end = 1;
+					}
+				} else {
+					if (pre->is_ipv6) {
+						pre->exact_meta.v6.next_fd_ptr =
+							next->loc;
+					} else {
+						pre->exact_meta.v4.next_fd_ptr =
+							next->loc;
+					}
+				}
 
-	if (list_empty(&hash_node->node_entries)) {
+				hw->ops->fd_update_entry_table(hw, pre->loc,
+					pre->exact_meta.dword_stream);
+			} else {
+				if (next) {
+					if (next->is_ipv6)
+						hw->ops->fd_update_ex_hash_table(hw, true,
+							next->loc,
+							hash_node->fdir_hash);
+					else
+						hw->ops->fd_update_hash_table(hw, true, next->loc,
+							hash_node->fdir_hash);
+				}
+			}
+		}
+		mce_clear_fdir_entry_bit(handle, filter->loc);
+	}
+	if (list_empty(&hash_node->node_entrys)) {
 		list_del(&hash_node->entry);
 		kfree(hash_node);
 	}
 }
 
+static void mce_clear_exact_rule(struct mce_pf *pf, int vport,
+				 struct mce_fdir_filter *filter)
+{
+	struct mce_hw *hw = &pf->hw;
+	u32 fdir_hash = 0;
+	u16 loc = 0;
+
+	fdir_hash = filter->fdirhash;
+	loc = filter->loc;
+	hw->ops->fd_update_entry_table(hw, loc, NULL);
+	if (filter->hash_child == 0) {
+		if (filter->is_ipv6)
+			hw->ops->fd_update_ex_hash_table(hw, false, 0,
+							 fdir_hash);
+		else
+			hw->ops->fd_update_hash_table(hw, false, 0, fdir_hash);
+	}
+}
+
+static void mce_clear_sign_rule(struct mce_pf *pf, int vport,
+				struct mce_fdir_filter *filter)
+{
+	struct mce_hw *hw = &pf->hw;
+	u32 fdir_hash = 0;
+	u16 loc = 0;
+
+	if (filter->clear_node) {
+		fdir_hash = filter->fdirhash;
+		loc = filter->loc;
+		hw->ops->fd_update_entry_table(hw, loc, NULL);
+	}
+	/************************************************************/
+	if (filter->hash_child == 0)
+		hw->ops->fd_clear_sign_rule(hw, fdir_hash);
+}
+
+static void mce_clear_hw_rule(struct mce_pf *pf,
+			      struct mce_fdir_handle *handle,
+				int vport,
+				struct mce_fdir_filter *filter)
+{
+	if (handle->mode == MCE_FDIR_SIGN_M_MODE)
+		return mce_clear_sign_rule(pf, vport, filter);
+	return mce_clear_exact_rule(pf, vport, filter);
+}
+
+static __maybe_unused int
+mce_fdir_sign_cnt(struct mce_fdir_hash_entry *hash_node)
+{
+	struct mce_fdir_node *it;
+	int i = 0;
+
+	list_for_each_entry(it, &hash_node->node_entrys, entry) {
+		i++;
+	}
+
+	return i;
+}
+
 static void mce_fdir_sign_remove_entry(struct mce_pf *pf,
 				       struct mce_fdir_handle *handle,
-				       int vport,
-				       struct mce_fdir_filter *filter)
+					 int vport,
+					 struct mce_fdir_filter *filter)
 {
-	struct mce_fdir_hash_entry *hash_node;
-	struct mce_fdir_node *next = NULL;
-	struct mce_fdir_node *pre = NULL;
-	struct mce_fdir_node *it;
 	struct mce_hw *hw = &pf->hw;
-	bool first, last;
-	int i;
+	struct mce_fdir_hash_entry *hash_node;
+	struct mce_fdir_node *it;
+	struct mce_fdir_node *next;
+	struct mce_fdir_node *pre;
+
+	bool find = false;
+	int i = 0;
 
 	hash_node = mce_fdir_find_hash_entry(handle, filter->fdirhash,
 					     filter->is_ipv6);
+
 	if (!hash_node)
 		return;
 
 	it = mce_fdir_sign_search_node(hash_node, filter);
-	if (WARN_ON(!it))
+	if (!it)
 		return;
 
 	for (i = 0; i < MCE_SIGN_NODE_MAX_ENTRY; i++) {
-		if (!it->node_info.key[i].used ||
-		    it->node_info.key[i].sign_hash != filter->signhash)
-			continue;
+		if (it->node_info.key[i].sign_hash == filter->signhash) {
+			find = 1;
+			it->node_info.key[i].sign_hash = 0;
+			it->node_info.key[i].used = 0;
+			it->node_info.bit_used &= ~BIT(i);
+			memset(&it->sign_meta.entry[i], 0,
+			       sizeof(it->sign_meta.entry[i]));
+			break;
+		}
+		}
 
-		memset(&it->node_info.key[i], 0,
-		       sizeof(it->node_info.key[i]));
-		memset(&it->sign_meta.entry[i], 0,
-		       sizeof(it->sign_meta.entry[i]));
-		it->node_info.bit_used &= ~BIT(i);
-		break;
-	}
-	if (WARN_ON(i == MCE_SIGN_NODE_MAX_ENTRY))
-		return;
+		if (WARN_ON(!find))
+			return;
 
-	if (it->node_info.bit_used) {
-		hw->ops->fd_update_entry_table(hw, it->loc,
-					      it->sign_meta.dword_stream);
-		return;
-	}
-
-	first = list_is_first(&it->entry, &hash_node->node_entries);
-	last = list_is_last(&it->entry, &hash_node->node_entries);
-	if (!first)
-		pre = list_prev_entry(it, entry);
-	if (!last)
 		next = list_next_entry(it, entry);
+		pre = list_prev_entry(it, entry);
+		memcpy(&filter->data, &it->sign_meta,
+		       sizeof(filter->data));
 
-	if (pre) {
-		pre->sign_meta.next_fd_ptr = next ? next->loc : 0xfff;
-		pre->sign_meta.end = !next;
-		hw->ops->fd_update_entry_table(hw, pre->loc,
-					      pre->sign_meta.dword_stream);
-	} else if (next) {
-		mce_fdir_update_hash_head(pf, handle, filter, true, next->loc);
-	} else {
-		mce_fdir_update_hash_head(pf, handle, filter, false, 0);
-	}
+		if (it->node_info.bit_used == 0) {
+			filter->clear_node = 1;
+			list_del(&it->entry);
+			memset(it, 0, sizeof(*it));
+			memset(&filter->data, 0, sizeof(filter->data));
+			hash_node->nb_child--;
+			kfree(it);
+		}
 
-	hw->ops->fd_update_entry_table(hw, it->loc, NULL);
-	mce_clear_fdir_entry_bit(handle, it->loc);
-	list_del(&it->entry);
-	kfree(it);
+		if (filter->clear_node) {
+			if (!list_empty(&hash_node->node_entrys)) {
+				if (pre) {
+					if (!next) {
+						pre->sign_meta.next_fd_ptr =
+							0xfff;
+						pre->sign_meta.end = 1;
+					} else {
+						pre->sign_meta.next_fd_ptr =
+							next->loc;
+					}
+					hw->ops->fd_update_entry_table(hw, pre->loc,
+						pre->sign_meta.dword_stream);
+				} else {
+					if (next)
+						hw->ops->fd_update_hash_table(hw, true, next->loc,
+							hash_node->fdir_hash);
+				}
+			}
+			mce_clear_fdir_entry_bit(handle, filter->loc);
+		}
 
-	if (list_empty(&hash_node->node_entries)) {
+	if (list_empty(&hash_node->node_entrys)) {
 		list_del(&hash_node->entry);
 		kfree(hash_node);
 	}
@@ -2197,11 +2313,12 @@ static void mce_fdir_sign_remove_entry(struct mce_pf *pf,
 
 static void mce_fdir_remove_entry(struct mce_pf *pf,
 				  struct mce_fdir_handle *handle,
-				  int vport,
-				  struct mce_fdir_filter *filter)
+				    int vport,
+				    struct mce_fdir_filter *filter)
 {
 	if (handle->mode == MCE_FDIR_SIGN_M_MODE)
-		return mce_fdir_sign_remove_entry(pf, handle, vport, filter);
+		return mce_fdir_sign_remove_entry(pf, handle, vport,
+						    filter);
 	return mce_fdir_exact_remove_entry(pf, handle, vport, filter);
 }
 
@@ -2228,37 +2345,10 @@ static int mce_fdir_flow_delete(struct mce_pf *pf, void *p_filter,
 	}
 
 	mce_fdir_remove_entry(pf, handle, 0, find);
+	mce_clear_hw_rule(pf, handle, 0, find);
 	mce_fdir_remove_hash_map(handle, find);
 	mce_fdir_remove_profile(hw, handle, find);
-	mce_fdir_update_usage(handle, find, fltr, false);
 	kfree(find);
-	return 0;
-}
-
-int mce_fdir_flow_force_delete(struct mce_pf *pf,
-			       struct mce_fdir_filter *filter,
-			       struct mce_tc_flower_fltr *fltr)
-{
-	struct mce_fdir_handle *handle;
-	struct mce_hw *hw = &pf->hw;
-
-	if (!filter)
-		return 0;
-
-	handle = mce_get_engine_handle(pf, MCE_FLOW_FDIR);
-	if (!handle)
-		return -ENOENT;
-
-	/* Reset will clear hardware immediately after this. Do not depend on
-	 * lookup succeeding: the caller owns the exact filter pointer that was
-	 * installed, so remove its software bookkeeping directly.
-	 */
-	mce_fdir_remove_entry(pf, handle, 0, filter);
-	if (!hlist_unhashed(&filter->hl_node))
-		mce_fdir_remove_hash_map(handle, filter);
-	mce_fdir_remove_profile(hw, handle, filter);
-	mce_fdir_update_usage(handle, filter, fltr, false);
-	kfree(filter);
 	return 0;
 }
 
@@ -2446,7 +2536,7 @@ static int mce_fdir_tun_out_encode(struct mce_fdir_filter *filter)
 }
 
 static struct mce_fdir_key_encode mce_profile_encode[] = {
-	{ MCE_PTYPE_UNKNOWN, NULL }, /* 0 */
+	{ MCE_PTYPE_UNKNOW, NULL }, /* 0 */
 	{ MCE_PTYPE_L2_ONLY, mce_fdir_l2_only_encode }, /* 1 */
 	{ MCE_PTYPE_TUN_INNER_L2_ONLY, mce_fdir_l2_only_encode }, /* 2 */
 	{ MCE_PTYPE_TUN_OUTER_L2_ONLY, mce_fdir_l2_only_encode }, /* 3 */
@@ -2463,7 +2553,7 @@ static struct mce_fdir_key_encode mce_profile_encode[] = {
 	{ MCE_PTYPE_IPV4_SCTP, mce_fdir_tun_inner_encode }, /* 12 */
 	{ MCE_PTYPE_IPV4_ESP, mce_fdir_tun_out_encode }, /* 13 */
 	{ MCE_PTYPE_IPV4_PAY, mce_fdir_ip_pay_encode }, /* 14 */
-	{ 0, NULL }, /* 15 */
+	{ 0, 0 }, /* 15 */
 	{ MCE_PTYPE_IPV6_FRAG, mce_fdir_ip_pay_encode }, /* 16 */
 	{ MCE_PTYPE_IPV6_TCP_SYNC, mce_fdir_tcp_sync }, /* 17 */
 	{ MCE_PTYPE_IPV6_TCP, mce_fdir_tun_inner_encode }, /* 18 */
@@ -2471,7 +2561,7 @@ static struct mce_fdir_key_encode mce_profile_encode[] = {
 	{ MCE_PTYPE_IPV6_SCTP, mce_fdir_tun_inner_encode }, /* 20 */
 	{ MCE_PTYPE_IPV6_ESP, mce_fdir_tun_inner_encode }, /* 21 */
 	{ MCE_PTYPE_IPV6_PAY, mce_fdir_ip_pay_encode }, /* 22 */
-	{ 0, NULL }, /* 23 */
+	{ 0, 0 }, /* 23 */
 	{ MCE_PTYPE_GTP_U_INNER_IPV4_PAY,
 	  mce_fdir_ip_pay_encode }, /* 24 */
 	{ MCE_PTYPE_GTP_U_INNER_IPV4_TCP,
@@ -2510,7 +2600,7 @@ static struct mce_fdir_key_encode mce_profile_encode[] = {
 	{ MCE_PTYPE_TUN_INNER_IPV4_ESP,
 	  mce_fdir_tun_inner_encode }, /* 45 */
 	{ MCE_PTYPE_TUN_INNER_IPV4_PAY, mce_fdir_ip_pay_encode }, /* 46 */
-	{ 0, NULL }, /* 47 */
+	{ 0, 0 }, /* 47 */
 	{ MCE_PTYPE_TUN_INNER_IPV6_FRAG,
 	  mce_fdir_ip_frag_encode }, /* 48 */
 	{ MCE_PTYPE_TUN_INNER_IPV6_TCP_SYNC,
@@ -2524,11 +2614,11 @@ static struct mce_fdir_key_encode mce_profile_encode[] = {
 	{ MCE_PTYPE_TUN_INNER_IPV6_ESP,
 	  mce_fdir_tun_inner_encode }, /* 53 */
 	{ MCE_PTYPE_TUN_INNER_IPV6_PAY, mce_fdir_ip_pay_encode }, /* 54 */
-	{ 0, NULL }, /* 55 */
+	{ 0, 0 }, /* 55 */
 	{ MCE_PTYPE_TUN_IPV4_VXLAN, mce_fdir_tun_out_encode }, /* 56 */
 	{ MCE_PTYPE_TUN_IPV4_GENEVE, mce_fdir_tun_out_encode }, /* 57 */
 	{ MCE_PTYPE_TUN_IPV4_GRE, mce_fdir_tun_out_encode }, /* 58 */
-	{ 0, NULL }, /* 59 */
+	{ 0, 0 }, /* 59 */
 	{ MCE_PTYPE_TUN_IPV6_VXLAN, mce_fdir_tun_out_encode }, /* 60 */
 	{ MCE_PTYPE_TUN_IPV6_GENEVE, mce_fdir_tun_out_encode }, /* 61 */
 	{ MCE_PTYPE_TUN_IPV6_GRE, mce_fdir_tun_out_encode }, /* 62 */
@@ -2548,4 +2638,3 @@ struct mce_flow_engine_module mce_fdir_engine = {
 	.restore = mce_fdir_flow_restore,
 	.type = MCE_FLOW_FDIR,
 };
-#endif /* CONFIG_NET_CLS_FLOWER */

@@ -1,10 +1,8 @@
 /* SPDX-License-Identifier: GPL-2.0 */
-/* Copyright (c) 2024-2026 Mucse Corporation. */
+/* Copyright(c) 2024 - 2026 Mucse Corporation. */
 
 #ifndef _MCE_FDIR_FLOW_H_
 #define _MCE_FDIR_FLOW_H_
-
-#if IS_ENABLED(CONFIG_NET_CLS_FLOWER)
 
 #include "mce_parse.h"
 #include "mce_profile_mask.h"
@@ -22,6 +20,7 @@ struct mce_fdir_filter {
 	u32 fdirhash; /* hash value for fdir */
 	u32 signhash;
 	bool hash_child;
+	bool clear_node;
 	u16 profile_id;
 	struct mce_lkup_meta *meta;
 	struct mce_field_bitmask_info *mask_info;
@@ -33,9 +32,10 @@ struct mce_fdir_filter {
 
 struct mce_fdir_hash_entry {
 	u32 fdir_hash;
+	u16 nb_child;
 	bool is_ipv6;
 	struct list_head entry;
-	struct list_head node_entries;
+	struct list_head node_entrys;
 };
 
 struct mce_fdir_field_mask {
@@ -44,17 +44,6 @@ struct mce_fdir_field_mask {
 	u16 loc;
 	bool used;
 	u64 ref_count;
-};
-
-enum mce_fdir_usage_owner {
-	MCE_FDIR_USAGE_TC,
-	MCE_FDIR_USAGE_ARFS,
-	MCE_FDIR_USAGE_OWNER_MAX,
-};
-
-struct mce_fdir_rule_usage {
-	atomic_t ipv4_cnt;
-	atomic_t ipv6_cnt;
 };
 
 struct mce_fdir_handle {
@@ -68,8 +57,6 @@ struct mce_fdir_handle {
 	struct mce_lkup_meta meta_db[2][MCE_META_TYPE_MAX];
 	struct mce_hw_profile *profiles[64];
 	u32 entry_bitmap[128];
-	struct mce_fdir_rule_usage usage[MCE_FDIR_MAX_MODE]
-					 [MCE_FDIR_USAGE_OWNER_MAX];
 	bool fdir_flush_en;
 };
 
@@ -96,13 +83,9 @@ int mce_fdir_find_prof_id(struct mce_pf *pf, u8 *compose, u16 *prof_id,
 struct mce_fdir_filter *
 mce_meta_to_fdir_rule(struct mce_hw *hw,
 		      struct mce_fdir_handle *handle, u16 meta_num,
-			bool is_ipv6, bool is_tunnel);
+		      bool is_ipv6, bool is_tunnel);
 struct mce_fdir_filter *
 mce_meta_to_fdir_rule_l2(struct mce_hw *hw, struct mce_fdir_handle *handle,
 			 u16 meta_num, bool is_ipv6, bool is_tunnel);
 int mce_fdir_key_setup(struct mce_fdir_filter *filter);
-int mce_fdir_flow_force_delete(struct mce_pf *pf,
-			       struct mce_fdir_filter *filter,
-			       struct mce_tc_flower_fltr *fltr);
-#endif /* CONFIG_NET_CLS_FLOWER */
 #endif /* _MCE_FDIR_FLOW__H_ */
