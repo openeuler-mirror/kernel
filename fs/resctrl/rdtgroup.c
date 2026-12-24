@@ -4188,17 +4188,26 @@ int resctrl_online_domain(struct rdt_resource *r, struct rdt_domain *d)
 	mutex_lock(&rdtgroup_mutex);
 
 	if (supports_mba_mbps() && r->rid == RDT_RESOURCE_MBA) {
-		/* RDT_RESOURCE_MBA is never mon_capable */
 		err = mba_sc_domain_allocate(r, d);
-		goto out_unlock;
+
+		/*
+		 * MPAM's memory-side MSC has MBWU counters, so MBA can be
+		 * mon_capable. Continue with the monitor state and overflow
+		 * handler setup below.
+		 */
+		if (err || !r->mon_capable)
+			goto out_unlock;
 	}
 
 	if (!r->mon_capable)
 		goto out_unlock;
 
 	err = domain_setup_mon_state(r, d);
-	if (err)
+	if (err) {
+		if (supports_mba_mbps() && r->rid == RDT_RESOURCE_MBA)
+			mba_sc_domain_destroy(r, d);
 		goto out_unlock;
+	}
 
 	if (resctrl_arch_is_mbm_enabled(r->rid) && resctrl_arch_would_mbm_overflow(r)) {
 		INIT_DELAYED_WORK(&d->mbm_over, mbm_handle_overflow);

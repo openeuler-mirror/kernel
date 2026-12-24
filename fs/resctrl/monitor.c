@@ -726,7 +726,14 @@ void mbm_handle_overflow(struct work_struct *work)
 		list_for_each_entry(crgrp, head, mon.crdtgrp_list)
 			resctrl_arch_mbm_update(d, crgrp->closid, crgrp->mon.rmid);
 
-		if (is_mba_sc(NULL))
+		/*
+		 * update_mba_bw() works from the local bandwidth counters,
+		 * which only L3 domains maintain. Domains monitoring a
+		 * different event, like the memory-side MBA domains' total,
+		 * leave mbm_local[] zero, and the feedback loop would raise
+		 * the bandwidth allocation by one granularity every second.
+		 */
+		if (is_mba_sc(NULL) && d->res->rid == RDT_RESOURCE_L3)
 			update_mba_bw(prgrp, d);
 	}
 
