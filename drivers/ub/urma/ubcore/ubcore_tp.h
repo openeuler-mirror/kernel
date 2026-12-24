@@ -18,6 +18,8 @@
 #define UBCORE_TP_ID_FETCH_NUM 1
 #define UBCORE_TP_ID_BATCH_NUM 1
 #define UBCORE_TP_ID_LIST_SIZE (64<<10)
+/* deactive_tp returns this when TP has already been flushed, no flush done event will come */
+#define UBCORE_DEACTIVE_TP_ALREADY_FLUSHED 0xf1
 
 struct ubcore_rm_tp_key {
 	union ubcore_eid local_eid;
