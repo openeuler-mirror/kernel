@@ -620,8 +620,15 @@ next_wqe:
 			wqe->state = wqe_state_done;
 			wqe->status = IB_WC_SUCCESS;
 		} else if (wqe->wr.opcode == IB_WR_REG_MR) {
-			struct rxe_mem *rmr = to_rmr(wqe->wr.wr.reg.mr);
+			struct rxe_mem *rmr;
 
+			/* IB_WR_REG_MR is a kernel-only op; a user QP must not
+			 * have its ring-supplied mr pointer dereferenced.
+			 */
+			if (qp->is_user)
+				goto err;
+
+			rmr = to_rmr(wqe->wr.wr.reg.mr);
 			rmr->state = RXE_MEM_STATE_VALID;
 			rmr->access = wqe->wr.wr.reg.access;
 			rmr->ibmr.lkey = wqe->wr.wr.reg.key;
