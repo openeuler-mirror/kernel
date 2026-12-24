@@ -1944,8 +1944,21 @@ int mpam_resctrl_online_cpu(unsigned int cpu)
 		if (IS_ERR(dom))
 			return PTR_ERR(dom);
 		err = resctrl_online_domain(&res->resctrl_res, &dom->resctrl_dom);
-		if (err)
+		if (err) {
+			/*
+			 * The domain was added to res->resctrl_res.domains
+			 * before resctrl_online_domain() ran, and the monitor
+			 * state it may have partially set up was freed by the
+			 * failure path without the pointers being cleared.
+			 * Remove the domain again: leaving it in the list
+			 * would expose a half-initialised domain to resctrl,
+			 * and the CPU offline teardown would then run over
+			 * freed monitor state.
+			 */
+			list_del(&dom->resctrl_dom.list);
+			kfree(dom);
 			return err;
+		}
 	}
 
 	resctrl_online_cpu(cpu);
@@ -1988,12 +2001,15 @@ int mpam_resctrl_offline_cpu(unsigned int cpu)
 		if (!res->class)
 			continue;	// dummy resource
 
+		/*
+		 * There is no domain if this CPU's online failed partway
+		 * through mpam_resctrl_online_cpu() and the domain was
+		 * rolled back.
+		 */
 		d = resctrl_get_domain_from_cpu(cpu, &res->resctrl_res);
-		dom = container_of(d, struct mpam_resctrl_dom, resctrl_dom);
-
-		/* The last one standing was ahead of us... */
-		if (WARN_ON_ONCE(!d))
+		if (!d)
 			continue;
+		dom = container_of(d, struct mpam_resctrl_dom, resctrl_dom);
 
 		cpumask_clear_cpu(cpu, &d->cpu_mask);
 
