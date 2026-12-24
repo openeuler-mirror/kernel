@@ -605,7 +605,7 @@ int ubcore_deactive_tp(struct ubcore_device *dev,
 	UBCORE_PERF_TRACE_BEGIN(PERF_UB_DEACTIVE_TP);
 	ret = dev->ops->deactive_tp(dev, tp_handle, udata);
 	UBCORE_PERF_TRACE_END(PERF_UB_DEACTIVE_TP);
-	if (ret != 0) {
+	if (ret != 0 && ret != UBCORE_DEACTIVE_TP_ALREADY_FLUSHED) {
 		ubcore_log_err_rl("[DRV_ERROR]Failed to deactivate tp, ret: %d.\n", ret);
 		return ret;
 	}
