@@ -56,6 +56,11 @@ static ssize_t mfs_attr_show(struct kobject *kobj,
 	}
 }
 
+void mfs_fs_set_evmask(struct mfs_sb_info *sbi, unsigned long mask)
+{
+	sbi->ev_mask = mask & mfs_ev_fullmask;
+}
+
 static ssize_t ev_mask_store(struct mfs_sb_info *sbi,
 			     const char *buf, size_t count)
 {
@@ -66,8 +71,7 @@ static ssize_t ev_mask_store(struct mfs_sb_info *sbi,
 	if (ret)
 		return ret;
 
-	val = val & mfs_ev_fullmask;
-	sbi->ev_mask = val;
+	mfs_fs_set_evmask(sbi, val);
 	return count;
 }
 

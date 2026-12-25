@@ -227,6 +227,7 @@ void mfs_fs_dev_exit(struct super_block *sb);
 int mfs_dev_init(void);
 void mfs_dev_exit(void);
 
+void mfs_fs_set_evmask(struct mfs_sb_info *sbi, unsigned long mask);
 int mfs_fs_sysfs_init(struct super_block *sb);
 void mfs_fs_sysfs_exit(struct super_block *sb);
 int mfs_sysfs_init(void);

@@ -46,6 +46,8 @@ struct mfs_ioc_fsinfo {
 };
 
 #define MFS_IOC_FSINFO	_IOR(0xbd,	1, struct  mfs_ioc_fsinfo)
+#define MFS_IOC_GETEVMASK	_IOR(0xbd,	2, unsigned long)
+#define MFS_IOC_SETEVMASK	_IOW(0xbd,	3, unsigned long)
 
 struct mfs_msg {
 	__u8 version;
