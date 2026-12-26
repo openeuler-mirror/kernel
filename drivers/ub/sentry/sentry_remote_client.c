@@ -27,11 +27,8 @@
 
 #include "smh_message.h"
 #include "sentry_remote_reporter.h"
+#include "sentry_report_comm.h"
 
-#define PANIC_TIMEOUT_MS_MIN		0
-#define PANIC_TIMEOUT_MS_MAX		3600000
-#define KERNEL_REBOOT_TIMEOUT_MS_MIN	0
-#define KERNEL_REBOOT_TIMEOUT_MS_MAX	3600000
 #define LOCAL_EID_MAX_LEN		(EID_MAX_LEN * MAX_DIE_NUM + 1 + 1)
 #define MSLEEP_TIME_EACH_ROUND_OF_ACK_CHECK  10  // < MILLISECONDS_OF_EACH_MDELAY
 
@@ -64,8 +61,6 @@ struct sentry_client_context {
 	bool is_in_panic_status;
 
 	uint32_t random_id;
-
-	bool is_uvb_cis_func_registered;
 };
 
 static struct sentry_client_context sentry_client_ctx = {
@@ -78,7 +73,6 @@ static struct sentry_client_context sentry_client_ctx = {
 	.use_urma = true,
 	.is_in_panic_status = false,
 	.random_id = 0,
-	.is_uvb_cis_func_registered = false,
 };
 
 /**
@@ -155,10 +149,22 @@ int remote_event_handler(enum sentry_msg_helper_msg_type remote_type,
 	uint64_t start_count, current_count;
 	uint64_t code_run_count, code_run_times_ms;
 	uint64_t counts_per_sec = arch_timer_get_cntfrq();
-	uint64_t timeout_counts = timeout_ms / 1000 * counts_per_sec;
+	/*
+	 * Round up the timeout to a whole number of loop rounds and timer
+	 * ticks. Integer division rounds down: for timeout_ms in [1,999]
+	 * (< MILLISECONDS_OF_EACH_MDELAY == 1000) both terms were 0, so the
+	 * "for (i = 0; i < times; i++)" body never ran and the event was
+	 * never sent at all -- panic/reboot reporting silently failed for any
+	 * sub-second configured timeout. Round up so any positive timeout
+	 * yields at least one send round. timeout_ms == 0 still gives 0 rounds
+	 * (its existing "don't block / don't send" behavior is preserved).
+	 */
+	uint64_t timeout_counts = (timeout_ms + MILLISECONDS_OF_EACH_MDELAY - 1) /
+				  MILLISECONDS_OF_EACH_MDELAY * counts_per_sec;
 	bool ack_done = false;
 	int recv_msg_nodes;
-	int times = timeout_ms / MILLISECONDS_OF_EACH_MDELAY;
+	int times = (timeout_ms + MILLISECONDS_OF_EACH_MDELAY - 1) /
+		    MILLISECONDS_OF_EACH_MDELAY;
 
 	/* Prepare send data for each die */
 	for (int i = 0; i < sentry_client_ctx.die_num_configured; i++) {
@@ -299,6 +305,24 @@ check_ack_and_sleep:
 				goto check_reboot_ack_msg;
 			}
 		}
+
+		/*
+		 * This round already consumed the full 1s budget (send + ack
+		 * polling took >= 1s, e.g. under reboot when remote nodes are
+		 * slow to respond). Without an explicit yield here the for-loop
+		 * would immediately start the next round and busy-loop for the
+		 * whole timeout window, pinning the CPU and tripping the
+		 * watchdog (soft lockup / hung task / RCU stall).
+		 *
+		 * Only the reboot path needs this: it runs in process context
+		 * via the blocking reboot notifier and the scheduler is alive,
+		 * so msleep() actually drops the CPU. The panic path runs on
+		 * the single surviving CPU after smp_send_stop(), there is
+		 * nothing to yield to and panic is a terminal state, so it
+		 * deliberately keeps busy-waiting into the next round.
+		 */
+		if (!sentry_client_ctx.is_in_panic_status)
+			msleep(MSLEEP_TIME_EACH_ROUND_OF_ACK_CHECK);
 	}
 
 	return 0;
@@ -406,8 +430,13 @@ int kernel_reboot_handler(struct notifier_block *nb, unsigned long code, void *u
 			     sentry_client_ctx.kernel_reboot_timeout_ms);
 	pr_info("Kernel reboot handler: Blocking finished\n");
 
-	/* Stop URMA thread proactively */
-	sentry_panic_reporter_exit();
+	/*
+	 * Stop URMA thread and destroy sentry workqueue. sentry_remote_server_cleanup
+	 * unregisters the UVB CIS callback before destroying the workqueue, so
+	 * peer-sent UVB messages arriving during the reboot window cannot reach
+	 * create_kworker_to_process_msg -> queue_work(NULL, ...).
+	 */
+	sentry_remote_server_cleanup();
 	return NOTIFY_OK;
 }
 
@@ -763,7 +792,7 @@ static ssize_t proc_reporter_cna_write(struct file *file, const char __user *ubu
 		return -EINVAL;
 	}
 
-	if (sentry_client_ctx.is_uvb_cis_func_registered) {
+	if (sentry_remote_ctx.is_uvb_cis_func_registered) {
 		/* Repeated registration will fail, unregister first */
 		unregister_local_cis_func(UBIOS_CALL_ID_PANIC_CALL, UBIOS_USER_ID_UB_DEVICE);
 	}
@@ -775,7 +804,7 @@ static ssize_t proc_reporter_cna_write(struct file *file, const char __user *ubu
 		return ret;
 	}
 
-	sentry_client_ctx.is_uvb_cis_func_registered = true;
+	sentry_remote_ctx.is_uvb_cis_func_registered = true;
 	g_local_cna = val;
 	return cnt;
 }
@@ -865,12 +894,15 @@ static ssize_t proc_panic_timeout_write(struct file *file, const char __user *ub
 		return ret;
 	}
 
-	if (val < PANIC_TIMEOUT_MS_MIN || val > PANIC_TIMEOUT_MS_MAX) {
+	if (val > MAX_TIMEOUT) {
 		pr_err("panic_timeout range [%d, %d], current %lu\n",
-		       PANIC_TIMEOUT_MS_MIN, PANIC_TIMEOUT_MS_MAX, val);
+		       MIN_TIMEOUT, MAX_TIMEOUT, val);
 		return -EINVAL;
 	}
 
+	if (val < MILLISECONDS_OF_EACH_MDELAY)
+		pr_warn("timeout_ms=%lu < %d is risky, don't set it too small\n",
+				val, MILLISECONDS_OF_EACH_MDELAY);
 	sentry_client_ctx.panic_timeout_ms = val;
 	return cnt;
 }
@@ -897,11 +929,15 @@ static ssize_t proc_kernel_reboot_timeout_write(struct file *file,
 		return ret;
 	}
 
-	if (val < KERNEL_REBOOT_TIMEOUT_MS_MIN || val > KERNEL_REBOOT_TIMEOUT_MS_MAX) {
+	if (val > MAX_TIMEOUT) {
 		pr_err("kernel_reboot_timeout range [%d, %d], current %lu\n",
-		       KERNEL_REBOOT_TIMEOUT_MS_MIN, KERNEL_REBOOT_TIMEOUT_MS_MAX, val);
+		       MIN_TIMEOUT, MAX_TIMEOUT, val);
 		return -EINVAL;
 	}
+
+	if (val < MILLISECONDS_OF_EACH_MDELAY)
+		pr_warn("timeout_ms=%lu < %d is risky, don't set it too small\n",
+				val, MILLISECONDS_OF_EACH_MDELAY);
 
 	sentry_client_ctx.kernel_reboot_timeout_ms = val;
 	return cnt;
@@ -1019,9 +1055,17 @@ static int __init sentry_remote_reporter_init(void)
 
 	sentry_client_ctx.random_id = get_random_u32();
 
-	ret = sentry_panic_reporter_init();
+	ret = sentry_urma_comm_init();
 	if (ret)
 		return ret;
+
+	ret = sentry_uvb_comm_init();
+	if (ret)
+		goto urma_comm_exit;
+
+	ret = sentry_panic_reporter_init();
+	if (ret)
+		goto uvb_comm_exit;
 
 	sentry_client_ctx.msg_array = kmalloc_array(MAX_NODE_NUM * MAX_DIE_NUM,
 			sizeof(struct sentry_binary_msg),
@@ -1061,7 +1105,11 @@ unregister_kernel_reboot:
 free_msg_array:
 	kfree(sentry_client_ctx.msg_array);
 stop_kthread:
-	sentry_panic_reporter_exit();
+	sentry_remote_server_cleanup();
+uvb_comm_exit:
+	sentry_uvb_comm_exit();
+urma_comm_exit:
+	sentry_urma_comm_exit();
 	return ret;
 }
 
@@ -1084,12 +1132,10 @@ static void __exit sentry_remote_reporter_exit(void)
 	if (sentry_client_ctx.panic_proc_dir)
 		proc_remove(sentry_client_ctx.panic_proc_dir);
 
-	sentry_panic_reporter_exit();
+	sentry_remote_server_cleanup();
 
-	if (sentry_client_ctx.is_uvb_cis_func_registered) {
-		unregister_local_cis_func(UBIOS_CALL_ID_PANIC_CALL, UBIOS_USER_ID_UB_DEVICE);
-		pr_info("UVB CIS function unregistered\n");
-	}
+	sentry_uvb_comm_exit();
+	sentry_urma_comm_exit();
 }
 
 module_init(sentry_remote_reporter_init);

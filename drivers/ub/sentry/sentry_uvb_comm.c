@@ -7,28 +7,24 @@
  */
 
 #include <linux/firmware/uvb/cis.h>
-#include <linux/module.h>
 #include <linux/fs.h>
 #include <linux/kernel.h>
-#include <linux/init.h>
 #include <linux/string.h>
 #include <linux/proc_fs.h>
 
-#include "smh_common_type.h"
 #include "smh_message.h"
+#include "sentry_remote_reporter.h"
+#include "sentry_report_comm.h"
 
 #undef pr_fmt
 #define pr_fmt(fmt) "[sentry][uvb]: " fmt
 
 uint32_t g_local_cna = -1;
-EXPORT_SYMBOL(g_local_cna);
 
 static struct proc_dir_entry *uvb_proc_dir;
 static char *g_kbuf_server_cna; // cna1;cna2;cna3...cnan
 uint32_t g_server_cna_array[MAX_NODE_NUM];
 int g_server_cna_valid_num;
-EXPORT_SYMBOL(g_server_cna_array);
-EXPORT_SYMBOL(g_server_cna_valid_num);
 
 /*
  * @brief send data to server by UVB
@@ -87,8 +83,6 @@ int uvb_send(const struct sentry_binary_msg *str, uint32_t dst_cna, bool is_sync
 	}
 	return cnt;
 }
-EXPORT_SYMBOL(uvb_send);
-
 static int convert_server_cna_str_to_u32_array(const char *server_cna)
 {
     int server_cna_valid_num = 0, ret = 0;
@@ -176,7 +170,7 @@ static const struct proc_ops proc_uvb_server_cna_file_operations = {
     .proc_write = proc_uvb_server_cna_write,
 };
 
-static int __init uvb_comm_init(void)
+int sentry_uvb_comm_init(void)
 {
     int ret = 0;
 
@@ -190,26 +184,40 @@ static int __init uvb_comm_init(void)
 		return -ENOMEM;
     }
 
-    ret = sentry_create_proc_file("server_cna", uvb_proc_dir, &proc_uvb_server_cna_file_operations);
-    if (ret == -ENOMEM) {
-		goto remove_uvb_proc_dir;
-    }
-
+    /*
+     * Allocate the backing buffer BEFORE creating the proc file. The proc
+     * entry is globally visible the instant proc_create() succeeds, so
+     * creating it first opened a window in which a concurrent
+     * echo 1 > /proc/sentry_uvb_comm/server_cna ran proc_uvb_server_cna_write()
+     * against a NULL g_kbuf_server_cna and dereferenced it in snprintf().
+     * (proc_uvb_server_cna_show() already guarded with a NULL check; the
+     * write path did not.) With the buffer allocated first, both handlers
+     * always see a valid pointer.
+     */
     g_kbuf_server_cna = kzalloc((MAX_NODE_NUM + 1) * INTEGER_TO_STR_MAX_LEN, GFP_KERNEL);
     if (!g_kbuf_server_cna) {
 		pr_err("kzalloc g_kbuf_server_cna failed!\n");
 		ret = -ENOMEM;
 		goto remove_uvb_proc_dir;
     }
+
+	ret = sentry_create_proc_file("server_cna", uvb_proc_dir,
+			&proc_uvb_server_cna_file_operations);
+	if (ret == -ENOMEM)
+		goto free_kbuf_server_cna;
+
     pr_info("uvb communication is enabled.\n");
     return 0;
 
+free_kbuf_server_cna:
+	kfree(g_kbuf_server_cna);
+	g_kbuf_server_cna = NULL;
 remove_uvb_proc_dir:
     proc_remove(uvb_proc_dir);
     return ret;
 }
 
-static void __exit uvb_comm_exit(void)
+void sentry_uvb_comm_exit(void)
 {
     if (uvb_proc_dir) {
 		proc_remove(uvb_proc_dir);
@@ -220,10 +228,3 @@ static void __exit uvb_comm_exit(void)
     }
     pr_info("uvb communication module unloaded\n");
 }
-
-module_init(uvb_comm_init);
-module_exit(uvb_comm_exit);
-
-MODULE_LICENSE("GPL");
-MODULE_AUTHOR("sxt1001");
-MODULE_DESCRIPTION("Kernel module to send msg via UVB");

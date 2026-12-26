@@ -15,6 +15,7 @@
 #include <linux/init.h>
 #include <linux/mm.h>
 #include <linux/kthread.h>
+#include <linux/ratelimit.h>
 #include <linux/sched.h>
 #include <linux/delay.h>
 #include <linux/workqueue.h>
@@ -23,11 +24,13 @@
 
 #include "smh_message.h"
 #include "sentry_remote_reporter.h"
+#include "sentry_report_comm.h"
 
 #undef pr_fmt
 #define pr_fmt(fmt) "[sentry][remote server]: " fmt
 
 #define RECV_THREAD_MILLISECONDS 10
+#define URMA_ACK_RETRY_NUM     10
 
 struct sentry_remote_context sentry_remote_ctx;
 DEFINE_SPINLOCK(sentry_buf_lock);
@@ -51,7 +54,18 @@ int send_msg_to_userspace_and_ack(struct sentry_msg_helper_msg *msg,
 				  uint32_t random_id, enum sentry_msg_helper_msg_type ack_type)
 {
 	int ret;
-	int times = msg->timeout_time / MILLISECONDS_OF_EACH_MDELAY;
+	/*
+	 * Round up so any positive timeout_time runs at least one send/ack
+	 * round. Integer division rounds down: for timeout_time in [1,999]
+	 * (< MILLISECONDS_OF_EACH_MDELAY == 1000) times was 0, so the
+	 * "for (i = 0; i < times; i++)" body never ran and the remote
+	 * panic/reboot event was never forwarded to userspace. timeout_time
+	 * comes from the peer's binary_msg->timeout_ms, which a peer can
+	 * configure to any value in [0, MAX_TIMEOUT] (only the upper bound is
+	 * checked). timeout_time == 0 still gives 0 rounds.
+	 */
+	int times = (msg->timeout_time + MILLISECONDS_OF_EACH_MDELAY - 1) /
+		    MILLISECONDS_OF_EACH_MDELAY;
 	int i, j, urma_ack_success_num = 0;
 	int sleep_time;
 	union ubcore_eid dst_ubcore_eid;
@@ -243,7 +257,8 @@ void write_ack_msg_buf(const struct sentry_msg_helper_msg *msg,
  * @random_id: Pointer to store extracted random ID for certain message types
  *
  * Return: 0 on success, negative error code on failure:
- *         -EINVAL if any input pointer is NULL or message type is unsupported.
+ *         -EINVAL if any input pointer is NULL or message type is unsupported or msg
+ *         data is invalid (eg. timeout is not within a limited range).
  */
 int convert_binary_to_smh_msg(const struct sentry_binary_msg *binary_msg,
 			 struct sentry_msg_helper_msg *smh_msg,
@@ -266,6 +281,11 @@ int convert_binary_to_smh_msg(const struct sentry_binary_msg *binary_msg,
 	switch (binary_msg->type) {
 	case SMH_MESSAGE_PANIC:
 	case SMH_MESSAGE_KERNEL_REBOOT:
+		if (binary_msg->timeout_ms > MAX_TIMEOUT) {
+			pr_err("%s: timeout_ms %u out of range [0, %u]\n",
+			       __func__, binary_msg->timeout_ms, MAX_TIMEOUT);
+			return -EINVAL;
+		}
 		smh_msg->timeout_time = binary_msg->timeout_ms;
 		*random_id = binary_msg->random_id;
 		break;
@@ -304,6 +324,23 @@ int create_kworker_to_process_msg(const struct sentry_binary_msg *event_msg,
 	struct child_thread_process_data *child_data;
 	int i, node_idx = -1, die_idx = -1;
 	union ubcore_eid dst_eid;
+
+	/*
+	 * Fast-path drop: once sentry_remote_server_cleanup() has torn the
+	 * workqueue down there is nothing to queue against. This is only an
+	 * optimization — it is a racy read of the global pointer, so passing
+	 * it does not prove the workqueue is still valid by the time
+	 * queue_work() runs. The authoritative protection is the mutex-guarded
+	 * snapshot at the queue_work() site below, which is what actually
+	 * prevents queue_work(NULL, ...) and use-after-free on a destroyed
+	 * workqueue when an in-flight cis callback (dispatched outside its RCU
+	 * read-side lock) reaches here after unregister returned.
+	 */
+	if (!sentry_remote_ctx.sentry_msg_wq) {
+		pr_warn("%s: sentry_msg_wq is null, dropping %s message\n",
+			__func__, comm_type == COMM_TYPE_URMA ? "urma" : "uvb");
+		return -ENODEV;
+	}
 
 	ret = convert_binary_to_smh_msg(event_msg, &msg, &random_id);
 	if (ret) {
@@ -385,16 +422,19 @@ int create_kworker_to_process_msg(const struct sentry_binary_msg *event_msg,
 				__func__, msg.msgid, msg.helper_msg_info.remote_info.eid);
 		return -ETIMEDOUT;
 	}
-	mutex_unlock(&sentry_msg_info_mutex);
 
 	child_data = kzalloc(sizeof(*child_data), GFP_KERNEL);
 	if (!child_data) {
+		sentry_remote_ctx.node_msg_info[node_idx].work_pending = false;
+		mutex_unlock(&sentry_msg_info_mutex);
 		pr_err("Failed to allocate memory for child_data\n");
 		return -ENOMEM;
 	}
 
 	child_data->msg = kzalloc(sizeof(*child_data->msg), GFP_KERNEL);
 	if (!child_data->msg) {
+		sentry_remote_ctx.node_msg_info[node_idx].work_pending = false;
+		mutex_unlock(&sentry_msg_info_mutex);
 		kfree(child_data);
 		pr_err("Failed to allocate memory for child_data->msg\n");
 		return -ENOMEM;
@@ -407,8 +447,30 @@ int create_kworker_to_process_msg(const struct sentry_binary_msg *event_msg,
 	child_data->node_idx = node_idx;
 	INIT_WORK(&child_data->work, process_remote_event_msg);
 
+	/*
+	 * Snapshot sentry_msg_wq under sentry_msg_info_mutex and queue against
+	 * the snapshot. sentry_remote_server_cleanup() clears sentry_msg_wq to
+	 * NULL (and only afterward destroys the workqueue) under this same
+	 * mutex, so while we hold it the pointer cannot be torn down beneath
+	 * us. This closes the window between the entry NULL check above and
+	 * this queue_work() call — which previously re-read the global pointer
+	 * and could observe NULL (or freed memory) when an in-flight cis
+	 * callback was delayed past destroy_workqueue() by mutex contention or
+	 * scheduling. An in-flight callback now either queues cleanly against a
+	 * still-valid workqueue or drops here; it never reaches
+	 * queue_work(NULL, ...) nor a use-after-free.
+	 */
+	if (!sentry_remote_ctx.sentry_msg_wq) {
+		sentry_remote_ctx.node_msg_info[node_idx].work_pending = false;
+		mutex_unlock(&sentry_msg_info_mutex);
+		kfree(child_data->msg);
+		kfree(child_data);
+		pr_warn("%s: sentry_msg_wq torn down, dropping %s message\n",
+			__func__, comm_type == COMM_TYPE_URMA ? "urma" : "uvb");
+		return -ENODEV;
+	}
+
 	if (!queue_work(sentry_remote_ctx.sentry_msg_wq, &child_data->work)) {
-		mutex_lock(&sentry_msg_info_mutex);
 		sentry_remote_ctx.node_msg_info[node_idx].work_pending = false;
 		mutex_unlock(&sentry_msg_info_mutex);
 		kfree(child_data->msg);
@@ -417,6 +479,7 @@ int create_kworker_to_process_msg(const struct sentry_binary_msg *event_msg,
 			msg.helper_msg_info.remote_info.eid);
 		return -EBUSY;
 	}
+	mutex_unlock(&sentry_msg_info_mutex);
 	return 0;
 }
 
@@ -424,7 +487,7 @@ int create_kworker_to_process_msg(const struct sentry_binary_msg *event_msg,
  * process_urma_data - Process URMA data in kernel thread
  * @data: Thread data (unused)
  *
- * Return: 0 on success, negative error code on failure
+ * Return: 0.
  *
  * This function runs in a kernel thread to receive and process URMA messages,
  * scheduling work items for message processing.
@@ -433,13 +496,35 @@ static int process_urma_data(void *data)
 {
 	int ret = 0;
 	int recv_msg_nodes = 0;
-	struct sentry_binary_msg *binary_msg_array;
+	struct sentry_binary_msg *binary_msg_array = NULL;
 	int i;
 
-	binary_msg_array = kmalloc_array(MAX_NODE_NUM * MAX_DIE_NUM,
-			sizeof(struct sentry_binary_msg), GFP_KERNEL);
-	if (!binary_msg_array)
-		return -ENOMEM;
+	/*
+	 * This kthread is torn down via kthread_stop() in
+	 * sentry_remote_server_cleanup(), which dereferences the stored
+	 * urma_receiver_thread pointer. A kthread that returns on its own frees
+	 * its task_struct, leaving that pointer dangling; kthread_stop() on the
+	 * freed task is a use-after-free and can hang forever in
+	 * wait_for_completion(&kthread->exited). The thread must therefore never
+	 * bail out on a transient error -- it stays alive until kthread_stop() is
+	 * requested, i.e. until kthread_should_stop() becomes true.
+	 */
+
+	/* Allocate the receive buffer once, retrying under memory pressure. */
+	while (!kthread_should_stop()) {
+		binary_msg_array = kmalloc_array(MAX_NODE_NUM * MAX_DIE_NUM,
+				sizeof(struct sentry_binary_msg), GFP_KERNEL);
+		if (binary_msg_array)
+			break;
+		/*
+		 * The buffer allocation can persistently fail under memory
+		 * pressure. Rate-limit the log so a stuck allocation stays
+		 * observable without flooding: the loop sleeps only
+		 * RECV_THREAD_MILLISECONDS (10 ms) between attempts (~100 Hz).
+		 */
+		pr_err_ratelimited("urma recv buffer kmalloc_array failed, retrying\n");
+		msleep_interruptible(RECV_THREAD_MILLISECONDS);
+	}
 
 	while (!kthread_should_stop()) {
 		/* Listen for URMA messages */
@@ -458,8 +543,15 @@ static int process_urma_data(void *data)
 
 		for (i = 0; i < recv_msg_nodes; i++) {
 			ret = create_kworker_to_process_msg(&binary_msg_array[i], COMM_TYPE_URMA);
-			if (ret == -ENOMEM)
-				goto free_msg;
+			if (ret == -ENOMEM) {
+				/*
+				 * Transient allocation failure for a single message: the
+				 * client retries on its own timeout. Drop the rest of this
+				 * batch and keep polling rather than killing the thread.
+				 */
+				pr_err_ratelimited("create_kworker_to_process_msg OOM, drop batch\n");
+				break;
+			}
 		}
 
 		/*
@@ -469,10 +561,9 @@ static int process_urma_data(void *data)
 		msleep_interruptible(RECV_THREAD_MILLISECONDS);
 	}
 
-free_msg:
 	kfree(binary_msg_array);
 	pr_info("Urma receiver thread stopped!\n");
-	return ret;
+	return 0;
 }
 
 /**
@@ -488,6 +579,11 @@ int cis_ubios_remote_msg_cb(struct cis_message *cis_msg)
 {
 	int ret;
 	struct sentry_binary_msg event_msg;
+
+	if (!cis_msg || !cis_msg->input) {
+		pr_err("%s: invalid param, cis_msg or input is null\n", __func__);
+		return -EINVAL;
+	}
 
 	if (cis_msg->input_size != sizeof(struct sentry_binary_msg)) {
 		pr_err("%s: invalid input size: %d, expect %lu\n",
@@ -545,16 +641,43 @@ int sentry_panic_reporter_init(void)
 }
 
 /**
- * sentry_panic_reporter_exit - Cleanup sentry panic reporter module
+ * sentry_remote_server_cleanup - Cleanup sentry remote server sources
  *
- * This function stops the URMA receiver thread first to prevent new work
- * items from being queued, then drains and destroys the sentry workqueue.
- * destroy_workqueue waits for all pending and running work items to
- * complete before returning, ensuring safe module unload.
+ * This function unregisters the UVB CIS callback first (so no new messages
+ * arrive via cis_ubios_remote_msg_cb), then stops the URMA receiver thread
+ * (so no new messages arrive via the URMA polling loop), and finally drains
+ * and destroys the sentry workqueue. Each of these sources can enqueue work
+ * items onto sentry_msg_wq, so all of them must be shut down before the
+ * workqueue is freed to prevent queue_work(NULL, ...) NULL dereferences.
+ *
+ * The cis framework dispatches its callback outside the RCU read-side lock,
+ * so unregister_local_cis_func()'s synchronize_rcu() does not wait for an
+ * already-running callback. Such an in-flight callback can therefore still
+ * be inside create_kworker_to_process_msg() when this function reaches the
+ * workqueue teardown. To make the teardown safe against that in-flight path,
+ * sentry_msg_wq is cleared to NULL under sentry_msg_info_mutex (the same lock
+ * create_kworker_to_process_msg() snapshots the pointer under and holds
+ * across queue_work()) before destroy_workqueue() is called.
  */
-void sentry_panic_reporter_exit(void)
+void sentry_remote_server_cleanup(void)
 {
 	int i;
+	struct workqueue_struct *wq;
+
+	/*
+	 * Unregister the UVB CIS callback first so no new messages arrive via
+	 * cis_ubios_remote_msg_cb. unregister_local_cis_func() uses
+	 * list_del_rcu + synchronize_rcu(), so after it returns no new
+	 * callbacks will fire. This must happen before the workqueue is
+	 * destroyed: the callback path enqueues work via
+	 * create_kworker_to_process_msg -> queue_work(sentry_msg_wq, ...),
+	 * and queue_work on a NULL wq is a NULL pointer dereference.
+	 */
+	if (sentry_remote_ctx.is_uvb_cis_func_registered) {
+		unregister_local_cis_func(UBIOS_CALL_ID_PANIC_CALL, UBIOS_USER_ID_UB_DEVICE);
+		sentry_remote_ctx.is_uvb_cis_func_registered = false;
+		pr_info("UVB CIS function unregistered\n");
+	}
 
 	/* Stop URMA receiver first so no new work items are queued */
 	if (sentry_remote_ctx.urma_receiver_thread) {
@@ -564,15 +687,22 @@ void sentry_panic_reporter_exit(void)
 	}
 
 	/*
-	 * Drain and destroy the sentry workqueue. destroy_workqueue waits
-	 * for all currently pending and executing work items to complete
-	 * before freeing the workqueue. This guarantees safe module unload:
-	 * after this call returns, no work handler code is running, so the
-	 * module can be safely unloaded.
+	 * Clear sentry_msg_wq under sentry_msg_info_mutex before destroying
+	 * the workqueue. create_kworker_to_process_msg() snapshots the pointer
+	 * under the same mutex and holds it across queue_work(), so by the time
+	 * we acquire the mutex here any in-flight cis callback that already
+	 * passed its entry check has finished queueing (its work is now pending
+	 * and will be drained by destroy_workqueue below), and any callback that
+	 * arrives later observes NULL and drops. destroy_workqueue is called
+	 * after the mutex is released so it cannot deadlock against the work
+	 * handler process_remote_event_msg, which also takes this mutex.
 	 */
-	if (sentry_remote_ctx.sentry_msg_wq) {
-		destroy_workqueue(sentry_remote_ctx.sentry_msg_wq);
-		sentry_remote_ctx.sentry_msg_wq = NULL;
+	mutex_lock(&sentry_msg_info_mutex);
+	wq = sentry_remote_ctx.sentry_msg_wq;
+	sentry_remote_ctx.sentry_msg_wq = NULL;
+	mutex_unlock(&sentry_msg_info_mutex);
+	if (wq) {
+		destroy_workqueue(wq);
 		pr_info("Sentry message workqueue destroyed\n");
 	}
 

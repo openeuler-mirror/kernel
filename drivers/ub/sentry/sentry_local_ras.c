@@ -26,6 +26,7 @@
 
 #include "../ubus/vendor/hisilicon/local-ras.h"
 #include "smh_message.h"
+#include "sentry_report_comm.h"
 #include "sentry_local_ras.h"
 
 #undef pr_fmt
@@ -329,6 +330,9 @@ static int sentry_local_ras_notifier(struct notifier_block *nb, unsigned long ev
 	u32 misc_slots;
 
 	if (!READ_ONCE(g_local_ras_enable))
+		return NOTIFY_DONE;
+
+	if (!data)
 		return NOTIFY_DONE;
 
 	gdata = (struct acpi_hest_generic_data *)data;

@@ -9,8 +9,6 @@
 #include <linux/in.h>
 #include <linux/in6.h>
 #include <linux/inet.h>
-#include <linux/init.h>
-#include <linux/module.h>
 #include <linux/fs.h>
 #include <linux/device.h>
 #include <linux/cdev.h>
@@ -21,11 +19,14 @@
 #include <linux/string.h>
 #include <linux/kthread.h>
 #include <linux/inet.h>
+#include <linux/kernel.h>
 #include <linux/mutex.h>
 #include <ub/urma/ubcore_api.h>
 #include <ub/urma/ubcore_uapi.h>
+#include <uapi/ub/sentry/smh_common_type.h>
 
-#include "smh_common_type.h"
+#include "sentry_remote_reporter.h"
+#include "sentry_report_comm.h"
 
 static int heartbeat_thread(void *arg);
 static int rebuild_tjetty(int idx, int die_index);
@@ -53,17 +54,37 @@ static int sentry_poll_jfc(struct ubcore_jfc *jfc, int cr_cnt, struct ubcore_cr 
 #define URMA_LOCK			1
 #define URMA_UNLOCK			0
 #define EID_PART_NUM			8
-#define CLIENT_INFO_MAX_LEN		(((EID_MAX_LEN + 1) * MAX_NODE_NUM - 1) * 2 + 1 + 1 + \
-					 JETTY_ID_MAX_LEN + 1)
+
+/* The maximum length of the single die all server_eid content in client info */
+#define SINGLE_DIE_SERVER_EID_PART_LEN  ((EID_MAX_LEN + 1) * MAX_NODE_NUM - 1 + 1)
+
 /* The maximum length of the server_eid content in client info */
-#define SERVER_EID_PART_MAX_LEN		(((EID_MAX_LEN + 1) * MAX_NODE_NUM - 1) * 2 + 1 + 1)
-#define SINGLE_SERVER_PART_LEN		((EID_MAX_LEN + 1) * MAX_NODE_NUM - 1 + 1)
+#define ALL_DIE_SERVER_EID_PART_MAX_LEN	 ((SINGLE_DIE_SERVER_EID_PART_LEN - 1) * \
+					 MAX_DIE_NUM + 1 + 1)
 
 /*
- * 32 * （EID_MAX_LEN + 1） + 32 (31 * ";" + 1 * " ") + jetty_id + '\n' + '\0' +
- * "server_id:, client_jetty_id:"
+ * ((eidi + ",") * MAX_NODE_NUM - ",") * MAX_DIE_NUM + ";" +  " " + JETTY_ID_MAX_LEN + '\0'
  */
-#define CLIENT_INFO_BUF_MAX_LEN ((MAX_NODE_NUM + 1) * (EID_MAX_LEN + 1) + JETTY_ID_MAX_LEN + 35)
+#define WRITE_CLIENT_INFO_MAX_LEN (ALL_DIE_SERVER_EID_PART_MAX_LEN + JETTY_ID_MAX_LEN + 1)
+
+/*
+ * WRITE_CLIENT_INFO_MAX_LEN + '\n' + "server_eid:, client_jetty_id:"
+ */
+#define READ_CLIENT_INFO_MAX_LEN (WRITE_CLIENT_INFO_MAX_LEN + 1 + 29)
+
+/*
+ * Length of the trailing ", client_jetty_id:%d\n" segment in the show string,
+ * including the '\0': ", client_jetty_id:" (18) + digits of MAX_JETTY_ID (4,
+ * since MAX_JETTY_ID == 1023) + "\n" (1) + '\0' (1) = 24.
+ */
+#define CLIENT_JETTY_ID_SEG_MAX_LEN 24
+
+/*
+ * Space needed to append one server EID plus an optional ',' separator with
+ * its '\0': EID string is at most EID_MAX_LEN-1 chars (39) + separator (1) +
+ * '\0' (1). Used as the per-EID "write whole or skip" threshold.
+ */
+#define CLIENT_EID_SEG_MAX_LEN (EID_MAX_LEN + 1)
 
 struct ubcore_dev_list {
 	struct ubcore_device *dev;
@@ -133,7 +154,7 @@ struct sentry_urma_context {
 	int server_eid_num_configured;
 	bool is_panic_mode;
 
-	char *client_info_buf; /* for proc_read */
+	char *client_info_show_buf; /* for proc_read */
 	bool is_valid_client_info;
 
 	struct ubcore_cr *update_recv_cnt_cr;
@@ -151,7 +172,6 @@ static struct sentry_ubcore_resource sentry_urma_dev[MAX_DIE_NUM];
 static struct sentry_urma_context sentry_urma_ctx;
 
 bool g_is_created_ubcore_resource;
-EXPORT_SYMBOL(g_is_created_ubcore_resource);
 
 /**
  * urma_mutex_lock_op - Lock or unlock the URMA mutex based on panic mode
@@ -329,7 +349,19 @@ static int sentry_add_device(struct ubcore_device *dev)
 
 	INIT_LIST_HEAD(&dev_node->list);
 	dev_node->dev = dev;
+
+	/*
+	 * ub_dev_list_head is shared with sentry_remove_device(), which walks
+	 * the list under sentry_urma_mutex and list_del()+kfree()s the matching
+	 * node. Take the same mutex while linking so a concurrent hot-remove
+	 * cannot free a node we are inserting (or that match_dev_by_local_eid()
+	 * is walking) -- otherwise list corruption / use-after-free. The node is
+	 * fully initialized before linking, so only the list_add_tail() needs the
+	 * lock; kmalloc stays outside it.
+	 */
+	urma_mutex_lock_op(URMA_LOCK);
 	list_add_tail(&dev_node->list, &ub_dev_list_head);
+	urma_mutex_lock_op(URMA_UNLOCK);
 
 	return 0;
 }
@@ -380,8 +412,8 @@ static struct ubcore_client sentry_ubcore_client = {
  */
 void free_global_char(void)
 {
-	kfree(sentry_urma_ctx.client_info_buf);
-	sentry_urma_ctx.client_info_buf = NULL;
+	kfree(sentry_urma_ctx.client_info_show_buf);
+	sentry_urma_ctx.client_info_show_buf = NULL;
 
 	kfree(sentry_urma_ctx.update_recv_cnt_cr);
 	sentry_urma_ctx.update_recv_cnt_cr = NULL;
@@ -407,32 +439,22 @@ void free_global_char(void)
  */
 int init_global_char(void)
 {
-	sentry_urma_ctx.client_info_buf = kzalloc(CLIENT_INFO_BUF_MAX_LEN, GFP_KERNEL);
-	if (!sentry_urma_ctx.client_info_buf) {
-		pr_err("kzalloc client_info_buf failed\n");
+	sentry_urma_ctx.client_info_show_buf = kzalloc(READ_CLIENT_INFO_MAX_LEN, GFP_KERNEL);
+	if (!sentry_urma_ctx.client_info_show_buf)
 		goto err_free;
-	}
 
 	sentry_urma_ctx.update_recv_cnt_cr = kzalloc(sizeof(struct ubcore_cr) * MAX_NODE_NUM, GFP_KERNEL);
-	if (!sentry_urma_ctx.update_recv_cnt_cr) {
-		pr_err("kzalloc update_recv_cnt_cr failed\n");
+	if (!sentry_urma_ctx.update_recv_cnt_cr)
 		goto err_free;
-	}
 	sentry_urma_ctx.heartbeat_thread_cr = kzalloc(sizeof(struct ubcore_cr) * MAX_NODE_NUM, GFP_KERNEL);
-	if (!sentry_urma_ctx.heartbeat_thread_cr) {
-		pr_err("kzalloc heartbeat_thread_cr failed\n");
+	if (!sentry_urma_ctx.heartbeat_thread_cr)
 		goto err_free;
-	}
 	sentry_urma_ctx.urma_recv_cr = kzalloc(sizeof(struct ubcore_cr) * MAX_NODE_NUM, GFP_KERNEL);
-	if (!sentry_urma_ctx.urma_recv_cr) {
-		pr_err("kzalloc urma_recv_cr failed\n");
+	if (!sentry_urma_ctx.urma_recv_cr)
 		goto err_free;
-	}
 	sentry_urma_ctx.urma_recv_sender_cr = kzalloc(sizeof(struct ubcore_cr) * MAX_NODE_NUM, GFP_KERNEL);
-	if (!sentry_urma_ctx.urma_recv_sender_cr) {
-		pr_err("kzalloc urma_recv_sender_cr failed\n");
+	if (!sentry_urma_ctx.urma_recv_sender_cr)
 		goto err_free;
-	}
 
 	return 0;
 
@@ -553,7 +575,6 @@ int str_to_eid(const char *eid_str, union ubcore_eid *eid)
 	pr_err("parse eid string [%s] failed\n", eid_str);
 	return -EINVAL;
 }
-EXPORT_SYMBOL(str_to_eid);
 
 /**
  * is_full_zero_ubcore_eid - check whether the EID is 0
@@ -610,7 +631,6 @@ int ubcore_eid_to_str_full(const union ubcore_eid *eid, char *dst_eid_str, int l
 
 	return 0;
 }
-EXPORT_SYMBOL(ubcore_eid_to_str_full);
 
 /**
  * set_urma_panic_mode - Set URMA panic mode status
@@ -623,7 +643,6 @@ void set_urma_panic_mode(bool is_panic)
 {
 	sentry_urma_ctx.is_panic_mode = is_panic;
 }
-EXPORT_SYMBOL(set_urma_panic_mode);
 
 /**
  * sentry_register_seg - Register a segment for URMA operations
@@ -1091,10 +1110,20 @@ int import(void)
 		}
 
 print_import_result:
-		pr_info("import: %d/%d success for device %s\n",
-			tjetty_valid_num,
-			sentry_urma_dev[die_index].server_eid_valid_num - 1, /* Exclude local EID */
-			sentry_urma_dev[die_index].sentry_ubcore_dev->dev_name);
+		if (sentry_urma_dev[die_index].sentry_ubcore_dev) {
+			pr_info("%s: %d/%d success for device %s\n",
+				__func__,
+				tjetty_valid_num,
+				/* Exclude local EID */
+				sentry_urma_dev[die_index].server_eid_valid_num - 1,
+				sentry_urma_dev[die_index].sentry_ubcore_dev->dev_name);
+		} else {
+			pr_info("%s: %d/%d success for device not set\n",
+				__func__,
+				tjetty_valid_num,
+				/* Exclude local EID */
+				max(sentry_urma_dev[die_index].server_eid_valid_num - 1, 0));
+		}
 	}
 
 	/* Start heartbeat thread if enabled */
@@ -1128,7 +1157,17 @@ static struct ubcore_device *match_dev_by_local_eid(const union ubcore_eid *eid,
 	int cnt = 0;
 	struct ubcore_dev_list *dev_node;
 	struct ubcore_eid_info *eid_list;
+	struct ubcore_device *matched_dev = NULL;
 
+	/*
+	 * sentry_remove_device() walks this same list under sentry_urma_mutex and
+	 * list_del()+kfree()s the matching node. Without this lock, a hot-remove
+	 * racing this traversal frees dev_node while we dereference
+	 * dev_node->list.next (to advance) and dev_node->dev -> use-after-free.
+	 * ubcore_get_eid_list() may sleep, so a mutex (not a spinlock) is required;
+	 * reuse the same mutex sentry_remove_device() takes.
+	 */
+	urma_mutex_lock_op(URMA_LOCK);
 	list_for_each_entry(dev_node, &ub_dev_list_head, list) {
 		struct ubcore_eid_info *eid_info = ubcore_get_eid_list(dev_node->dev, &cnt);
 		int i;
@@ -1146,7 +1185,8 @@ static struct ubcore_device *match_dev_by_local_eid(const union ubcore_eid *eid,
 					dev_node->dev->dev_name);
 				*eid_index = eid_info->eid_index;
 				ubcore_free_eid_list(eid_list);
-				return dev_node->dev;
+				matched_dev = dev_node->dev;
+				goto out_unlock;
 			}
 			eid_info++;
 		}
@@ -1155,7 +1195,10 @@ static struct ubcore_device *match_dev_by_local_eid(const union ubcore_eid *eid,
 
 	pr_err("Cannot find dev by eid: %llx, %x, %x\n",
 	       eid->in4.reserved, eid->in4.prefix, eid->in4.addr);
-	return NULL;
+
+out_unlock:
+	urma_mutex_lock_op(URMA_UNLOCK);
+	return matched_dev;
 }
 
 /**
@@ -1206,7 +1249,6 @@ int match_index_by_remote_ub_eid(union ubcore_eid remote_eid, int *node_index, i
 
 	return -EINVAL;
 }
-EXPORT_SYMBOL(match_index_by_remote_ub_eid);
 
 /**
  * sentry_create_urma_resource - Create URMA resources for specified EIDs
@@ -1256,52 +1298,124 @@ int sentry_create_urma_resource(union ubcore_eid eid[], int eid_num)
 	sentry_urma_ctx.local_eid_num_configured = eid_num;
 	return 0;
 }
-EXPORT_SYMBOL(sentry_create_urma_resource);
 
 /**
  * format_client_info_show_str - Format client information for display
  *
  * This function formats the client information string for procfs display,
  * including server EIDs and client jetty ID in a human-readable format.
+ *
+ * Must be called with sentry_urma_mutex held (via urma_mutex_lock_op): it
+ * reads sentry_urma_dev[] / sentry_urma_ctx fields that
+ * proc_client_info_write() updates under the same lock, and writes the shared
+ * client_info_show_buf. The caller must keep the lock held across the
+ * subsequent simple_read_from_buffer() too, so a concurrent reader/writer
+ * cannot memset/rebuild client_info_show_buf and tear the string copied to
+ * userspace.
+ *
+ * Return: length of the formatted NUL-terminated string in client_info_show_buf
  */
-static void format_client_info_show_str(void)
+static size_t format_client_info_show_str(void)
 {
 	bool is_not_single_die = false;
 	char *p;
+	size_t left;
 	int i, j;
 
 	/* Clean up old data */
-	if (sentry_urma_ctx.client_info_buf && sentry_urma_ctx.is_valid_client_info)
-		memset(sentry_urma_ctx.client_info_buf, 0, CLIENT_INFO_BUF_MAX_LEN);
+	if (sentry_urma_ctx.client_info_show_buf && sentry_urma_ctx.is_valid_client_info)
+		memset(sentry_urma_ctx.client_info_show_buf, 0, READ_CLIENT_INFO_MAX_LEN);
 
 	if (sentry_urma_ctx.is_valid_client_info) {
-		p = sentry_urma_ctx.client_info_buf;
+		char *buf = sentry_urma_ctx.client_info_show_buf;
+
+		p = buf;
+		left = READ_CLIENT_INFO_MAX_LEN;
 
 		for (i = 0; i < sentry_urma_ctx.local_eid_num_configured; i++) {
+			int valid_num = sentry_urma_dev[i].server_eid_valid_num;
+
 			if (!sentry_urma_dev[i].is_created) {
 				pr_err("invalid value for sentry_urma_dev[%d].is_created\n", i);
-				break;
+				goto fallback;
+			}
+
+			/*
+			 * Stop once the buffer can only hold the terminator. Using
+			 * scnprintf (returns chars actually written) and tracking the
+			 * remaining space via |left| keeps p inside the buffer even on
+			 * truncation; advancing p by snprintf's would-be-written count
+			 * here would run past the end and make the next
+			 * "MAX_LEN - (p - buf)" size_t underflow into a huge value.
+			 */
+			if (left <= 1) {
+				pr_warn("client_info_show_buf space exhausted: left=%zu at die %d/%d\n",
+					left, i, sentry_urma_ctx.local_eid_num_configured);
+				goto fallback;
 			}
 
 			if (is_not_single_die)
-				p += snprintf(p, CLIENT_INFO_BUF_MAX_LEN, "%s", ";");
+				p += scnprintf(p, left, "%s", ";");
 			else
-				p += snprintf(p, CLIENT_INFO_BUF_MAX_LEN, "%s", "server_eid:");
+				p += scnprintf(p, left, "%s", "server_eid:");
+			left = READ_CLIENT_INFO_MAX_LEN - (p - buf);
 
-			for (j = 0; j < sentry_urma_dev[i].server_eid_valid_num; j++) {
-				p += snprintf(p, CLIENT_INFO_BUF_MAX_LEN - (p - sentry_urma_ctx.client_info_buf),
-					      "%s%s", sentry_urma_dev[i].server_eid_array[j],
-					      j != sentry_urma_dev[i].server_eid_valid_num - 1 ? "," : "");
+			for (j = 0; j < valid_num; j++) {
+				/*
+				 * Write a whole EID or fall back: with left <
+				 * CLIENT_EID_SEG_MAX_LEN, scnprintf would truncate the
+				 * EID, producing a misleading partial string. Since a
+				 * truncated EID list is not useful and could be mistaken
+				 * for a valid, shorter one, fall back to the canonical
+				 * "server_eid:null, client_jetty_id:-1" show string
+				 * instead of emitting a partial result.
+				 */
+				if (left < CLIENT_EID_SEG_MAX_LEN) {
+					pr_warn("client_info_show_buf space exhausted: left=%zu, need>=%d, at die %d eid %d/%d\n",
+						left, CLIENT_EID_SEG_MAX_LEN, i, j,
+						valid_num);
+					goto fallback;
+				}
+				p += scnprintf(p, left, "%s%s",
+					       sentry_urma_dev[i].server_eid_array[j],
+					       j != valid_num - 1 ? "," : "");
+				left = READ_CLIENT_INFO_MAX_LEN - (p - buf);
 			}
 			is_not_single_die = true;
 		}
 
-		snprintf(p, CLIENT_INFO_BUF_MAX_LEN, ", client_jetty_id:%d\n",
-			 sentry_urma_ctx.client_jetty_id);
-	} else {
-		snprintf(sentry_urma_ctx.client_info_buf, CLIENT_INFO_BUF_MAX_LEN,
-			 "server_eid:%s, client_jetty_id:%d\n", "null", DEFAULT_INVALID_JETTY_ID);
+		/*
+		 * Only emit the trailing ", client_jetty_id:..." segment when at
+		 * least the "server_eid:" prefix has been written (p advanced past
+		 * the buffer start) and there is room for the whole segment.
+		 * Otherwise the show string would be a bare, misleading
+		 * ", client_jetty_id:..." with no server_eid prefix, or a truncated
+		 * jetty_id value; fall back to the canonical show string instead.
+		 */
+		if (p == buf) {
+			pr_warn("client_info_show_buf empty: no server_eid prefix written, client_jetty_id segment dropped\n");
+			goto fallback;
+		}
+		if (left < CLIENT_JETTY_ID_SEG_MAX_LEN) {
+			pr_warn("client_info_show_buf space exhausted: left=%zu, need>=%d, client_jetty_id segment dropped\n",
+				left, CLIENT_JETTY_ID_SEG_MAX_LEN);
+			goto fallback;
+		}
+		scnprintf(p, left, ", client_jetty_id:%d\n", sentry_urma_ctx.client_jetty_id);
+		return strlen(buf);
 	}
+
+	/*
+	 * Canonical fallback show string, shared by the invalid-info case and
+	 * every space-exhaustion / missing-prefix case above: any condition that
+	 * prevents a complete, valid EID list from being emitted yields the same
+	 * "server_eid:null, client_jetty_id:-1\n" rather than a partial or
+	 * truncated result.
+	 */
+fallback:
+	scnprintf(sentry_urma_ctx.client_info_show_buf, READ_CLIENT_INFO_MAX_LEN,
+		  "server_eid:%s, client_jetty_id:%d\n", "null", DEFAULT_INVALID_JETTY_ID);
+	return strlen(sentry_urma_ctx.client_info_show_buf);
 }
 
 /**
@@ -1354,7 +1468,6 @@ int process_multi_eid_string(char *eid_buf, char eid_array[][EID_MAX_LEN],
 
 	return eid_num;
 }
-EXPORT_SYMBOL(process_multi_eid_string);
 
 /**
  * process_server_eid_str - Process server EID string for multiple dies
@@ -1382,7 +1495,7 @@ static int process_server_eid_str(char *server_buf,
 			return -EINVAL;
 		}
 
-		if (strlen(single_server_eid_part) > SINGLE_SERVER_PART_LEN) {
+		if (strlen(single_server_eid_part) > SINGLE_DIE_SERVER_EID_PART_LEN) {
 			pr_err("Invalid server eid format: str too long: %s\n",
 			       single_server_eid_part);
 			return -EINVAL;
@@ -1430,25 +1543,26 @@ static ssize_t proc_client_info_write(struct file *file, const char __user *user
 {
 	int n = 0;
 	int ret;
-	union ubcore_eid server_ub_eid_tmp[MAX_DIE_NUM][MAX_NODE_NUM];
+	union ubcore_eid server_ub_eid_tmp[MAX_DIE_NUM][MAX_NODE_NUM] = {0};
 	int server_eid_valid_num[MAX_DIE_NUM] = {0};
 	uint32_t client_jetty_id;
 	int i;
+	bool is_locked = false;
 	char *kbuf; /* server_buf, save service eid info and client_jetty_id info */
 	char *server_buf_part; /* save service eid strings */
 	char *client_jetty_id_part; /* save jetty id */
 
-	if (count > CLIENT_INFO_MAX_LEN - 1) {
+	if (count > WRITE_CLIENT_INFO_MAX_LEN - 1) {
 		pr_err("invalid server eid info, max len %d, actual %lu\n",
-		       CLIENT_INFO_MAX_LEN - 1, count);
+		       WRITE_CLIENT_INFO_MAX_LEN - 1, count);
 		return -EINVAL;
 	}
 
-	kbuf = kzalloc(CLIENT_INFO_MAX_LEN, GFP_KERNEL);
+	kbuf = kzalloc(WRITE_CLIENT_INFO_MAX_LEN, GFP_KERNEL);
 	if (!kbuf)
 		return -ENOMEM;
 
-	server_buf_part = kzalloc(SERVER_EID_PART_MAX_LEN, GFP_KERNEL);
+	server_buf_part = kzalloc(ALL_DIE_SERVER_EID_PART_MAX_LEN, GFP_KERNEL);
 	if (!server_buf_part) {
 		kfree(kbuf);
 		return -ENOMEM;
@@ -1470,9 +1584,9 @@ static ssize_t proc_client_info_write(struct file *file, const char __user *user
 	pr_info("%s kbuf is %s\n", __func__, kbuf);
 
 	/*
-	 * Parse server EID part and client jetty ID part
-	 * ((39 + 1) * 32 - 1) * 2 + 1 = 2559
-	 * client_jetty_id_part buffer size is JETTY_ID_MAX_LEN (6),
+	 * Parse server EID part and client jetty ID part.
+	 * server EID part max len is ((39 + 1) * 32 - 1) * 2 + 1 = 2559,
+	 * client jetty ID part max len is JETTY_ID_MAX_LEN (6),
 	 * so use %5[^\n] to read max 5 chars + null terminator = 6
 	 */
 	ret = sscanf(kbuf, "%2559[^ ] %5[^\n]%n",
@@ -1485,6 +1599,8 @@ static ssize_t proc_client_info_write(struct file *file, const char __user *user
 		goto free_client_info;
 	}
 
+	urma_mutex_lock_op(URMA_LOCK);
+	is_locked = true;
 	/* Process server EIDs */
 	ret = process_server_eid_str(server_buf_part,
 				     server_ub_eid_tmp, server_eid_valid_num);
@@ -1508,7 +1624,6 @@ static ssize_t proc_client_info_write(struct file *file, const char __user *user
 	pr_info("client_jetty_id is %u\n", client_jetty_id);
 
 	/* Update global configuration */
-	urma_mutex_lock_op(URMA_LOCK);
 	for (i = 0; i < MAX_DIE_NUM; i++) {
 		if (server_eid_valid_num[i] == 0)
 			break;
@@ -1521,7 +1636,6 @@ static ssize_t proc_client_info_write(struct file *file, const char __user *user
 				sentry_urma_ctx.server_eid_num_configured,
 				sentry_urma_ctx.local_eid_num_configured);
 		ret = -EINVAL;
-		urma_mutex_lock_op(URMA_UNLOCK);
 		goto free_client_info;
 	}
 	sentry_urma_ctx.is_valid_client_info = true;
@@ -1532,6 +1646,7 @@ static ssize_t proc_client_info_write(struct file *file, const char __user *user
 		       sizeof(union ubcore_eid) * MAX_NODE_NUM);
 		sentry_urma_dev[i].server_eid_valid_num = server_eid_valid_num[i];
 	}
+	is_locked = false;
 	urma_mutex_lock_op(URMA_UNLOCK);
 
 	/* Import URMA resources */
@@ -1545,6 +1660,8 @@ static ssize_t proc_client_info_write(struct file *file, const char __user *user
 	ret = count;
 
 free_client_info:
+	if (is_locked)
+		urma_mutex_lock_op(URMA_UNLOCK);
 	kfree(kbuf);
 	kfree(server_buf_part);
 	kfree(client_jetty_id_part);
@@ -1566,10 +1683,24 @@ free_client_info:
 static ssize_t proc_client_info_show(struct file *file, char __user *buf,
 				     size_t count, loff_t *ppos)
 {
-	format_client_info_show_str();
-	return simple_read_from_buffer(buf, count, ppos,
-				       sentry_urma_ctx.client_info_buf,
-				       strlen(sentry_urma_ctx.client_info_buf));
+	size_t len;
+	ssize_t ret;
+
+	/*
+	 * Hold sentry_urma_mutex across both the format and the copy. Without
+	 * it, a concurrent proc_client_info_show()/write() could memset/rebuild
+	 * client_info_show_buf between format_client_info_show_str() returning
+	 * and the simple_read_from_buffer() below, handing userspace a torn
+	 * (zeroed or truncated-EID) string. urma_mutex_lock_op() is a no-op only
+	 * in panic mode, which is entered solely from panic_handler; proc reads
+	 * do not occur during a panic, so the lock genuinely serializes here.
+	 */
+	urma_mutex_lock_op(URMA_LOCK);
+	len = format_client_info_show_str();
+	ret = simple_read_from_buffer(buf, count, ppos,
+				      sentry_urma_ctx.client_info_show_buf, len);
+	urma_mutex_lock_op(URMA_UNLOCK);
+	return ret;
 }
 
 static const struct proc_ops proc_client_info_file_operations = {
@@ -1611,32 +1742,54 @@ static ssize_t proc_heartbeat_write(struct file *file, const char __user *ubuf,
 	if (cnt > 0 && enable_str[cnt - 1] == '\n')
 		enable_str[cnt - 1] = '\0';
 
+	urma_mutex_lock_op(URMA_LOCK);
 	if (strcmp(enable_str, "on") == 0) {
 		if (!g_is_created_ubcore_resource) {
 			sentry_urma_ctx.heartbeat_enable = false;
+			urma_mutex_lock_op(URMA_UNLOCK);
 			pr_warn("Failed to start heartbeat: local eid not set\n");
 			return -EINVAL;
+		}
+
+		/*
+		 * If a heartbeat thread is already running, reuse it instead of
+		 * stopping and restarting. heartbeat_thread() only exits on
+		 * kthread_should_stop(), so without this guard a second "on" write
+		 * (echo on > /proc/.../heartbeat) would overwrite hb_thread with a
+		 * fresh kthread_run() and orphan the previous thread -- which then
+		 * cannot be stopped (every kthread_stop(hb_thread) site, including
+		 * module exit, only sees the latest pointer) and keeps running inside
+		 * freed module text after unload -> oops.
+		 */
+		if (sentry_urma_ctx.hb_thread) {
+			sentry_urma_ctx.heartbeat_enable = true;
+			urma_mutex_lock_op(URMA_UNLOCK);
+			pr_info("heartbeat thread already running, reuse it\n");
+			return cnt;
 		}
 
 		sentry_urma_ctx.hb_thread = kthread_run(heartbeat_thread, NULL, "urma_hb_all");
 		if (IS_ERR(sentry_urma_ctx.hb_thread)) {
 			sentry_urma_ctx.heartbeat_enable = false;
-			pr_err("failed to start heartbeat thread\n");
 			sentry_urma_ctx.hb_thread = NULL;
+			urma_mutex_lock_op(URMA_UNLOCK);
+			pr_err("failed to start heartbeat thread\n");
 			return -EINVAL;
 		}
 		sentry_urma_ctx.heartbeat_enable = true;
+		urma_mutex_lock_op(URMA_UNLOCK);
 		pr_info("heartbeat thread enabled\n");
 
 	} else if (strcmp(enable_str, "off") == 0) {
 		sentry_urma_ctx.heartbeat_enable = false;
-		pr_info("heartbeat thread disabled\n");
-
 		if (sentry_urma_ctx.hb_thread) {
 			kthread_stop(sentry_urma_ctx.hb_thread);
 			sentry_urma_ctx.hb_thread = NULL;
 		}
+		urma_mutex_lock_op(URMA_UNLOCK);
+		pr_info("heartbeat thread disabled\n");
 	} else {
+		urma_mutex_lock_op(URMA_UNLOCK);
 		pr_err("invalid value for /proc/%s/%s\n",
 		       PROC_DEVICE_PATH, PROC_HEARTBEAT_SWITCH);
 		return -EINVAL;
@@ -1876,6 +2029,12 @@ static int rebuild_tjetty(int idx, int die_index)
 	struct ubcore_tpid *tpid_tmp = NULL;
 	struct ubcore_tpid *tpid_to_clear = NULL;
 
+	if (die_index < 0 || die_index >= MAX_DIE_NUM) {
+		pr_err("invalid die_index (%d), range is [0, %d]\n",
+		       die_index, MAX_DIE_NUM - 1);
+		return -EINVAL;
+	}
+
 	if (!sentry_urma_dev[die_index].sentry_ubcore_dev) {
 		pr_err("%s failed: urma %d dev is not exist\n", __func__, die_index);
 		return -EINVAL;
@@ -1887,12 +2046,6 @@ static int rebuild_tjetty(int idx, int die_index)
 		.trans_mode = UBCORE_TP_RM,
 		.type = UBCORE_JETTY,
 	};
-
-	if (die_index < 0 || die_index >= MAX_DIE_NUM) {
-		pr_err("invalid die_index (%d), range is [0, %d]\n",
-		       die_index, MAX_DIE_NUM - 1);
-		return -EINVAL;
-	}
 
 	if (!sentry_urma_ctx.is_panic_mode &&
 	    !mutex_trylock(&sentry_urma_mutex)) {
@@ -2170,7 +2323,6 @@ int urma_send(const struct sentry_binary_msg *buf, const char *dst_eid, int die_
 
 	return cnt;
 }
-EXPORT_SYMBOL(urma_send);
 
 /**
  * urma_recv - Receive data from URMA nodes
@@ -2253,6 +2405,11 @@ int urma_recv(struct sentry_binary_msg *buf_arr, size_t array_size)
 			/* Check if binary message */
 			binary_msg = (struct sentry_binary_msg *)
 				sentry_urma_ctx.urma_recv_cr[i].user_ctx;
+			if (!binary_msg) {
+				pr_warn("%s: cr[%d] user_ctx is null, skip\n",
+					__func__, i);
+				continue;
+			}
 			pr_info("%s: get msg from %s, msg type is %d\n",
 				__func__,
 				sentry_urma_dev[tmp_die_index].server_eid_array[node_idx],
@@ -2315,7 +2472,6 @@ int urma_recv(struct sentry_binary_msg *buf_arr, size_t array_size)
 
 	return valid_msg_num;
 }
-EXPORT_SYMBOL(urma_recv);
 
 /**
  * reboot_cleanup_notifier - System reboot notifier callback
@@ -2351,7 +2507,7 @@ static struct notifier_block reboot_cleanup_nb = {
  * This function initializes the URMA communication module, creating proc
  * files, allocating buffers, and registering reboot notifier.
  */
-static int __init sentry_urma_comm_init(void)
+int sentry_urma_comm_init(void)
 {
 	int ret = 0;
 
@@ -2394,7 +2550,7 @@ remove_proc_dir:
  * This function cleans up all URMA resources, stops threads, and removes
  * proc files during module unload.
  */
-static void __exit sentry_urma_comm_exit(void)
+void sentry_urma_comm_exit(void)
 {
 	unregister_reboot_notifier(&reboot_cleanup_nb);
 	pr_info("reboot_cleanup_nb unregistered\n");
@@ -2413,10 +2569,3 @@ static void __exit sentry_urma_comm_exit(void)
 	pr_info("ubcore release\n");
 	free_global_char();
 }
-
-module_init(sentry_urma_comm_init);
-module_exit(sentry_urma_comm_exit);
-
-MODULE_LICENSE("GPL");
-MODULE_AUTHOR("luckky");
-MODULE_DESCRIPTION("Kernel module to transport msg via URMA");

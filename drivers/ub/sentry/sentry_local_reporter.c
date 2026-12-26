@@ -7,6 +7,7 @@
  * Create: 2025-02-17
  */
 
+#include <ub/ubus/ub-mem-decoder.h>
 #include <ub/ubus/ubus.h>
 #include <acpi/button.h>
 #include <linux/module.h>
@@ -14,6 +15,7 @@
 #include <linux/kernel.h>
 #include <linux/init.h>
 #include <linux/mm.h>
+#include <linux/mutex.h>
 #include <linux/delay.h>
 #include <linux/proc_fs.h>
 #include <linux/seq_file.h>
@@ -21,10 +23,10 @@
 
 #include "smh_message.h"
 #include "oom_rate_limit.h"
+#include "sentry_report_comm.h"
 #include "sentry_local_ras.h"
 
 #define REBOOT_RESULT_SUCCESS	0
-#define MAX_TIMEOUT		3600000
 #define FD_MODE			0
 #define NUMA_MODE		1
 
@@ -85,6 +87,7 @@ static int smh_message_retry_send(struct sentry_msg_helper_msg *msg, bool ack)
 
 	for (i = 0; i < times; i++) {
 		uint64_t cur_time = ktime_get_ns();
+		uint64_t elapsed_ms;
 
 		ret = smh_message_send(msg, ack);
 		if (!ack)
@@ -96,8 +99,10 @@ static int smh_message_retry_send(struct sentry_msg_helper_msg *msg, bool ack)
 		if (ret)
 			return 0;
 
-		msleep_interruptible(MILLISECONDS_OF_EACH_MDELAY -
-				     (ktime_get_ns() - cur_time) / NSEC_PER_MSEC);
+		elapsed_ms = (ktime_get_ns() - cur_time) / NSEC_PER_MSEC;
+
+		if (elapsed_ms < MILLISECONDS_OF_EACH_MDELAY)
+			msleep_interruptible(MILLISECONDS_OF_EACH_MDELAY - elapsed_ms);
 	}
 
 	if (msg->type == SMH_MESSAGE_OOM && __ratelimit(&oom_log_rs))
@@ -694,6 +699,12 @@ static struct ub_share_port_ops sentry_share_port_ops = {
 static struct ub_entity *g_ubc_entities[MAX_UBC_NUM];
 static unsigned int g_ubc_count;
 
+/* Serializes g_ubc_entities/g_ubc_count/g_link_event_enable config against
+ * concurrent on/off writes and module exit. init/fini are only called under
+ * this lock, so the bare accesses to g_ubc_count below are race-free.
+ */
+static DEFINE_MUTEX(g_link_event_lock);
+
 static int sentry_link_event_init(void)
 {
 	struct ub_entity *uent;
@@ -780,6 +791,7 @@ static ssize_t proc_link_event_enable_write(struct file *file,
 	if (cnt > 0 && enable[cnt - 1] == '\n')
 		enable[cnt - 1] = '\0';
 
+	mutex_lock(&g_link_event_lock);
 	if (strcmp(enable, "on") == 0) {
 		if (g_ubc_count > 0) {
 			WRITE_ONCE(g_link_event_enable, true);
@@ -792,6 +804,7 @@ static ssize_t proc_link_event_enable_write(struct file *file,
 			} else {
 				WRITE_ONCE(g_link_event_enable, false);
 				pr_info("link event init failed\n");
+				mutex_unlock(&g_link_event_lock);
 				return -EINVAL;
 			}
 		}
@@ -803,8 +816,10 @@ static ssize_t proc_link_event_enable_write(struct file *file,
 		}
 	} else {
 		pr_err("invalid value for link_event\n");
+		mutex_unlock(&g_link_event_lock);
 		return -EINVAL;
 	}
+	mutex_unlock(&g_link_event_lock);
 	pr_info("%s link event report\n", READ_ONCE(g_link_event_enable) ? "enable" : "disable");
 	return cnt;
 }
@@ -813,8 +828,9 @@ static ssize_t proc_link_event_enable_show(struct file *file,
 					   char __user *buf,
 					   size_t count, loff_t *ppos)
 {
-	const char *value = READ_ONCE(g_link_event_enable) ? "on" : "off";
-	size_t len = READ_ONCE(g_link_event_enable) ? 2 : 3;
+	bool enabled = READ_ONCE(g_link_event_enable);
+	const char *value = enabled ? "on" : "off";
+	size_t len = enabled ? 2 : 3;
 
 	return simple_read_from_buffer(buf, count, ppos, value, len);
 }
@@ -908,12 +924,6 @@ remove_proc_dir:
  */
 static void __exit sentry_reporter_exit(void)
 {
-	WRITE_ONCE(g_link_event_enable, false);
-	if (g_ubc_count > 0) {
-		sentry_link_event_fini();
-		pr_info("link event fini successful\n");
-	}
-
 	unregister_acpi_power_notifier(&acpi_power_notifier);
 	pr_info("power notifier unregistered\n");
 
@@ -925,8 +935,19 @@ static void __exit sentry_reporter_exit(void)
 
 	sentry_local_ras_exit();
 
+	/* Remove proc entries before tearing down link-event state so that no
+	 * new on/off write can start; the mutex drains any in-flight writer.
+	 */
 	proc_remove(g_sentry_reporter_proc_dir);
 	pr_info("proc file removed\n");
+
+	mutex_lock(&g_link_event_lock);
+	WRITE_ONCE(g_link_event_enable, false);
+	if (g_ubc_count > 0) {
+		sentry_link_event_fini();
+		pr_info("link event fini successful\n");
+	}
+	mutex_unlock(&g_link_event_lock);
 }
 
 module_init(sentry_reporter_init);
