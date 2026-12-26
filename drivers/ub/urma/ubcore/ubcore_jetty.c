@@ -1018,6 +1018,12 @@ int ubcore_modify_jfs(struct ubcore_jfs *jfs, struct ubcore_jfs_attr *attr,
 		!jfs->ub_dev->ops || !jfs->ub_dev->ops->modify_jfs)
 		return -EINVAL;
 
+	if (attr->state > UBCORE_JETTY_STATE_ERROR || attr->state < UBCORE_JETTY_STATE_RESET) {
+		ubcore_log_err_rl("Failed to modify JFS: invalid state: %u\n",
+			attr->state);
+		return -EINVAL;
+	}
+
 	jfs_id = jfs->jfs_id.id;
 	dev = jfs->ub_dev;
 	ret = dev->ops->modify_jfs(jfs, attr, udata);
@@ -1599,6 +1605,12 @@ int ubcore_modify_jfr(struct ubcore_jfr *jfr, struct ubcore_jfr_attr *attr,
 	if (!jfr || !attr || !jfr->ub_dev ||
 		!jfr->ub_dev->ops || !jfr->ub_dev->ops->modify_jfr)
 		return -EINVAL;
+
+	if (attr->state < UBCORE_JFR_STATE_RESET || attr->state > UBCORE_JFR_STATE_ERROR) {
+		ubcore_log_err_rl("Failed to modify JFR: invalid state: %u\n",
+			attr->state);
+		return -EINVAL;
+	}
 
 	jfr_id = jfr->jfr_id.id;
 	dev = jfr->ub_dev;
@@ -2920,6 +2932,12 @@ int ubcore_modify_jetty(struct ubcore_jetty *jetty,
 	    !jetty->ub_dev->ops ||
 	    !jetty->ub_dev->ops->modify_jetty)
 		return -EINVAL;
+
+	if (attr->state < UBCORE_JETTY_STATE_RESET || attr->state > UBCORE_JETTY_STATE_ERROR) {
+		ubcore_log_err_rl("Failed to modify JETTY: invalid state: %u\n",
+			attr->state);
+		return -EINVAL;
+	}
 
 	jetty_id = jetty->jetty_id.id;
 
