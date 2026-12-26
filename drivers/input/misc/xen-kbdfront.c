@@ -92,9 +92,9 @@ static void xenkbd_handle_key_event(struct xenkbd_info *info,
 	struct input_dev *dev;
 	int value = key->pressed;
 
-	if (test_bit(key->keycode, info->ptr->keybit)) {
+	if (info->ptr && test_bit(key->keycode, info->ptr->keybit)) {
 		dev = info->ptr;
-	} else if (test_bit(key->keycode, info->kbd->keybit)) {
+	} else if (info->kbd && test_bit(key->keycode, info->kbd->keybit)) {
 		dev = info->kbd;
 		if (key->pressed && test_bit(key->keycode, info->kbd->key))
 			value = 2; /* Mark as autorepeat */
@@ -102,9 +102,6 @@ static void xenkbd_handle_key_event(struct xenkbd_info *info,
 		pr_warn("unhandled keycode 0x%x\n", key->keycode);
 		return;
 	}
-
-	if (unlikely(!dev))
-		return;
 
 	input_event(dev, EV_KEY, key->keycode, value);
 	input_sync(dev);
