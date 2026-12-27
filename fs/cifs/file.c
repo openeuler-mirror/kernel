@@ -4796,6 +4796,15 @@ void cifs_oplock_break(struct work_struct *work)
 	 * may release the last reference to the sb and trigger inode eviction.
 	 */
 	cifs_sb_active(sb);
+
+	/*
+	 * Dropping the handle reference below also drops the dentry
+	 * reference that pins this inode, and cinode is still needed to
+	 * acknowledge the break and to report it as complete.  Hold the inode
+	 * until that is done.
+	 */
+	ihold(inode);
+
 	wait_on_bit(&cinode->flags, CIFS_INODE_PENDING_WRITERS,
 			TASK_UNINTERRUPTIBLE);
 
@@ -4843,6 +4852,7 @@ oplock_break_ack:
 	}
 	_cifsFileInfo_put(cfile, false /* do not wait for ourself */, false);
 	cifs_done_oplock_break(cinode);
+	iput(inode);
 	cifs_sb_deactive(sb);
 }
 
