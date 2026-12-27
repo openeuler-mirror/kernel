@@ -20,7 +20,6 @@
 #include "ubcore_connect_adapter.h"
 #include "ubcore_priv.h"
 #include "ubcore_host_info.h"
-#include "ubcore_main_ue_eid.h"
 #include "ubcore_hash_table.h"
 #include "ubcore_workqueue.h"
 
@@ -36,6 +35,18 @@ enum msg_isref_conn_result {
 	ISREF_CONN_SUCCESS = 0,
 	WAIT_IMPORT_USE_CNT_TIMEOUT,
 	ISREF_CONN_FAIL
+};
+
+struct session_data_create_conn {
+	uint64_t peer_tp_handle;
+	uint32_t rx_psn;
+	int ret;
+};
+
+struct session_data_isref_conn {
+	uint64_t peer_tp_handle;
+	uint32_t rx_psn;
+	int ret;
 };
 
 struct msg_create_conn_req {
@@ -385,38 +396,58 @@ static inline void ubcore_tpid_reuse_inc_usecnt(struct ubcore_tpid_reuse *tpid_r
 	mutex_unlock(&tpid_reuse->lock);
 }
 
-static int exchange_conn_msg(struct ubcore_device *dev, const union ubcore_eid *peer,
-			     struct ubcore_comm_msg *msg, uint32_t resp_type,
-			     void *resp, uint32_t resp_size)
+static struct ubcore_session *
+create_session_for_create_connection(struct ubcore_device *dev)
 {
 	struct ubcore_session *session;
-	union ubcore_eid resp_peer;
+	struct session_data_create_conn *session_data;
+
+	session_data =
+		kzalloc(sizeof(struct session_data_create_conn), GFP_KERNEL);
+	if (IS_ERR_OR_NULL(session_data)) {
+		ubcore_log_err_rl("Failed to alloc create user arg");
+		return NULL;
+	}
+
+	session_data->ret = -1;
+
+	session = ubcore_session_create(dev, session_data,
+		ubcore_get_conn_timeout(), NULL, NULL);
+	if (!session) {
+		ubcore_log_err_rl("Failed to alloc session for create connection");
+		kfree(session_data);
+		return NULL;
+	}
+
+	return session;
+}
+
+static int send_isref_req(struct ubcore_device *dev, uint32_t session_id,
+			   struct msg_isref_conn_req *req)
+{
+	struct ubcore_comm_msg msg = { 0 };
 	int ret;
 
-	if (ubcore_lookup_main_ue_eid(peer, &resp_peer))
-		resp_peer = *peer;
-	session = ubcore_session_create(dev, &resp_peer, resp_type, resp_size,
-					ubcore_get_conn_timeout());
-	if (IS_ERR(session))
-		return PTR_ERR(session);
+	msg.type = UBCORE_NET_ISREF_REQ;
+	msg.len = (uint16_t)sizeof(struct msg_isref_conn_req);
+	msg.session_id = session_id;
+	msg.data = req;
 
-	msg->session_id = ubcore_session_get_id(session);
-	ret = ubcore_send_comm_msg_to(dev, msg, *peer);
-	if (ret) {
-		ubcore_session_cancel(session);
+	ret = ubcore_send_comm_msg_to(dev, &msg, req->peer_eid);
+	if (ret != 0) {
+		ubcore_log_err_rl("Failed to send isref req, dev_name is %s, peer_eid is "EID_FMT"\n",
+			dev->dev_name, EID_ARGS(req->peer_eid));
 		return ret;
 	}
-	return ubcore_session_wait(session, resp, NULL);
+	return 0;
 }
 
 static int ubcore_exchange_isref_msg(struct ubcore_tpid_reuse *tpid_reuse)
 {
+	struct session_data_isref_conn *session_data;
+	struct ubcore_session *session;
 	struct msg_isref_conn_req req = { 0 };
-	struct ubcore_comm_msg msg = {
-		.type = UBCORE_NET_ISREF_REQ,
-		.len = sizeof(req),
-		.data = &req,
-	};
+	int ret;
 
 	if (tpid_reuse == NULL)
 		return -EINVAL;
@@ -426,6 +457,10 @@ static int ubcore_exchange_isref_msg(struct ubcore_tpid_reuse *tpid_reuse)
 			tpid_reuse->tp_handle.value);
 		return 0;
 	}
+
+	session = create_session_for_create_connection(tpid_reuse->ub_dev);
+	if (!session)
+		return -ENOMEM;
 
 	// fill tpid reuse key
 	req.local_eid = tpid_reuse->rk.lk.local_eid;
@@ -437,8 +472,26 @@ static int ubcore_exchange_isref_msg(struct ubcore_tpid_reuse *tpid_reuse)
 	req.link_type = tpid_reuse->rk.lk.link_type;
 	req.share_mode = tpid_reuse->rk.lk.share_mode;
 
-	return exchange_conn_msg(tpid_reuse->ub_dev, &req.peer_eid, &msg,
-				 UBCORE_NET_ISREF_RESP, NULL, 0);
+	ret = send_isref_req(tpid_reuse->ub_dev, ubcore_session_get_id(session), &req);
+	if (ret != 0) {
+		ubcore_session_complete(session);
+		ubcore_session_ref_release(session);
+		return ret;
+	}
+
+	ubcore_session_wait(session);
+	session_data =
+		(struct session_data_isref_conn *)ubcore_session_get_data(
+			session);
+	ret = session_data->ret;
+	if (ret != ISREF_CONN_SUCCESS) {
+		ubcore_log_err_rl("Failed to send isref req message, ret: %d.\n",
+			       ret);
+		ubcore_session_ref_release(session);
+		return ret;
+	}
+	ubcore_session_ref_release(session);
+	return 0;
 }
 
 static struct ubcore_tpid_reuse *ubcore_reuse_tpid(struct ubcore_tpid_reuse *tpid_reuse)
@@ -633,20 +686,24 @@ static int send_isref_resp(struct ubcore_device *dev, void *conn,
 	return 0;
 }
 
-static int exchange_create_req(struct ubcore_device *dev,
-			       struct msg_create_conn_req *req,
-			       struct msg_create_conn_resp *resp)
+static int send_create_req(struct ubcore_device *dev, uint32_t session_id,
+			   struct msg_create_conn_req *req)
 {
-	struct ubcore_comm_msg msg = {
-		.type = UBCORE_NET_CREATE_REQ,
-		.len = sizeof(*req),
-		.data = req,
-	};
+	struct ubcore_comm_msg msg = { 0 };
 	int ret;
 
-	ret = exchange_conn_msg(dev, &req->get_tp_cfg.peer_eid, &msg,
-				UBCORE_NET_CREATE_RESP, resp, sizeof(*resp));
-	return ret ? ret : resp->result;
+	msg.type = UBCORE_NET_CREATE_REQ;
+	msg.len = (uint16_t)sizeof(struct msg_create_conn_req);
+	msg.session_id = session_id;
+	msg.data = req;
+
+	ret = ubcore_send_comm_msg_to(dev, &msg, req->get_tp_cfg.peer_eid);
+	if (ret != 0) {
+		ubcore_log_err_rl("Failed to send msg, dev_name is %s, peer_eid is "EID_FMT"\n",
+			dev->dev_name, EID_ARGS(req->get_tp_cfg.peer_eid));
+		return ret;
+	}
+	return 0;
 }
 
 static int send_create_resp(struct ubcore_device *dev, void *conn,
@@ -727,8 +784,9 @@ int ubcore_exchange_tp_info(struct ubcore_device *dev,
 				struct ubcore_tjetty_cfg *tjetty_cfg,
 				struct ubcore_udata *udata)
 {
+	struct session_data_create_conn *session_data;
 	struct msg_create_conn_req req = { 0 };
-	struct msg_create_conn_resp resp;
+	struct ubcore_session *session;
 	uint64_t *peer_tp_handle;
 	uint64_t tp_handle;
 	uint32_t *rx_psn;
@@ -750,6 +808,11 @@ int ubcore_exchange_tp_info(struct ubcore_device *dev,
 		return 0;
 	}
 
+	session = create_session_for_create_connection(dev);
+	if (!session) {
+		return -ENOMEM;
+	}
+
 	req.get_tp_cfg = *get_tp_cfg;
 	req.tp_handle = tp_handle;
 	req.tx_psn = tx_psn;
@@ -757,11 +820,28 @@ int ubcore_exchange_tp_info(struct ubcore_device *dev,
 	req.stag = tjetty_cfg->stp_cfg.stag;
 	req.dtag = tjetty_cfg->stp_cfg.dtag;
 
-	ret = exchange_create_req(dev, &req, &resp);
-	if (ret != CREATE_CONN_SUCCESS && ret != ESTABLISHED_TP_CHANNEL)
+	ret = send_create_req(dev, ubcore_session_get_id(session), &req);
+	if (ret != 0) {
+		ubcore_session_complete(session);
+		ubcore_session_ref_release(session);
 		return ret;
-	*peer_tp_handle = resp.tp_handle;
-	*rx_psn = resp.tx_psn;
+	}
+
+	ubcore_session_wait(session);
+	session_data =
+		(struct session_data_create_conn *)ubcore_session_get_data(
+			session);
+	ret = session_data->ret;
+	if (ret != CREATE_CONN_SUCCESS && ret != ESTABLISHED_TP_CHANNEL) {
+		ubcore_log_err_rl("Failed to send create req message, ret: %d.\n",
+			       ret);
+		ubcore_session_ref_release(session);
+		return ret;
+	}
+	*peer_tp_handle = session_data->peer_tp_handle;
+	*rx_psn = session_data->rx_psn;
+	ubcore_session_ref_release(session);
+	/* ubcore_add_ex_tp_info result will not have effect on excange_tp_info result */
 	return 0;
 }
 EXPORT_SYMBOL(ubcore_exchange_tp_info);
@@ -771,8 +851,9 @@ int ubcore_exchange_tpid_info(struct ubcore_device *dev,
 	struct ubcore_get_tp_cfg *cfg, struct ubcore_ex_tpid_info *info,
 	struct ubcore_udata *udata)
 {
+	struct session_data_create_conn *session_data;
 	struct msg_create_conn_req req = { 0 };
-	struct msg_create_conn_resp resp;
+	struct ubcore_session *session;
 	int ret;
 
 	if (!dev || !cfg || !info) {
@@ -788,17 +869,38 @@ int ubcore_exchange_tpid_info(struct ubcore_device *dev,
 		return 0;
 	}
 
+	session = create_session_for_create_connection(dev);
+	if (!session) {
+		return -ENOMEM;
+	}
+
 	req.get_tp_cfg = *cfg;
 	req.tp_handle = info->tp_handle;
 	req.tx_psn = info->tx_psn;
 	req.src_jetty_id = info->local_jetty_id;
 	req.dst_jetty_id = info->peer_jetty_id;
-
-	ret = exchange_create_req(dev, &req, &resp);
-	if (ret)
+	ret = send_create_req(dev, ubcore_session_get_id(session), &req);
+	if (ret != 0) {
+		ubcore_log_err_rl("Failed to send create req message");
+		ubcore_session_complete(session);
+		ubcore_session_ref_release(session);
 		return ret;
-	info->peer_tp_handle = resp.tp_handle;
-	info->rx_psn = resp.tx_psn;
+	}
+
+	ubcore_session_wait(session);
+	session_data =
+		(struct session_data_create_conn *)ubcore_session_get_data(
+			session);
+	ret = session_data->ret;
+	if (ret != 0) {
+		ubcore_log_err_rl("Failed to send create req message, ret: %d.\n",
+			       ret);
+		ubcore_session_ref_release(session);
+		return ret;
+	}
+	info->peer_tp_handle = session_data->peer_tp_handle;
+	info->rx_psn = session_data->rx_psn;
+	ubcore_session_ref_release(session);
 
 	ret = ubcore_add_ex_tp_info(dev, info->tp_handle);
 	ubcore_log_info_rl("exchange tp_handle is %llu\n",
@@ -982,17 +1084,14 @@ static int target_reuse_tpid(struct ubcore_device *dev, struct ubcore_tpid_reuse
 			usleep_range(UBCORE_TPID_REUSE_WAIT_MIN_US,
 				UBCORE_TPID_REUSE_WAIT_MAX_US);
 			mutex_lock(&tpid_reuse->lock);
-			continue;
-		}
-
-		if (tpid_reuse->reuse_state == UBCORE_TPID_REUSE_READY) {
+		} else if (tpid_reuse->reuse_state == UBCORE_TPID_REUSE_READY) {
 			tpid_reuse->is_ref = true;
 			mutex_unlock(&tpid_reuse->lock);
 			return CREATE_CONN_SUCCESS;
+		} else {
+			mutex_unlock(&tpid_reuse->lock);
+			return CREATE_CONN_FAIL;
 		}
-
-		mutex_unlock(&tpid_reuse->lock);
-		return CREATE_CONN_FAIL;
 	}
 	mutex_unlock(&tpid_reuse->lock);
 
@@ -1154,27 +1253,48 @@ send_resp:
 		ubcore_log_err_rl("Failed to send create resp message.\n");
 }
 
-static void handle_conn_resp(struct ubcore_device *dev,
-			     struct ubcore_comm_msg *msg, void *conn)
+static void handle_create_resp(struct ubcore_device *dev, struct ubcore_comm_msg *msg, void *conn)
 {
-	int ret;
+	struct msg_create_conn_resp *resp = (struct msg_create_conn_resp *)msg->data;
+	struct ubcore_session *session;
+	struct session_data_create_conn *session_data;
 
-	/* The dispatcher has checked the exact response size for this type. */
-	if (msg->type == UBCORE_NET_ISREF_RESP) {
-		const struct msg_isref_conn_resp *resp = msg->data;
-
-		ret = ubcore_session_complete(dev, msg->session_id, conn, msg->type,
-					      resp->result, NULL, 0);
-	} else {
-		const struct msg_create_conn_resp *resp = msg->data;
-
-		/* exchange_create_req() interprets the result in the full reply. */
-		ret = ubcore_session_complete(dev, msg->session_id, conn, msg->type,
-					      0, resp, sizeof(*resp));
+	session = ubcore_session_find(msg->session_id);
+	if (!session) {
+		ubcore_log_err_rl(
+			"Failed to find session %u on handle create-resp",
+			msg->session_id);
+		return;
 	}
-	if (ret)
-		ubcore_log_info_rl("Dropped connection response %u, ret: %d.\n",
-				   msg->session_id, ret);
+	session_data = (struct session_data_create_conn *)ubcore_session_get_data(session);
+	session_data->rx_psn = resp->tx_psn;
+	session_data->peer_tp_handle = resp->tp_handle;
+	session_data->ret = resp->result;
+	ubcore_log_info_rl("Create response result: %d.\n", resp->result);
+
+	ubcore_session_complete(session);
+	ubcore_session_ref_release(session);
+}
+
+static void handle_isref_resp(struct ubcore_device *dev, struct ubcore_comm_msg *msg, void *conn)
+{
+	struct msg_isref_conn_resp *resp = (struct msg_isref_conn_resp *)msg->data;
+	struct ubcore_session *session;
+	struct session_data_isref_conn *session_data;
+
+	session = ubcore_session_find(msg->session_id);
+	if (!session) {
+		ubcore_log_err_rl(
+			"Failed to find session %u on handle isref-resp",
+			msg->session_id);
+		return;
+	}
+	session_data = (struct session_data_isref_conn *)ubcore_session_get_data(session);
+	session_data->ret = resp->result;
+	ubcore_log_info_rl("Isref response result: %d.\n", resp->result);
+
+	ubcore_session_complete(session);
+	ubcore_session_ref_release(session);
 }
 
 static int send_destroy_req(struct ubcore_tpid_reuse *tpid_reuse)
@@ -2193,7 +2313,7 @@ void ubcore_exchange_init(void)
 					handle_create_req_with_tpid_reuse,
 					sizeof(struct msg_create_conn_req));
 	ubcore_net_register_msg_handler(UBCORE_NET_CREATE_RESP,
-					handle_conn_resp,
+					handle_create_resp,
 					sizeof(struct msg_create_conn_resp));
 	ubcore_net_register_msg_handler(UBCORE_NET_DESTROY_REQ,
 					handle_destroy_req_with_tpid_reuse,
@@ -2202,6 +2322,6 @@ void ubcore_exchange_init(void)
 					handle_isref_req,
 					sizeof(struct msg_isref_conn_req));
 	ubcore_net_register_msg_handler(UBCORE_NET_ISREF_RESP,
-					handle_conn_resp,
+					handle_isref_resp,
 					sizeof(struct msg_isref_conn_resp));
 }
