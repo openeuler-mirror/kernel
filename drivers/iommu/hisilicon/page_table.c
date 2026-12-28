@@ -36,7 +36,16 @@ static int ummu_get_pgtable_cfg(struct ummu_domain *u_domain,
 		cfg->pgtbl_cfg.ias = (ummu->cap.features & UMMU_FEAT_VAX) ? 52 : 48;
 		cfg->pgtbl_cfg.ias = min(cfg->pgtbl_cfg.ias, VA_BITS);
 		cfg->pgtbl_cfg.oas = ummu->cap.ias;
-		cfg->pgtbl_cfg.quirks |= IO_PGTABLE_QUIRK_ARM_CONT_HINT;
+		/*
+		 * ummu-core marks the tdev allocated through the kernel-mode
+		 * API for sva separated mode with "no-cont-hint": the driver
+		 * that requested it may unmap sub-ranges of its mappings, and
+		 * a contiguous block cannot be unmapped partially. The
+		 * "cont_hint_enabled" module parameter overrides it.
+		 */
+		if (!u_domain->no_cont_hint ||
+		    ummu_cont_hint_enabled())
+			cfg->pgtbl_cfg.quirks |= IO_PGTABLE_QUIRK_ARM_CONT_HINT;
 
 		if (ummu->cap.features & UMMU_FEAT_HD)
 			cfg->pgtbl_cfg.quirks |= IO_PGTABLE_QUIRK_ARM_HD;
@@ -56,6 +65,7 @@ static int ummu_get_pgtable_cfg(struct ummu_domain *u_domain,
 	cfg->pgtbl_cfg.pgsize_bitmap = ummu->cap.pgsize_bitmap;
 	cfg->pgtbl_cfg.tlb = &ummu_flush_ops;
 
+	ummu_realm_configure_pgtable(u_domain, &cfg->fmt, &cfg->pgtbl_cfg);
 	cfg->pgtbl_cfg.iommu_dev = ummu->dev;
 
 	cfg->pgtbl_ops =
@@ -95,6 +105,9 @@ static int ummu_domain_collect_pgtable_s2(struct ummu_domain *u_domain,
 	typeof(&pgtbl_cfg->arm_lpae_s2_cfg.vtcr) vtcr =
 		&pgtbl_cfg->arm_lpae_s2_cfg.vtcr;
 	struct ummu_s2_cfg *cfg = &u_domain->cfgs.s2_cfg;
+
+	if (ummu_realm_collect_s2(u_domain, pgtbl_cfg))
+		return 0;
 
 	cfg->vmid = u_domain->vmid;
 	cfg->vttbr = pgtbl_cfg->arm_lpae_s2_cfg.vttbr;

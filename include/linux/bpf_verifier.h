@@ -642,6 +642,7 @@ struct bpf_subprog_info {
 	bool has_ld_abs;
 	bool is_async_cb;
 	KABI_FILL_HOLE(bool changes_pkt_data)
+	KABI_FILL_HOLE(bool is_cb)
 
 	KABI_RESERVE(1)
 	KABI_RESERVE(2)
@@ -838,6 +839,27 @@ static inline u32 base_type(u32 type)
 static inline u32 type_flag(u32 type)
 {
 	return type & ~BPF_BASE_TYPE_MASK;
+}
+
+static inline bool bpf_is_ptr_to_mem_or_btf_id(enum bpf_reg_type type)
+{
+	switch (base_type(type)) {
+	case PTR_TO_MEM:
+	case PTR_TO_BTF_ID:
+		return true;
+	default:
+		return false;
+	}
+}
+
+static inline bool bpf_may_fault_on_deref(enum bpf_reg_type type)
+{
+	/*
+	 * The pointer types which must not be dereferenced without fault
+	 * protection, that is, the ones bpf_convert_ctx_accesses() has to
+	 * turn a BPF_LDX into a BPF_PROBE_MEM one for.
+	 */
+	return type == PTR_TO_BTF_ID || (type_flag(type) & PTR_UNTRUSTED);
 }
 
 /* only use after check_attach_btf_id() */

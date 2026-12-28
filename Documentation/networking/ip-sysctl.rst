@@ -207,7 +207,7 @@ neigh/default/unres_qlen - INTEGER
 
 neigh/default/interval_probe_time_ms - INTEGER
 	The probe interval for neighbor entries with NTF_MANAGED flag,
-	the min value is 1.
+	the min value is 1, and the max value is 86400000 (1 day).
 
 	Default: 5000
 
@@ -721,6 +721,8 @@ tcp_rmem - vector of 3 INTEGERs: min, default, max
 	case this value is ignored.
 	Default: between 131072 and 6MB, depending on RAM size.
 
+	Each of the three values cannot be set below 4096.
+
 tcp_sack - BOOLEAN
 	Enable select acknowledgments (SACKS).
 
@@ -928,6 +930,8 @@ tcp_tso_rtt_log - INTEGER
 	TSO packets, reducing their cpu costs.
 
 	If you want to use the old autosizing, set this sysctl to 0.
+
+	Possible values are [0, 31], inclusive.
 
 	Default: 9  (2^9 = 512 usec)
 

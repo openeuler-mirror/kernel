@@ -97,6 +97,45 @@ static bool ubase_dev_support_iova_merge(struct ub_entity *ue)
 	return true;
 }
 
+static bool ubase_dev_support_order_preserving(struct ub_entity *ue)
+{
+	switch (uent_device(ue)) {
+	case UBASE_DEV_ID_K_0_URMA_MUE:
+	case UBASE_DEV_ID_K_0_URMA_UE:
+	case UBASE_DEV_ID_K_0_CDMA_MUE:
+	case UBASE_DEV_ID_K_0_CDMA_UE:
+	case UBASE_DEV_ID_K_0_PMU_MUE:
+	case UBASE_DEV_ID_K_0_PMU_UE:
+	case UBASE_DEV_ID_K_V2_PMU_MUE:
+	case UBASE_DEV_ID_K_V2_PMU_UE:
+	case UBASE_DEV_ID_A_0_URMA_MUE:
+	case UBASE_DEV_ID_A_0_URMA_UE:
+	case UBASE_DEV_ID_A_0_CDMA_MUE:
+	case UBASE_DEV_ID_A_0_CDMA_UE:
+	case UBASE_DEV_ID_A_0_PMU_MUE:
+	case UBASE_DEV_ID_A_0_PMU_UE:
+	case UBASE_DEV_ID_A_0_UBOE_MUE:
+	case UBASE_DEV_ID_A_0_UBOE_UE:
+	case UBASE_DEV_ID_A_V2_URMA_MUE:
+	case UBASE_DEV_ID_A_V2_URMA_UE:
+	case UBASE_DEV_ID_A_V2_CDMA_MUE:
+	case UBASE_DEV_ID_A_V2_CDMA_UE:
+	case UBASE_DEV_ID_A_V2_PMU_MUE:
+	case UBASE_DEV_ID_A_V2_PMU_UE:
+	case UBASE_DEV_ID_A_V2_UBOE_MUE:
+	case UBASE_DEV_ID_A_V2_UBOE_UE:
+	case UBASE_DEV_ID_S_0_URMA_MUE:
+	case UBASE_DEV_ID_S_0_URMA_UE:
+	case UBASE_DEV_ID_S_0_PMU_MUE:
+	case UBASE_DEV_ID_S_0_CDMA_MUE:
+		break;
+	default:
+		return false;
+	}
+
+	return true;
+}
+
 static int ubase_dev_merge_iova(struct ub_entity *ue)
 {
 #define IOVA_OFFSET (4 * 1024 * 1024 * 1024ULL)
@@ -157,9 +196,15 @@ static int ubase_ubus_init(struct ub_entity *ue)
 	}
 
 	udev->hw.mem_base.addr_unmapped = ub_resource_start(ue, UBASE_UBUS_MEM_RESOURCE);
-	udev->hw.mem_base.addr = devm_ioremap(&ue->dev,
-					      ub_resource_start(ue, UBASE_UBUS_MEM_RESOURCE),
-					      ub_resource_len(ue, UBASE_UBUS_MEM_RESOURCE));
+	if (ubase_dev_support_order_preserving(ue))
+		udev->hw.mem_base.addr = devm_ioremap(&ue->dev,
+						ub_resource_start(ue, UBASE_UBUS_MEM_RESOURCE),
+						ub_resource_len(ue, UBASE_UBUS_MEM_RESOURCE));
+	else
+		udev->hw.mem_base.addr = devm_ioremap_wc(&ue->dev,
+						ub_resource_start(ue, UBASE_UBUS_MEM_RESOURCE),
+						ub_resource_len(ue, UBASE_UBUS_MEM_RESOURCE));
+
 	if (!udev->hw.mem_base.addr) {
 		ubase_err(udev, "failed to map memory base.\n");
 		ret = -ENOMEM;

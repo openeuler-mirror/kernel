@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0+
 /*
- * Copyright (c) Huawei Technologies Co., Ltd. 2024-2025. All rights reserved.
+ * Copyright (c) Huawei Technologies Co., Ltd. 2024-2026. All rights reserved.
  */
 
 #include <linux/pgtable.h>
@@ -9,12 +9,11 @@
 #include <linux/pagewalk.h>
 #include <linux/hugetlb.h>
 #include <linux/jiffies.h>
+#include <linux/memregion.h>
 
 #include <ub/ubus/ub-mem-decoder.h>
-
 #include "obmm_core.h"
-#include "obmm_export_region_ops.h"
-#include "obmm_import.h"
+#include "obmm_backend.h"
 #include "obmm_cache.h"
 
 static bool skip_cache_maintain;
@@ -48,21 +47,17 @@ int ub_write_queue_flush(uint32_t scna)
 /* the flush_cache_by_pa will yield CPU */
 #define MAX_RESCHED_ROUND 10
 #define CACHE_FLUSH_RETRY_MS 10
+/*
+ * HHA maintenance is globally serialized (concurrent requests get -EBUSY), so
+ * callers queue on this semaphore instead of msleep-retrying against a busy
+ * engine.
+ */
 int flush_cache_by_pa(phys_addr_t addr, size_t size, unsigned long cache_ops)
 {
 	static DEFINE_SEMAPHORE(sem, 1);
-	static const enum hisi_soc_cache_maint_type hisi_maint_type[] = {
-		/* OBMM_SHM_CACHE_NONE does not have a maintenance type */
-		[OBMM_SHM_CACHE_NONE] = HISI_CACHE_MAINT_MAX,
-		[OBMM_SHM_CACHE_INVAL] = HISI_CACHE_MAINT_MAKEINVALID,
-		[OBMM_SHM_CACHE_WB_INVAL] = HISI_CACHE_MAINT_CLEANINVALID,
-		[OBMM_SHM_CACHE_WB_ONLY] = HISI_CACHE_MAINT_CLEANSHARED,
-	};
-
 	phys_addr_t curr_addr = addr;
 	size_t remain_size = size;
 	int ret = 0, round_to_resched = MAX_RESCHED_ROUND;
-	enum hisi_soc_cache_maint_type maint_type = hisi_maint_type[cache_ops];
 
 	if (skip_cache_maintain) {
 		pr_debug_ratelimited("cache maintenance request {cache_ops=%lu}.\n", cache_ops);
@@ -72,6 +67,10 @@ int flush_cache_by_pa(phys_addr_t addr, size_t size, unsigned long cache_ops)
 	if (!obmm_is_valid_cache_ops(cache_ops))
 		return -EINVAL;
 
+	if (!cpu_cache_has_invalidate_memregion()) {
+		pr_err("cpu cache invalidate is not supported.\n");
+		return -EOPNOTSUPP;
+	}
 	down(&sem);
 	while (remain_size != 0) {
 		size_t flush_size;
@@ -80,10 +79,11 @@ int flush_cache_by_pa(phys_addr_t addr, size_t size, unsigned long cache_ops)
 
 		/* retry if there is contention over hardware */
 		while (true) {
-			pr_debug("call external: hisi_soc_cache_maintain(0x%llx, 0x%zx, %u)\n",
-				 curr_addr, flush_size, maint_type);
-			ret = hisi_soc_cache_maintain(curr_addr, flush_size, maint_type);
-			pr_debug("external called: hisi_soc_cache_maintain(), ret=%pe\n",
+			/* TOCTOU: cache opt instance is not protected */
+			pr_debug("call external: cpu_cache_invalidate_memregion(0x%llx, 0x%zx)\n",
+				 curr_addr, flush_size);
+			ret = cpu_cache_invalidate_memregion(curr_addr, flush_size);
+			pr_debug("external called: cpu_cache_invalidate_memregion(), ret=%pe\n",
 				 ERR_PTR(ret));
 
 			if (ret != -EBUSY)
@@ -110,12 +110,16 @@ int flush_cache_by_pa(phys_addr_t addr, size_t size, unsigned long cache_ops)
 	return ret;
 }
 
+/*
+ * Validate the range and flush through the attached backend; a detached
+ * shell or a missing op (EXPORT_USER) is a no-op success. Caller holds
+ * state_mutex.
+ */
 int obmm_region_flush_range(struct obmm_region *reg, unsigned long offset, unsigned long length,
 			    uint8_t cache_ops)
 {
+	struct obmm_backend *be;
 	int ret;
-	struct obmm_import_region *i_reg;
-	struct obmm_export_region *e_reg;
 
 	/* validation */
 	if (!obmm_is_valid_cache_ops(cache_ops))
@@ -132,13 +136,11 @@ int obmm_region_flush_range(struct obmm_region *reg, unsigned long offset, unsig
 	pr_debug("flush cache: region=%d, offset=0x%lx, length=0x%lx, cache_ops=%u\n",
 		 reg->regionid, offset, length, cache_ops);
 	/* clear cache and ubus queue */
-	if (reg->type == OBMM_IMPORT_REGION) {
-		i_reg = container_of(reg, struct obmm_import_region, region);
-		ret = flush_import_region(i_reg, offset, length, cache_ops);
-	} else {
-		e_reg = container_of(reg, struct obmm_export_region, region);
-		ret = flush_export_region(e_reg, offset, length, cache_ops);
-	}
+	be = rcu_dereference_protected(reg->backend,
+			       lockdep_is_held(&reg->state_mutex));
+	if (!be || !be->ops->flush_range)
+		return 0;
+	ret = be->ops->flush_range(be, offset, length, cache_ops);
 
 	if (ret)
 		pr_err("flush failed: region=%d, offset=0x%lx, length=0x%lx, cache_ops=%u\n",
@@ -189,8 +191,13 @@ static int modify_hugetlb_prot(pte_t *pte, unsigned long hmask __always_unused,
 
 	info->hugetlb_cnt++;
 
-	prot = cacheable ? pgprot_tagged(pte_pgprot(entry)) :
-			   pgprot_writecombine(pte_pgprot(entry));
+	/* Change only the memory-attribute index. pgprot_writecombine() also
+	 * sets PXN/UXN on arm64, which cannot be undone by pgprot_tagged() on
+	 * restore and would turn an executable export permanently NX.
+	 */
+	prot = __pgprot_modify(pte_pgprot(entry), PTE_ATTRINDX_MASK,
+			       PTE_ATTRINDX(cacheable ? MT_NORMAL_TAGGED :
+							    MT_NORMAL_NC));
 	entry = pte_modify(entry, prot);
 	__set_pte(pte, entry);
 
@@ -201,6 +208,7 @@ static int modify_hugetlb_prot(pte_t *pte, unsigned long hmask __always_unused,
 int modify_pgtable_prot(struct mm_struct *mm, void *va, size_t size, bool cacheable)
 {
 	struct modify_info info = { 0 };
+	int ret;
 	struct mm_walk_ops walk_ops = {
 		.hugetlb_entry = modify_hugetlb_prot,
 	};
@@ -210,9 +218,11 @@ int modify_pgtable_prot(struct mm_struct *mm, void *va, size_t size, bool cachea
 	unsigned long end = start + size;
 
 	mmap_read_lock(mm);
-	walk_page_range(mm, start, end, &walk_ops, &info);
+	ret = walk_page_range(mm, start, end, &walk_ops, &info);
 	mmap_read_unlock(mm);
 	obmm_flush_tlb(mm);
 
-	return 0;
+	return ret;
 }
+
+MODULE_IMPORT_NS(DEVMEM);

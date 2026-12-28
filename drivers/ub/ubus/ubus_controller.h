@@ -43,6 +43,13 @@
  * @decoder_event_deal: Process events from the decoder event queue. Called in
  *		decoder interrupt context to read and handle event queue
  *		responses.
+ * @realm_validate: Run the vendor-specific validation of a ub_entity after
+ *		its bus instance is bound (for example the confidential realm
+ *		handshake). Optional; skipped when NULL.
+ * @realm_bind: Record the realm ownership of a ub_entity once its bus
+ *		instance is known. Optional; skipped when NULL.
+ * @realm_unbind: Release the realm ownership of a ub_entity when it is
+ *		unbound from its bus instance. Optional; skipped when NULL.
  */
 struct ub_bus_controller_ops {
 	int (*eu_table_init)(struct ub_bus_controller *ubc);
@@ -63,9 +70,9 @@ struct ub_bus_controller_ops {
 			     u64 size);
 	void (*decoder_event_deal)(struct ub_decoder *decoder);
 
-	KABI_RESERVE(1)
-	KABI_RESERVE(2)
-	KABI_RESERVE(3)
+	KABI_USE(1, void (*realm_validate)(struct ub_entity *uent))
+	KABI_USE(2, void (*realm_bind)(struct ub_entity *uent, u32 bi_eid))
+	KABI_USE(3, void (*realm_unbind)(struct ub_entity *uent))
 	KABI_RESERVE(4)
 	KABI_RESERVE(5)
 	KABI_RESERVE(6)

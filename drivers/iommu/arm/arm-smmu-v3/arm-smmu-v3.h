@@ -71,6 +71,7 @@
 
 #define ARM_SMMU_IDR5			0x14
 #define IDR5_STALL_MAX			GENMASK(31, 16)
+#define IDR5_DS				(1 << 7)
 #define IDR5_GRAN64K			(1 << 6)
 #define IDR5_GRAN16K			(1 << 5)
 #define IDR5_GRAN4K			(1 << 4)
@@ -448,7 +449,7 @@ static inline unsigned int arm_smmu_cdtab_l2_idx(unsigned int ssid)
 
 #define CMDQ_TLBI_0_NUM			GENMASK_ULL(16, 12)
 #define CMDQ_TLBI_RANGE_NUM_MAX		31
-#define CMDQ_TLBI_0_SCALE		GENMASK_ULL(24, 20)
+#define CMDQ_TLBI_0_SCALE		GENMASK_ULL(25, 20)
 #define CMDQ_TLBI_0_VMID		GENMASK_ULL(47, 32)
 #define CMDQ_TLBI_0_ASID		GENMASK_ULL(63, 48)
 #define CMDQ_TLBI_1_LEAF		(1UL << 0)
@@ -752,6 +753,8 @@ struct arm_smmu_strtab_cfg {
 };
 
 #ifdef CONFIG_HISI_CCADA_HOST
+struct rmi_psmmu_event_hits;
+
 struct realm_smmu_queue {
 	__le64				*base;
 	dma_addr_t			base_dma;
@@ -783,18 +786,47 @@ struct realm_smmu_strtab_cfg {
 /* An SMMUv3 realm instance */
 struct realm_smmu_device {
 	resource_size_t ioaddr;
-	struct realm_smmu_queue	rcmdq;
-	struct realm_smmu_queue	revtq;
-	struct realm_smmu_strtab_cfg strtab_cfg;
-	int rgerr_irq;
 
-	unsigned long *sid_bitmap;
-	unsigned long *vmid_bitmap;
-	rwlock_t fwd_lock;
-
-	bool				support_msi;
-	bool				forward_cmd;
 	bool				enabled;
+
+	/*
+	 * The fields below are exclusive to one model, selected by
+	 * rmm_supports_vsmmu() (the RMM vSMMU/PSMMU model vs. the legacy
+	 * host-driven realm SMMU shadow).
+	 */
+	union {
+		/* vSMMU/PSMMU model: the RMM owns the stream/context tables. */
+		struct {
+			dma_addr_t      strtab_dma;
+			dma_addr_t      l2_ste_ptr;
+			dma_addr_t      cdtab_dma;
+			dma_addr_t      l2_cd_ptr;
+			struct rmi_psmmu_event_hits *event_hits;
+			phys_addr_t                  event_hits_pa;
+			struct rmi_psmmu_event_hits *gerror_hits;
+			phys_addr_t                  gerror_hits_pa;
+			int             realm_evtq_irq;
+			int             realm_gerr_irq;
+			int             realm_pri_irq;
+		} psmmu;
+
+		/* Legacy model: the host drives the realm SMMU shadow. */
+		struct {
+			struct realm_smmu_queue	rcmdq;
+			struct realm_smmu_queue	revtq;
+			struct realm_smmu_strtab_cfg strtab_cfg;
+			int rgerr_irq;
+
+			unsigned long *sid_bitmap;
+			unsigned long *vmid_bitmap;
+			rwlock_t fwd_lock;
+
+			struct mutex strtab_l2_lock;
+
+			bool				support_msi;
+			bool				forward_cmd;
+		} legacy;
+	};
 };
 #endif
 
@@ -832,6 +864,7 @@ struct arm_smmu_device {
 #define ARM_SMMU_FEAT_ECMDQ		(1 << 25)
 #define ARM_SMMU_FEAT_S2FWB		(1 << 26)
 #define ARM_SMMU_FEAT_MPAM		(1 << 27)
+#define ARM_SMMU_FEAT_DS		(1 << 28)
 	u32				features;
 
 #define ARM_SMMU_OPT_SKIP_PREFETCH	(1 << 0)
@@ -840,6 +873,11 @@ struct arm_smmu_device {
 #define ARM_SMMU_OPT_CMDQ_FORCE_SYNC	(1 << 3)
 #define ARM_SMMU_OPT_SYNC_MAP		(1 << 4)
 #define ARM_SMMU_OPT_SYNC_BATCH		(1 << 5)
+/*
+ * Range invalidation is mandatory and one range invalidation must fully span an
+ * invalidated CONT
+ */
+#define ARM_SMMU_OPT_FULL_CONT_RANGE_INV (1 << 6)
 	u32				options;
 
 #ifdef CONFIG_ARM_SMMU_V3_ECMDQ

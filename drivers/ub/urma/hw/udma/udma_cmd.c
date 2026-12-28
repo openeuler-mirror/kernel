@@ -6,7 +6,6 @@
 #include <linux/slab.h>
 #include <linux/dmapool.h>
 #include <ub/ubase/ubase_comm_dev.h>
-#include "udma_safe_mode.h"
 #include "udma_eid.h"
 #include "udma_cmd.h"
 #include "udma_jfc.h"
@@ -88,6 +87,52 @@ static bool udma_op_ignore_eagain(uint8_t op, void *buf)
 	return false;
 }
 
+static int udma_get_trans_len_by_op(uint8_t op)
+{
+#define UDMA_CTX_MULTIPLE 2
+
+	switch (op) {
+	/* ctx len */
+	case UDMA_CMD_CREATE_JFC_CONTEXT:
+		return sizeof(struct udma_jfc_ctx);
+	case UDMA_CMD_CREATE_JFS_CONTEXT:
+		return sizeof(struct udma_jetty_ctx);
+	case UDMA_CMD_CREATE_JFR_CONTEXT:
+		return sizeof(struct udma_jfr_ctx);
+	case UDMA_CMD_CREATE_JETTY_GROUP_CONTEXT:
+		return sizeof(struct udma_jetty_grp_ctx);
+
+	/* ctx + mask len */
+	case UDMA_CMD_MODIFY_JFC_CONTEXT:
+		return sizeof(struct udma_jfc_ctx) * UDMA_CTX_MULTIPLE;
+	case UDMA_CMD_MODIFY_JFS_CONTEXT:
+		return sizeof(struct udma_jetty_ctx) + UDMA_JFS_MASK_OFFSET;
+	case UDMA_CMD_MODIFY_JFR_CONTEXT:
+		return sizeof(struct udma_jfr_ctx) * UDMA_CTX_MULTIPLE;
+	case UDMA_CMD_MODIFY_JETTY_GROUP_CONTEXT:
+		return sizeof(struct udma_jetty_grp_ctx) * UDMA_CTX_MULTIPLE;
+	default:
+		return 0;
+	}
+}
+
+static uint16_t udma_get_resp_len_by_op(uint8_t op)
+{
+	switch (op) {
+	/* ctx len */
+	case UDMA_CMD_QUERY_JFC_CONTEXT:
+		return sizeof(struct udma_jfc_ctx);
+	case UDMA_CMD_QUERY_JFS_CONTEXT:
+		return sizeof(struct udma_jetty_ctx);
+	case UDMA_CMD_QUERY_JFR_CONTEXT:
+		return sizeof(struct udma_jfr_ctx);
+	case UDMA_CMD_QUERY_JETTY_GROUP_CONTEXT:
+		return sizeof(struct udma_jetty_grp_ctx);
+	default:
+		return 0;
+	}
+}
+
 int udma_post_mbox(struct udma_dev *dev, struct ubase_cmd_mailbox *mailbox,
 		   struct ubase_mbx_attr *attr)
 {
@@ -100,7 +145,9 @@ int udma_post_mbox(struct udma_dev *dev, struct ubase_cmd_mailbox *mailbox,
 
 	ret = ubase_adev_mbx_supported(dev->comdev.adev) ?
 	      ubase_hw_upgrade_ctx_ex(dev->comdev.adev, attr, mailbox) :
-	      udma_post_mbox_over_cmdq(dev, attr, mailbox);
+	      ubase_post_mbox_over_cmdq(dev->comdev.adev, attr, mailbox,
+					udma_get_trans_len_by_op(attr->op),
+					udma_get_resp_len_by_op(attr->op));
 
 	return (ret == -EAGAIN &&
 		udma_op_ignore_eagain(attr->op, mailbox->buf)) ? 0 : ret;
@@ -386,7 +433,8 @@ int udma_set_dtu_va_info(struct udma_dev *dev, struct udma_context *ctx)
 		      sizeof(dtu_info), (void *)&dtu_info);
 	ret = ubase_cmd_send_inout(dev->comdev.adev, &in, &out);
 	if (ret) {
-		dev_err(dev->dev, "failed to set DTU info, ret = %d.\n", ret);
+		if (debug_switch)
+			udma_warn_rl(dev->dev, "unable to set DTU info, ret = %d.\n", ret);
 		return -EFAULT;
 	}
 	ctx->dtu_win_num = dtu_info.win_num;

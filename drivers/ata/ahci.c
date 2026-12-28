@@ -1662,6 +1662,51 @@ static irqreturn_t ahci_thunderx_irq_handler(int irq, void *dev_instance)
 }
 #endif
 
+/*
+ * The Marvell 88SE6111/6121/6145 ("Thor") family stops reporting interrupts
+ * for a port when HOST_IRQ_STAT is cleared while PxIS still holds bits: PxIS
+ * keeps its content, HOST_IRQ_STAT reads back as 0, the port is never looked
+ * at again and the command in flight only ends in a timeout.  On a 88SE6121
+ * this makes every SATA-2 or SATA-3 disk fail to IDENTIFY, while SATA-1 disks
+ * happen to win the race often enough to work.
+ *
+ * Clearing the host status before servicing the ports avoids it.  Marvell's
+ * own driver for these chips does the same and says so ("clear global before
+ * channel"), and ahci_xgene handles its broken edge latch the same way.  The
+ * price is at most one spurious interrupt per valid one, which is why this is
+ * not the generic behaviour - see AHCI 1.1 section 10.6.2.
+ *
+ * Link: https://bugzilla.kernel.org/show_bug.cgi?id=216094
+ */
+static irqreturn_t ahci_mv_irq_handler(int irq, void *dev_instance)
+{
+	struct ata_host *host = dev_instance;
+	struct ahci_host_priv *hpriv = host->private_data;
+	void __iomem *mmio = hpriv->mmio;
+	unsigned int rc;
+	u32 irq_stat, irq_masked;
+
+	irq_stat = readl(mmio + HOST_IRQ_STAT);
+	if (!irq_stat)
+		return IRQ_NONE;
+
+	irq_masked = irq_stat & hpriv->port_map;
+
+	spin_lock(&host->lock);
+
+	/*
+	 * Use the unmasked value to clear the interrupt, as a spurious pending
+	 * event on a dummy port might cause a screaming IRQ.
+	 */
+	writel(irq_stat, mmio + HOST_IRQ_STAT);
+
+	rc = ahci_handle_port_intr(host, irq_masked);
+
+	spin_unlock(&host->lock);
+
+	return IRQ_RETVAL(rc);
+}
+
 static void ahci_remap_check(struct pci_dev *pdev, int bar,
 		struct ahci_host_priv *hpriv)
 {
@@ -1822,6 +1867,134 @@ static ssize_t remapped_nvme_show(struct device *dev,
 
 static DEVICE_ATTR_RO(remapped_nvme);
 
+#if defined(CONFIG_CPU_SUP_ZHAOXIN) || defined(CONFIG_CPU_SUP_CENTAUR)
+static void ahci_zx_led_remove_quirk(struct pci_dev *pdev)
+{
+	struct ata_host *host = pci_get_drvdata(pdev);
+	struct ahci_host_priv *hpriv = host->private_data;
+	struct pci_dev *sata_pdev = NULL;
+	struct ata_host *sata_host = NULL;
+	struct ahci_host_priv *sata_hpriv = NULL;
+	void __iomem *p1_mmio_tmp = NULL;
+	struct pci_dev *target_p0_dev = NULL;
+
+	if (!hpriv->px_index || !hpriv->has_p0_p1)
+		return;
+
+	while ((sata_pdev = pci_get_device(PCI_VENDOR_ID_ZHAOXIN, 0x9083, sata_pdev)) != NULL) {
+		sata_host = pci_get_drvdata(sata_pdev);
+		sata_hpriv = sata_host ? sata_host->private_data : NULL;
+		if (!sata_hpriv)
+			continue;
+		if (sata_hpriv->sx_index == hpriv->sx_index) {
+			if (sata_hpriv->px_index == 1 &&
+			    PCI_FUNC(pdev->devfn) != PCI_FUNC(sata_pdev->devfn))
+				p1_mmio_tmp = sata_hpriv->mmio;
+			else if (sata_hpriv->px_index == 0)
+				target_p0_dev = sata_pdev;
+		}
+
+		if (target_p0_dev && p1_mmio_tmp)
+			break;
+	}
+
+	if (target_p0_dev) {
+		sata_host = pci_get_drvdata(target_p0_dev);
+		sata_hpriv = sata_host ? sata_host->private_data : NULL;
+		if (sata_hpriv)
+			sata_hpriv->p1_mmio = p1_mmio_tmp;
+	}
+
+	if (sata_pdev)
+		pci_dev_put(sata_pdev);
+}
+
+static void ahci_zx_led_init_quirk(struct pci_dev *pdev, struct ahci_host_priv *hpriv)
+{
+	int i, err;
+	u8 p0_bus_number, p1_bus_number, target_px_index;
+	u64 val;
+	struct pci_dev *sata_pdev = NULL;
+	struct ata_host *sata_host = NULL;
+	struct ahci_host_priv *sata_hpriv = NULL;
+
+	if (pdev->vendor != PCI_VENDOR_ID_ZHAOXIN || pdev->device != 0x9083 ||
+	    pdev->revision != 0x40)
+		return;
+
+	val = native_read_msr_safe(ZX_GET_BUS_NUMBER_QUIRK, &err);
+	if (err) /* MSR read failed */
+		return;
+
+	pr_info("ahci: zx led quirk init\n");
+
+	hpriv->sx_index = 0xFF;
+	hpriv->px_index = 0xFF;
+	hpriv->p1_mmio = NULL;
+	hpriv->has_p0_p1 = false;
+	for (i = 0; i < 4; i++) {
+		p0_bus_number = val & 0xFF;
+		p1_bus_number = (val >> 8) & 0xFF;
+		if (pdev->bus->number == p0_bus_number) {
+			hpriv->sx_index = i;
+			hpriv->px_index = 0;
+			break;
+		}
+		if (pdev->bus->number == p1_bus_number) {
+			hpriv->sx_index = i;
+			hpriv->px_index = 1;
+			break;
+		}
+		val >>= 16;
+	}
+	/* Exit if no matching bus number found */
+	if (hpriv->px_index == 0xFF || hpriv->sx_index == 0xFF)
+		return;
+
+	target_px_index = !hpriv->px_index;
+	while ((sata_pdev = pci_get_device(PCI_VENDOR_ID_ZHAOXIN, 0x9083, sata_pdev)) != NULL) {
+		sata_host = pci_get_drvdata(sata_pdev);
+		sata_hpriv = sata_host ? sata_host->private_data : NULL;
+		if (!sata_hpriv)
+			continue;
+
+		if (sata_hpriv->sx_index == hpriv->sx_index &&
+		    sata_hpriv->px_index == target_px_index) {
+			if (hpriv->px_index == 0)
+				hpriv->p1_mmio = sata_hpriv->mmio;
+			else
+				sata_hpriv->p1_mmio = hpriv->mmio;
+			hpriv->has_p0_p1 = true;
+			sata_hpriv->has_p0_p1 = true;
+			break;
+		}
+	}
+	if (sata_pdev)
+		pci_dev_put(sata_pdev);
+}
+#else
+static inline void ahci_zx_led_remove_quirk(struct pci_dev *pdev) { }
+static inline void ahci_zx_led_init_quirk(struct pci_dev *pdev, struct ahci_host_priv *hpriv) { }
+#endif
+
+static int ahci_validate_bar_size(struct pci_dev *pdev, int bar,
+				  struct ahci_host_priv *hpriv)
+{
+	u32 cap = readl(hpriv->mmio + HOST_CAP);
+	unsigned int max_ports = ahci_nr_ports(cap);
+	u32 last_port_end = 0x100 + (max_ports * 0x80);
+	resource_size_t bar_size = pci_resource_len(pdev, bar);
+
+	if (last_port_end > bar_size) {
+		dev_warn(&pdev->dev,
+			 "BAR%d too small for %u ports (last port ends at %#x, BAR %pa)\n",
+			 bar, max_ports, last_port_end, &bar_size);
+		return -ENODEV;
+	}
+
+	return 0;
+}
+
 static int ahci_init_one(struct pci_dev *pdev, const struct pci_device_id *ent)
 {
 	unsigned int board_id = ent->driver_data;
@@ -1905,6 +2078,10 @@ static int ahci_init_one(struct pci_dev *pdev, const struct pci_device_id *ent)
 		return -ENOMEM;
 	hpriv->flags |= (unsigned long)pi.private_data;
 
+	/* the Marvell "Thor" family needs HOST_IRQ_STAT cleared first */
+	if (board_id == board_ahci_mv)
+		hpriv->irq_handler = ahci_mv_irq_handler;
+
 	/* MCP65 revision A1 and A2 can't do MSI */
 	if (board_id == board_ahci_mcp65 &&
 	    (pdev->revision == 0xa1 || pdev->revision == 0xa2))
@@ -1922,6 +2099,10 @@ static int ahci_init_one(struct pci_dev *pdev, const struct pci_device_id *ent)
 		hpriv->flags |= AHCI_HFLAG_32BIT_ONLY;
 
 	hpriv->mmio = pcim_iomap_table(pdev)[ahci_pci_bar];
+
+	rc = ahci_validate_bar_size(pdev, ahci_pci_bar, hpriv);
+	if (rc)
+		return rc;
 
 	/* detect remapped nvme devices */
 	ahci_remap_check(pdev, ahci_pci_bar, hpriv);
@@ -1946,6 +2127,8 @@ static int ahci_init_one(struct pci_dev *pdev, const struct pci_device_id *ent)
 
 	/* save initial config */
 	ahci_pci_save_initial_config(pdev, hpriv);
+
+	ahci_zx_led_init_quirk(pdev, hpriv);
 
 	/* prepare host */
 	if (hpriv->cap & HOST_CAP_NCQ) {
@@ -2098,6 +2281,7 @@ static void ahci_shutdown_one(struct pci_dev *pdev)
 
 static void ahci_remove_one(struct pci_dev *pdev)
 {
+	ahci_zx_led_remove_quirk(pdev);
 	sysfs_remove_file_from_group(&pdev->dev.kobj,
 				     &dev_attr_remapped_nvme.attr,
 				     NULL);

@@ -555,7 +555,9 @@ static int ping_jetty_set_priority(struct ubcore_device *dev,
 			/* ubmgr_ping uses ctp, so ctp priority used */
 			if (attr.dev_cap.priority_info[i].tp_type.bs.ctp == 1) {
 				jetty_cfg->priority = i;
-				ubcore_log_info_rl("set priority : %d, tp_type : ctp\n", i);
+				ubcore_log_info_rl(
+					"ubmgr_ping set priority : %d, tp_type : ctp\n",
+					i);
 				set_priority_ret = 1;
 				break;
 			}

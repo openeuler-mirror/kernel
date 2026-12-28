@@ -3,6 +3,7 @@
 #include <linux/kernel.h>
 #include <linux/string.h>
 #include <linux/slab.h>
+#include <linux/rcupdate.h>
 #include <linux/parser.h>
 #include <linux/errno.h>
 #include <linux/stringhash.h>
@@ -172,13 +173,26 @@ static const struct utf8data *find_table_version(const struct utf8data *table,
 	return &table[i];
 }
 
+/*
+ * struct unicode_map appears in the prototypes of exported symbols.  Adding
+ * an rcu_head to it would change the kABI checksum of every exported symbol
+ * that refers to it, so keep the rcu_head in this private wrapper instead.
+ * utf8_load() is the only allocator of struct unicode_map.
+ */
+struct utf8_map_rcu {
+	struct unicode_map um;
+	struct rcu_head rcu;
+};
+
 struct unicode_map *utf8_load(unsigned int version)
 {
+	struct utf8_map_rcu *map;
 	struct unicode_map *um;
 
-	um = kzalloc(sizeof(struct unicode_map), GFP_KERNEL);
-	if (!um)
+	map = kzalloc(sizeof(*map), GFP_KERNEL);
+	if (!map)
 		return ERR_PTR(-ENOMEM);
+	um = &map->um;
 	um->version = version;
 
 	um->tables = symbol_request(utf8_data_table);
@@ -200,16 +214,32 @@ struct unicode_map *utf8_load(unsigned int version)
 out_symbol_put:
 	symbol_put(utf8_data_table);
 out_free_um:
-	kfree(um);
+	kfree(map);
 	return ERR_PTR(-EINVAL);
 }
 EXPORT_SYMBOL(utf8_load);
 
+static void utf8_unload_rcu(struct rcu_head *head)
+{
+	struct utf8_map_rcu *map = container_of(head, struct utf8_map_rcu, rcu);
+
+	symbol_put(utf8_data_table);
+	kfree(map);
+}
+
+/*
+ * A pathwalk in rcu mode may still be in ->d_hash() or ->d_compare() of a
+ * filesystem that is being torn down and read the map through its
+ * superblock, so the map and the tables it points to have to outlive the
+ * grace period.
+ */
 void utf8_unload(struct unicode_map *um)
 {
+	struct utf8_map_rcu *map;
+
 	if (um) {
-		symbol_put(utf8_data_table);
-		kfree(um);
+		map = container_of(um, struct utf8_map_rcu, um);
+		call_rcu(&map->rcu, utf8_unload_rcu);
 	}
 }
 EXPORT_SYMBOL(utf8_unload);

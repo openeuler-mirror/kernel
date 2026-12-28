@@ -67,6 +67,7 @@
 
 #include "internal.h"
 #include "swap.h"
+#include "zram_reclaim.h"
 
 #define CREATE_TRACE_POINTS
 #include <trace/events/vmscan.h>
@@ -127,6 +128,16 @@ struct scan_control {
 	unsigned int memcg_low_skipped:1;
 
 	unsigned int hibernation_mode:1;
+
+	/*
+	 * Skip non-MOVABLE zone folios during reclaim. Set by
+	 * try_to_free_pages() when its allocation is ZONE_MOVABLE-bound
+	 * (reliable_movable_only_alloc()); left 0 by system-level reclaim
+	 * (page cache trim, hibernation) so it can free mirrored-zone
+	 * pages. Tracks mem_reliable_is_enabled() so the flag is 0 when
+	 * memory reliable is off.
+	 */
+	unsigned int movable_only:1;
 
 	/* One of the zones is ready for compaction */
 	unsigned int compaction_ready:1;
@@ -1650,6 +1661,7 @@ static unsigned long isolate_lru_folios(unsigned long nr_to_scan,
 	unsigned long skipped = 0;
 	unsigned long scan, total_scan, nr_pages;
 	unsigned long max_nr_skipped = 0;
+	unsigned long non_movable_skipped = 0;
 	LIST_HEAD(folios_skipped);
 
 	total_scan = 0;
@@ -1678,10 +1690,21 @@ static unsigned long isolate_lru_folios(unsigned long nr_to_scan,
 		 * allocations confined to ZONE_MOVABLE can only consume pages
 		 * freed there, so skip folios from mirrored zones.
 		 */
-		if (reliable_movable_only_alloc(sc->gfp_mask) &&
+		if (sc->movable_only &&
 		    folio_zonenum(folio) != ZONE_MOVABLE) {
+			/*
+			 * The head of the LRU is all mirrored-zone folios.
+			 * Scanning further would traverse the whole list for
+			 * nothing, so stop once we've skipped SWAP_CLUSTER_MAX
+			 * of them and bail out. The skipped folios are spliced
+			 * back to the head, so the next attempt rescans them;
+			 * mirrored-zone pages are never reclaimed.
+			 */
+			if (non_movable_skipped >= SWAP_CLUSTER_MAX)
+				break;
 			nr_skipped[folio_zonenum(folio)] += nr_pages;
 			move_to = &folios_skipped;
+			non_movable_skipped++;
 			goto move;
 		}
 
@@ -2419,6 +2442,16 @@ static void get_scan_count(struct lruvec *lruvec, struct scan_control *sc,
 	 */
 	if (!sc->priority && swappiness) {
 		scan_balance = SCAN_EQUAL;
+		goto out;
+	}
+
+	/*
+	 * The compressed-swap policy intentionally takes precedence over
+	 * cache_trim_mode to protect file cache from slow-storage refaults.
+	 */
+	if (zram_reclaim_should_use_policy(lruvec, memcg, sc->priority,
+					   &swappiness)) {
+		scan_balance = SCAN_ANON;
 		goto out;
 	}
 
@@ -3583,7 +3616,7 @@ restart:
 
 		walk->mm_stats[MM_NONLEAF_FOUND]++;
 
-		if (!walk_pte_range(&val, addr, next, args))
+		if (!walk_pte_range(pmd + i, addr, next, args))
 			continue;
 
 		walk->mm_stats[MM_NONLEAF_ADDED]++;
@@ -3619,7 +3652,7 @@ restart:
 		if (!pud_present(val) || WARN_ON_ONCE(pud_leaf(val)))
 			continue;
 
-		walk_pmd_range(&val, addr, next, args);
+		walk_pmd_range(pud + i, addr, next, args);
 
 		if (need_resched() || walk->batched >= MAX_LRU_BATCH) {
 			end = (addr | ~PUD_MASK) + 1;
@@ -4297,15 +4330,9 @@ static bool sort_folio(struct lruvec *lruvec, struct folio *folio, struct scan_c
 
 	VM_WARN_ON_ONCE_FOLIO(gen >= MAX_NR_GENS, folio);
 
-	/* unevictable */
-	if (!folio_evictable(folio)) {
-		success = lru_gen_del_folio(lruvec, folio, true);
-		VM_WARN_ON_ONCE_FOLIO(!success, folio);
-		folio_set_unevictable(folio);
-		lruvec_add_folio(lruvec, folio);
-		__count_vm_events(UNEVICTABLE_PGCULLED, delta);
-		return true;
-	}
+	/* unevictable: let it through and the generic path will cull it */
+	if (!folio_evictable(folio))
+		return false;
 
 	/* dirty lazyfree */
 	if (type == LRU_GEN_FILE && folio_test_anon(folio) && folio_test_dirty(folio)) {
@@ -4604,11 +4631,9 @@ retry:
 			type ? LRU_INACTIVE_FILE : LRU_INACTIVE_ANON);
 
 	list_for_each_entry_safe_reverse(folio, next, &list, lru) {
-		if (!folio_evictable(folio)) {
-			list_del(&folio->lru);
-			folio_putback_lru(folio);
+		/* move_folios_to_lru() culls unevictable folios via folio_putback_lru() */
+		if (!folio_evictable(folio))
 			continue;
-		}
 
 		if (folio_test_reclaim(folio) &&
 		    (folio_test_dirty(folio) || folio_test_writeback(folio))) {
@@ -4830,7 +4855,13 @@ static int shrink_one(struct lruvec *lruvec, struct scan_control *sc)
 	struct mem_cgroup *memcg = lruvec_memcg(lruvec);
 	struct pglist_data *pgdat = lruvec_pgdat(lruvec);
 
-	/* lru_gen_age_node() called mem_cgroup_calculate_protection() */
+	/*
+	 * For kswapd, mem_cgroup_calculate_protection() has already
+	 * been called during the top-down cgroup traversal.
+	 */
+	if (!current_is_kswapd())
+		mem_cgroup_calculate_protection_path(NULL, memcg);
+
 	if (mem_cgroup_below_min(NULL, memcg))
 		return MEMCG_LRU_YOUNG;
 
@@ -5737,7 +5768,7 @@ static void shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc)
 			}
 		}
 
-		cond_resched();
+		cond_resched_tasks_rcu_qs();
 
 		if (nr_reclaimed < nr_to_reclaim || proportional_reclaim)
 			continue;
@@ -5920,8 +5951,16 @@ static void shrink_node_memcgs(pg_data_t *pgdat, struct scan_control *sc)
 
 		shrink_lruvec(lruvec, sc);
 
-		shrink_slab(sc->gfp_mask, pgdat->node_id, memcg,
-			    sc->priority);
+		/*
+		 * Slab reclaim frees pages that poorly back a MOVABLE
+		 * allocation: slab objects live mostly in the mirrored
+		 * region, and the returned page count is discarded here.
+		 * Skip it for a MOVABLE-bound direct reclaim, whose
+		 * caller cannot consume mirrored-zone pages anyway.
+		 */
+		if (!sc->movable_only)
+			shrink_slab(sc->gfp_mask, pgdat->node_id, memcg,
+				    sc->priority);
 
 		/* Record the group's reclaim efficiency */
 		if (!sc->proactive)
@@ -6472,6 +6511,8 @@ unsigned long try_to_free_pages(struct zonelist *zonelist, int order,
 		.may_writepage = !laptop_mode,
 		.may_unmap = 1,
 		.may_swap = 1,
+		.movable_only = reliable_movable_only_alloc(
+					current_gfp_context(gfp_mask)),
 	};
 
 	/*
@@ -6489,6 +6530,18 @@ unsigned long try_to_free_pages(struct zonelist *zonelist, int order,
 	 */
 	if (throttle_direct_reclaim(sc.gfp_mask, zonelist, nodemask))
 		return 1;
+
+	/*
+	 * Bail out before the full reclaim walk when there is no
+	 * movable pagecache left to free. See has_movable_pagecache()
+	 * for the threshold rationale.
+	 */
+	if (sc.movable_only &&
+	    !has_movable_pagecache()) {
+		trace_mm_vmscan_direct_reclaim_begin(order, sc.gfp_mask);
+		trace_mm_vmscan_direct_reclaim_end(0);
+		return 0;
+	}
 
 	set_task_reclaim_state(current, &sc.reclaim_state);
 	trace_mm_vmscan_direct_reclaim_begin(order, sc.gfp_mask);

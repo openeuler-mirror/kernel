@@ -55,6 +55,7 @@ enum ub_entity_type {
 #define UB_ENTITY_ACTIVE 5 /* Flag indicate uent is in normal or disable state */
 #define UB_ENTITY_DISCONNECTED 6 /* Flag indicate uent is disconnected */
 #define UB_ENTITY_PROBED 7 /* Flag indicate uent is probed driver */
+#define UB_ENTITY_REALM_DEV 8 /* Flag indicate uent is delegated to a realm */
 
 static inline void ub_entity_assign_priv_flag(struct ub_entity *uent, int bit,
 					      bool flag)

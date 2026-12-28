@@ -90,7 +90,7 @@ void free_memory_contiguous(struct mem_description_pool *desc)
 	}
 }
 
-static int clear_block(struct conti_mem_allocator *a __always_unused, struct memseg_node *p)
+static int clear_block_managed(struct memseg_node *p)
 {
 	phys_addr_t pa = p->addr;
 	size_t size = p->size;
@@ -99,7 +99,8 @@ static int clear_block(struct conti_mem_allocator *a __always_unused, struct mem
 
 	ret = set_linear_mapping_invalid(pa >> PAGE_SHIFT, (pa + size) >> PAGE_SHIFT, false);
 	if (ret < 0) {
-		pr_err_ratelimited("%s: error setting kernel pagetable; set_inval=false", __func__);
+		pr_err_ratelimited("%s: error setting kernel pagetable; set_invalid=false\n",
+				   __func__);
 		return ret;
 	}
 	va = ioremap_cache(pa, size);
@@ -113,19 +114,41 @@ static int clear_block(struct conti_mem_allocator *a __always_unused, struct mem
 	/* flush cache after set_linear_mapping_invalid */
 	ret = set_linear_mapping_invalid(pa >> PAGE_SHIFT, (pa + size) >> PAGE_SHIFT, true);
 	if (ret < 0) {
-		pr_err_ratelimited("%s: error setting kernel pagetable; set_inval=false", __func__);
+		pr_err_ratelimited("%s: error setting kernel pagetable; set_invalid=true\n",
+				   __func__);
 		return ret;
 	}
 	ret = flush_cache_by_pa(pa, size, OBMM_SHM_CACHE_WB_INVAL);
 	if (ret) {
 		pr_err_ratelimited("%s: failed to flush cache: %d; retval=%d\n", __func__,
-				   OBMM_SHM_CACHE_INVAL, ret);
+				   OBMM_SHM_CACHE_WB_INVAL, ret);
 		return ret;
 	}
 	return 0;
 out_recover_kernel_pagetable:
 	WARN_ON(set_linear_mapping_invalid(pa >> PAGE_SHIFT, (pa + size) >> PAGE_SHIFT, true));
 	return ret;
+}
+
+static int clear_block(struct conti_mem_allocator *a __always_unused, struct memseg_node *p)
+{
+	phys_addr_t pa = p->addr;
+	size_t size = p->size;
+	int ret;
+
+	/* The provider keeps its linear mapping where a kernel clean by PA does
+	 * not flush the data back to the remote node, independent of the mode.
+	 */
+	if (!obmm_hw_clean_no_flush())
+		return clear_block_managed(p);
+
+	memset(phys_to_virt(pa), 0, size);
+	ret = flush_cache_by_pa(pa, size, OBMM_SHM_CACHE_WB_INVAL);
+	if (ret) {
+		pr_err_ratelimited("%s: failed to flush cache: ret=%d\n", __func__, ret);
+		return ret;
+	}
+	return 0;
 }
 
 int allocate_memory_contiguous(uint64_t size[], int length, struct mem_description_pool *desc,
@@ -153,9 +176,22 @@ int allocate_memory_contiguous(uint64_t size[], int length, struct mem_descripti
 			ret = -EINVAL;
 			goto err_free_memory;
 		}
+		if ((u64)conti_get_used(&mem_allocators[i].allocator) + (u64)size[i] >
+		    conti_get_max_total(&mem_allocators[i].allocator)) {
+			pr_err_ratelimited("%s: size %#llx + used would breach max_total on node %d\n",
+					   __func__, size[i], i);
+			ret = -ENOMEM;
+			goto err_free_memory;
+		}
 		allocated = conti_alloc_memory(&mem_allocators[i].allocator, size[i], &head, zero,
 					       allow_slow);
-		list_replace(&head, &desc->head[i]);
+		/* Splice, not list_replace: on a partial allocation @head may
+		 * still be empty, and list_replace would leave desc->head[i]
+		 * pointing back at the local list head -- free_memory_contiguous()
+		 * then walks stack memory as a memseg. list_splice handles empty
+		 * input by leaving the destination empty.
+		 */
+		list_splice_tail_init(&head, &desc->head[i]);
 		if (allocated < size[i]) {
 			pr_err("%s: failed to alloc %#llx bytes for node %d\n", __func__, size[i],
 			       i);
@@ -170,10 +206,23 @@ err_free_memory:
 	return ret;
 }
 
-static size_t cma_contract_size(struct conti_mem_allocator *a)
+/* Cap-aware idle reserve target: the pool_size reference, clamped by the
+ * remaining room under max_total. Equals pool_size when uncapped (LLONG_MAX).
+ */
+static size_t cma_target_avail(struct conti_mem_allocator *a)
 {
 	struct mem_allocator *m = conti_mem_to_mem_allocator(a);
-	ssize_t size = (ssize_t)(ALIGN(conti_get_avail(a) - m->pool_size, a->granu));
+	u64 used = conti_get_used(a);
+	u64 max_total = conti_get_max_total(a);
+	u64 cap_room = used < max_total ? (max_total - used) : 0;
+
+	return (size_t)min_t(u64, m->pool_size, cap_room);
+}
+
+static size_t cma_contract_size(struct conti_mem_allocator *a)
+{
+	ssize_t size = (ssize_t)(ALIGN(conti_get_avail(a) - cma_target_avail(a),
+				       a->granu));
 
 	return size > 0 ? size : 0;
 }
@@ -185,8 +234,8 @@ static bool cma_need_contract(struct conti_mem_allocator *a)
 
 static size_t cma_expand_size(struct conti_mem_allocator *a)
 {
-	struct mem_allocator *m = conti_mem_to_mem_allocator(a);
-	ssize_t size = (ssize_t)ALIGN_DOWN(m->pool_size - conti_get_avail(a), a->granu);
+	ssize_t size = (ssize_t)ALIGN_DOWN(cma_target_avail(a) - conti_get_avail(a),
+					   a->granu);
 
 	return size > 0 ? size : 0;
 }
@@ -200,22 +249,22 @@ static bool cma_need_expand(struct conti_mem_allocator *a)
 	return false;
 }
 
-static int set_memseg_linear_mapping_invalid(struct memseg_node *node, bool set_nc)
+static int set_memseg_linear_mapping_invalid(struct memseg_node *node, bool set_invalid)
 {
 	int ret;
 	unsigned long start_pfn, end_pfn;
 
 	start_pfn = PHYS_PFN(node->addr);
 	end_pfn = PHYS_PFN(node->addr + node->size);
-	pr_debug("call external: set_linear_mapping_invalid(set_nc=%d)\n", set_nc);
-	ret = set_linear_mapping_invalid(start_pfn, end_pfn, set_nc);
+	pr_debug("call external: set_linear_mapping_invalid(set_invalid=%d)\n", set_invalid);
+	ret = set_linear_mapping_invalid(start_pfn, end_pfn, set_invalid);
 	if (ret) {
-		pr_err("failed to update kernel linear mapping cacheability: error=%pe.\n",
+		pr_err("failed to invalidate kernel linear mapping: error=%pe.\n",
 		       ERR_PTR(ret));
 		return ret;
 	}
-	pr_debug("external called: set_linear_mapping_invalid(set_nc=%d, ret=%pe)\n",
-		 set_nc, ERR_PTR(ret));
+	pr_debug("external called: set_linear_mapping_invalid(set_invalid=%d, ret=%pe)\n",
+		 set_invalid, ERR_PTR(ret));
 	return 0;
 }
 
@@ -243,9 +292,11 @@ static struct memseg_node *hugetlb_pmd_alloc_memseg(struct conti_mem_allocator *
 		goto out_free_seg;
 	}
 
-	ret = set_memseg_linear_mapping_invalid(node, true);
-	if (unlikely(ret))
-		goto out_free_seg;
+	if (!obmm_hw_clean_no_flush()) {
+		ret = set_memseg_linear_mapping_invalid(node, true);
+		if (unlikely(ret))
+			goto out_free_seg;
+	}
 
 	return node;
 
@@ -271,7 +322,11 @@ static void hugetlb_free_memseg(struct conti_mem_allocator *a __always_unused,
 
 	folio = pfn_folio(node->addr >> PAGE_SHIFT);
 
-	set_memseg_linear_mapping_invalid(node, false);
+	/* Nothing to restore where the mapping was never invalidated; the
+	 * capability is fixed for the module's lifetime.
+	 */
+	if (!obmm_hw_clean_no_flush())
+		set_memseg_linear_mapping_invalid(node, false);
 
 	ret = hugetlb_pool_free(folio);
 	if (unlikely(ret != 0))
@@ -304,9 +359,11 @@ static struct memseg_node *hugetlb_pud_alloc_memseg(struct conti_mem_allocator *
 		goto out_free_seg;
 	}
 
-	ret = set_memseg_linear_mapping_invalid(node, true);
-	if (unlikely(ret))
-		goto out_free_seg;
+	if (!obmm_hw_clean_no_flush()) {
+		ret = set_memseg_linear_mapping_invalid(node, true);
+		if (unlikely(ret))
+			goto out_free_seg;
+	}
 
 	return node;
 
@@ -317,6 +374,30 @@ out_free_seg:
 out_free_node:
 	kfree(node);
 	return NULL;
+}
+
+/*
+ * usp_cc memsegs only need physical contiguity: granularities the buddy
+ * allocator can serve are taken from it, since alloc_contig_range() has to
+ * migrate the target pageblocks and fails where a plain order-N allocation
+ * succeeds. Larger granularities fall back to alloc_contig_pages(); both
+ * paths keep the folio on the requested node and compound.
+ */
+static struct folio *buddy_alloc_contig_folio(unsigned int nr_pages, int nid)
+{
+	gfp_t gfp_mask = (GFP_KERNEL | __GFP_COMP | __GFP_THISNODE) & ~__GFP_RECLAIM;
+	struct folio *folio;
+	struct page *page;
+
+	if (nr_pages <= MAX_ORDER_NR_PAGES) {
+		gfp_mask |= __GFP_RECLAIM | __GFP_NOWARN | __GFP_NORETRY;
+		folio = __folio_alloc_node(gfp_mask, ilog2(nr_pages), nid);
+	} else {
+		page = alloc_contig_pages(nr_pages, gfp_mask, nid, NULL);
+		folio = page ? page_folio(page) : NULL;
+	}
+
+	return folio ? folio : ERR_PTR(-ENOMEM);
 }
 
 static void buddy_free_memseg(struct conti_mem_allocator *a __always_unused,
@@ -332,8 +413,11 @@ static void buddy_free_memseg(struct conti_mem_allocator *a __always_unused,
 
 	folio = pfn_folio(node->addr >> PAGE_SHIFT);
 
-	set_memseg_linear_mapping_invalid(node, false);
-
+	/* Only a provider that invalidated its linear mapping has to restore it;
+	 * pfn_range_free() releases either kind of folio.
+	 */
+	if (!obmm_hw_clean_no_flush())
+		set_memseg_linear_mapping_invalid(node, false);
 	ret = pfn_range_free(folio);
 	if (unlikely(ret != 0))
 		pr_err("failed to free buddy folio, ret=%pe.\n", ERR_PTR(ret));
@@ -343,6 +427,7 @@ static void buddy_free_memseg(struct conti_mem_allocator *a __always_unused,
 
 static struct memseg_node *buddy_alloc_memseg(struct conti_mem_allocator *a)
 {
+	unsigned int nr_pages = a->granu >> PAGE_SHIFT;
 	int ret;
 	struct folio *folio;
 	struct memseg_node *node = kzalloc(sizeof(*node), GFP_KERNEL);
@@ -350,9 +435,12 @@ static struct memseg_node *buddy_alloc_memseg(struct conti_mem_allocator *a)
 	if (unlikely(!node))
 		return NULL;
 
-	folio = pfn_range_alloc(a->granu >> PAGE_SHIFT, a->nid);
+	if (obmm_usp_cc_available())
+		folio = buddy_alloc_contig_folio(nr_pages, a->nid);
+	else
+		folio = pfn_range_alloc(nr_pages, a->nid);
 	if (IS_ERR(folio)) {
-		pr_debug("pfn_range_alloc(%#lx, %d) returned %ld.\n", a->granu >> PAGE_SHIFT,
+		pr_debug("buddy memseg alloc(%#x, %d) returned %ld.\n", nr_pages,
 			 a->nid, PTR_ERR(folio));
 		pool_delay_expand(a->nid);
 		goto out_free_node;
@@ -361,14 +449,16 @@ static struct memseg_node *buddy_alloc_memseg(struct conti_mem_allocator *a)
 	node->size = folio_size(folio);
 	node->addr = folio_pfn(folio) << PAGE_SHIFT;
 	if (unlikely(node->size != a->granu)) {
-		pr_err("pfn_range_alloc() returned folio smaller than expected, expect=%#zx, actual=%#zx\n",
+		pr_err("buddy allocator returned folio smaller than expected, expect=%#zx, actual=%#zx\n",
 		       a->granu, node->size);
 		goto out_free_seg;
 	}
 
-	ret = set_memseg_linear_mapping_invalid(node, true);
-	if (unlikely(ret))
-		goto out_free_seg;
+	if (!obmm_hw_clean_no_flush()) {
+		ret = set_memseg_linear_mapping_invalid(node, true);
+		if (unlikely(ret))
+			goto out_free_seg;
+	}
 
 	return node;
 
@@ -457,7 +547,14 @@ static int select_mem_allocator(void)
 		return ALLOCATOR_MAX;
 	}
 #ifndef CONFIG_ARM64_64K_PAGES
-	if (contig_mem_pool_percent != 100 && i == ALLOCATOR_HUGETLB_PMD) {
+	/*
+	 * hugetlb_pmd pages sit outside the pmd_mapping reserved pool, so an
+	 * invalidating provider needs the whole linear mapping PMD-granular
+	 * (64K pages use rodata=full instead); a provider that keeps the mapping
+	 * never invalidates anything.
+	 */
+	if (!obmm_hw_clean_no_flush() && contig_mem_pool_percent != 100 &&
+	    i == ALLOCATOR_HUGETLB_PMD) {
 		pr_err("using allocator %s when pmd_mapping not 100%%\n", allocator_names[i]);
 		i = ALLOCATOR_MAX;
 	}
@@ -551,6 +648,11 @@ size_t ubmempool_contract(int nid, bool is_hugepage)
 		pr_err_ratelimited(
 			"obmm tried to contract to alleviate lowmem, but nid(%d) is not valid.\n",
 			nid);
+		return 0;
+	}
+
+	if (!mem_allocators[nid].allocator.initialized) {
+		pr_err_ratelimited("Allocator not initialized, nid=%d.\n", nid);
 		return 0;
 	}
 
@@ -686,7 +788,7 @@ void ubmempool_allocator_exit(void)
 
 	ghes_unregister_report_chain(&ghes_mem_ras_notifier_block);
 
-	for_each_online_local_node(i) {
+	for (i = 0; i < OBMM_MAX_LOCAL_NUMA_NODES; i++) {
 		if (!mem_allocators[i].allocator.initialized)
 			continue;
 

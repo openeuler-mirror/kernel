@@ -13,11 +13,14 @@
 #include <linux/mm.h>
 
 #include <asm/cpufeature.h>
+#include <asm/kvm_host.h>
 #include <asm/mmu_context.h>
 #include <asm/smp.h>
 #include <asm/tlbflush.h>
+#include <asm/virt.h>
 
 static u32 asid_bits;
+static unsigned long num_user_asids __ro_after_init;
 static DEFINE_RAW_SPINLOCK(cpu_asid_lock);
 
 static atomic64_t asid_generation;
@@ -34,7 +37,7 @@ static unsigned long *pinned_asid_map;
 #define ASID_MASK		(~GENMASK(asid_bits - 1, 0))
 #define ASID_FIRST_VERSION	(1UL << 16)
 
-#define NUM_USER_ASIDS		(1UL << asid_bits)
+#define NUM_USER_ASIDS		num_user_asids
 #define ctxid2asid(asid)	((asid) & ~ASID_MASK)
 #define asid2ctxid(asid, genid)	((asid) | (genid))
 
@@ -206,6 +209,8 @@ static u64 new_context(struct mm_struct *mm)
 	/* We have more ASIDs than CPUs, so this will always succeed */
 	asid = find_next_zero_bit(asid_map, NUM_USER_ASIDS, 1);
 
+	cpumask_clear(mm_cpumask(mm));
+
 set_asid:
 	__set_bit(asid, asid_map);
 	cur_idx = asid;
@@ -215,8 +220,8 @@ set_asid:
 void check_and_switch_context(struct mm_struct *mm)
 {
 	unsigned long flags;
-	unsigned int cpu;
 	u64 asid, old_active_asid;
+	unsigned int cpu = smp_processor_id();
 
 	if (system_supports_cnp())
 		cpu_set_reserved_ttbr0();
@@ -251,7 +256,6 @@ void check_and_switch_context(struct mm_struct *mm)
 		atomic64_set(&mm->context.id, asid);
 	}
 
-	cpu = smp_processor_id();
 	if (cpumask_test_and_clear_cpu(cpu, &tlb_flush_pending))
 		local_flush_tlb_all();
 
@@ -261,6 +265,8 @@ void check_and_switch_context(struct mm_struct *mm)
 switch_mm_fastpath:
 
 	arm64_apply_bp_hardening();
+
+	cpumask_set_cpu(cpu, mm_cpumask(mm));
 
 	/*
 	 * Defer TTBR0_EL1 setting for user threads to uaccess_enable() when
@@ -401,6 +407,16 @@ arch_initcall(asids_update_limit);
 static int asids_init(void)
 {
 	asid_bits = get_cpu_asid_bits();
+	num_user_asids = 1UL << asid_bits;
+	/*
+	 * Fix the reservation before allocating the bitmaps. Without EL2,
+	 * retain it even if PVM initialization later fails; allocator capacity
+	 * must not change after initialization. Keep the hardware ASID width
+	 * unchanged for generation accounting.
+	 */
+	if (kvm_get_mode() == KVM_MODE_PVM && !is_hyp_mode_available() &&
+	    asid_bits == 16)
+		num_user_asids >>= 1;
 	atomic64_set(&asid_generation, ASID_FIRST_VERSION);
 	asid_map = bitmap_zalloc(NUM_USER_ASIDS, GFP_KERNEL);
 	if (!asid_map)

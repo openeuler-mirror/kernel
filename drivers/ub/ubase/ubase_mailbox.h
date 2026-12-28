@@ -30,8 +30,8 @@ struct mbx_op_match {
 
 struct ubase_mbox_over_cmdq_completion {
 	int ret;
-	bool get_resp;
 	u16 mbox_resp_len;
+	struct completion done;
 	struct ubase_cmd_mailbox *mbox;
 };
 

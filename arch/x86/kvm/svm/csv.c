@@ -16,6 +16,7 @@
 #include <linux/rbtree.h>
 #include <linux/swap.h>
 #include <linux/mm.h>
+#include <linux/hugetlb.h>
 #include <asm/cacheflush.h>
 #include <asm/e820/api.h>
 #include <asm/csv.h>
@@ -23,6 +24,8 @@
 #include "svm.h"
 #include "csv.h"
 #include "x86.h"
+
+#include "trace.h"
 
 #undef  pr_fmt
 #define pr_fmt(fmt) "CSV: " fmt
@@ -791,8 +794,18 @@ static int csv_receive_update_vmsa(struct kvm *kvm, struct kvm_sev_cmd *argp)
 	ret = hygon_kvm_hooks.sev_issue_cmd(kvm, SEV_CMD_RECEIVE_UPDATE_VMSA,
 					    vmsa, &argp->error);
 
-	if (!ret)
+	if (!ret) {
 		vcpu->arch.guest_state_protected = true;
+
+		/*
+		 * CSV2 guest mandates LBR Virtualization to be _always_ ON.
+		 * Enable it only after setting guest_state_protected because
+		 * KVM_SET_MSRS allows dynamic toggling of LBRV (for performance
+		 * reason) on write access to MSR_IA32_DEBUGCTLMSR when
+		 * guest_state_protected is not set.
+		 */
+		svm_enable_lbrv(vcpu);
+	}
 
 	kfree(vmsa);
 e_free_trans:
@@ -821,16 +834,19 @@ union csv3_page_attr {
 	u64 val;
 };
 
+/* 256MB dirty pages to secure processor at once */
+#define CSV_MIGRATION_DIRTY_PAGE_NUM	(512 * 128)
+
 struct guest_paddr_block {
 	struct {
 		u64 share:	1;
 		u64 reserved:	11;
 		u64 gfn:	52;
-	} entry[512];
+	} entry[CSV_MIGRATION_DIRTY_PAGE_NUM];
 };
 
 struct trans_paddr_block {
-	u64	trans_paddr[512];
+	u64	trans_paddr[CSV_MIGRATION_DIRTY_PAGE_NUM];
 };
 
 struct vmcb_paddr_block {
@@ -845,19 +861,69 @@ enum csv3_pg_level {
 };
 
 /*
- * Manage shared page in rbtree, the node within the rbtree
- * is indexed by gfn. @page points to the page mapped by @gfn
- * in NPT.
+ * The layout of the shared page entries tracked in @sp_mgr.  Both layouts
+ * are overlaid in struct shared_page, so the layout is latched once by the
+ * first successful negotiation of KVM_CAP_HYGON_COCO_EXT_CSV3_SP_MGR(_V2)
+ * and must never change while the manager is in use.
+ */
+enum csv3_sp_mgr_layout {
+	CSV3_SP_MGR_LAYOUT_NONE,	/* no layout negotiated yet */
+	CSV3_SP_MGR_LAYOUT_V1,		/* HVA-indexed entries, SP_MGR */
+	CSV3_SP_MGR_LAYOUT_V2,		/* GFN-indexed entries, SP_MGR_V2 */
+};
+
+/*
+ * Manage a shared page in an rbtree.  The node is indexed by @track_hva in
+ * the legacy (SP_MGR) layout and by @gfn in the V2 (SP_MGR_V2) layout; see
+ * enum csv3_sp_mgr_layout.
  */
 struct shared_page {
 	struct rb_node node;
-	gfn_t gfn;
-	struct page *page;
+	union {
+		/*
+		 * Used with the KVM_CAP_HYGON_COCO_EXT_CSV3_SP_MGR
+		 * capability.
+		 */
+		struct {
+			/* The hva corresponds to @track_page. */
+			u64 track_hva;
+			/* Page order of @track_page. */
+			unsigned int order;
+			/*
+			 * This field is NULL when @order equals 0, but must
+			 * point to a valid bitmap when @order > 0 (i.e.,
+			 * for huge pages and THP).
+			 */
+			unsigned long *bitmap;
+			/*
+			 * Pointer to the head page of the page block.
+			 * Always points to the head page, whether @order is 0
+			 * (a single 4K page) or greater (a huge page or THP).
+			 */
+			struct page *track_page;
+		};
+		/*
+		 * Used with the KVM_CAP_HYGON_COCO_EXT_CSV3_SP_MGR_V2
+		 * capability.
+		 */
+		struct {
+			gfn_t gfn;
+			struct page *page;
+		};
+	};
 };
 
 struct shared_page_mgr {
+	/* The root of the manager tree */
 	struct rb_root root;
+	/* The count of shared_page entries in the manager tree */
 	u64 count;
+	/*
+	 * The total pages tracked by the manager.
+	 * This field is only used with the
+	 * KVM_CAP_HYGON_COCO_EXT_CSV3_SP_MGR capability.
+	 */
+	unsigned long nr_pages;
 };
 
 struct kvm_csv_info {
@@ -868,21 +934,29 @@ struct kvm_csv_info {
 	struct kmem_cache *sp_slab;	/* shared page slab */
 	struct shared_page_mgr sp_mgr;	/* shared page manager */
 	struct mutex sp_lock;		/* shared page lock */
+	/* Latched layout of @sp_mgr entries, see enum csv3_sp_mgr_layout. */
+	enum csv3_sp_mgr_layout sp_mgr_layout;
 
 	struct list_head smr_list; /* List of guest secure memory regions */
+	struct list_head hugetlb_list; /* List of 1G hugetlb (if used) */
 	unsigned long nodemask; /* Nodemask where CSV3 guest's memory resides */
 
-	/* The following 5 fields record the extension status for current VM */
+	/* The following 6 fields record the extension status for current VM */
 	bool fw_ext_valid;	/* if @fw_ext field is valid */
 	u32 fw_ext;		/* extensions supported by current platform */
 	bool kvm_ext_valid;	/* if @kvm_ext field is valid */
 	u32 kvm_ext;		/* extensions supported by KVM */
 	u32 inuse_ext;		/* extensions inused by current VM */
+	u64 secure_call_exit_enabled;	/* valid secure call exit mask */
+
+	/* The following 2 fields are used when CSV3_NPT_EX cap is in use. */
+	u64 tom;
+	u64 tom2;
 
 #ifdef CONFIG_SYSFS
 	unsigned long npt_size;
 	unsigned long pri_mem;
-#endif	/* CONFIG_SYSFS */
+#endif
 };
 
 struct kvm_svm_csv {
@@ -890,14 +964,144 @@ struct kvm_svm_csv {
 	struct kvm_csv_info csv_info;
 };
 
+enum csv_mem_type {
+	CSV_METADATA,
+	CSV_SEC_MEM,
+};
+
 struct secure_memory_region {
 	struct list_head list;
 	u64 npages;
 	u64 hpa;
+	enum csv_mem_type type;
 };
 
-static bool shared_page_insert(struct shared_page_mgr *mgr,
-			       struct shared_page *sp)
+struct csv3_hugetlb {
+	struct list_head list;
+	struct folio *folio;
+};
+
+#ifdef CONFIG_SYSFS
+static void update_csv_share_mem(struct page *page, bool add, bool is_fixed_4k)
+{
+	int nid = page_to_nid(page);
+	int size = is_fixed_4k ? PAGE_SIZE : page_size(page);
+
+	/* Exclude shared memory backed by 1 GB huge pages from accounting. */
+	if (get_csv_smr_source() == USE_HUGETLB &&
+	    page_size(compound_head(page)) == PUD_SIZE)
+		return;
+
+	if (add)
+		atomic_long_add(size, &csv3_shared_mem[nid]);
+	else
+		atomic_long_sub(size, &csv3_shared_mem[nid]);
+}
+#else
+static void update_csv_share_mem(struct page *page, bool add, bool is_fixed_4k) { }
+#endif	/* CONFIG_SYSFS */
+
+/**
+ * insert_sp_entry_by_hva_locked - Insert a shared page entry indexed by HVA
+ * @mgr:    Pointer to the shared page manager (must be valid).
+ * @new_sp: The shared_page to insert.
+ * @old_sp: Pointer to store conflicting entry if insertion fails (can be NULL).
+ *
+ * Attempts to insert @new_sp into the rbtree of @mgr. If an entry with the
+ * same tracked HVA already exists, the insertion is aborted and the existing
+ * entry is returned via @old_sp.
+ *
+ * The caller must hold the appropriate lock protecting @mgr.
+ *
+ * Return:
+ * %true if @new_sp was successfully inserted;
+ * %false if a duplicate exists (in which case @old_sp is set if non-NULL).
+ */
+static bool insert_sp_entry_by_hva_locked(struct shared_page_mgr *mgr,
+					  struct shared_page *new_sp,
+					  struct shared_page **old_sp)
+{
+	struct shared_page *sp_iter;
+	struct rb_root *root;
+	struct rb_node **new;
+	struct rb_node *parent = NULL;
+
+	root = &mgr->root;
+	new = &(root->rb_node);
+
+	/* Figure out where to put new node */
+	while (*new) {
+		sp_iter = rb_entry(*new, struct shared_page, node);
+		parent = *new;
+
+		if (new_sp->track_hva < sp_iter->track_hva) {
+			new = &((*new)->rb_left);
+		} else if (new_sp->track_hva > sp_iter->track_hva) {
+			new = &((*new)->rb_right);
+		} else {
+			struct folio *folio = page_folio(sp_iter->track_page);
+
+			trace_kvm_csv3_sp_insert_dup(page_to_pfn(new_sp->track_page),
+						     new_sp->track_hva,
+						     new_sp->order,
+						     page_to_pfn(sp_iter->track_page),
+						     sp_iter->track_hva,
+						     sp_iter->order);
+
+			/*
+			 * If found the same @track_page during insertion, the
+			 * @track_page must be pinned more than once.
+			 */
+			if (new_sp->track_page == sp_iter->track_page &&
+			    ((folio_test_large(folio) &&
+			      atomic_read(&folio->_pincount) < 2) ||
+			     (!folio_test_large(folio) &&
+			      ((unsigned int)folio_ref_count(folio)
+				< GUP_PIN_COUNTING_BIAS * 2))))
+				pr_err_ratelimited("%s: SP_MGR_ERR: pfn:0x%lx"
+						   " order:%d pincount < 2\n",
+						   __func__,
+						   page_to_pfn(sp_iter->track_page),
+						   sp_iter->order);
+
+			if (old_sp)
+				*old_sp = sp_iter;
+			return false;
+		}
+	}
+
+	trace_kvm_csv3_sp_insert(page_to_pfn(new_sp->track_page),
+				 new_sp->track_hva,
+				 new_sp->order);
+
+	/* Add new node and rebalance tree. */
+	rb_link_node(&new_sp->node, parent, new);
+	rb_insert_color(&new_sp->node, root);
+
+	/* Update shared page statistics */
+	mgr->count++;
+	mgr->nr_pages += 1UL << new_sp->order;
+	update_csv_share_mem(new_sp->track_page, true, false);
+
+	return true;
+}
+
+/**
+ * insert_sp_entry_by_gfn_locked - Insert a shared page entry indexed by GFN
+ * @mgr: Pointer to the shared page manager (must be valid).
+ * @sp:  The shared_page to insert; its @gfn field is used as the tree key.
+ *
+ * Attempts to insert @sp into the rbtree of @mgr. If an entry with the same
+ * GFN already exists, the insertion is aborted.
+ *
+ * The caller must hold the appropriate lock protecting @mgr.
+ *
+ * Return:
+ * %true if @sp was successfully inserted;
+ * %false if an entry with the same GFN already exists.
+ */
+static bool insert_sp_entry_by_gfn_locked(struct shared_page_mgr *mgr,
+					  struct shared_page *sp)
 {
 	struct shared_page *sp_iter;
 	struct rb_root *root;
@@ -923,13 +1127,78 @@ static bool shared_page_insert(struct shared_page_mgr *mgr,
 	/* Add new node and rebalance tree. */
 	rb_link_node(&sp->node, parent, new);
 	rb_insert_color(&sp->node, root);
+
+	/* Update shared page statistics */
 	mgr->count++;
+	update_csv_share_mem(sp->page, true, true);
 
 	return true;
 }
 
-static struct shared_page *shared_page_search(struct shared_page_mgr *mgr,
-					      gfn_t gfn)
+/**
+ * search_sp_entry_by_hva_locked - Search for a shared page entry by HVA
+ * @mgr: Pointer to the shared page manager.
+ * @hva: Host virtual address to search for.
+ *
+ * Searches the rbtree of @mgr for a shared page entry that covers @hva. The
+ * search iterates through supported page orders (e.g., 4K, 2M, 1G) in ascending
+ * order (starting from order 0).
+ *
+ * The caller must hold the lock protecting @mgr.
+ *
+ * Return: Pointer to the matching shared_page entry, or NULL if not found.
+ */
+static
+struct shared_page *search_sp_entry_by_hva_locked(struct shared_page_mgr *mgr,
+						  u64 hva)
+{
+	struct shared_page *sp;
+	struct rb_root *root;
+	struct rb_node *node;
+	u64 track_hva;
+	unsigned int order = 0;
+
+again:
+	track_hva = (hva & ~((1ULL << (order + PAGE_SHIFT)) - 1));
+
+	root = &mgr->root;
+	node = root->rb_node;
+	while (node) {
+		sp = rb_entry(node, struct shared_page, node);
+		if (track_hva < sp->track_hva)
+			node = node->rb_left;
+		else if (track_hva > sp->track_hva)
+			node = node->rb_right;
+		else
+			return (track_hva == hva || sp->order == order)
+				? sp : NULL;
+	}
+
+	if (order == 0) {
+		order = PMD_SHIFT - PAGE_SHIFT;
+		goto again;
+	} else if (order == (PMD_SHIFT - PAGE_SHIFT)) {
+		order = PUD_SHIFT - PAGE_SHIFT;
+		goto again;
+	}
+
+	return NULL;
+}
+
+/**
+ * search_sp_entry_by_gfn_locked - Search for a shared page entry by GFN
+ * @mgr: Pointer to the shared page manager.
+ * @gfn: Guest frame number to search for.
+ *
+ * Searches the rbtree of @mgr for the entry whose @gfn field equals @gfn.
+ *
+ * The caller must hold the lock protecting @mgr.
+ *
+ * Return: Pointer to the matching shared_page entry, or NULL if not found.
+ */
+static
+struct shared_page *search_sp_entry_by_gfn_locked(struct shared_page_mgr *mgr,
+						  gfn_t gfn)
 {
 	struct shared_page *sp;
 	struct rb_root *root;
@@ -950,18 +1219,247 @@ static struct shared_page *shared_page_search(struct shared_page_mgr *mgr,
 	return NULL;
 }
 
-static struct shared_page *shared_page_remove(struct shared_page_mgr *mgr,
-					      gfn_t gfn)
+/**
+ * set_sp_entry_bit_by_hva_locked - Set the bitmap bit of a shared page entry
+ *                                  if found
+ * @mgr: Pointer to the shared page manager (caller must hold its lock).
+ * @hva: Host virtual address identifying the 4K subpage of a compound page.
+ * @sp:  Optional hint pointer to the shared_page entry; if NULL, the entry is
+ *       looked up in @mgr's rbtree using @hva.
+ *
+ * If @sp is NULL, the function searches for the entry in the manager's tree.
+ *
+ * For compound pages (@order > 0), a bitmap tracks which 4K subpages are
+ * shared memory for CSV3 VM. The bit corresponding to the offset of @hva within
+ * the compound page is set atomically.
+ *
+ * On every successful lookup (including repeated hits), a trace event
+ * kvm_csv3_sp_hit is emitted with the PFN, order.
+ *
+ * Return:
+ * Pointer to the shared_page entry if found, or NULL if no entry covers @hva.
+ */
+static
+struct shared_page *set_sp_entry_bit_by_hva_locked(struct shared_page_mgr *mgr,
+						   u64 hva,
+						   struct shared_page *sp)
 {
-	struct shared_page *sp;
+	/* If @sp is NULL, we need search entry from the manager tree. */
+	if (!sp)
+		sp = search_sp_entry_by_hva_locked(mgr, hva);
 
-	sp = shared_page_search(mgr, gfn);
 	if (sp) {
-		rb_erase(&sp->node, &mgr->root);
-		mgr->count--;
+		if (sp->order) {
+			unsigned int pg_off = (hva & ~sp->track_hva) >> PAGE_SHIFT;
+
+			set_bit(pg_off, sp->bitmap);
+		}
+
+		trace_kvm_csv3_sp_hit(page_to_pfn(sp->track_page),
+				      sp->track_hva, hva, sp->order);
 	}
 
 	return sp;
+}
+
+/**
+ * remove_sp_entry_by_hva_locked - Remove a shared page entry by HVA if no
+ *                                  longer needed
+ * @mgr: Pointer to the shared page manager (lock must be held by caller).
+ * @hva: Host virtual address identifying the subpage.
+ *
+ * This function attempts to remove a shared_page entry from the manager when it
+ * does not contain CSV3 VM's shared memory. The entry is only removed if:
+ *   - All 4K subpages within the compound page are not VM's shared memory
+ *   - The underlying physical page is not pinned by any other user
+ *
+ * If the page is found to be pinned more than once, the removal is aborted
+ * because the page is used by multiple users.
+ *
+ * Context: Caller must hold the lock protecting @mgr.
+ *
+ * Return:
+ *   Pointer to the removed shared_page entry on success, or NULL if not found,
+ *   some bits are still set in @bitmap, or the page is pinned more than once.
+ */
+static
+struct shared_page *remove_sp_entry_by_hva_locked(struct shared_page_mgr *mgr,
+						  u64 hva)
+{
+	struct shared_page *sp;
+	struct folio *folio;
+
+	sp = search_sp_entry_by_hva_locked(mgr, hva);
+	if (sp) {
+		/*
+		 * The bitmap records the 4K subpages within the compound page
+		 * that are shared memory of VM. Clear the bit for this @hva.
+		 */
+		if (sp->order) {
+			unsigned int pg_off = (hva & ~sp->track_hva) >> PAGE_SHIFT;
+
+			clear_bit(pg_off, sp->bitmap);
+			if (!bitmap_empty(sp->bitmap, 1U << sp->order))
+				return NULL;
+		}
+
+		/*
+		 * The @sp->track_page may be pinned more than once in some
+		 * scenarios, such as device passthrough. We don't remove this
+		 * entry from the tree.
+		 */
+		folio = page_folio(sp->track_page);
+		if ((folio_test_large(folio) &&
+		     atomic_read(&folio->_pincount) >= 2) ||
+		    (!folio_test_large(folio) &&
+		     ((unsigned int)folio_ref_count(folio) >= GUP_PIN_COUNTING_BIAS * 2))) {
+			return NULL;
+		}
+
+		trace_kvm_csv3_sp_remove(page_to_pfn(sp->track_page),
+					 sp->track_hva, sp->order);
+
+		rb_erase(&sp->node, &mgr->root);
+		mgr->count--;
+		mgr->nr_pages -= 1UL << sp->order;
+		update_csv_share_mem(sp->track_page, false, false);
+	}
+
+	return sp;
+}
+
+/**
+ * remove_sp_entry_by_gfn_locked - Remove a shared page entry by GFN
+ * @mgr: Pointer to the shared page manager (lock must be held by caller).
+ * @gfn: Guest frame number identifying the entry to remove.
+ *
+ * Searches and unlinks the entry whose @gfn field equals @gfn from the rbtree
+ * of @mgr. The caller is responsible for releasing the returned entry.
+ *
+ * Context: Caller must hold the lock protecting @mgr.
+ *
+ * Return: Pointer to the removed shared_page entry, or NULL if not found.
+ */
+static
+struct shared_page *remove_sp_entry_by_gfn_locked(struct shared_page_mgr *mgr,
+						  gfn_t gfn)
+{
+	struct shared_page *sp = search_sp_entry_by_gfn_locked(mgr, gfn);
+	if (sp) {
+		rb_erase(&sp->node, &mgr->root);
+		mgr->count--;
+		update_csv_share_mem(sp->page, false, true);
+	}
+
+	return sp;
+}
+
+/**
+ * alloc_sp_entry_by_hva - Allocate and initialize a shared page entry by HVA
+ * @csv:  Pointer to the KVM CSV info structure containing the slab cache.
+ * @hva:  Host virtual address associated with the page (used for alignment and
+ *        tracking).
+ * @page: The physical page being tracked (may be a base or compound/huge page).
+ *
+ * Allocates a new struct shared_page from the slab cache in @csv, initializes
+ * it to represent the memory region covered by @page at virtual address @hva.
+ * If @page is a compound page (order > 0), a bitmap is allocated to track
+ * touched 4K subpages, and the bit corresponding to the 4K offset of @hva
+ * within the compound page is set. For order-0 pages, no bitmap is allocated.
+ * The @track_hva field is aligned to the start of the page block (i.e.,
+ * compound page boundary if applicable).
+ *
+ * Return:
+ * Pointer to the newly allocated and initialized shared_page on success,
+ * or NULL on allocation failure (either slab or bitmap).
+ */
+static struct shared_page *alloc_sp_entry_by_hva(struct kvm_csv_info *csv,
+						 u64 hva,
+						 struct page *page)
+{
+	struct shared_page *sp;
+	unsigned int order;
+	unsigned int pg_off;
+
+	sp = kmem_cache_zalloc(csv->sp_slab, GFP_KERNEL);
+	if (!sp)
+		return NULL;
+
+	order = compound_order(compound_head(page));
+	if (order) {
+		unsigned long *bitmap = kvzalloc(BITS_TO_LONGS(1U << order)
+							* sizeof(unsigned long),
+						 GFP_KERNEL);
+		if (!bitmap) {
+			kmem_cache_free(csv->sp_slab, sp);
+			return NULL;
+		}
+		sp->bitmap = bitmap;
+		pg_off = (hva >> PAGE_SHIFT) & ((1U << order) - 1);
+		set_bit(pg_off, sp->bitmap);
+	}
+
+	sp->track_hva = hva & ~((1ULL << (order + PAGE_SHIFT)) - 1);
+	sp->order = order;
+	sp->track_page = compound_head(page);
+
+	return sp;
+}
+
+/**
+ * alloc_sp_entry_by_gfn - Allocate and initialize a shared page entry by GFN
+ * @csv:  Pointer to the KVM CSV info structure containing the slab cache.
+ * @gfn:  Guest frame number associated with @page.
+ * @page: The physical page being tracked; always a single 4K page.
+ *
+ * Allocates a new struct shared_page from the slab cache in @csv and
+ * initializes it with @gfn and @page.
+ *
+ * Return: Pointer to the newly allocated shared_page on success, or NULL on
+ * allocation failure.
+ */
+static struct shared_page *alloc_sp_entry_by_gfn(struct kvm_csv_info *csv,
+						 gfn_t gfn,
+						 struct page *page)
+{
+	struct shared_page *sp;
+
+	sp = kmem_cache_zalloc(csv->sp_slab, GFP_KERNEL);
+	if (!sp)
+		return NULL;
+
+	sp->gfn = gfn;
+	sp->page = page;
+
+	return sp;
+}
+
+/**
+ * free_shared_page_entry - Free a shared_page entry and its associated
+ *                          resources
+ * @csv: Pointer to the KVM CSV info structure containing the slab cache.
+ * @sp:  The shared_page entry to free.
+ *
+ * The caller must ensure that @sp is no longer in use (e.g., already removed
+ * from any rbtree) before calling this function.
+ */
+static void free_shared_page_entry(struct kvm_csv_info *csv,
+				   struct shared_page *sp)
+{
+	if (!sp)
+		return;
+
+	/*
+	 * Only the legacy layout uses @bitmap; entries of the V2 layout come
+	 * from kmem_cache_zalloc(), so a non-NULL one there means the layout
+	 * got mixed up.
+	 */
+	if (csv->sp_mgr_layout != CSV3_SP_MGR_LAYOUT_V2)
+		kvfree(sp->bitmap);
+	else
+		WARN_ON_ONCE(sp->bitmap);
+
+	kmem_cache_free(csv->sp_slab, sp);
 }
 
 static inline struct kvm_svm_csv *to_kvm_svm_csv(struct kvm *kvm)
@@ -987,7 +1485,7 @@ static int to_csv3_pg_level(int level)
 	return ret;
 }
 
-static bool csv3_guest(struct kvm *kvm)
+bool csv3_guest(struct kvm *kvm)
 {
 	struct kvm_csv_info *csv = &to_kvm_svm_csv(kvm)->csv_info;
 
@@ -996,6 +1494,17 @@ static bool csv3_guest(struct kvm *kvm)
 
 static inline void csv3_init_update_npt(struct csv3_data_update_npt *update_npt,
 					gpa_t gpa, u32 error, u32 handle)
+{
+	memset(update_npt, 0x00, sizeof(*update_npt));
+
+	update_npt->gpa = gpa & PAGE_MASK;
+	update_npt->error_code = error;
+	update_npt->handle = handle;
+}
+
+static inline
+void csv3_init_update_npt_ex(struct csv3_data_update_npt_ex *update_npt,
+			     gpa_t gpa, u32 error, u32 handle)
 {
 	memset(update_npt, 0x00, sizeof(*update_npt));
 
@@ -1037,6 +1546,7 @@ static int csv3_guest_init(struct kvm *kvm, struct kvm_sev_cmd *argp)
 	csv->nodemask = (unsigned long)params.nodemask;
 
 	INIT_LIST_HEAD(&csv->smr_list);
+	INIT_LIST_HEAD(&csv->hugetlb_list);
 	mutex_init(&csv->sp_lock);
 
 	return 0;
@@ -1049,43 +1559,197 @@ static bool csv3_is_mmio_pfn(kvm_pfn_t pfn)
 				     E820_TYPE_RAM);
 }
 
-static int csv3_set_guest_private_memory(struct kvm *kvm, struct kvm_sev_cmd *argp)
+/**
+ * csv3_free_smr_list - Free secure_memory_region structure from CSV3 VM's
+ *			smr_list.
+ * There are 3 types memory described by secure_memory_region structure:
+ *   - Guest private memory, NPT, metadata (e.g., VMSA) allocated from CMA.
+ *     The CMA should be released when remove it from CSV3 VM's smr_list.
+ *   - Guest private memory allocated from 1G hugetlb.
+ *     The caller should release the 1G hugetlb pages.
+ *   - Guest metadata (e.g., VMSA) allocated from system-reserved memory
+ *     pool, used only when guest private memory is allocated from 1G
+ *     hugetlb. This memory should be free back to the pool.
+ */
+static void csv3_free_smr_list(struct kvm *kvm)
 {
-	struct kvm_memslots *slots = kvm_memslots(kvm);
-	struct kvm_memory_slot *memslot;
+	struct kvm_csv_info *csv = &to_kvm_svm_csv(kvm)->csv_info;
 	struct secure_memory_region *smr;
+	struct list_head *pos, *q;
+	enum csv_smr_source source = get_csv_smr_source();
+
+	list_for_each_safe(pos, q, &csv->smr_list) {
+		smr = list_entry(pos, struct secure_memory_region, list);
+		if (smr) {
+			if (source == USE_CMA)
+				csv_release_to_contiguous(smr->hpa,
+						smr->npages << PAGE_SHIFT);
+
+			if (smr->type == CSV_METADATA)
+				csv_free_metadata(smr->hpa);
+
+			list_del(&smr->list);
+			kfree(smr);
+		}
+	}
+}
+
+/**
+ * This helper function is used when CSV3 private memory is allocated from 1G
+ * hugetlb.
+ */
+static void csv3_free_1G_hugetlb_folios(struct kvm *kvm)
+{
+	struct kvm_csv_info *csv = &to_kvm_svm_csv(kvm)->csv_info;
+	struct csv3_hugetlb *hugetlb;
+	struct list_head *pos, *q;
+
+	list_for_each_safe(pos, q, &csv->hugetlb_list) {
+		hugetlb = list_entry(pos, struct csv3_hugetlb, list);
+		if (hugetlb) {
+			folio_put(hugetlb->folio);
+			list_del(&hugetlb->list);
+			kfree(hugetlb);
+		}
+	}
+}
+
+/**
+ * This helper function is used when CSV3 private memory is allocated from 1G
+ * hugetlb.
+ */
+static int csv3_alloc_1G_hugetlb_folios(struct kvm *kvm,
+					unsigned long size,
+					nodemask_t *nodemask)
+{
+	struct kvm_csv_info *csv = &to_kvm_svm_csv(kvm)->csv_info;
+	struct folio *folio;
+	struct csv3_hugetlb *hugetlb;
+	int huge_count;
+	int i;
+	int node;
+	int ret = 0;
+
+	huge_count = ALIGN(size, PUD_SIZE) / PUD_SIZE;
+	node = numa_mem_id();
+
+	for (i = 0; i < huge_count; i++) {
+		hugetlb = kzalloc(sizeof(*hugetlb), GFP_KERNEL_ACCOUNT);
+		if (!hugetlb) {
+			ret = -ENOMEM;
+			goto err;
+		}
+
+		folio = get_hugetlb_folio_nodemask(PUD_SIZE, node, nodemask, GFP_KERNEL, NULL);
+		if (!folio) {
+			kfree(hugetlb);
+			ret = -ENOMEM;
+			goto err;
+		}
+
+		hugetlb->folio = folio;
+		list_add_tail(&hugetlb->list, &csv->hugetlb_list);
+	}
+
+	return 0;
+err:
+	csv3_free_1G_hugetlb_folios(kvm);
+
+	return ret;
+}
+
+/**
+ * This helper function is used when CSV3 private memory is allocated from 1G
+ * hugetlb.
+ */
+static int csv3_init_1G_hugetlb_smrs(struct kvm *kvm)
+{
+	struct kvm_csv_info *csv = &to_kvm_svm_csv(kvm)->csv_info;
+	struct csv3_hugetlb *hugetlb;
+	struct secure_memory_region *smr;
+	struct list_head *pos, *q;
+	u64 hpa;
+	u32 smr_entry_shift;
+	int smr_count;
+	int i;
+	int ret = 0;
+
+	smr_entry_shift = csv_get_smr_entry_shift();
+	smr_count = PUD_SIZE / (1UL << smr_entry_shift);
+
+	list_for_each_safe(pos, q, &csv->hugetlb_list) {
+		hugetlb = list_entry(pos, struct csv3_hugetlb, list);
+		if (!hugetlb) {
+			WARN_ON(1);
+			ret = -ENOMEM;
+			goto err;
+		}
+
+		hpa = folio_pfn(hugetlb->folio) << PAGE_SHIFT;
+		for (i = 0; i < smr_count; i++) {
+			smr = kzalloc(sizeof(*smr), GFP_KERNEL_ACCOUNT);
+			if (!smr) {
+				ret = -ENOMEM;
+				goto err;
+			}
+
+			smr->hpa = hpa + i * (1UL << smr_entry_shift);
+			list_add_tail(&smr->list, &csv->smr_list);
+		}
+	}
+
+	return 0;
+
+err:
+	csv3_free_smr_list(kvm);
+
+	return ret;
+}
+
+/**
+ * This helper function is used when CSV3 private memory is allocated from 1G
+ * hugetlb.
+ */
+static u64 csv3_get_1G_hugetlb_smr(struct kvm *kvm)
+{
+	struct kvm_csv_info *csv = &to_kvm_svm_csv(kvm)->csv_info;
+	struct secure_memory_region *smr;
+	struct list_head *pos, *q;
+	u64 hpa = 0;
+
+	list_for_each_safe(pos, q, &csv->smr_list) {
+		smr = list_entry(pos, struct secure_memory_region, list);
+		if (smr) {
+			hpa = smr->hpa;
+			list_del(&smr->list);
+			kfree(smr);
+			break;
+		}
+	}
+
+	return hpa;
+}
+
+/**
+ * This helper function is used when CSV3 private memory is allocated from 1G
+ * hugetlb.
+ */
+static int csv3_set_hugetlb_smr(struct kvm *kvm, unsigned long vm_size,
+				nodemask_t *nodemask, struct kvm_sev_cmd *argp)
+{
 	struct kvm_sev_info *sev = &to_kvm_svm(kvm)->sev_info;
 	struct kvm_csv_info *csv = &to_kvm_svm_csv(kvm)->csv_info;
 	struct csv3_data_set_guest_private_memory *set_guest_private_memory;
+	struct secure_memory_region *smr;
 	struct csv3_data_memory_region *regions;
-	nodemask_t nodemask;
-	nodemask_t *nodemask_ptr;
 
 	LIST_HEAD(tmp_list);
-	struct list_head *pos, *q;
 	u32 i = 0, count = 0, remainder;
 	int ret = 0;
-	u64 size = 0, nr_smr = 0, nr_pages = 0;
+	u64 nr_smr = 0;
 	u32 smr_entry_shift;
-	int bkt;
 
-	unsigned int flags = FOLL_HWPOISON;
-	int npages;
-	struct page *page;
-
-	if (!csv3_guest(kvm))
-		return -ENOTTY;
-
-	/* The smr_list should be initialized only once */
-	if (!list_empty(&csv->smr_list))
-		return -EFAULT;
-
-	nodes_clear(nodemask);
-	for_each_set_bit(i, &csv->nodemask, BITS_PER_LONG)
-		if (i < MAX_NUMNODES)
-			node_set(i, nodemask);
-
-	nodemask_ptr = csv->nodemask ? &nodemask : &node_online_map;
+	bool metadata_allocated = false;
 
 	set_guest_private_memory = kzalloc(sizeof(*set_guest_private_memory),
 					GFP_KERNEL_ACCOUNT);
@@ -1098,17 +1762,99 @@ static int csv3_set_guest_private_memory(struct kvm *kvm, struct kvm_sev_cmd *ar
 		return -ENOMEM;
 	}
 
-	/* Get guest secure memory size */
-	kvm_for_each_memslot(memslot, bkt, slots) {
-		npages = get_user_pages_unlocked(memslot->userspace_addr, 1,
-						&page, flags);
-		if (npages != 1)
-			continue;
+	ret = csv3_alloc_1G_hugetlb_folios(kvm, vm_size, nodemask);
+	if (ret)
+		goto done;
 
-		nr_pages += memslot->npages;
+	ret = csv3_init_1G_hugetlb_smrs(kvm);
+	if (ret)
+		goto done;
 
-		put_page(page);
+	smr_entry_shift = csv_get_smr_entry_shift();
+	nr_smr = vm_size >> smr_entry_shift;
+	nr_smr += 1;
+
+	remainder = nr_smr;
+	for (i = 0; i < nr_smr; i++) {
+		smr = kzalloc(sizeof(*smr), GFP_KERNEL_ACCOUNT);
+		if (!smr) {
+			ret = -ENOMEM;
+			goto done;
+		}
+
+		if (metadata_allocated == false) {
+			smr->hpa = csv_alloc_metadata();
+			smr->type = CSV_METADATA;
+			metadata_allocated = true;
+		} else {
+			smr->hpa = csv3_get_1G_hugetlb_smr(kvm);
+			smr->type = CSV_SEC_MEM;
+		}
+		if (!smr->hpa) {
+			kfree(smr);
+			ret = -ENOMEM;
+			goto done;
+		}
+
+		smr->npages = ((1UL << smr_entry_shift) >> PAGE_SHIFT);
+		list_add_tail(&smr->list, &tmp_list);
+
+		regions[count].size = (1UL << smr_entry_shift);
+		regions[count].base_address = smr->hpa;
+
+		clflush_cache_range(__va(regions[count].base_address),
+				    regions[count].size);
+		count++;
+
+		if (count >= (PAGE_SIZE / sizeof(regions[0])) || (remainder == count)) {
+			set_guest_private_memory->nregions = count;
+			set_guest_private_memory->handle = sev->handle;
+			set_guest_private_memory->regions_paddr = __sme_pa(regions);
+
+			/* set secury memory region for launch enrypt data */
+			ret = hygon_kvm_hooks.sev_issue_cmd(kvm,
+						CSV3_CMD_SET_GUEST_PRIVATE_MEMORY,
+						set_guest_private_memory, &argp->error);
+			if (ret)
+				goto done;
+
+			memset(regions, 0, PAGE_SIZE);
+			remainder -= count;
+			count = 0;
+		}
 	}
+
+#ifdef CONFIG_SYSFS
+	/* The NPT is allocated from global SMCR */
+	csv->npt_size = 0;
+	/**
+	 * Don't account for guest private memory since:
+	 *   - VMSAs are allocated from system-reserverd memory pool.
+	 *   - CSV3 private memory is allocated from 1G hugetlb.
+	 */
+	csv->pri_mem = 0;
+#endif
+
+done:
+	list_splice(&tmp_list, &csv->smr_list);
+
+	kfree(set_guest_private_memory);
+	kfree(regions);
+
+	return ret;
+}
+
+/*
+ * Calculate the npt size according to the input VM size, return the SMR number
+ * for the NPT.
+ *
+ * This helper function is used when CSV3 private memory is allocated from CMA.
+ */
+static u32 csv3_get_vm_npt_smr_number(unsigned long vm_size)
+{
+	u64 nr_pages = vm_size >> PAGE_SHIFT;
+	u32 smr_entry_shift, nr_smr;
+	u64 size;
 
 	/*
 	 * NPT secure memory size
@@ -1127,24 +1873,70 @@ static int csv3_set_guest_private_memory(struct kvm *kvm, struct kvm_sev_cmd *ar
 	 *
 	 */
 	smr_entry_shift = csv_get_smr_entry_shift();
-	size = ALIGN((nr_pages << PAGE_SHIFT), 1UL << smr_entry_shift) +
-		ALIGN(nr_pages * 9, 1UL << smr_entry_shift);
+	size = ALIGN(nr_pages * 9, 1UL << smr_entry_shift);
 	nr_smr = size >> smr_entry_shift;
+
+	return nr_smr;
+}
+
+/**
+ * This helper function is used when CSV3 private memory is allocated from CMA.
+ */
+static int csv3_set_cma_smr(struct kvm *kvm, unsigned long vm_size,
+			    nodemask_t *nodemask, struct kvm_sev_cmd *argp)
+{
+	struct kvm_sev_info *sev = &to_kvm_svm(kvm)->sev_info;
+	struct kvm_csv_info *csv = &to_kvm_svm_csv(kvm)->csv_info;
+	struct csv3_data_set_guest_private_memory *set_guest_private_memory;
+	struct secure_memory_region *smr;
+	struct csv3_data_memory_region *regions;
+
+	LIST_HEAD(tmp_list);
+	u32 i = 0, count = 0, remainder;
+	int ret = 0;
+	u64 nr_smr = 0;
+	u32 smr_entry_shift;
+
+	set_guest_private_memory = kzalloc(sizeof(*set_guest_private_memory),
+					GFP_KERNEL_ACCOUNT);
+	if (!set_guest_private_memory)
+		return -ENOMEM;
+
+	regions = kzalloc(PAGE_SIZE, GFP_KERNEL_ACCOUNT);
+	if (!regions) {
+		kfree(set_guest_private_memory);
+		return -ENOMEM;
+	}
+
+	smr_entry_shift = csv_get_smr_entry_shift();
+
+	/**
+	 * If @csv_smcr_num is zero or the firmware does not support explicit
+	 * NPT reservation in SMCR, both VMSA and NPT are allocated from CMA.
+	 * Otherwise, the NPT is already reserved in SMCR, and only a single
+	 * SMR is needed for the VMSA.
+	 */
+	if (!csv_smcr_num || hygon_csv_build < 2407)
+		nr_smr = (vm_size >> smr_entry_shift)
+				+ 1 + csv3_get_vm_npt_smr_number(vm_size);
+	else
+		nr_smr = (vm_size >> smr_entry_shift) + 1;
+
 	remainder = nr_smr;
 	for (i = 0; i < nr_smr; i++) {
 		smr = kzalloc(sizeof(*smr), GFP_KERNEL_ACCOUNT);
 		if (!smr) {
 			ret = -ENOMEM;
-			goto e_free_smr;
+			goto done;
 		}
 
 		smr->hpa = csv_alloc_from_contiguous((1UL << smr_entry_shift),
-						nodemask_ptr,
+						nodemask,
 						get_order(1 << smr_entry_shift));
 		if (!smr->hpa) {
 			kfree(smr);
 			ret = -ENOMEM;
-			goto e_free_smr;
+			goto done;
 		}
 
 		smr->npages = ((1UL << smr_entry_shift) >> PAGE_SHIFT);
@@ -1164,7 +1956,7 @@ static int csv3_set_guest_private_memory(struct kvm *kvm, struct kvm_sev_cmd *ar
 						CSV3_CMD_SET_GUEST_PRIVATE_MEMORY,
 						set_guest_private_memory, &argp->error);
 			if (ret)
-				goto e_free_smr;
+				goto done;
 
 			memset(regions, 0, PAGE_SIZE);
 			remainder -= count;
@@ -1172,32 +1964,377 @@ static int csv3_set_guest_private_memory(struct kvm *kvm, struct kvm_sev_cmd *ar
 		}
 	}
 
-	list_splice(&tmp_list, &csv->smr_list);
-
 #ifdef CONFIG_SYSFS
-	csv->npt_size = ALIGN(nr_pages * 9, 1UL << smr_entry_shift);
-	csv->pri_mem = ALIGN((nr_pages << PAGE_SHIFT), 1UL << smr_entry_shift);
+	/**
+	 * The NPT can be allocated from either CMA or global SMCR.
+	 * Only account for it when allocated from CMA.
+	 */
+	if (!csv_smcr_num || hygon_csv_build < 2407)
+		csv->npt_size = csv3_get_vm_npt_smr_number(vm_size)
+							<< smr_entry_shift;
+	else
+		csv->npt_size = 0;
+	csv->pri_mem = (nr_smr << smr_entry_shift) - csv->npt_size;
 	atomic_long_add(csv->npt_size, &csv3_npt_size);
 	atomic_long_add(csv->pri_mem, &csv3_pri_mem);
-#endif	/* CONFIG_SYSFS */
-	goto done;
+#endif
 
-e_free_smr:
-	if (!list_empty(&tmp_list)) {
-		list_for_each_safe(pos, q, &tmp_list) {
-			smr = list_entry(pos, struct secure_memory_region, list);
-			if (smr) {
-				csv_release_to_contiguous(smr->hpa,
-							smr->npages << PAGE_SHIFT);
-				list_del(&smr->list);
-				kfree(smr);
-			}
-		}
-	}
 done:
+	list_splice(&tmp_list, &csv->smr_list);
 	kfree(set_guest_private_memory);
 	kfree(regions);
+
 	return ret;
+}
+
+static int __csv3_set_guest_private_memory(struct kvm *kvm,
+					   struct kvm_sev_cmd *argp)
+{
+	struct kvm_csv_info *csv = &to_kvm_svm_csv(kvm)->csv_info;
+	struct kvm_memslots *slots = kvm_memslots(kvm);
+	struct kvm_memory_slot *memslot;
+	nodemask_t nodemask;
+	nodemask_t *nodemask_ptr;
+
+	u32 i = 0;
+	int ret = 0;
+	u32 smr_entry_shift;
+	int bkt;
+
+	u64 nr_pages = 0;
+
+	unsigned long vm_size;
+	enum csv_smr_source source;
+
+
+	/* The smr_list should be initialized only once */
+	if (!list_empty(&csv->smr_list))
+		return -EFAULT;
+
+	nodes_clear(nodemask);
+	for_each_set_bit(i, &csv->nodemask, BITS_PER_LONG)
+		if (i < MAX_NUMNODES)
+			node_set(i, nodemask);
+
+	nodemask_ptr = csv->nodemask ? &nodemask : &node_online_map;
+
+	/* Get guest secure memory size */
+	kvm_for_each_memslot(memslot, bkt, slots) {
+		if (memslot->flags & KVM_MEM_READONLY)
+			continue;
+
+		nr_pages += memslot->npages;
+	}
+
+	smr_entry_shift = csv_get_smr_entry_shift();
+	vm_size = ALIGN((nr_pages << PAGE_SHIFT), 1UL << smr_entry_shift);
+
+	/**
+	 * Allocation policy for NPT and VMSA based on CSV3 private memory
+	 * source:
+	 *
+	 * - When CSV3 private memory is allocated from 1GB hugepages:
+	 *     * NPT is allocated from the global SMCR.
+	 *     * VMSA is allocated from system-reserved memory pool.
+	 *
+	 * - When CSV3 private memory is allocated from CMA:
+	 *     * VMSA is allocated from CMA.
+	 *     * NPT is allocated from the global SMCR if it was reserved at
+	 *	 host boot time; otherwise, it is allocated from CMA.
+	 */
+	source = get_csv_smr_source();
+	if (source == USE_HUGETLB) {
+		ret = csv3_set_hugetlb_smr(kvm, vm_size, nodemask_ptr, argp);
+	} else if (source == USE_CMA) {
+		ret = csv3_set_cma_smr(kvm, vm_size, nodemask_ptr, argp);
+	} else {
+		ret = -EFAULT;
+		WARN_ON(1);
+	}
+
+	return ret;
+}
+
+/**
+ * This helper function is used when userspace membackend of CSV3 VM is
+ * allocated from 1G hugetlb.
+ */
+static int csv3_setup_1G_hugetlb_list(struct kvm *kvm,
+				      unsigned long size,
+				      nodemask_t *nodemask)
+{
+	struct kvm_csv_info *csv = &to_kvm_svm_csv(kvm)->csv_info;
+	struct page *page;
+	struct csv3_hugetlb *hugetlb;
+	gpa_t gpa = 0;
+	u64 hva;
+	u64 npages;
+	int huge_count;
+	int i;
+
+	huge_count = ALIGN(size, PUD_SIZE) / PUD_SIZE;
+
+	for (i = 0; i < huge_count; i++) {
+		hugetlb = kzalloc(sizeof(*hugetlb), GFP_KERNEL_ACCOUNT);
+		if (!hugetlb)
+			goto err;
+
+retry:
+		hva = gfn_to_hva(kvm, gpa >> PAGE_SHIFT);
+		/* Increment gpa so that we can skip memory holes. */
+		gpa += 1 << PUD_SHIFT;
+		if (kvm_is_error_hva(hva))
+			goto retry;
+
+		npages = get_user_pages_unlocked(hva, 1, &page, FOLL_HWPOISON);
+		if (npages != 1) {
+			kfree(hugetlb);
+			goto err;
+		}
+
+		/* The userspace membackend must be 1G hugetlb. */
+		if (compound_order(compound_head(page)) != (PUD_SHIFT - PAGE_SHIFT)) {
+			kfree(hugetlb);
+			put_page(page);
+			goto err;
+		}
+		hugetlb->folio = page_folio(page);
+		list_add_tail(&hugetlb->list, &csv->hugetlb_list);
+	}
+
+	return 0;
+
+err:
+	csv3_free_1G_hugetlb_folios(kvm);
+
+	return -ENOMEM;
+}
+
+/**
+ * This helper function is used when userspace membackend of CSV3 VM is
+ * allocated from 1G hugetlb.
+ */
+static int csv3_init_1G_hugetlb_smrs_ex(struct kvm *kvm, u64 *nr_smr)
+{
+	struct kvm_csv_info *csv = &to_kvm_svm_csv(kvm)->csv_info;
+	struct csv3_hugetlb *hugetlb;
+	struct secure_memory_region *smr;
+	struct list_head *pos, *q;
+	u64 hpa;
+	int ret = 0;
+
+	if (!nr_smr)
+		return -EINVAL;
+
+	*nr_smr = 0;
+
+	list_for_each_safe(pos, q, &csv->hugetlb_list) {
+		hugetlb = list_entry(pos, struct csv3_hugetlb, list);
+		if (!hugetlb) {
+			WARN_ON(1);
+			ret = -ENOMEM;
+			goto err;
+		}
+
+		hpa = folio_pfn(hugetlb->folio) << PAGE_SHIFT;
+		smr = kzalloc(sizeof(*smr), GFP_KERNEL_ACCOUNT);
+		if (!smr) {
+			ret = -ENOMEM;
+			goto err;
+		}
+
+		smr->hpa = hpa;
+		smr->npages = PUD_SIZE >> PAGE_SHIFT;
+		list_add_tail(&smr->list, &csv->smr_list);
+		(*nr_smr)++;
+	}
+
+	return 0;
+
+err:
+	csv3_free_smr_list(kvm);
+
+	return ret;
+}
+
+/**
+ * This helper function is used when userspace membackend of CSV3 VM is
+ * allocated from 1G hugetlb.
+ */
+static int csv3_set_hugetlb_smr_ex(struct kvm *kvm, unsigned long vm_size,
+				   nodemask_t *nodemask, struct kvm_sev_cmd *argp)
+{
+	struct kvm_sev_info *sev = &to_kvm_svm(kvm)->sev_info;
+	struct kvm_csv_info *csv = &to_kvm_svm_csv(kvm)->csv_info;
+	struct csv3_data_set_guest_private_memory *set_guest_private_memory;
+	struct secure_memory_region *smr;
+	struct csv3_data_memory_region_ex *regions;
+
+	LIST_HEAD(tmp_list);
+	u32 i = 0, count = 0, remainder;
+	int ret = 0;
+	u64 nr_smr = 0;
+	u64 gpa = 0;
+	u64 tom;
+	bool metadata_allocated = false;
+
+	set_guest_private_memory = kzalloc(sizeof(*set_guest_private_memory),
+					GFP_KERNEL_ACCOUNT);
+	if (!set_guest_private_memory)
+		return -ENOMEM;
+
+	regions = kzalloc(PAGE_SIZE, GFP_KERNEL_ACCOUNT);
+	if (!regions) {
+		kfree(set_guest_private_memory);
+		return -ENOMEM;
+	}
+
+	ret = csv3_setup_1G_hugetlb_list(kvm, vm_size, nodemask);
+	if (ret)
+		goto done;
+
+	ret = csv3_init_1G_hugetlb_smrs_ex(kvm, &nr_smr);
+	if (ret)
+		goto done;
+
+	nr_smr += 1;
+
+	tom = csv->tom;
+	remainder = nr_smr;
+	for (i = 0; i < nr_smr; i++) {
+		smr = kzalloc(sizeof(*smr), GFP_KERNEL_ACCOUNT);
+		if (!smr) {
+			ret = -ENOMEM;
+			goto done;
+		}
+
+		if (metadata_allocated == false) {
+			smr->hpa = csv_alloc_metadata();
+			smr->type = CSV_METADATA;
+			smr->npages = (1UL << csv_get_smr_entry_shift()) >> PAGE_SHIFT;
+			regions[count].guest_address = -1UL;
+			metadata_allocated = true;
+		} else {
+			smr->hpa = csv3_get_1G_hugetlb_smr(kvm);
+			smr->type = CSV_SEC_MEM;
+			smr->npages = PUD_SIZE >> PAGE_SHIFT;
+			regions[count].guest_address = gpa;
+		}
+		if (!smr->hpa) {
+			kfree(smr);
+			ret = -ENOMEM;
+			goto done;
+		}
+
+		list_add_tail(&smr->list, &tmp_list);
+
+		regions[count].size = smr->npages << PAGE_SHIFT;
+		regions[count].base_address = smr->hpa;
+
+		clflush_cache_range(__va(regions[count].base_address),
+				    regions[count].size);
+
+		if (smr->type == CSV_SEC_MEM) {
+			gpa += regions[count].size;
+			/* The range between @tom and 4G is memory hole. */
+			if (gpa >= tom) {
+				gpa = 4UL << PUD_SHIFT;
+				tom = -1UL;
+			}
+		}
+		count++;
+
+		if (count >= (PAGE_SIZE / sizeof(regions[0])) || (remainder == count)) {
+			set_guest_private_memory->nregions = count;
+			set_guest_private_memory->handle = sev->handle;
+			set_guest_private_memory->regions_paddr = __sme_pa(regions);
+
+			/* set secury memory region for launch enrypt data */
+			ret = hygon_kvm_hooks.sev_issue_cmd(kvm,
+						CSV3_CMD_SET_GUEST_PRIVATE_MEMORY_EX,
+						set_guest_private_memory, &argp->error);
+			if (ret)
+				goto done;
+
+			memset(regions, 0, PAGE_SIZE);
+			remainder -= count;
+			count = 0;
+		}
+	}
+
+done:
+	list_splice(&tmp_list, &csv->smr_list);
+
+	kfree(set_guest_private_memory);
+	kfree(regions);
+
+	return ret;
+}
+
+static int __csv3_set_guest_private_memory_ex(struct kvm *kvm,
+					      struct kvm_sev_cmd *argp)
+{
+	struct kvm_csv_info *csv = &to_kvm_svm_csv(kvm)->csv_info;
+	struct kvm_memslots *slots = kvm_memslots(kvm);
+	struct kvm_memory_slot *memslot;
+	nodemask_t nodemask;
+	nodemask_t *nodemask_ptr;
+	u64 tom = 0;
+	u64 tom2 = 0;
+	u64 t;
+	u32 i = 0;
+	u32 smr_entry_shift;
+	int bkt;
+	u64 nr_pages = 0;
+	unsigned long vm_size;
+
+	nodes_clear(nodemask);
+	for_each_set_bit(i, &csv->nodemask, BITS_PER_LONG)
+		if (i < MAX_NUMNODES)
+			node_set(i, nodemask);
+
+	nodemask_ptr = csv->nodemask ? &nodemask : &node_online_map;
+
+	/* Get guest secure memory size */
+	kvm_for_each_memslot(memslot, bkt, slots) {
+		if (memslot->flags & KVM_MEM_READONLY)
+			continue;
+
+		t = memslot->base_gfn + memslot->npages;
+		t = t << PAGE_SHIFT;
+		if (t < (4UL << PUD_SHIFT) && t > tom)
+			tom = t;
+
+		if (t > (4UL << PUD_SHIFT) && t > tom2)
+			tom2 = t;
+
+		nr_pages += memslot->npages;
+	}
+
+	csv->tom = tom;
+	csv->tom2 = tom2;
+
+	smr_entry_shift = csv_get_smr_entry_shift();
+	vm_size = ALIGN((nr_pages << PAGE_SHIFT), 1UL << smr_entry_shift);
+
+	return csv3_set_hugetlb_smr_ex(kvm, vm_size, nodemask_ptr, argp);
+}
+
+static int csv3_set_guest_private_memory(struct kvm *kvm, struct kvm_sev_cmd *argp)
+{
+	struct kvm_csv_info *csv = &to_kvm_svm_csv(kvm)->csv_info;
+
+	if (!csv3_guest(kvm))
+		return -ENOTTY;
+
+	/* The smr_list should be initialized only once */
+	if (!list_empty(&csv->smr_list))
+		return -EFAULT;
+
+	if (csv->inuse_ext & KVM_CAP_HYGON_COCO_EXT_CSV3_NPT_EX)
+		return __csv3_set_guest_private_memory_ex(kvm, argp);
+	else
+		return __csv3_set_guest_private_memory(kvm, argp);
 }
 
 /**
@@ -1617,11 +2754,49 @@ static int csv3_launch_encrypt_vmcb(struct kvm *kvm, struct kvm_sev_cmd *argp)
 
 		svm->current_vmcb->pa = encrypt_vmcb->secure_vmcb_addr;
 		svm->vcpu.arch.guest_state_protected = true;
+
+		/*
+		 * CSV3 guest mandates LBR Virtualization to be _always_ ON.
+		 * Enable it only after setting guest_state_protected because
+		 * KVM_SET_MSRS allows dynamic toggling of LBRV (for performance
+		 * reason) on write access to MSR_IA32_DEBUGCTLMSR when
+		 * guest_state_protected is not set.
+		 */
+		svm_enable_lbrv(vcpu);
 	}
 
 e_free:
 	kfree(encrypt_vmcb);
 exit:
+	return ret;
+}
+
+static int csv3_launch_finish_ex(struct kvm *kvm, struct kvm_sev_cmd *argp)
+{
+	struct kvm_csv_info *csv = &to_kvm_svm_csv(kvm)->csv_info;
+	struct kvm_csv3_launch_finish_ex params;
+	struct csv3_data_launch_finish_ex *finish_ex = NULL;
+	int ret = 0;
+
+	if (!csv3_guest(kvm) ||
+	    !(csv->inuse_ext & KVM_CAP_HYGON_COCO_EXT_CSV3_LFINISH_EX))
+		return -ENOTTY;
+
+	if (copy_from_user(&params, (void __user *)(uintptr_t)argp->data,
+			   sizeof(params)))
+		return -EFAULT;
+
+	finish_ex = kzalloc(sizeof(*finish_ex), GFP_KERNEL);
+	if (!finish_ex)
+		return -ENOMEM;
+
+	finish_ex->handle = csv->sev->handle;
+	memcpy(finish_ex->host_data, params.host_data, KVM_CSV3_HOST_DATA_SIZE);
+	ret = hygon_kvm_hooks.sev_issue_cmd(kvm, CSV3_CMD_LAUNCH_FINISH_EX,
+						finish_ex, &argp->error);
+
+	kfree(finish_ex);
+
 	return ret;
 }
 
@@ -1656,10 +2831,13 @@ static int csv3_send_encrypt_data(struct kvm *kvm, struct kvm_sev_cmd *argp)
 	struct csv3_data_send_encrypt_data data;
 	struct kvm_csv3_send_encrypt_data params;
 	void *hdr;
+	phys_addr_t trans_paddr = 0;
+	u64 trans_size;
+	phys_addr_t general_paddr = 0;
+	u64 general_size;
 	void *trans_data;
 	struct trans_paddr_block *trans_block;
 	struct guest_paddr_block *guest_block;
-	unsigned long pfn;
 	u32 offset;
 	int ret = 0;
 	int i;
@@ -1689,96 +2867,101 @@ static int csv3_send_encrypt_data(struct kvm *kvm, struct kvm_sev_cmd *argp)
 	    (params.trans_len & ~PAGE_MASK) != 0)
 		return -EINVAL;
 
+	ret = csv_alloc_migration_transfer_mem(&trans_paddr, &trans_size);
+	if (ret)
+		goto exit;
+
+	if (trans_size < ARRAY_SIZE(trans_block->trans_paddr) * PAGE_SIZE) {
+		ret = -ENOMEM;
+		goto e_free_transfer_mem;
+	}
+
+	ret = csv_alloc_migration_general_mem(&general_paddr, &general_size);
+	if (ret)
+		goto e_free_transfer_mem;
+
+	if (general_size < sizeof(*guest_block) + sizeof(*trans_block)) {
+		ret = -ENOMEM;
+		goto e_free_general_mem;
+	}
+
 	/* allocate memory for header and transport buffer */
 	hdr = kzalloc(params.hdr_len, GFP_KERNEL_ACCOUNT);
 	if (!hdr) {
 		ret = -ENOMEM;
-		goto exit;
+		goto e_free_general_mem;
 	}
 
-	guest_block = kzalloc(sizeof(*guest_block), GFP_KERNEL_ACCOUNT);
-	if (!guest_block) {
-		ret = -ENOMEM;
-		goto e_free_hdr;
-	}
-
+	guest_block = __va(general_paddr);
 	if (copy_from_user(guest_block,
 			   (void __user *)(uintptr_t)params.guest_addr_data,
 			   params.guest_addr_len)) {
 		ret = -EFAULT;
-		goto e_free_guest_block;
+		goto e_free_hdr;
 	}
 
-	trans_block = kzalloc(sizeof(*trans_block), GFP_KERNEL_ACCOUNT);
-	if (!trans_block) {
-		ret = -ENOMEM;
-		goto e_free_guest_block;
-	}
-	trans_data = vzalloc(params.trans_len);
-	if (!trans_data) {
-		ret = -ENOMEM;
-		goto e_free_trans_block;
-	}
-
+	trans_block = __va(general_paddr + sizeof(*guest_block));
+	trans_data = __va(trans_paddr);
 	for (offset = 0, i = 0; offset < params.trans_len; offset += PAGE_SIZE) {
-		pfn = vmalloc_to_pfn(offset + trans_data);
-		trans_block->trans_paddr[i] = __sme_set(pfn_to_hpa(pfn));
+		trans_block->trans_paddr[i] = __sme_set(trans_paddr + offset);
 		i++;
 	}
 	memset(&data, 0, sizeof(data));
 	data.hdr_address = __psp_pa(hdr);
 	data.hdr_len = params.hdr_len;
-	data.trans_block = __psp_pa(trans_block);
+	data.trans_block = __sme_set(general_paddr + sizeof(*guest_block));
 	data.trans_len = params.trans_len;
 
-	data.guest_block = __psp_pa(guest_block);
+	data.guest_block = __sme_set(general_paddr);
 	data.guest_len = params.guest_addr_len;
 	data.handle = sev->handle;
 
+	/* Must be set zero as firmware defaults to using all-zero shared pages for HMAC. */
+	memset(trans_data, 0x00, params.trans_len);
 	clflush_cache_range(hdr, params.hdr_len);
 	clflush_cache_range(trans_data, params.trans_len);
-	clflush_cache_range(trans_block, PAGE_SIZE);
-	clflush_cache_range(guest_block, PAGE_SIZE);
+	clflush_cache_range(trans_block, sizeof(*trans_block));
+	clflush_cache_range(guest_block, sizeof(*guest_block));
 
 	data.flag = CSV3_SEND_ENCRYPT_DATA_SET_READONLY;
 	ret = hygon_kvm_hooks.sev_issue_cmd(kvm, CSV3_CMD_SEND_ENCRYPT_DATA,
 					    &data, &argp->error);
 	if (ret)
-		goto e_free_trans_data;
+		goto e_free_hdr;
 
 	kvm_flush_remote_tlbs(kvm);
+	wbinvd_on_all_cpus();
 
 	data.flag = CSV3_SEND_ENCRYPT_DATA_MIGRATE_PAGE;
 	ret = hygon_kvm_hooks.sev_issue_cmd(kvm, CSV3_CMD_SEND_ENCRYPT_DATA,
 					    &data, &argp->error);
 	if (ret)
-		goto e_free_trans_data;
+		goto e_free_hdr;
 
 	ret = -EFAULT;
+
 	/* copy transport buffer to user space */
 	if (copy_to_user((void __user *)(uintptr_t)params.trans_uaddr,
 			 trans_data, params.trans_len))
-		goto e_free_trans_data;
+		goto e_free_hdr;
 
 	/* copy guest address block to user space */
 	if (copy_to_user((void __user *)(uintptr_t)params.guest_addr_data,
 			 guest_block, params.guest_addr_len))
-		goto e_free_trans_data;
+		goto e_free_hdr;
 
 	/* copy packet header to userspace. */
 	if (copy_to_user((void __user *)(uintptr_t)params.hdr_uaddr, hdr,
 			 params.hdr_len))
-		goto e_free_trans_data;
+		goto e_free_hdr;
 
 	ret = 0;
-e_free_trans_data:
-	vfree(trans_data);
-e_free_trans_block:
-	kfree(trans_block);
-e_free_guest_block:
-	kfree(guest_block);
 e_free_hdr:
 	kfree(hdr);
+e_free_general_mem:
+	csv_free_migration_general_mem(general_paddr);
+e_free_transfer_mem:
+	csv_free_migration_transfer_mem(trans_paddr);
 exit:
 	return ret;
 }
@@ -1812,9 +2995,12 @@ static int csv3_send_encrypt_context(struct kvm *kvm, struct kvm_sev_cmd *argp)
 	struct csv3_data_send_encrypt_context data;
 	struct kvm_csv3_send_encrypt_context params;
 	void *hdr;
+	phys_addr_t trans_paddr = 0;
+	u64 trans_size;
+	phys_addr_t general_paddr = 0;
+	u64 general_size;
 	void *trans_data;
 	struct trans_paddr_block *trans_block;
-	unsigned long pfn;
 	unsigned long i;
 	u32 offset;
 	int ret = 0;
@@ -1836,34 +3022,42 @@ static int csv3_send_encrypt_context(struct kvm *kvm, struct kvm_sev_cmd *argp)
 	if (params.trans_len > ARRAY_SIZE(trans_block->trans_paddr) * PAGE_SIZE)
 		return -EINVAL;
 
+	ret = csv_alloc_migration_transfer_mem(&trans_paddr, &trans_size);
+	if (ret)
+		goto exit;
+
+	if (trans_size < ARRAY_SIZE(trans_block->trans_paddr) * PAGE_SIZE) {
+		ret = -ENOMEM;
+		goto e_free_transfer_mem;
+	}
+
+	ret = csv_alloc_migration_general_mem(&general_paddr, &general_size);
+	if (ret)
+		goto e_free_transfer_mem;
+
+	if (general_size < sizeof(*trans_block)) {
+		ret = -ENOMEM;
+		goto e_free_general_mem;
+	}
+
 	/* allocate memory for header and transport buffer */
 	hdr = kzalloc(params.hdr_len, GFP_KERNEL_ACCOUNT);
 	if (!hdr) {
 		ret = -ENOMEM;
-		goto exit;
+		goto e_free_general_mem;
 	}
 
-	trans_block = kzalloc(sizeof(*trans_block), GFP_KERNEL_ACCOUNT);
-	if (!trans_block) {
-		ret = -ENOMEM;
-		goto e_free_hdr;
-	}
-	trans_data = vzalloc(params.trans_len);
-	if (!trans_data) {
-		ret = -ENOMEM;
-		goto e_free_trans_block;
-	}
-
+	trans_block = __va(general_paddr);
+	trans_data = __va(trans_paddr);
 	for (offset = 0, i = 0; offset < params.trans_len; offset += PAGE_SIZE) {
-		pfn = vmalloc_to_pfn(offset + trans_data);
-		trans_block->trans_paddr[i] = __sme_set(pfn_to_hpa(pfn));
+		trans_block->trans_paddr[i] = __sme_set(trans_paddr + offset);
 		i++;
 	}
 
 	memset(&data, 0, sizeof(data));
 	data.hdr_address = __psp_pa(hdr);
 	data.hdr_len = params.hdr_len;
-	data.trans_block = __psp_pa(trans_block);
+	data.trans_block = __sme_set(general_paddr);
 	data.trans_len = params.trans_len;
 	data.handle = sev->handle;
 
@@ -1874,28 +3068,28 @@ static int csv3_send_encrypt_context(struct kvm *kvm, struct kvm_sev_cmd *argp)
 					    &data, &argp->error);
 
 	if (ret)
-		goto e_free_trans_data;
+		goto e_free_hdr;
 
 	/* copy transport buffer to user space */
 	if (copy_to_user((void __user *)(uintptr_t)params.trans_uaddr,
 			 trans_data, params.trans_len)) {
 		ret = -EFAULT;
-		goto e_free_trans_data;
+		goto e_free_hdr;
 	}
 
 	/* copy packet header to userspace. */
 	if (copy_to_user((void __user *)(uintptr_t)params.hdr_uaddr, hdr,
 			 params.hdr_len)) {
 		ret = -EFAULT;
-		goto e_free_trans_data;
+		goto e_free_hdr;
 	}
 
-e_free_trans_data:
-	vfree(trans_data);
-e_free_trans_block:
-	kfree(trans_block);
 e_free_hdr:
 	kfree(hdr);
+e_free_general_mem:
+	csv_free_migration_general_mem(general_paddr);
+e_free_transfer_mem:
+	csv_free_migration_transfer_mem(trans_paddr);
 exit:
 	return ret;
 }
@@ -1907,10 +3101,13 @@ static int csv3_receive_encrypt_data(struct kvm *kvm, struct kvm_sev_cmd *argp)
 	struct csv3_data_receive_encrypt_data data;
 	struct kvm_csv3_receive_encrypt_data params;
 	void *hdr;
+	phys_addr_t trans_paddr = 0;
+	u64 trans_size;
+	phys_addr_t general_paddr = 0;
+	u64 general_size;
 	void *trans_data;
 	struct trans_paddr_block *trans_block;
 	struct guest_paddr_block *guest_block;
-	unsigned long pfn;
 	int i;
 	u32 offset;
 	int ret = 0;
@@ -1940,11 +3137,29 @@ static int csv3_receive_encrypt_data(struct kvm *kvm, struct kvm_sev_cmd *argp)
 	if (params.trans_len > ARRAY_SIZE(trans_block->trans_paddr) * PAGE_SIZE)
 		return -EINVAL;
 
+	ret = csv_alloc_migration_transfer_mem(&trans_paddr, &trans_size);
+	if (ret)
+		goto exit;
+
+	if (trans_size < ARRAY_SIZE(trans_block->trans_paddr) * PAGE_SIZE) {
+		ret = -ENOMEM;
+		goto e_free_transfer_mem;
+	}
+
+	ret = csv_alloc_migration_general_mem(&general_paddr, &general_size);
+	if (ret)
+		goto e_free_transfer_mem;
+
+	if (general_size < sizeof(*guest_block) + sizeof(*trans_block)) {
+		ret = -ENOMEM;
+		goto e_free_general_mem;
+	}
+
 	/* allocate memory for header and transport buffer */
 	hdr = kzalloc(params.hdr_len, GFP_KERNEL_ACCOUNT);
 	if (!hdr) {
 		ret = -ENOMEM;
-		goto exit;
+		goto e_free_general_mem;
 	}
 
 	if (copy_from_user(hdr,
@@ -1954,67 +3169,50 @@ static int csv3_receive_encrypt_data(struct kvm *kvm, struct kvm_sev_cmd *argp)
 		goto e_free_hdr;
 	}
 
-	guest_block = kzalloc(sizeof(*guest_block), GFP_KERNEL_ACCOUNT);
-	if (!guest_block) {
-		ret = -ENOMEM;
-		goto e_free_hdr;
-	}
-
+	guest_block = __va(general_paddr);
 	if (copy_from_user(guest_block,
 			   (void __user *)(uintptr_t)params.guest_addr_data,
 			   params.guest_addr_len)) {
 		ret = -EFAULT;
-		goto e_free_guest_block;
+		goto e_free_hdr;
 	}
 
-	trans_block = kzalloc(sizeof(*trans_block), GFP_KERNEL_ACCOUNT);
-	if (!trans_block) {
-		ret = -ENOMEM;
-		goto e_free_guest_block;
-	}
-	trans_data = vzalloc(params.trans_len);
-	if (!trans_data) {
-		ret = -ENOMEM;
-		goto e_free_trans_block;
-	}
-
+	trans_block = __va(general_paddr + sizeof(*guest_block));
+	trans_data = __va(trans_paddr);
 	if (copy_from_user(trans_data,
 			   (void __user *)(uintptr_t)params.trans_uaddr,
 			   params.trans_len)) {
 		ret = -EFAULT;
-		goto e_free_trans_data;
+		goto e_free_hdr;
 	}
 
 	for (offset = 0, i = 0; offset < params.trans_len; offset += PAGE_SIZE) {
-		pfn = vmalloc_to_pfn(offset + trans_data);
-		trans_block->trans_paddr[i] = __sme_set(pfn_to_hpa(pfn));
+		trans_block->trans_paddr[i] = __sme_set(trans_paddr + offset);
 		i++;
 	}
 
 	memset(&data, 0, sizeof(data));
 	data.hdr_address = __psp_pa(hdr);
 	data.hdr_len = params.hdr_len;
-	data.trans_block = __psp_pa(trans_block);
+	data.trans_block = __sme_set(general_paddr + sizeof(*guest_block));
 	data.trans_len = params.trans_len;
-	data.guest_block = __psp_pa(guest_block);
+	data.guest_block = __sme_set(general_paddr);
 	data.guest_len = params.guest_addr_len;
 	data.handle = sev->handle;
 
 	clflush_cache_range(hdr, params.hdr_len);
 	clflush_cache_range(trans_data, params.trans_len);
-	clflush_cache_range(trans_block, PAGE_SIZE);
-	clflush_cache_range(guest_block, PAGE_SIZE);
+	clflush_cache_range(trans_block, sizeof(*trans_block));
+	clflush_cache_range(guest_block, sizeof(*guest_block));
 	ret = hygon_kvm_hooks.sev_issue_cmd(kvm, CSV3_CMD_RECEIVE_ENCRYPT_DATA,
 					    &data, &argp->error);
 
-e_free_trans_data:
-	vfree(trans_data);
-e_free_trans_block:
-	kfree(trans_block);
-e_free_guest_block:
-	kfree(guest_block);
 e_free_hdr:
 	kfree(hdr);
+e_free_general_mem:
+	csv_free_migration_general_mem(general_paddr);
+e_free_transfer_mem:
+	csv_free_migration_transfer_mem(trans_paddr);
 exit:
 	return ret;
 }
@@ -2025,11 +3223,14 @@ static int csv3_receive_encrypt_context(struct kvm *kvm, struct kvm_sev_cmd *arg
 	struct csv3_data_receive_encrypt_context data;
 	struct kvm_csv3_receive_encrypt_context params;
 	void *hdr;
+	phys_addr_t trans_paddr = 0;
+	u64 trans_size;
+	phys_addr_t general_paddr = 0;
+	u64 general_size;
 	void *trans_data;
 	struct trans_paddr_block *trans_block;
 	struct vmcb_paddr_block *shadow_vmcb_block;
 	struct vmcb_paddr_block *secure_vmcb_block;
-	unsigned long pfn;
 	u32 offset;
 	int ret = 0;
 	struct kvm_vcpu *vcpu;
@@ -2049,6 +3250,25 @@ static int csv3_receive_encrypt_context(struct kvm *kvm, struct kvm_sev_cmd *arg
 	if (params.trans_len > ARRAY_SIZE(trans_block->trans_paddr) * PAGE_SIZE)
 		return -EINVAL;
 
+	ret = csv_alloc_migration_transfer_mem(&trans_paddr, &trans_size);
+	if (ret)
+		goto exit;
+
+	if (trans_size < ARRAY_SIZE(trans_block->trans_paddr) * PAGE_SIZE) {
+		ret = -ENOMEM;
+		goto e_free_transfer_mem;
+	}
+
+	ret = csv_alloc_migration_general_mem(&general_paddr, &general_size);
+	if (ret)
+		goto e_free_transfer_mem;
+
+	if (general_size < sizeof(*trans_block) + sizeof(*secure_vmcb_block) +
+			   sizeof(*shadow_vmcb_block)) {
+		ret = -ENOMEM;
+		goto e_free_general_mem;
+	}
+
 	/* allocate memory for header and transport buffer */
 	hdr = kzalloc(params.hdr_len, GFP_KERNEL_ACCOUNT);
 	if (!hdr) {
@@ -2063,43 +3283,23 @@ static int csv3_receive_encrypt_context(struct kvm *kvm, struct kvm_sev_cmd *arg
 		goto e_free_hdr;
 	}
 
-	trans_block = kzalloc(sizeof(*trans_block), GFP_KERNEL_ACCOUNT);
-	if (!trans_block) {
-		ret = -ENOMEM;
-		goto e_free_hdr;
-	}
-	trans_data = vzalloc(params.trans_len);
-	if (!trans_data) {
-		ret = -ENOMEM;
-		goto e_free_trans_block;
-	}
-
+	trans_block = __va(general_paddr);
+	trans_data = __va(trans_paddr);
 	if (copy_from_user(trans_data,
 			   (void __user *)(uintptr_t)params.trans_uaddr,
 			   params.trans_len)) {
 		ret = -EFAULT;
-		goto e_free_trans_data;
+		goto e_free_hdr;
 	}
 
 	for (offset = 0, i = 0; offset < params.trans_len; offset += PAGE_SIZE) {
-		pfn = vmalloc_to_pfn(offset + trans_data);
-		trans_block->trans_paddr[i] = __sme_set(pfn_to_hpa(pfn));
+		trans_block->trans_paddr[i] = __sme_set(trans_paddr + offset);
 		i++;
 	}
 
-	secure_vmcb_block = kzalloc(sizeof(*secure_vmcb_block),
-				    GFP_KERNEL_ACCOUNT);
-	if (!secure_vmcb_block) {
-		ret = -ENOMEM;
-		goto e_free_trans_data;
-	}
-
-	shadow_vmcb_block = kzalloc(sizeof(*shadow_vmcb_block),
-				    GFP_KERNEL_ACCOUNT);
-	if (!shadow_vmcb_block) {
-		ret = -ENOMEM;
-		goto e_free_secure_vmcb_block;
-	}
+	secure_vmcb_block = __va(general_paddr + sizeof(*trans_block));
+	shadow_vmcb_block = __va(general_paddr + sizeof(*trans_block) +
+				sizeof(*secure_vmcb_block));
 
 	memset(&data, 0, sizeof(data));
 
@@ -2108,7 +3308,7 @@ static int csv3_receive_encrypt_context(struct kvm *kvm, struct kvm_sev_cmd *arg
 
 		if (i >= ARRAY_SIZE(shadow_vmcb_block->vmcb_paddr)) {
 			ret = -EINVAL;
-			goto e_free_shadow_vmcb_block;
+			goto e_free_hdr;
 		}
 		shadow_vmcb_block->vmcb_paddr[i] = __sme_pa(svm->vmcb);
 		data.vmcb_block_len += sizeof(shadow_vmcb_block->vmcb_paddr[0]);
@@ -2116,45 +3316,51 @@ static int csv3_receive_encrypt_context(struct kvm *kvm, struct kvm_sev_cmd *arg
 
 	data.hdr_address = __psp_pa(hdr);
 	data.hdr_len = params.hdr_len;
-	data.trans_block = __psp_pa(trans_block);
+	data.trans_block = __sme_set(general_paddr);
 	data.trans_len = params.trans_len;
-	data.shadow_vmcb_block = __psp_pa(shadow_vmcb_block);
-	data.secure_vmcb_block = __psp_pa(secure_vmcb_block);
+	data.shadow_vmcb_block = __sme_set(general_paddr + sizeof(*trans_block) +
+				sizeof(*secure_vmcb_block));
+	data.secure_vmcb_block = __sme_set(general_paddr + sizeof(*trans_block));
 	data.handle = sev->handle;
 
 	clflush_cache_range(hdr, params.hdr_len);
 	clflush_cache_range(trans_data, params.trans_len);
-	clflush_cache_range(trans_block, PAGE_SIZE);
-	clflush_cache_range(shadow_vmcb_block, PAGE_SIZE);
-	clflush_cache_range(secure_vmcb_block, PAGE_SIZE);
+	clflush_cache_range(trans_block, sizeof(*trans_block));
+	clflush_cache_range(shadow_vmcb_block, sizeof(*shadow_vmcb_block));
+	clflush_cache_range(secure_vmcb_block, sizeof(*secure_vmcb_block));
 
 	ret = hygon_kvm_hooks.sev_issue_cmd(kvm, CSV3_CMD_RECEIVE_ENCRYPT_CONTEXT,
 					    &data, &argp->error);
 	if (ret)
-		goto e_free_shadow_vmcb_block;
+		goto e_free_hdr;
 
 	kvm_for_each_vcpu(i, vcpu, kvm) {
 		struct vcpu_svm *svm = to_svm(vcpu);
 
 		if (i >= ARRAY_SIZE(secure_vmcb_block->vmcb_paddr)) {
 			ret = -EINVAL;
-			goto e_free_shadow_vmcb_block;
+			goto e_free_hdr;
 		}
 
 		svm->current_vmcb->pa = secure_vmcb_block->vmcb_paddr[i];
 		svm->vcpu.arch.guest_state_protected = true;
+
+		/*
+		 * CSV3 guest mandates LBR Virtualization to be _always_ ON.
+		 * Enable it only after setting guest_state_protected because
+		 * KVM_SET_MSRS allows dynamic toggling of LBRV (for performance
+		 * reason) on write access to MSR_IA32_DEBUGCTLMSR when
+		 * guest_state_protected is not set.
+		 */
+		svm_enable_lbrv(vcpu);
 	}
 
-e_free_shadow_vmcb_block:
-	kfree(shadow_vmcb_block);
-e_free_secure_vmcb_block:
-	kfree(secure_vmcb_block);
-e_free_trans_data:
-	vfree(trans_data);
-e_free_trans_block:
-	kfree(trans_block);
 e_free_hdr:
 	kfree(hdr);
+e_free_general_mem:
+	csv_free_migration_general_mem(general_paddr);
+e_free_transfer_mem:
+	csv_free_migration_transfer_mem(trans_paddr);
 exit:
 	return ret;
 }
@@ -2181,7 +3387,8 @@ static void csv3_mark_page_dirty(struct kvm_vcpu *vcpu, gva_t gpa,
 #endif
 }
 
-static int csv3_mmio_page_fault(struct kvm_vcpu *vcpu, gva_t gpa, u32 error_code)
+static int __csv3_mmio_page_fault(struct kvm_vcpu *vcpu,
+				  gva_t gpa, u32 error_code)
 {
 	int r = 0;
 	struct kvm_svm *kvm_svm = to_kvm_svm(vcpu->kvm);
@@ -2195,6 +3402,7 @@ static int csv3_mmio_page_fault(struct kvm_vcpu *vcpu, gva_t gpa, u32 error_code
 
 	update_npt = kzalloc(sizeof(*update_npt), GFP_KERNEL);
 	if (!update_npt) {
+		WARN_ONCE(1, "Failure allocate npt command\n");
 		r = -ENOMEM;
 		goto exit;
 	}
@@ -2208,12 +3416,65 @@ static int csv3_mmio_page_fault(struct kvm_vcpu *vcpu, gva_t gpa, u32 error_code
 	r = hygon_kvm_hooks.sev_issue_cmd(vcpu->kvm, CSV3_CMD_UPDATE_NPT,
 					  update_npt, &psp_ret);
 
-	if (psp_ret != SEV_RET_SUCCESS)
+	if (psp_ret != SEV_RET_SUCCESS) {
+		WARN_ONCE(1, "Failure update NPT\n");
 		r = -EFAULT;
+	}
 
 	kfree(update_npt);
 exit:
-	return r;
+	/* If CSV_CMD_UPDATE_NPT command is success, then return 1 and resume
+	 * the guest.
+	 */
+	return r == 0 ? 1 : r;
+}
+
+static int __csv3_mmio_page_fault_ex(struct kvm_vcpu *vcpu,
+				     gva_t gpa, u32 error_code)
+{
+	int r = 0;
+	struct kvm_svm *kvm_svm = to_kvm_svm(vcpu->kvm);
+	union csv3_page_attr page_attr = {.mmio = 1};
+	union csv3_page_attr page_attr_mask = {.mmio = 1};
+	struct csv3_data_update_npt_ex *update_npt;
+	int psp_ret;
+
+	update_npt = kzalloc(sizeof(*update_npt), GFP_KERNEL);
+	if (!update_npt) {
+		WARN_ONCE(1, "Failure create npt command\n");
+		r = -ENOMEM;
+		goto exit;
+	}
+
+	csv3_init_update_npt_ex(update_npt, gpa, error_code,
+				kvm_svm->sev_info.handle);
+	update_npt->page_attr = page_attr.val;
+	update_npt->page_attr_mask = page_attr_mask.val;
+	update_npt->level = CSV3_PG_LEVEL_4K;
+
+	r = hygon_kvm_hooks.sev_issue_cmd(vcpu->kvm, CSV3_CMD_UPDATE_NPT_EX, update_npt, &psp_ret);
+
+	if (psp_ret != SEV_RET_SUCCESS) {
+		WARN_ONCE(1, "Failure update NPT\n");
+		r = -EFAULT;
+	}
+
+	kfree(update_npt);
+exit:
+	/* If CSV3_CMD_UPDATE_NPT_EX command is success, then return 1 and
+	 * resume the guest.
+	 */
+	return r == 0 ? 1 : r;
+}
+
+static int csv3_mmio_page_fault(struct kvm_vcpu *vcpu, gva_t gpa, u32 error_code)
+{
+	struct kvm_csv_info *csv = &to_kvm_svm_csv(vcpu->kvm)->csv_info;
+
+	if (csv->inuse_ext & KVM_CAP_HYGON_COCO_EXT_CSV3_NPT_EX)
+		return __csv3_mmio_page_fault_ex(vcpu, gpa, error_code);
+	else
+		return __csv3_mmio_page_fault(vcpu, gpa, error_code);
 }
 
 static int __csv3_page_fault(struct kvm_vcpu *vcpu, gva_t gpa,
@@ -2256,29 +3517,197 @@ static int __csv3_page_fault(struct kvm_vcpu *vcpu, gva_t gpa,
 
 	kfree(update_npt);
 exit:
+	/* If CSV_CMD_UPDATE_NPT command is success, then return 1 and resume
+	 * the guest.
+	 */
+	return r == 0 ? 1 : r;
+}
+
+static int __csv3_page_fault_ex(struct kvm_vcpu *vcpu, gva_t gpa,
+				u32 error_code, struct kvm_memory_slot *slot,
+				int *psp_ret_ptr, kvm_pfn_t pfn, u32 level)
+{
+	int r = 0;
+	struct csv3_data_update_npt_ex *update_npt;
+	struct kvm_svm *kvm_svm = to_kvm_svm(vcpu->kvm);
+	struct kvm_csv_info *csv = &to_kvm_svm_csv(vcpu->kvm)->csv_info;
+	int psp_ret = 0;
+
+	update_npt = kzalloc(sizeof(*update_npt), GFP_KERNEL);
+	if (!update_npt) {
+		r = -ENOMEM;
+		goto exit;
+	}
+
+	csv3_init_update_npt_ex(update_npt, gpa, error_code,
+				kvm_svm->sev_info.handle);
+
+	update_npt->spa = pfn << PAGE_SHIFT;
+	update_npt->level = level;
+
+	if (!csv3_is_mmio_pfn(pfn))
+		update_npt->spa |= sme_me_mask;
+
+	r = hygon_kvm_hooks.sev_issue_cmd(vcpu->kvm, CSV3_CMD_UPDATE_NPT_EX, update_npt, &psp_ret);
+
+	kvm_make_request(KVM_REQ_TLB_FLUSH, vcpu);
+	kvm_flush_remote_tlbs(vcpu->kvm);
+
+	csv3_mark_page_dirty(vcpu, update_npt->gpa, update_npt->npages);
+
+	if (psp_ret_ptr)
+		*psp_ret_ptr = psp_ret;
+
+	/* If CSV3_CMD_UPDATE_NPT_EX command is fail, then return error to the
+	 * caller.
+	 */
+	if (r)
+		goto exit;
+
+	if (update_npt->type == CSV3_UPDATE_NPT_TYPE_SECURE_CALL &&
+	    (csv->secure_call_exit_enabled & KVM_CSV3_SECURE_CALL_PG_ENC_DEC_MASK) &&
+	    (update_npt->sc_type == CSV3_SECURE_CMD_ENC ||
+	     update_npt->sc_type == CSV3_SECURE_CMD_DEC)) {
+		bool enc = update_npt->sc_type == CSV3_SECURE_CMD_ENC ? true : false;
+		struct kvm_csv3_secure_call *sc;
+		/* The payload must fit into the reserved padding of kvm_run. */
+		BUILD_BUG_ON(sizeof(*sc) > sizeof(vcpu->run->padding));
+		BUILD_BUG_ON(offsetof(struct kvm_run, padding) %
+				__alignof__(struct kvm_csv3_secure_call));
+
+		vcpu->run->exit_reason = KVM_EXIT_CSV3_SECURE_CALL;
+		sc = KVM_CSV3_SECURE_CALL_INFO(vcpu->run);
+		sc->type = enc ? KVM_CSV3_SECURE_CALL_PG_ENC :
+				KVM_CSV3_SECURE_CALL_PG_DEC;
+		sc->enc_dec_info.gpa = update_npt->sc_gpa;
+		sc->enc_dec_info.size = update_npt->sc_size;
+		sc->enc_dec_info.smr_size = 1 << csv_get_smr_entry_shift();
+		sc->enc_dec_info.enc = enc ? 1 : 0;
+
+		/* Indicate exit to userspace. */
+		r = 0;
+	} else {
+		/* Indicate resume the guest. */
+		r = 1;
+	}
+
+exit:
+	kfree(update_npt);
+
 	return r;
 }
 
-#ifdef CONFIG_SYSFS
-static void update_csv_share_mem(struct page *page, bool add)
+/*
+ * Pin the backing page of @gfn and track it in the HVA-indexed
+ * shared page manager (KVM_CAP_HYGON_COCO_EXT_CSV3_SP_MGR).
+ */
+static int csv3_npf_pin_page_sp_mgr_v1_locked(struct kvm_vcpu *vcpu,
+					      struct kvm_memory_slot *slot,
+					      gfn_t gfn,
+					      kvm_pfn_t *pfn)
 {
-	int nid;
-	struct page *h_page;
+	u64 hva;
+	kvm_pfn_t tmp_pfn;
+	struct kvm *kvm = vcpu->kvm;
+	struct kvm_csv_info *csv = &to_kvm_svm_csv(kvm)->csv_info;
+	struct shared_page *sp;
+	unsigned int pg_off;
+	bool write = !(slot->flags & KVM_MEM_READONLY);
 
-	h_page = compound_head(page);
-	nid = page_to_nid(page);
-	if (add)
-		atomic_long_add(page_size(h_page), &csv3_shared_mem[nid]);
-	else
-		atomic_long_sub(page_size(h_page), &csv3_shared_mem[nid]);
+	tmp_pfn = __gfn_to_pfn_memslot(slot, gfn, false, false, NULL, write,
+				       NULL, NULL);
+	if (unlikely(is_error_pfn(tmp_pfn))) {
+		WARN_ONCE(1, "Invalid pfn\n");
+		return -EINVAL;
+	}
+
+	if (csv3_is_mmio_pfn(tmp_pfn)) {
+		*pfn = tmp_pfn;
+		return 0;
+	}
+
+	hva = __gfn_to_hva_memslot(slot, gfn);
+
+	if (page_maybe_dma_pinned(pfn_to_page(tmp_pfn))) {
+		kvm_release_pfn_clean(tmp_pfn);
+		/*
+		 * If we have already pinned the page when traversing the
+		 * memslot, and the pinned page is part of a compound page that
+		 * tracked by shared page entry, we must set the corresponding
+		 * bit in the @bitmap to reflect that this subpage is shared
+		 * memory for CSV3 VM.
+		 *
+		 * This ensures that all 4K subpages within a compound page can
+		 * be accurately tracked, preventing premature removal of pages
+		 * that are still be shared memory.
+		 */
+		set_sp_entry_bit_by_hva_locked(&csv->sp_mgr, hva, NULL);
+		*pfn = tmp_pfn;
+		return 0;
+	}
+
+	kvm_release_pfn_clean(tmp_pfn);
+
+	/*
+	 * If the shared page manager does not already track @hva:
+	 *   - Pin the page using pin_user_pages();
+	 *   - Allocate a new shared_page entry, if the pinned page is part of
+	 *     a compound page, allocate a @bitmap and set the bit corresponding
+	 *     to this 4K subpage.
+	 *
+	 * If the @hva is already tracked by the manager, set the corresponding
+	 * bit in the @bitmap.
+	 */
+	sp = set_sp_entry_bit_by_hva_locked(&csv->sp_mgr, hva, NULL);
+	if (unlikely(sp)) {
+		pr_err_ratelimited("%s: not pinned but in the tree\n", __func__);
+		pg_off = (hva & ~sp->track_hva) >> PAGE_SHIFT;
+		*pfn = page_to_pfn(sp->track_page) + pg_off;
+	} else {
+		struct shared_page *old_sp;
+		struct page *page;
+		int npinned;
+
+		mmap_write_lock(current->mm);
+		npinned = pin_user_pages(hva, 1, FOLL_WRITE | FOLL_LONGTERM, &page);
+		mmap_write_unlock(current->mm);
+		if (npinned != 1) {
+			pr_err_ratelimited("Failure pin gfn:0x%llx\n", gfn);
+			return -ENOMEM;
+		}
+
+		sp = alloc_sp_entry_by_hva(csv, hva, page);
+		if (!sp) {
+			unpin_user_page(page);
+			return -ENOMEM;
+		}
+
+		if (insert_sp_entry_by_hva_locked(&csv->sp_mgr, sp, &old_sp)) {
+			*pfn = page_to_pfn(page);
+		} else {
+			pr_err_ratelimited("%s: search fail but insertion found\n",
+					   __func__);
+			unpin_user_page(page);
+			free_shared_page_entry(csv, sp);
+
+			set_sp_entry_bit_by_hva_locked(&csv->sp_mgr, hva, old_sp);
+
+			pg_off = (hva & ~old_sp->track_hva) >> PAGE_SHIFT;
+			*pfn = page_to_pfn(old_sp->track_page) + pg_off;
+		}
+	}
+
+	return 0;
 }
-#else
-static void update_csv_share_mem(struct page *page, bool add) { };
-#endif	/* CONFIG_SYSFS */
 
-static int csv3_pin_shared_memory(struct kvm_vcpu *vcpu,
-				  struct kvm_memory_slot *slot, gfn_t gfn,
-				  kvm_pfn_t *pfn)
+/*
+ * Pin the backing page of @gfn and track it in the GFN-indexed
+ * shared page manager (KVM_CAP_HYGON_COCO_EXT_CSV3_SP_MGR_V2).
+ */
+static int csv3_npf_pin_page_sp_mgr_v2_locked(struct kvm_vcpu *vcpu,
+					      struct kvm_memory_slot *slot,
+					      gfn_t gfn,
+					      kvm_pfn_t *pfn)
 {
 	struct page *page;
 	u64 hva;
@@ -2291,42 +3720,37 @@ static int csv3_pin_shared_memory(struct kvm_vcpu *vcpu,
 
 	tmp_pfn = __gfn_to_pfn_memslot(slot, gfn, false, false, NULL, write,
 				       NULL, NULL);
-	if (unlikely(is_error_pfn(tmp_pfn)))
-		return -ENOMEM;
+	if (unlikely(is_error_pfn(tmp_pfn))) {
+		WARN_ONCE(1, "Invalid pfn\n");
+		return -EINVAL;
+	}
 
 	if (csv3_is_mmio_pfn(tmp_pfn)) {
 		*pfn = tmp_pfn;
 		return 0;
 	}
 
-	if (page_maybe_dma_pinned(pfn_to_page(tmp_pfn))) {
-		kvm_release_pfn_clean(tmp_pfn);
-		*pfn = tmp_pfn;
-		return 0;
-	}
-
 	kvm_release_pfn_clean(tmp_pfn);
 
-	sp = shared_page_search(&csv->sp_mgr, gfn);
+	sp = search_sp_entry_by_gfn_locked(&csv->sp_mgr, gfn);
 	if (!sp) {
-		sp = kmem_cache_zalloc(csv->sp_slab, GFP_KERNEL);
-		if (!sp)
-			return -ENOMEM;
-
 		hva = __gfn_to_hva_memslot(slot, gfn);
+
 		mmap_write_lock(current->mm);
 		npinned = pin_user_pages(hva, 1, FOLL_WRITE | FOLL_LONGTERM, &page);
+		mmap_write_unlock(current->mm);
 		if (npinned != 1) {
-			mmap_write_unlock(current->mm);
-			kmem_cache_free(csv->sp_slab, sp);
+			pr_err_ratelimited("Failure pin gfn:0x%llx\n", gfn);
 			return -ENOMEM;
 		}
 
-		mmap_write_unlock(current->mm);
-		sp->page = page;
-		sp->gfn = gfn;
-		shared_page_insert(&csv->sp_mgr, sp);
-		update_csv_share_mem(page, true);
+		sp = alloc_sp_entry_by_gfn(csv, gfn, page);
+		if (!sp) {
+			unpin_user_page(page);
+			return -ENOMEM;
+		}
+
+		WARN_ON_ONCE(!insert_sp_entry_by_gfn_locked(&csv->sp_mgr, sp));
 	}
 
 	*pfn = page_to_pfn(sp->page);
@@ -2334,35 +3758,17 @@ static int csv3_pin_shared_memory(struct kvm_vcpu *vcpu,
 	return 0;
 }
 
-/**
- *  Return negative error code on fail,
- *  or return the number of pages unpinned successfully
- */
-static int csv3_unpin_shared_memory(struct kvm *kvm, gpa_t gpa, u32 num_pages)
+static int csv3_npf_pin_page_locked(struct kvm_vcpu *vcpu,
+				    struct kvm_memory_slot *slot,
+				    gfn_t gfn,
+				    kvm_pfn_t *pfn)
 {
-	struct kvm_csv_info *csv;
-	struct shared_page *sp;
-	gfn_t gfn;
-	unsigned long i;
-	int unpin_cnt = 0;
+	struct kvm_csv_info *csv = &to_kvm_svm_csv(vcpu->kvm)->csv_info;
 
-	csv = &to_kvm_svm_csv(kvm)->csv_info;
-	gfn = gpa_to_gfn(gpa);
-
-	mutex_lock(&csv->sp_lock);
-	for (i = 0; i < num_pages; i++, gfn++) {
-		sp = shared_page_remove(&csv->sp_mgr, gfn);
-		if (sp) {
-			update_csv_share_mem(sp->page, false);
-			unpin_user_page(sp->page);
-			kmem_cache_free(csv->sp_slab, sp);
-			csv->sp_mgr.count--;
-			unpin_cnt++;
-		}
-	}
-	mutex_unlock(&csv->sp_lock);
-
-	return unpin_cnt;
+	if (csv->sp_mgr_layout == CSV3_SP_MGR_LAYOUT_V2)
+		return csv3_npf_pin_page_sp_mgr_v2_locked(vcpu, slot, gfn, pfn);
+	else
+		return csv3_npf_pin_page_sp_mgr_v1_locked(vcpu, slot, gfn, pfn);
 }
 
 static int __pfn_mapping_level(struct kvm *kvm, gfn_t gfn,
@@ -2491,20 +3897,267 @@ static int csv3_page_fault(struct kvm_vcpu *vcpu, struct kvm_memory_slot *slot,
 		level = CSV3_PG_LEVEL_4K;
 	else {
 		mutex_lock(&csv->sp_lock);
-		ret = csv3_pin_shared_memory(vcpu, slot, gfn, &pfn);
+		ret = csv3_npf_pin_page_locked(vcpu, slot, gfn, &pfn);
 		mutex_unlock(&csv->sp_lock);
-		if (ret)
+		if (ret) {
+			/* Resume guest to retry #NPF. */
+			if (ret == -ENOMEM)
+				ret = 0;
 			goto exit;
+		}
 
 		level = csv3_mapping_level(vcpu, gfn, pfn, slot);
 	}
 
-	ret = __csv3_page_fault(vcpu, gfn << PAGE_SHIFT, error_code, slot,
-				&psp_ret, pfn, level);
+	if (csv->inuse_ext & KVM_CAP_HYGON_COCO_EXT_CSV3_NPT_EX)
+		ret = __csv3_page_fault_ex(vcpu, gfn << PAGE_SHIFT, error_code, slot,
+					   &psp_ret, pfn, level);
+	else
+		ret = __csv3_page_fault(vcpu, gfn << PAGE_SHIFT, error_code, slot,
+					&psp_ret, pfn, level);
 
-	if (psp_ret != SEV_RET_SUCCESS)
+	if (psp_ret != SEV_RET_SUCCESS) {
+		WARN_ONCE(1, "Failure update NPT\n");
 		ret = -EFAULT;
+	}
 exit:
+	return ret;
+}
+
+/**
+ * csv_release_shared_memory - Release shared pages and notify userspace to
+ *			       madvise.
+ * @params: Pointer to ioctl input/output structure, containing GPA range
+ *	    and output fields.
+ *
+ * This function processes the KVM_CSV3_RELEASE_SHARED_MEMORY command by:
+ *   - Iterating over each page in the specified GPA range;
+ *   - For each page, attempting to remove it from the shared page manager;
+ *   - If successful, updating the total number of unpinned pages;
+ *   - Setting the start_hva to the first HVA that needs madvise (for
+ *     contiguous range).
+ *
+ * The kernel ensures that:
+ *   - Only one thread can modify the shared page manager at a time (via
+ *     sp_lock);
+ *   - The start_hva is set to the lowest HVA among all removed pages;
+ *   - Userspace VMM should call madvise() on [start_hva, start_hva +
+ *     unpinned * PAGE_SIZE).
+ *
+ * Return: 0 on success, negative error code on failure (though none are
+ * currently returned).
+ */
+static int csv_release_shared_memory(struct kvm *kvm,
+				     struct kvm_csv3_handle_memory *params)
+{
+	struct kvm_csv_info *csv = &to_kvm_svm_csv(kvm)->csv_info;
+	struct shared_page *sp;
+	u64 hva;
+	gfn_t gfn = gpa_to_gfn(params->gpa);
+	u32 num_pages = params->num_pages;
+	int i;
+
+	if (csv->sp_mgr_layout != CSV3_SP_MGR_LAYOUT_V1)
+		return -ENOTTY;
+
+	/* Initialize output fields */
+	params->start_hva = 0;
+	params->unpinned = 0;
+	params->handled0 = 0;
+
+	/* Protect shared page manager from concurrent access */
+	mutex_lock(&csv->sp_lock);
+	for (i = 0; i < num_pages; i++, gfn++) {
+		hva = gfn_to_hva(kvm, gfn);
+
+		if (unlikely(!params->start_hva))
+			params->start_hva = hva;
+
+		/*
+		 * The madvise requested from user space need provide hva and
+		 * length. This handler should fill back a range of contiguous
+		 * hva. We maintain start_hva as the smallest hva among all
+		 * released pages.
+		 */
+		if ((params->start_hva >> PAGE_SHIFT)
+			+ params->unpinned != (hva >> PAGE_SHIFT))
+			break;
+
+		/*
+		 * Try to remove the shared_page entry corresponding to this
+		 * hva. If remove_sp_entry_by_hva_locked() found and removed
+		 * the entry from manager tree, it will return the entry, and
+		 * we can release the page tracked by the entry.
+		 */
+		sp = remove_sp_entry_by_hva_locked(&csv->sp_mgr, hva);
+		if (sp) {
+			/* Update @unpinned only when an sp is removed */
+			params->unpinned += 1U << sp->order;
+
+			/*
+			 * If this page is a tail page of a compound page, its
+			 * HVA may be smaller than the head page's HVA. Since
+			 * madvise must cover the entire compound page, we
+			 * update start_hva to the smallest HVA in the range.
+			 */
+			if (sp->track_hva < params->start_hva) {
+				params->handled0 = (1U << sp->order) -
+					((params->start_hva - sp->track_hva) >> PAGE_SHIFT);
+				params->start_hva = sp->track_hva;
+			} else {
+				params->handled0 += 1U << sp->order;
+			}
+
+			if (page_maybe_dma_pinned(sp->track_page))
+				unpin_user_page(sp->track_page);
+			else
+				pr_err_ratelimited("%s: the track_page was not pinned\n",
+						   __func__);
+			free_shared_page_entry(csv, sp);
+		} else {
+			break;
+		}
+
+		cond_resched();
+	}
+	mutex_unlock(&csv->sp_lock);
+
+	return 0;
+}
+
+static inline unsigned long get_vma_flags(unsigned long addr)
+{
+	struct mm_struct *mm = current->mm;
+	struct vm_area_struct *vma;
+	unsigned long vm_flags = 0;
+
+	down_read(&mm->mmap_lock);
+	vma = find_vma(mm, addr);
+	if (vma && vma->vm_start <= addr)
+		vm_flags = vma->vm_flags;
+	up_read(&mm->mmap_lock);
+
+	return vm_flags;
+}
+
+#define RETRY_CSV3_PIN_MAX	5
+#define RETRY_CSV3_ALLOC_SP_MAX	5
+
+/**
+ * csv_get_shared_memory - Pin a number of pages specified in the input.
+ * @params: Pointer to ioctl input/output structure, containing GPA range and
+ *	    output field.
+ *
+ * This function processes the KVM_CSV3_GET_SHARED_MEMORY command by:
+ *   - Iterating over each page in the specified GPA range;
+ *   - For each page, checking if it is already tracked in the shared page
+ *     manager;
+ *   - If not, attempting to pin it and create a new entry;
+ *   - Incrementing @pinned for every page that is successfully pinned.
+ *   - Incrementing @handled for every GPA that is handled.
+ *
+ * Return: 0 on success, negative error code on failure.
+ */
+static int csv_get_shared_memory(struct kvm *kvm,
+				 struct kvm_csv3_handle_memory *params)
+{
+	struct kvm_csv_info *csv = &to_kvm_svm_csv(kvm)->csv_info;
+	struct shared_page *sp, *old_sp;
+	struct page *page;
+	unsigned long vm_flags = 0;
+	u64 hva;
+	gfn_t gfn = gpa_to_gfn(params->gpa);
+	u32 num_pages = params->num_pages;
+	enum csv_smr_source source = get_csv_smr_source();
+	int i, npinned, try_pin, try_alloc_sp;
+	int ret = 0;
+
+	if (csv->sp_mgr_layout != CSV3_SP_MGR_LAYOUT_V1)
+		return -ENOTTY;
+
+	/* Initialize output field */
+	params->pinned = 0;
+	params->handled1 = 0;
+
+	/* Protect shared page manager from concurrent access */
+	mutex_lock(&csv->sp_lock);
+	for (i = 0; i < num_pages; i++, gfn++) {
+		hva = gfn_to_hva(kvm, gfn);
+		if (kvm_is_error_hva(hva)) {
+			/*
+			 * If the HVA is invalid (e.g., not mapped), skip this
+			 * page. This prevents unnecessary pinning attempts and
+			 * continues processing remaining pages.
+			 */
+			params->handled1++;
+			continue;
+		}
+
+		if (unlikely(!vm_flags))
+			vm_flags = get_vma_flags((unsigned long)hva);
+
+		/*
+		 * Reject hugetlbfs-backed pages to prevent severe page
+		 * migration pressure when 2M hugetlb is used with CMA.
+		 */
+		if (!vm_flags ||
+		    ((vm_flags & VM_HUGETLB) && (source != USE_HUGETLB))) {
+			ret = -EINVAL;
+			goto out;
+		}
+
+		sp = set_sp_entry_bit_by_hva_locked(&csv->sp_mgr, hva, NULL);
+		if (sp) {
+			params->handled1++;
+			continue;
+		}
+
+		try_pin = 0;
+		try_alloc_sp = 0;
+retry_pin:
+		/*
+		 * The page is not yet tracked. We need to pin it and create a
+		 * new entry. Acquire mm_write_lock to safely pin the page.
+		 */
+		mmap_write_lock(current->mm);
+		npinned = pin_user_pages(hva, 1, FOLL_WRITE | FOLL_LONGTERM, &page);
+		mmap_write_unlock(current->mm);
+		if (npinned != 1) {
+			if (++try_pin <= RETRY_CSV3_PIN_MAX)
+				goto retry_pin;
+			pr_err_ratelimited("%s: try pin fail\n", __func__);
+			break;
+		}
+
+retry_alloc_sp:
+		sp = alloc_sp_entry_by_hva(csv, hva, page);
+		if (!sp) {
+			if (++try_alloc_sp <= RETRY_CSV3_ALLOC_SP_MAX)
+				goto retry_alloc_sp;
+			pr_err_ratelimited("%s: try alloc sp fail\n", __func__);
+			unpin_user_page(page);
+			break;
+		}
+
+		if (!insert_sp_entry_by_hva_locked(&csv->sp_mgr, sp, &old_sp)) {
+			pr_err_ratelimited("%s: search fail but insertion found\n",
+					   __func__);
+			unpin_user_page(page);
+			free_shared_page_entry(csv, sp);
+
+			set_sp_entry_bit_by_hva_locked(&csv->sp_mgr, hva, old_sp);
+		} else {
+			/* Update @pinned only upon insertion of a new sp */
+			params->pinned += 1U << sp->order;
+		}
+		params->handled1++;
+
+		cond_resched();
+	}
+
+out:
+	mutex_unlock(&csv->sp_lock);
+
 	return ret;
 }
 
@@ -2514,23 +4167,49 @@ static void csv_vm_destroy(struct kvm *kvm)
 	struct kvm_vcpu *vcpu;
 
 	struct list_head *smr_head = &csv->smr_list;
-	struct list_head *pos, *q;
-	struct secure_memory_region *smr;
 	struct shared_page *sp;
 	struct rb_node *node;
 	unsigned long i = 0;
+	enum csv_smr_source source = get_csv_smr_source();
+	bool sp_mgr_v2;
 
 	if (csv3_guest(kvm)) {
 		mutex_lock(&csv->sp_lock);
+		sp_mgr_v2 = (csv->sp_mgr_layout == CSV3_SP_MGR_LAYOUT_V2);
 		while ((node = rb_first(&csv->sp_mgr.root))) {
 			sp = rb_entry(node, struct shared_page, node);
-			update_csv_share_mem(sp->page, false);
+			/* Remove shared page entry from the manager tree */
 			rb_erase(&sp->node, &csv->sp_mgr.root);
-			unpin_user_page(sp->page);
-			kmem_cache_free(csv->sp_slab, sp);
+			/* Update shared page statistics */
 			csv->sp_mgr.count--;
+			if (sp_mgr_v2) {
+				/*
+				 * SP_MGR_V2 tracks every 4K shared page with
+				 * a dedicated entry, so each entry owns exactly
+				 * one pin on @sp->page.
+				 */
+				update_csv_share_mem(sp->page, false, true);
+				unpin_user_page(sp->page);
+			} else {
+				csv->sp_mgr.nr_pages -= 1UL << sp->order;
+				update_csv_share_mem(sp->track_page, false,
+						     false);
+				/* Putback the tracked page to system */
+				if (page_maybe_dma_pinned(sp->track_page))
+					unpin_user_page(sp->track_page);
+				else
+					pr_err_ratelimited("%s: the track_page was not pinned\n",
+							   __func__);
+			}
+			free_shared_page_entry(csv, sp);
+
+			cond_resched();
 		}
 		mutex_unlock(&csv->sp_lock);
+
+		if (csv->sp_mgr.count || csv->sp_mgr.nr_pages)
+			pr_err("%s: SP_MGR_ERR: track fault, cnt:%llu nr_pages:0x%lx\n",
+			       __func__, csv->sp_mgr.count, csv->sp_mgr.nr_pages);
 
 		kmem_cache_destroy(csv->sp_slab);
 		csv->sp_slab = NULL;
@@ -2549,21 +4228,16 @@ static void csv_vm_destroy(struct kvm *kvm)
 		return;
 
 	/* free secure memory region */
-	if (!list_empty(smr_head)) {
-		list_for_each_safe(pos, q, smr_head) {
-			smr = list_entry(pos, struct secure_memory_region, list);
-			if (smr) {
-				csv_release_to_contiguous(smr->hpa, smr->npages << PAGE_SHIFT);
-				list_del(&smr->list);
-				kfree(smr);
-			}
-		}
+	if (!list_empty(smr_head))
+		csv3_free_smr_list(kvm);
+
+	if (source == USE_HUGETLB)
+		csv3_free_1G_hugetlb_folios(kvm);
 
 #ifdef CONFIG_SYSFS
-		atomic_long_sub(csv->npt_size, &csv3_npt_size);
-		atomic_long_sub(csv->pri_mem, &csv3_pri_mem);
-#endif	/* CONFIG_SYSFS */
-	}
+	atomic_long_sub(csv->npt_size, &csv3_npt_size);
+	atomic_long_sub(csv->pri_mem, &csv3_pri_mem);
+#endif
 }
 
 static int csv3_handle_page_fault(struct kvm_vcpu *vcpu, gpa_t gpa,
@@ -2571,18 +4245,26 @@ static int csv3_handle_page_fault(struct kvm_vcpu *vcpu, gpa_t gpa,
 {
 	gfn_t gfn = gpa_to_gfn(gpa);
 	struct kvm_memory_slot *slot = gfn_to_memslot(vcpu->kvm, gfn);
+	struct kvm_csv_info *csv = &to_kvm_svm_csv(vcpu->kvm)->csv_info;
 	int ret;
-	int r = -EIO;
+
+	/* Retry PF if the GPA hit a memslot that is being deleted or moved. */
+	if (slot && (slot->flags & KVM_MEMSLOT_INVALID))
+		return 1;
 
 	if (kvm_is_visible_memslot(slot))
 		ret = csv3_page_fault(vcpu, slot, gfn, error_code);
-	else
+	else {
+		if ((csv->inuse_ext & KVM_CAP_HYGON_COCO_EXT_CSV3_NPT_EX) &&
+		    ((csv->tom != 0 && gpa < csv->tom) ||
+		     (csv->tom2 != 0 && (4ull << 30) <= gpa && gpa < csv->tom2))) {
+			/* Retry PF from guest */
+			return 1;
+		}
 		ret = csv3_mmio_page_fault(vcpu, gpa, error_code);
+	}
 
-	if (!ret)
-		r = 1;
-
-	return r;
+	return ret;
 }
 
 static int csv_handle_exit(struct kvm_vcpu *vcpu, fastpath_t exit_fastpath)
@@ -2615,6 +4297,317 @@ static void csv_guest_memory_reclaimed(struct kvm *kvm)
 	}
 }
 
+/*
+ * Maximum number of 4K pages handled by a single CSV3 memory ioctl.
+ * Larger ranges must be split by userspace so that the ioctl does not hold
+ * kvm->lock for an unbounded amount of time.
+ */
+#define CSV3_MAX_PAGES_PER_IOCTL	(1UL << 20)
+
+static int csv3_check_gpa_range(gpa_t gpa, u32 num_pages)
+{
+	u64 size;
+
+	if (!num_pages || num_pages > CSV3_MAX_PAGES_PER_IOCTL)
+		return -EINVAL;
+
+	size = (u64)num_pages << PAGE_SHIFT;
+	if (gpa + size < gpa)
+		return -EINVAL;
+
+	return 0;
+}
+
+static int csv3_clear_mmu_spte(struct kvm *kvm, gpa_t gpa, u32 num_pages)
+{
+	unsigned long i;
+	struct csv3_data_update_npt *update_npt;
+	struct kvm_svm *kvm_svm = to_kvm_svm(kvm);
+	struct kvm_csv_info *csv = &to_kvm_svm_csv(kvm)->csv_info;
+	int psp_ret = 0;
+	bool cleared = false;
+	int r = 0;
+
+	if (!hygon_kvm_hooks.sev_hooks_installed)
+		return -EFAULT;
+
+	/* The ioctl is available only if userspace and KVM have negotiated
+	 * this extension for the CSV3 guest.
+	 */
+	if (!(csv->inuse_ext & KVM_CAP_HYGON_COCO_EXT_CSV3_CLEAR_MMU_SPTE))
+		return -ENOTTY;
+
+	r = csv3_check_gpa_range(gpa, num_pages);
+	if (r)
+		return r;
+
+	update_npt = kzalloc(sizeof(*update_npt), GFP_KERNEL);
+	if (!update_npt)
+		return -ENOMEM;
+
+	for (i = 0; i < num_pages; i++) {
+		cond_resched();
+
+		csv3_init_update_npt(update_npt, gpa + (i * PAGE_SIZE), 0x06,
+				     kvm_svm->sev_info.handle);
+		update_npt->handle = kvm_svm->sev_info.handle;
+		update_npt->page_attr = 0;
+		update_npt->page_attr_mask = 1;
+		update_npt->level = PG_LEVEL_4K;
+
+		r = hygon_kvm_hooks.sev_issue_cmd(kvm, CSV3_CMD_UPDATE_NPT,
+					  update_npt, &psp_ret);
+
+		if (r)
+			break;
+
+		if (psp_ret != SEV_RET_SUCCESS) {
+			r = -EFAULT;
+			break;
+		}
+
+		cleared = true;
+	}
+
+	/*
+	 * The nested page tables were updated behind the MMU's back, so
+	 * invalidate any cached translation, including on the partial-failure
+	 * path.
+	 */
+	if (cleared)
+		kvm_flush_remote_tlbs(kvm);
+
+	kfree(update_npt);
+
+	return r;
+}
+
+/**
+ * csv3_pin_shared_memory - Pin a GPA range and register it to the CSV3
+ *			    shared page manager
+ * @kvm:       pointer to kvm instance
+ * @gpa:       guest physical start address
+ * @num_pages: number of 4K pages to pin
+ *
+ * Pin a batch of host user pages corresponding to the guest GPA range, then
+ * insert shared_page metadata into the CSV3 shared page manager. FOLL_LONGTERM
+ * is used for long-lived page pinning.
+ *
+ * Return: 0 on success, negative errno on failure.
+ */
+static int csv3_pin_shared_memory(struct kvm *kvm, gpa_t gpa, u32 num_pages)
+{
+	unsigned long guest_uaddr, hva, size;
+	struct page **inpages;
+	struct shared_page *sp;
+	struct kvm_csv_info *csv = &to_kvm_svm_csv(kvm)->csv_info;
+	gfn_t base_gfn;
+	long gup_ret;
+	unsigned long npinned = 0;
+	u32 i, j;
+	int srcu_idx;
+	int ret = 0;
+
+	if (csv->sp_mgr_layout != CSV3_SP_MGR_LAYOUT_V2)
+		return -ENOTTY;
+
+	ret = csv3_check_gpa_range(gpa, num_pages);
+	if (ret)
+		return ret;
+
+	base_gfn = gpa_to_gfn(gpa);
+
+	/*
+	 * gfn_to_hva() needs the kvm->srcu read lock; kvm->lock alone does
+	 * not protect the memslots.
+	 */
+	srcu_idx = srcu_read_lock(&kvm->srcu);
+	guest_uaddr = gfn_to_hva(kvm, base_gfn);
+	if (kvm_is_error_hva(guest_uaddr)) {
+		ret = -EFAULT;
+		goto out_srcu;
+	}
+
+	/*
+	 * Make sure the GPA range maps to a contiguous HVA range, otherwise
+	 * pinning @num_pages starting from @guest_uaddr would touch unrelated
+	 * userspace memory.
+	 */
+	for (i = 0; i < num_pages; i++) {
+		hva = gfn_to_hva(kvm, base_gfn + i);
+		if (kvm_is_error_hva(hva) ||
+		    hva != guest_uaddr + ((unsigned long)i << PAGE_SHIFT)) {
+			ret = -EFAULT;
+			goto out_srcu;
+		}
+		cond_resched();
+	}
+
+out_srcu:
+	srcu_read_unlock(&kvm->srcu, srcu_idx);
+	if (ret)
+		return ret;
+
+	size = (unsigned long)num_pages * sizeof(*inpages);
+	inpages = __vmalloc(size, GFP_KERNEL_ACCOUNT);
+	if (!inpages)
+		return -ENOMEM;
+
+	/*
+	 * Batch pin pages with longterm flag for CSV shared memory.
+	 *
+	 * Take mmap_write_lock() rather than mmap_read_lock() to serialize
+	 * with VFIO remote pinning (pin_user_pages_remote() under
+	 * mmap_read_lock) when userspace updates IOMMU page tables for
+	 * passthrough devices.
+	 */
+	mmap_write_lock(current->mm);
+	gup_ret = pin_user_pages(guest_uaddr, num_pages,
+				 FOLL_WRITE | FOLL_LONGTERM, inpages);
+	mmap_write_unlock(current->mm);
+	if (gup_ret < 0) {
+		pr_err_ratelimited("CSV: pin_user_pages failed, ret=%ld\n",
+				   gup_ret);
+		ret = gup_ret;
+		goto free_inpages;
+	}
+	npinned = gup_ret;
+
+	if (npinned != num_pages) {
+		pr_err_ratelimited("CSV: only locked %lu/%u pages\n",
+				   npinned, num_pages);
+		for (i = 0; i < npinned; i++)
+			unpin_user_page(inpages[i]);
+		ret = -ENOMEM;
+		goto free_inpages;
+	}
+
+	mutex_lock(&csv->sp_lock);
+
+	for (i = 0; i < num_pages; i++) {
+		gfn_t gfn = base_gfn + i;
+
+		cond_resched();
+		sp = search_sp_entry_by_gfn_locked(&csv->sp_mgr, gfn);
+		if (sp) {
+			unpin_user_page(inpages[i]);
+			inpages[i] = NULL;
+			continue;
+		}
+
+		sp = alloc_sp_entry_by_gfn(csv, gfn, inpages[i]);
+		if (!sp) {
+			ret = -ENOMEM;
+			goto rollback_sp;
+		}
+
+		WARN_ON_ONCE(!insert_sp_entry_by_gfn_locked(&csv->sp_mgr, sp));
+	}
+
+	mutex_unlock(&csv->sp_lock);
+	goto free_inpages;
+
+rollback_sp:
+	/*
+	 * Unpin every page pinned by this call and remove the entries that
+	 * this call has inserted. Indices below @i were looked up and inserted
+	 * by this call, while indices from @i onwards were never looked up, so
+	 * the tree may still hold entries created earlier for them and must be
+	 * left untouched.
+	 */
+	for (j = 0; j < num_pages; j++) {
+		cond_resched();
+
+		if (!inpages[j])
+			continue;
+
+		if (j < i) {
+			sp = remove_sp_entry_by_gfn_locked(&csv->sp_mgr,
+							  base_gfn + j);
+			if (sp) {
+				WARN_ON_ONCE(sp->page != inpages[j]);
+				free_shared_page_entry(csv, sp);
+			}
+		}
+
+		unpin_user_page(inpages[j]);
+	}
+	mutex_unlock(&csv->sp_lock);
+
+free_inpages:
+	vfree(inpages);
+	return ret;
+}
+
+/**
+ * csv3_unpin_and_check_shared_memory - Unpin CSV3 shared pages and check for
+ *					remaining tracked pages
+ * @kvm:         pointer to kvm instance
+ * @gpa:         starting guest physical address
+ * @unpin_pages: number of 4K pages to unpin
+ *
+ * Unpin the shared pages in [@gpa, @gpa + @unpin_pages * PAGE_SIZE), remove
+ * them from the shared page manager, then scan the full PMD-aligned range
+ * covering the requested range. If a tracked shared page remains, userspace
+ * must not release the PMD range.
+ *
+ * Note that every tracked page is pinned by this manager itself, so there is
+ * no way to tell an extra external pin from the manager's own pin; what the
+ * scan reports is simply "an entry still exists in the range".
+ *
+ * Return: 1 if a tracked shared page remains in the PMD range, 0 otherwise.
+ */
+static int csv3_unpin_and_check_shared_memory(struct kvm *kvm, gpa_t gpa,
+					      u32 unpin_pages)
+{
+	struct kvm_csv_info *csv = &to_kvm_svm_csv(kvm)->csv_info;
+	struct shared_page *sp;
+	gfn_t gfn;
+	gpa_t aligned_start_gpa;
+	gpa_t aligned_end_gpa;
+	gfn_t check_start_gfn;
+	unsigned long i;
+	int remaining = 0;
+	u64 check_pages;
+
+	if (csv->sp_mgr_layout != CSV3_SP_MGR_LAYOUT_V2)
+		return -ENOTTY;
+
+	if (csv3_check_gpa_range(gpa, unpin_pages))
+		return -EINVAL;
+
+	gfn = gpa_to_gfn(gpa);
+
+	mutex_lock(&csv->sp_lock);
+	for (i = 0; i < unpin_pages; i++, gfn++) {
+		cond_resched();
+
+		sp = remove_sp_entry_by_gfn_locked(&csv->sp_mgr, gfn);
+		if (!sp)
+			continue;
+
+		unpin_user_page(sp->page);
+		free_shared_page_entry(csv, sp);
+	}
+
+	aligned_end_gpa = ALIGN(gpa + ((gpa_t)unpin_pages << PAGE_SHIFT),
+				PMD_SIZE);
+	aligned_start_gpa = ALIGN_DOWN(gpa, PMD_SIZE);
+	check_pages = (aligned_end_gpa - aligned_start_gpa) >> PAGE_SHIFT;
+	check_start_gfn = gpa_to_gfn(aligned_start_gpa);
+	for (i = 0, gfn = check_start_gfn; i < check_pages; i++, gfn++) {
+		cond_resched();
+
+		if (search_sp_entry_by_gfn_locked(&csv->sp_mgr, gfn)) {
+			remaining = 1;
+			break;
+		}
+	}
+	mutex_unlock(&csv->sp_lock);
+
+	return remaining;
+}
+
 static int csv3_handle_memory(struct kvm *kvm, struct kvm_sev_cmd *argp)
 {
 	struct kvm_csv3_handle_memory params;
@@ -2629,12 +4622,30 @@ static int csv3_handle_memory(struct kvm *kvm, struct kvm_sev_cmd *argp)
 
 	switch (params.opcode) {
 	case KVM_CSV3_RELEASE_SHARED_MEMORY:
-		r = csv3_unpin_shared_memory(kvm, params.gpa, params.num_pages);
+		r = csv_release_shared_memory(kvm, &params);
+		break;
+	case KVM_CSV3_GET_SHARED_MEMORY:
+		r = csv_get_shared_memory(kvm, &params);
+		break;
+	case KVM_CSV3_CLEAR_MMU_SPTE:
+		r = csv3_clear_mmu_spte(kvm, params.gpa, params.num_pages);
+		break;
+	case KVM_CSV3_PIN_SHARED_MEMORY:
+		r = csv3_pin_shared_memory(kvm, params.gpa, params.num_pages);
+		break;
+	case KVM_CSV3_UNPIN_AND_CHECK_SHARED_MEMORY:
+		r = csv3_unpin_and_check_shared_memory(kvm, params.gpa,
+						       params.num_pages);
 		break;
 	default:
-		break;
+		goto out;
 	}
 
+	if (copy_to_user((void __user *)(uintptr_t)argp->data, &params,
+			 sizeof(params)))
+		return -EFAULT;
+
+out:
 	return r;
 };
 
@@ -2783,6 +4794,9 @@ static int csv_mem_enc_ioctl(struct kvm *kvm, void __user *argp)
 		break;
 	case KVM_CSV3_LAUNCH_ENCRYPT_VMCB:
 		r = csv3_launch_encrypt_vmcb(kvm, &sev_cmd);
+		break;
+	case KVM_CSV3_LAUNCH_FINISH_EX:
+		r = csv3_launch_finish_ex(kvm, &sev_cmd);
 		break;
 	case KVM_CSV3_SEND_ENCRYPT_DATA:
 		r = csv3_send_encrypt_data(kvm, &sev_cmd);
@@ -3104,6 +5118,18 @@ static int csv_get_hygon_coco_extension(struct kvm *kvm)
 				csv->kvm_ext |= KVM_CAP_HYGON_COCO_EXT_CSV3_MULT_LUP_DATA;
 			if (csv->fw_ext & CSV_EXT_CSV3_INJ_SECRET)
 				csv->kvm_ext |= KVM_CAP_HYGON_COCO_EXT_CSV3_INJ_SECRET;
+			if (csv->fw_ext & CSV_EXT_CSV3_LFINISH_EX)
+				csv->kvm_ext |= KVM_CAP_HYGON_COCO_EXT_CSV3_LFINISH_EX;
+			csv->kvm_ext |= KVM_CAP_HYGON_COCO_EXT_CSV3_SP_MGR;
+			csv->kvm_ext |= KVM_CAP_HYGON_COCO_EXT_CSV3_CLEAR_MMU_SPTE;
+			csv->kvm_ext |= KVM_CAP_HYGON_COCO_EXT_CSV3_SP_MGR_V2;
+
+			/* Expose CSV3_NPT_EX cap only when the private memory
+			 * of CSV3 VM is from 1G hugetlb.
+			 */
+			if ((csv->fw_ext & CSV_EXT_CSV3_NPT_EX) &&
+			    get_csv_smr_source() == USE_HUGETLB)
+				csv->kvm_ext |= KVM_CAP_HYGON_COCO_EXT_CSV3_NPT_EX;
 		}
 		csv->kvm_ext_valid = true;
 	}
@@ -3117,12 +5143,56 @@ static int csv_get_hygon_coco_extension(struct kvm *kvm)
 }
 
 /**
+ * csv3_latch_sp_layout - Latch the layout of the shared page manager
+ * @csv: pointer to kvm_csv_info
+ * @ext: extensions negotiated in this round
+ *
+ * The entries of @csv->sp_mgr are a union of two layouts and the manager
+ * itself has no room for a per-entry layout tag, so the layout must be fixed
+ * once and for all before the first entry is inserted.  The NPF path,
+ * csv3_npf_pin_page_locked(), may already have inserted HVA-indexed entries
+ * before userspace negotiated anything, in which case the layout is pinned to
+ * the legacy one.
+ *
+ * Return: 0 on success, -EINVAL if @ext asks for a different layout.
+ */
+static int csv3_latch_sp_layout(struct kvm_csv_info *csv, u32 ext)
+{
+	enum csv3_sp_mgr_layout wanted;
+	int ret = 0;
+
+	if (ext & KVM_CAP_HYGON_COCO_EXT_CSV3_SP_MGR_V2)
+		wanted = CSV3_SP_MGR_LAYOUT_V2;
+	else if (ext & KVM_CAP_HYGON_COCO_EXT_CSV3_SP_MGR)
+		wanted = CSV3_SP_MGR_LAYOUT_V1;
+	else
+		return 0;
+
+	mutex_lock(&csv->sp_lock);
+
+	/* Faults may have tracked pages through the legacy layout already. */
+	if (csv->sp_mgr_layout == CSV3_SP_MGR_LAYOUT_NONE && csv->sp_mgr.count)
+		csv->sp_mgr_layout = CSV3_SP_MGR_LAYOUT_V1;
+
+	if (csv->sp_mgr_layout == CSV3_SP_MGR_LAYOUT_NONE)
+		csv->sp_mgr_layout = wanted;
+	else if (csv->sp_mgr_layout != wanted)
+		ret = -EINVAL;
+
+	mutex_unlock(&csv->sp_lock);
+
+	return ret;
+}
+
+/**
  * Return 0 means KVM accept the negotiation from userspace. Both the
  * userspace and KVM should not utilise extensions if failed to negotiate.
  */
 static int csv_enable_hygon_coco_extension(struct kvm *kvm, u32 arg)
 {
 	struct kvm_csv_info *csv;
+	u32 ext;
+	int ret;
 
 	if (!kvm)
 		return -EINVAL;
@@ -3132,14 +5202,66 @@ static int csv_enable_hygon_coco_extension(struct kvm *kvm, u32 arg)
 	/* Negotiation is accepted only if both the fw_ext and kvm_ext fields
 	 * of kvm_csv_info are valid and the virtual machine is a CSV3 guest.
 	 */
-	if (csv->fw_ext_valid && csv->kvm_ext_valid && csv3_guest(kvm)) {
-		csv->inuse_ext = csv->kvm_ext & arg;
-		pr_debug("%s: inuse_ext=%#x\n", __func__, csv->inuse_ext);
-		return csv->inuse_ext;
-	}
+	if (!csv->fw_ext_valid || !csv->kvm_ext_valid || !csv3_guest(kvm))
+		return -EINVAL;	/* Userspace should not utilise the extensions */
 
-	/* Userspace should not utilise the extensions */
-	return -EINVAL;
+	ext = csv->kvm_ext & arg;
+
+	/*
+	 * An old userspace may blindly enable every extension reported
+	 * by csv_get_hygon_coco_extension(), while it cannot handle the
+	 * newly added SP_MGR_V2 extension.  If both SP_MGR and
+	 * SP_MGR_V2 are requested, treat it as such an echo and fall
+	 * back to the legacy SP_MGR path.
+	 */
+	if ((ext & KVM_CAP_HYGON_COCO_EXT_CSV3_SP_MGR) &&
+	    (ext & KVM_CAP_HYGON_COCO_EXT_CSV3_SP_MGR_V2))
+		ext &= ~KVM_CAP_HYGON_COCO_EXT_CSV3_SP_MGR_V2;
+
+	/* Use CSV3_NPT_EX cap only if the secure_call_exit is enabled
+	 * by userspace.
+	 */
+	if (csv->secure_call_exit_enabled == 0)
+		ext &= ~KVM_CAP_HYGON_COCO_EXT_CSV3_NPT_EX;
+
+	/* The shared page manager layout is fixed at the first negotiation. */
+	ret = csv3_latch_sp_layout(csv, ext);
+	if (ret)
+		return ret;
+
+	csv->inuse_ext = ext;
+
+	pr_debug("%s: inuse_ext=%#x\n", __func__, csv->inuse_ext);
+	return csv->inuse_ext;
+}
+
+/**
+ * Enable CSV3 secure call exit to userspace.
+ * This func should be called between csv_get_hygon_coco_extension() and
+ * csv_enable_hygon_coco_extension().
+ */
+static int csv_enable_exit_csv3_secure_call(struct kvm *kvm, u64 arg)
+{
+	struct kvm_csv_info *csv;
+
+	if (!kvm)
+		return -EINVAL;
+
+	csv = &to_kvm_svm_csv(kvm)->csv_info;
+
+	/* Enabling secure_call_exit only when:
+	 *   - this is a CSV3 VM, and
+	 *   - firmware and kvm support CSV3 NPT_EX, and
+	 *   - the secure call mask is valid
+	 */
+	if (!csv3_guest(kvm) ||
+	    !csv->kvm_ext_valid ||
+	    !(csv->kvm_ext & KVM_CAP_HYGON_COCO_EXT_CSV3_NPT_EX) ||
+	    (arg & ~KVM_EXIT_CSV3_SECURE_CALL_VALID_MASK))
+		return -EINVAL;
+
+	csv->secure_call_exit_enabled = arg;
+	return 0;
 }
 
 void __init csv_hardware_setup(unsigned int max_csv_asid)
@@ -3197,6 +5319,7 @@ void __init csv_init(struct kvm_x86_ops *ops)
 	ops->control_post_system_reset = csv_control_post_system_reset;
 	ops->get_hygon_coco_extension = csv_get_hygon_coco_extension;
 	ops->enable_hygon_coco_extension = csv_enable_hygon_coco_extension;
+	ops->enable_exit_csv3_secure_call = csv_enable_exit_csv3_secure_call;
 
 	if (boot_cpu_has(X86_FEATURE_SEV_ES) && boot_cpu_has(X86_FEATURE_CSV3)) {
 		ops->vm_destroy = csv_vm_destroy;

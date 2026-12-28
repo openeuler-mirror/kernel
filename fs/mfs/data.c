@@ -31,6 +31,7 @@ static void mfs_file_info_free(struct mfs_file_info *info)
 static int mfs_open(struct inode *inode, struct file *file)
 {
 	struct dentry *dentry = file_dentry(file);
+	struct mfs_cache_object *object = inode->i_private;
 	struct mfs_sb_info *sbi = MFS_SB(inode->i_sb);
 	struct path lpath, cpath;
 	struct file *lfile, *cfile;
@@ -69,6 +70,9 @@ lfput:
 	fput(lfile);
 put_path:
 	mfs_put_path(&lpath, &cpath);
+	if (!err && object && allowed_event(sbi, MFS_OP_OPEN) &&
+	   cache_is_ready(sbi))
+		mfs_post_event_open(object, inode->i_ino);
 	return err;
 }
 
@@ -80,9 +84,7 @@ static int mfs_release(struct inode *inode, struct file *file)
 	if (!object)
 		goto out;
 	sbi = MFS_SB(object->mfs_inode->i_sb);
-	if (!support_event(sbi) || !allow_ev_type(sbi, MFS_OP_CLOSE))
-		goto out;
-	if (!cache_is_ready(sbi))
+	if (!allowed_event(sbi, MFS_OP_CLOSE) || !cache_is_ready(sbi))
 		goto out;
 	/* post close event to user-space daemon for closing fd handle */
 	mfs_post_event_close(object);
@@ -267,7 +269,7 @@ static int mfs_check_range(struct range_ctx *ctx)
 	struct mfs_syncer syncer;
 	int err = 0, err2 = 0;
 
-	if (!support_event(sbi) || !allow_ev_type(sbi, ctx->op))
+	if (!allowed_event(sbi, ctx->op))
 		return 0;
 	if (!cache_is_ready(sbi))
 		return ctx->sync ? -EIO : 0;

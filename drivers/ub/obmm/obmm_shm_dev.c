@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0+
 /*
- * Copyright (c) Huawei Technologies Co., Ltd. 2023-2025. All rights reserved.
+ * Copyright (c) Huawei Technologies Co., Ltd. 2023-2026. All rights reserved.
  * Description：OBMM Framework's implementations.
  */
 
@@ -15,8 +15,7 @@
 
 #include "obmm_cache.h"
 #include "obmm_sysfs.h"
-#include "obmm_export_region_ops.h"
-#include "obmm_import.h"
+#include "obmm_backend.h"
 #include "obmm_ownership.h"
 #include "obmm_shm_dev.h"
 
@@ -32,33 +31,131 @@ static struct device *obmm_shm_rootdev;
 static void obmm_vma_open(struct vm_area_struct *vma)
 {
 	struct obmm_region *reg = vma->vm_file->private_data;
+	struct vm_area_struct *other;
+	uint8_t access;
+	int ret;
 
 	/* atomic to avoid deadlock: update_range holds state_mutex when calling split_vma */
 	atomic_inc(&reg->mmap_count);
+
+	/* userspace-coherence mode has no ownership counters; ->open() only
+	 * keeps mmap_count in step with ->close().
+	 */
+	if (obmm_usp_cc_available())
+		return;
+
+	/*
+	 * ->open() is only called for a VMA the kernel derived from an
+	 * existing one, while ->close() releases the ownership counters of
+	 * the VMA's *current* range.  The two derivations need opposite
+	 * treatment:
+	 *
+	 *  - split_vma(): the new VMA is carved out of a VMA that is still in
+	 *    the tree.  The parent's range shrinks when the split completes,
+	 *    so its later ->close() releases only the remaining range and the
+	 *    two closes together partition the range charged at mmap().
+	 *    Charging here as well would over-count the carved-out range for
+	 *    the rest of the region's life.
+	 *
+	 *  - copy_vma() (mremap move): the VMA is duplicated at an address
+	 *    range copy_vma() verified to be empty, and the source keeps its
+	 *    own range.  Until one of them dies the same region pages are
+	 *    covered twice, so the copy must own a counter reference;
+	 *    otherwise the ->close() that mremap's rollback (or a failed
+	 *    vma_link()) runs on the copy would drop the reference the source
+	 *    still holds.
+	 *
+	 * Split and copy are told apart by the address range: at split time
+	 * the new VMA is still inside the parent, whereas a copy never
+	 * intersects an existing VMA.  (fork() also calls ->open(), after
+	 * linking the VMA, but kernel-managed VMAs are VM_DONTCOPY.)
+	 */
+	other = find_vma_intersection(vma->vm_mm, vma->vm_start, vma->vm_end);
+	if (other && other != vma)
+		return;
+
+	if (vma->vm_file->f_flags & O_SYNC)
+		return;
+
+	access = vm_flags_to_access(vma->vm_flags);
+	mutex_lock(&reg->state_mutex);
+	ret = update_vma_perm_count(reg, vma->vm_pgoff,
+				    (vma->vm_end - vma->vm_start) >> PAGE_SHIFT,
+				    OBMM_SHM_MEM_NO_ACCESS, access, NULL, NULL);
+	mutex_unlock(&reg->state_mutex);
+	if (ret)
+		pr_err("vma open: failed to take ownership counters: vma=[%#lx, %#lx) ret=%pe\n",
+		       vma->vm_start, vma->vm_end, ERR_PTR(ret));
+}
+
+static void vma_close_managed(struct obmm_region *reg, struct vm_area_struct *vma)
+{
+	uint8_t access = vm_flags_to_access(vma->vm_flags);
+	unsigned long region_pgoff = vma->vm_pgoff;
+	unsigned long npages = (vma->vm_end - vma->vm_start) >> PAGE_SHIFT;
+	uint8_t cache_ops = OBMM_SHM_CACHE_NONE;
+	int ret;
+
+	/* Only cacheable mappings take ownership counters at mmap time.  Use
+	 * the VMA's own O_SYNC flag, exactly like the mmap side, so an O_SYNC
+	 * VMA on a region that once had a cacheable one cannot decrement the
+	 * counters (uint16 wrap to 65535).
+	 */
+	if (!(vma->vm_file->f_flags & O_SYNC)) {
+		(void)update_vma_perm_count(reg, region_pgoff, npages, access,
+					    OBMM_SHM_MEM_NO_ACCESS, &cache_ops, NULL);
+
+		/* Skip the flush while a switch is transitional: the backend is
+		 * mid-swap and gap-scoped mappings may own the dirty lines (the
+		 * decrement above still runs; STRANDED has no backend).
+		 */
+		if (cache_ops != OBMM_SHM_CACHE_NONE &&
+		    !obmm_switch_state_transitional(READ_ONCE(reg->switch_state))) {
+			ret = obmm_region_flush_range(reg, region_pgoff << PAGE_SHIFT,
+						      npages << PAGE_SHIFT, cache_ops);
+			if (ret)
+				pr_err("vma close: cache flush failed: %d\n", ret);
+		}
+	}
 }
 
 static void obmm_vma_close(struct vm_area_struct *vma)
 {
 	struct obmm_region *reg = vma->vm_file->private_data;
-	uint8_t access = vm_flags_to_access(vma->vm_flags);
 	unsigned long region_pgoff = vma->vm_pgoff;
 	unsigned long npages = (vma->vm_end - vma->vm_start) >> PAGE_SHIFT;
-	uint8_t cache_ops;
 	int ret;
 
+	/* Close always serializes with detach/switch/UPDATE_RANGE. The simplified
+	 * rollback contract leaves existing PTEs untouched after a rollback
+	 * failure; this hook only performs normal counter/cache maintenance.
+	 */
 	mutex_lock(&reg->state_mutex);
 
-	cache_ops = update_vma_perm_count(reg, region_pgoff, npages, access, OBMM_SHM_MEM_NO_ACCESS);
-
-	if (cache_ops != OBMM_SHM_CACHE_NONE && reg->mmap_mode == OBMM_MMAP_NORMAL) {
-		ret = obmm_region_flush_range(reg, region_pgoff << PAGE_SHIFT,
-					      npages << PAGE_SHIFT, cache_ops);
-		if (ret)
-			pr_err("vma close: cache flush failed: %d\n", ret);
+	if (obmm_usp_cc_available()) {
+		/* no ownership counters, but still publish at teardown: an
+		 * abnormal munmap (kill, crash) cannot rely on the app having
+		 * run its userspace maintenance, and dirty lines left behind
+		 * would be lost by the unimport INVAL. WB_INVAL is a superset
+		 * of every release-side op and near-idempotent on clean lines.
+		 */
+		if (reg->mmap_mode == OBMM_MMAP_NORMAL &&
+		    !obmm_switch_state_transitional(READ_ONCE(reg->switch_state))) {
+			ret = obmm_region_flush_range(reg, region_pgoff << PAGE_SHIFT,
+						      npages << PAGE_SHIFT,
+						      OBMM_SHM_CACHE_WB_INVAL);
+			if (ret)
+				pr_err("vma close: cache flush failed: %d\n", ret);
+		}
+	} else {
+		vma_close_managed(reg, vma);
 	}
 
-	if (atomic_dec_and_test(&reg->mmap_count))
-		reg->mmap_mode = OBMM_MMAP_INIT;
+	if (atomic_dec_and_test(&reg->mmap_count)) {
+		WRITE_ONCE(reg->mmap_mode, OBMM_MMAP_INIT);
+		/* promised-cap shrink evaluation point (paired with fops_release) */
+		obmm_promised_cap_shrink_maybe(reg);
+	}
 
 	mutex_unlock(&reg->state_mutex);
 }
@@ -85,7 +182,7 @@ static bool validate_update_info(const struct obmm_region *region,
 				 bool cacheable)
 {
 	if (!cacheable) {
-		pr_err("Ownership operation is not applicable to o-sync mmap %d.\n",
+		pr_err("Ownership update is not supported on an O_SYNC fd (region %d).\n",
 		       region->regionid);
 		return false;
 	}
@@ -111,96 +208,274 @@ static bool validate_update_info(const struct obmm_region *region,
 	return true;
 }
 
-static int obmm_vma_mprotect(struct vm_area_struct *vma __always_unused,
-			     unsigned long start __always_unused, unsigned long end __always_unused,
+static int obmm_vma_mprotect(struct vm_area_struct *vma,
+			     unsigned long start, unsigned long end,
 			     unsigned long newflags __always_unused)
 {
+	struct obmm_region *reg = vma->vm_file->private_data;
+
+	/* Kernel-managed mode pairs a permission change with cache maintenance
+	 * through OBMM_SHMDEV_UPDATE_RANGE; userspace-coherence mode has neither
+	 * counters nor kernel-side cache work to pair, so mprotect is a plain
+	 * protection change. Regions with mmap_granu == OBMM_MMAP_GRANU_PMD
+	 * require PMD-aligned ranges: a partial range would split the PMD leaf
+	 * into PTEs, giving up the PMD-granular mapping, and
+	 * obmm_vma_may_split() refuses an unaligned split anyway.
+	 */
+	if (obmm_usp_cc_available()) {
+		if (reg->mmap_granu == OBMM_MMAP_GRANU_PMD &&
+		    (!IS_ALIGNED(start, PMD_SIZE) || !IS_ALIGNED(end, PMD_SIZE))) {
+			pr_err("mprotect on PMD-granularity mapping must be PMD-aligned: start=%#lx end=%#lx\n",
+			       start, end);
+			return -EINVAL;
+		}
+		return 0;
+	}
+
 	pr_warn("mprotect not supported\n");
 	return -EOPNOTSUPP;
 }
 
-static vm_fault_t obmm_vma_fault(struct vm_fault *vmf __always_unused)
+static bool obmm_vma_pmd_host(const struct vm_area_struct *vma)
 {
-	pr_warn("Unexpected fault\n");
-	return VM_FAULT_SIGBUS;
+	return vma->vm_end - vma->vm_start >= PMD_SIZE &&
+	       IS_ALIGNED(vma->vm_start, PMD_SIZE) &&
+	       IS_ALIGNED(vma->vm_end, PMD_SIZE);
 }
 
-/*
- * Walk the page table for @addr and extract the PFN.
- * Handles both PTE entries and PMD leaf (huge page) entries.
- * Caller must hold mmap_read_lock (or mmap_write_lock) so that the page
- * table entries cannot be torn or freed concurrently.
+/* Which backend a gap-scoped mmap (OBMM_MMAP_FLAG_SWITCH_OLD/NEW) targets. */
+enum obmm_switch_map_target {
+	OBMM_SWITCH_MAP_NONE = 0,
+	OBMM_SWITCH_MAP_OLD,	/* the detached switch_old backend */
+	OBMM_SWITCH_MAP_NEW,	/* the attached incoming backend */
+};
+
+/* vm_private_data packs the gap generation that scoped the VMA (upper 32
+ * bits) with the vm_flags snapshot update_range stashes for rollback (lower
+ * 32 -- every vm_flags bit an OBMM VMA can carry sits below bit 32, and a
+ * stray high bit would only cost the tag: the masked restore ignores it).
  */
-static int obmm_lookup_pfn(struct mm_struct *mm, unsigned long addr,
-			   unsigned long *pfn)
+#define OBMM_VMA_STASH_MASK	((uintptr_t)U32_MAX)
+
+static void *obmm_vma_gap_tag(u32 gen)
 {
-	pgd_t *pgd;
-	p4d_t *p4d;
-	pud_t *pud;
-	pmd_t *pmd;
-	pte_t *ptep;
-	spinlock_t *ptl;
+	return (void *)((uintptr_t)gen << 32);
+}
 
-	pgd = pgd_offset(mm, addr);
-	if (pgd_none(*pgd) || unlikely(pgd_bad(*pgd)))
-		return -EINVAL;
+static u32 obmm_vma_gap_gen(const struct vm_area_struct *vma)
+{
+	return (u32)((uintptr_t)vma->vm_private_data >> 32);
+}
 
-	p4d = p4d_offset(pgd, addr);
-	if (p4d_none(*p4d) || unlikely(p4d_bad(*p4d)))
-		return -EINVAL;
+/* Fault gate of the three mapping kinds; @target names the gap-scoped ones.
+ * switch_lock(read) is held across the pfn derivation and the install, so a
+ * swap cannot move the backend being served.
+ */
+static vm_fault_t obmm_vma_fault_target(struct vm_fault *vmf,
+					enum obmm_switch_map_target target)
+{
+	struct obmm_region *reg = vmf->vma->vm_file->private_data;
+	struct obmm_backend *be;
+	enum obmm_switch_state state;
+	vm_fault_t fret;
+	bool is_pmd, scoped, nc;
+	int lock_ret;	/* int, never vm_fault_t */
 
-	pud = pud_offset(p4d, addr);
-	if (pud_none(*pud) || unlikely(pud_bad(*pud)))
-		return -EINVAL;
+	if (!try_get_obmm_region(reg))		/* fault-gate UAF pin */
+		return VM_FAULT_SIGBUS;
 
-	pmd = pmd_offset(pud, addr);
-
-	/* PMD leaf (huge page): extract PFN directly */
-	if (pmd_leaf(*pmd)) {
-		if (!pmd_present(*pmd))
-			return -EINVAL;
-		*pfn = pmd_pfn(*pmd) + ((addr & ~PMD_MASK) >> PAGE_SHIFT);
-		return 0;
+	/* A user fault may arrive under the per-VMA lock, where the gap wait
+	 * would double-unlock an unheld rwsem. Drop it and let the arch path
+	 * re-dispatch under the mmap lock.
+	 */
+	if (vmf->flags & FAULT_FLAG_VMA_LOCK) {
+		vma_end_read(vmf->vma);
+		put_obmm_region(reg);
+		return VM_FAULT_RETRY;
 	}
 
-	if (pmd_none(*pmd) || unlikely(pmd_bad(*pmd)))
-		return -EINVAL;
+	/* switch_lock is write-held during a swap: SIGKILL then makes
+	 * down_read_killable return nonzero -> SIGBUS, no PTE installed.
+	 */
+	lock_ret = down_read_killable(&reg->switch_lock);
+	if (lock_ret) {
+		put_obmm_region(reg);
+		return VM_FAULT_SIGBUS;
+	}
+	for (;;) {
+		state = READ_ONCE(reg->switch_state);
+		/* Scoped serve only in the gap that authorized this VMA: a
+		 * retained OLD/NEW VMA from an earlier gap sleeps the gap out
+		 * like a plain mapping and refaults onto the surviving backend
+		 * once it closes.
+		 */
+		scoped = target != OBMM_SWITCH_MAP_NONE &&
+			 state == OBMM_SWITCH_AWAIT_READY &&
+			 obmm_vma_gap_gen(vmf->vma) == reg->switch_generation;
+		if (!obmm_switch_state_transitional(state) || scoped)
+			break;
 
-	/* Regular PTE: follow_pte handles PTE-level lock and mapping */
-	if (follow_pte(mm, addr, &ptep, &ptl))
-		return -EINVAL;
-	*pfn = pte_pfn(ptep_get(ptep));
-	pte_unmap_unlock(ptep, ptl);
-	return 0;
+		if (vmf->flags & FAULT_FLAG_ALLOW_RETRY) {
+			/* Not scoped to the gap: sleep it out (no kernel-side
+			 * timeout, so an abandoned gap blocks faults killably).
+			 * Drop switch_lock and mmap_read_lock so mmap_write_lock
+			 * acquirers do not stall.
+			 */
+			up_read(&reg->switch_lock);
+			mmap_read_unlock(vmf->vma->vm_mm);
+			(void)wait_event_killable(reg->switch_wqh,
+					!region_switch_in_flight(reg));
+			put_obmm_region(reg);
+			/* Normal wake and SIGKILL both return RETRY after the
+			 * unlock above; SIGBUS would make the arch fault path
+			 * unlock twice.
+			 */
+			return VM_FAULT_RETRY;
+		}
+
+		/* In-kernel fault callers that pass no FAULT_FLAG_ALLOW_RETRY
+		 * (fixup_user_fault with unlocked == NULL, e.g. futex PI)
+		 * neither tolerate a dropped mmap lock nor VM_FAULT_RETRY:
+		 * sleep the gap out under their lock and serve the fault
+		 * once a terminal state lands.
+		 */
+		up_read(&reg->switch_lock);
+		(void)wait_event_killable(reg->switch_wqh,
+				!region_switch_in_flight(reg));
+		lock_ret = down_read_killable(&reg->switch_lock);
+		if (lock_ret) {	/* fatal signal: no PTE installed */
+			put_obmm_region(reg);
+			return VM_FAULT_SIGBUS;
+		}
+	}
+
+	/* Cacheable mappings freeze mmap_granu as the ownership layout and
+	 * UPDATE_RANGE contract; a PMD leaf additionally needs a PMD-congruent
+	 * VMA, so the value can only be observed by a VMA that can hold the
+	 * whole leaf -- a raced publication can shrink leaves to PTEs, never
+	 * overhang one past vm_end. An NC mapping runs no ownership or flush
+	 * bookkeeping, so it is not bound by the frozen value.
+	 */
+	nc = READ_ONCE(reg->mmap_mode) == OBMM_MMAP_OSYNC;
+	is_pmd = (nc || READ_ONCE(reg->mmap_granu) == OBMM_MMAP_GRANU_PMD) &&
+		 obmm_vma_pmd_host(vmf->vma) &&
+		 pmd_none(pmdp_get_lockless(vmf->pmd));
+
+	if (state == OBMM_SWITCH_STRANDED)
+		be = NULL;	/* terminal dead: never install */
+	else if (scoped && target == OBMM_SWITCH_MAP_OLD)
+		be = reg->switch_old;	/* the detached side of the gap */
+	else
+		be = rcu_dereference_protected(reg->backend,
+					       lockdep_is_held(&reg->switch_lock));
+
+	if (!be || !be->ops->fault) {	/* STRANDED or a non-mmappable backend */
+		pr_debug_ratelimited("fault: mem_id=%d has no usable backend (state=%d), SIGBUS\n",
+				     reg->regionid, state);
+		up_read(&reg->switch_lock);
+		put_obmm_region(reg);
+		return VM_FAULT_SIGBUS;
+	}
+
+	if (scoped) {
+		/* Sticky until the finisher's terminal transition: every serve of
+		 * a gap mapping can leave dirty lines only that gap's terminal
+		 * flush will carry, so mark here, not at mmap -- a mapping that
+		 * never faults cannot own any.
+		 */
+		if (target == OBMM_SWITCH_MAP_OLD)
+			reg->switch_old_mapped = true;
+		else
+			reg->switch_new_mapped = true;
+	}
+
+	fret = be->ops->fault(be, vmf, is_pmd);
+	up_read(&reg->switch_lock);
+	put_obmm_region(reg);
+	return fret;
 }
 
-/* Custom access handler for ptrace/GDB on PFNMAP VMAs */
+static vm_fault_t obmm_vma_fault(struct vm_fault *vmf)
+{
+	return obmm_vma_fault_target(vmf, OBMM_SWITCH_MAP_NONE);
+}
+
+static vm_fault_t obmm_vma_fault_old(struct vm_fault *vmf)
+{
+	return obmm_vma_fault_target(vmf, OBMM_SWITCH_MAP_OLD);
+}
+
+static vm_fault_t obmm_vma_fault_new(struct vm_fault *vmf)
+{
+	return obmm_vma_fault_target(vmf, OBMM_SWITCH_MAP_NEW);
+}
+
+/* Custom access handler for ptrace/GDB on PFNMAP VMAs, under state_mutex:
+ * the mmap_read_lock -> state_mutex order matches update_range, so there is
+ * no inversion. Transitional -EAGAIN, STRANDED -ENOTRECOVERABLE, a PA outside the
+ * backend's ranges -EINVAL.
+ */
 static int obmm_vma_access(struct vm_area_struct *vma, unsigned long addr,
 			   void *buf, int len, int write)
 {
 	struct obmm_region *reg = vma->vm_file->private_data;
+	struct obmm_backend *be;
+	struct obmm_ext_addr ext = { };
 	unsigned long pfn, prot;
 	void *kaddr;
 	bool is_vmap;
 	int offset = offset_in_page(addr);
-	int ret = -EINVAL;
-
-	pr_debug("addr=%#lx len=%d write=%d region=%d type=%s\n",
-		 addr, len, write, reg->regionid,
-		 reg->type == OBMM_EXPORT_REGION ? "export" : "import");
+	enum obmm_switch_state state;
+	int ret;
 
 	if (!(vma->vm_flags & (VM_IO | VM_PFNMAP)))
 		return -EINVAL;
-
 	/* Check permission from vm_flags */
 	if (!(vma->vm_flags & (VM_READ | VM_WRITE)))
 		return -EINVAL;
 	if (write && !(vma->vm_flags & VM_WRITE))
 		return -EINVAL;
 
-	/* Get PFN from page table walk */
-	if (obmm_lookup_pfn(vma->vm_mm, addr, &pfn))
-		return -EINVAL;
+	mutex_lock(&reg->state_mutex);
+	state = READ_ONCE(reg->switch_state);
+	ret = obmm_switch_state_gate_err(state);
+	if (ret) {
+		pr_debug_ratelimited("access: mem_id=%d blocked by switch (state=%d), ret=%pe\n",
+				     reg->regionid, state, ERR_PTR(ret));
+		goto out_unlock;
+	}
+
+	be = rcu_dereference_protected(reg->backend,
+			       lockdep_is_held(&reg->state_mutex));
+	if (!be) {
+		pr_debug_ratelimited("access: mem_id=%d has no backend, ret=%pe\n",
+				     reg->regionid, ERR_PTR(-EINVAL));
+		ret = -EINVAL;
+		goto out_unlock;
+	}
+
+	pr_debug("addr=%#lx len=%d write=%d region=%d backend_type=%d\n",
+		 addr, len, write, reg->regionid, be->type);
+
+	/* the page may not be populated yet: ask the backend for the PA */
+	ext.offset = (vma->vm_pgoff << PAGE_SHIFT) + (addr - vma->vm_start);
+	ret = be->ops->query(be, &ext);
+	if (ret) {
+		pr_debug_ratelimited("access: mem_id=%d offset=%#llx query failed, ret=%pe\n",
+				     reg->regionid, ext.offset, ERR_PTR(ret));
+		ret = -EINVAL;		/* keep the ptrace ABI; the cause is logged */
+		goto out_unlock;
+	}
+	pfn = ext.pa >> PAGE_SHIFT;
+
+	/* covers_pa's @out is nullable; range match precedes the channel */
+	if (!be->ops->covers_pa(be, pfn << PAGE_SHIFT, PAGE_SIZE, NULL)) {
+		pr_debug_ratelimited("access: mem_id=%d pa=%#lx not covered by the backend, ret=%pe\n",
+				     reg->regionid, pfn << PAGE_SHIFT,
+				     ERR_PTR(-EINVAL));
+		ret = -EINVAL;
+		goto out_unlock;
+	}
 
 	/* Derive prot from vma->vm_page_prot, adjust for kernel access */
 	prot = pgprot_val(vma->vm_page_prot);
@@ -210,32 +485,43 @@ static int obmm_vma_access(struct vm_area_struct *vma, unsigned long addr,
 	/* Map one page */
 	len = min(len, (int)(PAGE_SIZE - offset));
 
-	if (reg->type == OBMM_EXPORT_REGION) {
-		struct page *page;
-
-		if (!pfn_valid(pfn))
-			return -EINVAL;
-		page = pfn_to_page(pfn);
-		kaddr = vmap(&page, 1, VM_MAP, __pgprot(prot));
-		is_vmap = true;
-	} else {
+	/* import backends carry remote PAs; export ones carry struct pages */
+	if (be->type == OBMM_BACKEND_IMPORT) {
 		resource_size_t phys_addr = (resource_size_t)pfn << PAGE_SHIFT;
 
 		kaddr = (__force void *)ioremap_prot(phys_addr, PAGE_SIZE, prot);
 		is_vmap = false;
+	} else {
+		struct page *page;
+
+		if (!pfn_valid(pfn)) {
+			ret = -EINVAL;
+			goto out_unlock;
+		}
+		page = pfn_to_page(pfn);
+		kaddr = vmap(&page, 1, VM_MAP, __pgprot(prot));
+		is_vmap = true;
 	}
-	if (!kaddr)
-		return -ENOMEM;
+	if (!kaddr) {
+		ret = -ENOMEM;
+		goto out_unlock;
+	}
 
 	if (write)
 		ret = copy_mc_to_kernel(kaddr + offset, buf, len) ? -EFAULT : len;
 	else
 		ret = copy_mc_to_kernel(buf, kaddr + offset, len) ? -EFAULT : len;
 
+	mutex_unlock(&reg->state_mutex);
+
 	if (is_vmap)
 		vunmap(kaddr);
 	else
 		iounmap((__force void __iomem *)kaddr);
+	return ret;
+
+out_unlock:
+	mutex_unlock(&reg->state_mutex);
 	return ret;
 }
 
@@ -249,28 +535,44 @@ static unsigned long obmm_pagesize(struct vm_area_struct *vma)
 	struct file *filp = vma->vm_file;
 	struct obmm_region *reg = (struct obmm_region *)filp->private_data;
 
-	if (reg->mmap_granu == OBMM_MMAP_GRANU_PMD)
+	if (READ_ONCE(reg->mmap_granu) == OBMM_MMAP_GRANU_PMD)
 		return PMD_SIZE;
 	else
 		return PAGE_SIZE;
 }
 
-static const struct vm_operations_struct obmm_vm_ops = {
-	.open = obmm_vma_open,
-	.close = obmm_vma_close,
-	.may_split = obmm_vma_may_split,
-	.mremap = obmm_vma_mremap,
-	.mprotect = obmm_vma_mprotect,
-	.fault = obmm_vma_fault,
-	.access = obmm_vma_access,
-	.name = obmm_vma_name,
-	.pagesize = obmm_pagesize,
-};
+/* The fault kind is the mapping's gap target, carried by the vm_ops identity:
+ * a plain VMA sleeps out a gap, SWITCH_OLD/NEW serve the named backend.
+ */
+#define OBMM_VM_OPS(fault_fn)						\
+	{								\
+		.open		= obmm_vma_open,			\
+		.close		= obmm_vma_close,			\
+		.may_split	= obmm_vma_may_split,			\
+		.mremap		= obmm_vma_mremap,			\
+		.mprotect	= obmm_vma_mprotect,			\
+		.fault		= fault_fn,				\
+		.access		= obmm_vma_access,			\
+		.name		= obmm_vma_name,			\
+		.pagesize	= obmm_pagesize,			\
+	}
+
+static const struct vm_operations_struct obmm_vm_ops = OBMM_VM_OPS(obmm_vma_fault);
+static const struct vm_operations_struct obmm_vm_ops_old = OBMM_VM_OPS(obmm_vma_fault_old);
+static const struct vm_operations_struct obmm_vm_ops_new = OBMM_VM_OPS(obmm_vma_fault_new);
+
+static bool obmm_vma_is_region(const struct vm_area_struct *vma)
+{
+	return vma->vm_ops == &obmm_vm_ops ||
+	       vma->vm_ops == &obmm_vm_ops_old ||
+	       vma->vm_ops == &obmm_vm_ops_new;
+}
 
 static int obmm_shm_fops_open(struct inode *inode, struct file *file)
 {
 	struct obmm_region *reg;
 	bool cacheable;
+	int ret = 0;
 
 	reg = container_of(inode->i_cdev, struct obmm_region, cdevice);
 	file->private_data = reg;
@@ -278,25 +580,66 @@ static int obmm_shm_fops_open(struct inode *inode, struct file *file)
 	pr_debug("obmm_shmdev open: mem_id=%d pid=%d f_mode=%#x f_flags=%#x\n", reg->regionid,
 		 current->pid, file->f_mode, file->f_flags);
 
-	cacheable = !(file->f_flags & O_SYNC);
-	if (cacheable && !(reg->mem_cap & OBMM_MEM_ALLOW_CACHEABLE_MMAP)) {
-		pr_err("Noncacheable region %d cannot be mmaped with cachable mode.\n",
-		       reg->regionid);
-		return -EPERM;
-	}
-	if (!cacheable && !(reg->mem_cap & OBMM_MEM_ALLOW_NONCACHEABLE_MMAP)) {
-		pr_err("Cacheable region %d cannot be mmaped with noncachable mode.\n",
-		       reg->regionid);
-		return -EPERM;
-	}
 	if (try_get_obmm_region(reg) == NULL) {
 		pr_err("obmm_shmdev open: The device is in creation or destruction process. Open failed.\n");
 		return -EAGAIN;
 	}
+	if (READ_ONCE(reg->switch_state) == OBMM_SWITCH_STRANDED) {
+		put_obmm_region(reg);
+		return -ENOTRECOVERABLE;
+	}
+
+	/* Cacheability check against promised_cap; fd_count is taken under the
+	 * same state_mutex, closing the shrink-vs-open TOCTOU.
+	 */
+	cacheable = !(file->f_flags & O_SYNC);
+	mutex_lock(&reg->state_mutex);
+	if (READ_ONCE(reg->switch_state) == OBMM_SWITCH_STRANDED) {
+		ret = -ENOTRECOVERABLE;
+		goto err_mutex_unlock;
+	}
+	if (cacheable && !(reg->promised_cap & OBMM_MEM_ALLOW_CACHEABLE_MMAP)) {
+		pr_err("Noncacheable region %d cannot be mmaped with cachable mode.\n",
+		       reg->regionid);
+		ret = -EPERM;
+		goto err_mutex_unlock;
+	}
+	if (!cacheable && !(reg->promised_cap & OBMM_MEM_ALLOW_NONCACHEABLE_MMAP)) {
+		pr_err("Cacheable region %d cannot be mmaped with noncachable mode.\n",
+		       reg->regionid);
+		ret = -EPERM;
+		goto err_mutex_unlock;
+	}
+	/* Cache the file's address_space and pin its inode so a switch can
+	 * unmap_mapping_range() it (the zap walks i_mmap); the ref keeps it
+	 * live until uninit_obmm_region. state_mutex serializes the first
+	 * cache against racing opens; after try_get, before fd_count.
+	 */
+	if (!reg->i_mapping) {
+		reg->i_inode = igrab(inode);
+		if (reg->i_inode)
+			reg->i_mapping = inode->i_mapping;
+	} else if (reg->i_mapping != inode->i_mapping) {
+		/* A second inode means an alias device node whose i_mapping the
+		 * switch zaps never walk: refuse the open.
+		 */
+		pr_err("obmm_shmdev open: region %d already cached a different inode's mapping; switch zap will not cover this node\n",
+		       reg->regionid);
+		ret = -EPERM;
+		goto err_mutex_unlock;
+	}
+	atomic_inc(&reg->fd_count);
+
+	mutex_unlock(&reg->state_mutex);
 
 	pr_debug("obmm_shmdev open: mem_id=%d pid=%d completed.\n", reg->regionid, current->pid);
 
 	return 0;
+
+err_mutex_unlock:
+	mutex_unlock(&reg->state_mutex);
+	put_obmm_region(reg);
+	return ret;
 }
 
 static int obmm_shm_fops_flush(struct file *file __always_unused, fl_owner_t owner __always_unused)
@@ -309,25 +652,18 @@ static int obmm_shm_fops_release(struct inode *inode __always_unused, struct fil
 	struct obmm_region *reg = (struct obmm_region *)file->private_data;
 
 	pr_debug("obmm_shmdev release: mem_id=%d pid=%d\n", reg->regionid, current->pid);
+
+	mutex_lock(&reg->state_mutex);
+	atomic_dec(&reg->fd_count);
+	/* Shrink rule: with no fds or mappings left, the promise may shrink to
+	 * the attached backend's capability (see vma_close).
+	 */
+	obmm_promised_cap_shrink_maybe(reg);
+	mutex_unlock(&reg->state_mutex);
+
 	put_obmm_region(reg);
 
 	return 0;
-}
-
-static int map_obmm_region(struct vm_area_struct *vma, struct obmm_region *reg,
-			   enum obmm_mmap_granu mmap_granu)
-{
-	struct obmm_export_region *e_reg;
-	struct obmm_import_region *i_reg;
-
-	pr_debug("mmap region %d: size=%#llx\n", reg->regionid, reg->mem_size);
-	if (reg->type == OBMM_IMPORT_REGION) {
-		i_reg = container_of(reg, struct obmm_import_region, region);
-		return map_import_region(vma, i_reg, mmap_granu);
-	}
-
-	e_reg = container_of(reg, struct obmm_export_region, region);
-	return map_export_region(vma, e_reg, mmap_granu);
 }
 
 /* Return page table protection bits.
@@ -350,11 +686,13 @@ static pgprot_t mem_state_to_pgprot(unsigned long mem_state)
 		pgprot = PAGE_NONE;
 	}
 
-	/* modify cacheability attribute if necessary */
+	/* mmap can pass NORMAL, NORMAL_NC, or CACHE_RESV for PROT_NONE
+	 * (PAGE_NONE); DEVICE never reaches here because mmap does not
+	 * produce it and validate_state() rejects it. Only NORMAL_NC needs
+	 * write-combine.
+	 */
 	if ((mem_state & OBMM_SHM_MEM_CACHE_MASK) == OBMM_SHM_MEM_NORMAL_NC)
 		pgprot = pgprot_writecombine(pgprot);
-	else if ((mem_state & OBMM_SHM_MEM_CACHE_MASK) == OBMM_SHM_MEM_DEVICE)
-		pgprot = pgprot_noncached(pgprot);
 
 	return pgprot;
 }
@@ -396,13 +734,87 @@ static bool validate_perm(struct file *file, vm_flags_t vm_flags)
 	return true;
 }
 
+/* Validate a gap-scoped mmap. Caller holds state_mutex and passes
+ * switch_state: AWAIT_READY only; SWITCH_OLD needs keep-old-alive.
+ */
+static int obmm_validate_switch_gap_mmap(struct obmm_region *reg,
+					 enum obmm_switch_map_target target,
+					 enum obmm_switch_state sw_state)
+{
+	if (sw_state != OBMM_SWITCH_AWAIT_READY) {
+		pr_err("mmap region %d: SWITCH_OLD/NEW is only valid during a switch gap (state=%d)\n",
+		       reg->regionid, sw_state);
+		return -EINVAL;
+	}
+	if (target == OBMM_SWITCH_MAP_OLD && !reg->switch_keep_old_alive) {
+		pr_err("mmap region %d: SWITCH_OLD requires a keep-old-alive switch gap\n",
+		       reg->regionid);
+		return -EINVAL;
+	}
+	return 0;
+}
+
+/* Decode the mmap-offset flag grammar; @offset receives the data offset
+ * with all flag bits cleared. Gap rules: obmm_validate_switch_gap_mmap().
+ */
+static int obmm_mmap_parse_offset(struct obmm_region *reg,
+				  struct vm_area_struct *vma,
+				  unsigned long *offset,
+				  enum obmm_mmap_granu *mmap_granu,
+				  enum obmm_switch_map_target *switch_map)
+{
+	if (*offset & OBMM_MMAP_FLAG_HUGETLB_PMD) {
+		pr_debug("trying hugepage mmap\n");
+		*offset &= ~OBMM_MMAP_FLAG_HUGETLB_PMD;
+
+		if (!IS_ALIGNED(vma->vm_start, PMD_SIZE) ||
+		    !IS_ALIGNED(vma->vm_end, PMD_SIZE)) {
+			pr_err("PMD mmap vma not PMD-aligned: start=%#lx end=%#lx\n",
+			       vma->vm_start, vma->vm_end);
+			return -EINVAL;
+		}
+
+		if (!IS_ALIGNED(*offset, PMD_SIZE)) {
+			pr_err("PMD mmap offset not PMD-aligned: offset=%#lx\n", *offset);
+			return -EINVAL;
+		}
+
+		*mmap_granu = OBMM_MMAP_GRANU_PMD;
+	} else {
+		*mmap_granu = OBMM_MMAP_GRANU_PAGE;
+	}
+
+	if (*offset & OBMM_MMAP_FLAG_HUGETLB_PUD) {
+		pr_err("mmap region %d: PUD-granularity mapping is reserved, not supported yet\n",
+		       reg->regionid);
+		return -EOPNOTSUPP;
+	}
+	if (*offset & OBMM_MMAP_FLAG_SWITCH_OLD)
+		*switch_map = OBMM_SWITCH_MAP_OLD;
+	if (*offset & OBMM_MMAP_FLAG_SWITCH_NEW) {
+		if (*switch_map != OBMM_SWITCH_MAP_NONE) {
+			pr_err("mmap region %d: SWITCH_OLD and SWITCH_NEW are mutually exclusive\n",
+			       reg->regionid);
+			return -EINVAL;
+		}
+		*switch_map = OBMM_SWITCH_MAP_NEW;
+	}
+	*offset &= ~(OBMM_MMAP_FLAG_SWITCH_OLD | OBMM_MMAP_FLAG_SWITCH_NEW);
+
+	return 0;
+}
+
 static int obmm_shm_fops_mmap(struct file *file, struct vm_area_struct *vma)
 {
 	struct obmm_region *reg = (struct obmm_region *)file->private_data;
+	struct obmm_backend *be;
 	unsigned long size, offset;
+	vm_flags_t set_flags;
 	uint8_t mem_state;
 	enum obmm_mmap_mode old_mmap_mode;
 	enum obmm_mmap_granu mmap_granu, init_mmap_granu;
+	enum obmm_switch_map_target switch_map = OBMM_SWITCH_MAP_NONE;
+	unsigned long done_npages;
 	uint8_t access;
 	int ret;
 	bool cacheable, o_sync;
@@ -429,45 +841,34 @@ static int obmm_shm_fops_mmap(struct file *file, struct vm_area_struct *vma)
 	size = vma->vm_end - vma->vm_start;
 	offset = vma->vm_pgoff << PAGE_SHIFT;
 
-	if (offset & OBMM_MMAP_FLAG_HUGETLB_PMD) {
-		pr_debug("trying hugepage mmap\n");
-		offset &= ~OBMM_MMAP_FLAG_HUGETLB_PMD;
-
-		if (!IS_ALIGNED(vma->vm_start, PMD_SIZE) ||
-		    !IS_ALIGNED(vma->vm_end, PMD_SIZE)) {
-			pr_err("PMD mmap vma not PMD-aligned: start=%#lx end=%#lx\n",
-			       vma->vm_start, vma->vm_end);
-			return -EINVAL;
-		}
-
-		if (!IS_ALIGNED(offset, PMD_SIZE)) {
-			pr_err("PMD mmap offset not PMD-aligned: offset=%#lx\n", offset);
-			return -EINVAL;
-		}
-
-		mmap_granu = OBMM_MMAP_GRANU_PMD;
-	} else {
-		mmap_granu = OBMM_MMAP_GRANU_PAGE;
-	}
-	init_mmap_granu = reg->mmap_granu;
-	if (reg->mmap_granu == OBMM_MMAP_GRANU_NONE) {
-		reg->mmap_granu = mmap_granu;
-	} else if (reg->mmap_granu != mmap_granu) {
-		pr_err("map with PAGE_SIZE and PMD_SIZE granu should not be mixed on the same region\n");
-		ret = -EPERM;
-		goto err_reset_mmap_granu;
-	}
+	ret = obmm_mmap_parse_offset(reg, vma, &offset, &mmap_granu, &switch_map);
+	if (ret)
+		return ret;
 
 	vma->vm_pgoff = offset >> PAGE_SHIFT;
 
 	if (offset >= reg->mem_size || size > reg->mem_size - offset) {
 		pr_err("mmap region %d: offset:%#lx, size:%#lx over region size: %#llx",
 		       reg->regionid, offset, size, reg->mem_size);
-		ret = -EINVAL;
-		goto err_reset_mmap_granu;
+		return -EINVAL;
 	}
 
-	vm_flags_set(vma, VM_DONTCOPY | VM_DONTEXPAND | VM_LOCKED | VM_PFNMAP);
+	/* VM_IO | VM_DONTDUMP mirror remap_pfn_range(); PTEs arrive on fault.
+	 * Only MAP_SHARED is supported: keep VM_SHARED even though the kernel
+	 * clears it for a shared mapping of a read-only file, otherwise a
+	 * later UPDATE_RANGE write grant would turn this PFNMAP VMA into a
+	 * COW mapping and trip vmf_insert_pfn's BUG_ON.
+	 */
+	set_flags = VM_DONTEXPAND | VM_LOCKED | VM_PFNMAP |
+		    VM_IO | VM_DONTDUMP | VM_SHARED;
+	/* VM_DONTCOPY protects the ownership counters, which are seeded in
+	 * mmap only: a forked child's vma_close would drop counters it never
+	 * added. userspace-coherence mode has no counters, and its static
+	 * cacheable PTEs are inherited verbatim by fork.
+	 */
+	if (!obmm_usp_cc_available())
+		set_flags |= VM_DONTCOPY;
+	vm_flags_set(vma, set_flags);
 	cacheable = !o_sync;
 	mem_state = vm_flags_to_mem_state(vma->vm_flags, cacheable);
 	pr_debug("VMA init mem_state: vma_flags=%#lx, cacheable=%d, mem_state=%#x\n",
@@ -477,7 +878,27 @@ static int obmm_shm_fops_mmap(struct file *file, struct vm_area_struct *vma)
 	vma->vm_page_prot = mem_state_to_pgprot(mem_state);
 
 	mutex_lock(&reg->state_mutex);
+	if (READ_ONCE(reg->switch_state) == OBMM_SWITCH_STRANDED) {
+		ret = -ENOTRECOVERABLE;
+		goto err_rollback_unlock;
+	}
 	old_mmap_mode = reg->mmap_mode;
+
+	/* Freeze the granularity here, under state_mutex: concurrent first
+	 * mmaps hold only their own mmap_write_lock, so an unfrozen check-then-
+	 * set here would let two of them through the mixing gate. Readers stay
+	 * lockless (fault path, obmm_pagesize) and are bounded by the fault
+	 * gate's VMA congruence check. A failed mmap unfreezes what it froze;
+	 * init_ownership_info below needs the value set.
+	 */
+	init_mmap_granu = READ_ONCE(reg->mmap_granu);
+	if (init_mmap_granu == OBMM_MMAP_GRANU_NONE) {
+		WRITE_ONCE(reg->mmap_granu, mmap_granu);
+	} else if (init_mmap_granu != mmap_granu) {
+		pr_err("map with PAGE_SIZE and PMD_SIZE granu should not be mixed on the same region\n");
+		ret = -EPERM;
+		goto err_mutex_unlock;
+	}
 
 	if ((o_sync && reg->mmap_mode == OBMM_MMAP_NORMAL) ||
 	    (!o_sync && reg->mmap_mode == OBMM_MMAP_OSYNC)) {
@@ -485,73 +906,114 @@ static int obmm_shm_fops_mmap(struct file *file, struct vm_area_struct *vma)
 		ret = -EPERM;
 		goto err_mutex_unlock;
 	}
-	if (reg->mmap_mode == OBMM_MMAP_INIT)
-		reg->mmap_mode = o_sync ? OBMM_MMAP_OSYNC : OBMM_MMAP_NORMAL;
 
-	/* cc mmap */
-	if (reg->mmap_mode == OBMM_MMAP_NORMAL) {
-		ret = init_ownership_info(reg);
+	/* Mode-select capability check at every INIT->mode selection, including
+	 * after a keep-old-alive abort restored a weaker backend (STRANDED: none).
+	 */
+	be = rcu_dereference_protected(reg->backend,
+			       lockdep_is_held(&reg->state_mutex));
+	if (old_mmap_mode == OBMM_MMAP_INIT && be &&
+	    !obmm_mmap_cap_check(be->mem_cap,
+				 reg->switch_old ? reg->switch_old->mem_cap : 0,
+				 reg->switch_old != NULL, o_sync)) {
+		pr_err("mmap region %d: backend capability cannot serve the selected mode\n",
+		       reg->regionid);
+		ret = -EPERM;
+		goto err_mutex_unlock;
+	}
+	if (reg->mmap_mode == OBMM_MMAP_INIT)
+		WRITE_ONCE(reg->mmap_mode,
+			   o_sync ? OBMM_MMAP_OSYNC : OBMM_MMAP_NORMAL);
+
+	if (switch_map != OBMM_SWITCH_MAP_NONE) {
+		ret = obmm_validate_switch_gap_mmap(reg, switch_map,
+						    READ_ONCE(reg->switch_state));
 		if (ret)
 			goto reset_cur_osync;
+	}
 
-		ret = map_obmm_region(vma, reg, mmap_granu);
-		if (ret) {
-			pr_err("Failed to mmap region %d. ret=%pe\n", reg->regionid, ERR_PTR(ret));
-			goto reset_cur_osync;
-		}
+	if (reg->mmap_mode == OBMM_MMAP_NORMAL) {
+		if (!obmm_usp_cc_available()) {
+			ret = init_ownership_info(reg);
+			if (ret)
+				goto reset_cur_osync;
 
-		access = vm_flags_to_access(vma->vm_flags);
-		update_vma_perm_count(reg, vma->vm_pgoff, size >> PAGE_SHIFT,
-				      OBMM_SHM_MEM_NO_ACCESS, access);
-	} else {
-		/* cc-region with nc-mmap(o-sync) */
-		ret = map_obmm_region(vma, reg, mmap_granu);
-		if (ret) {
-			pr_err("Failed to mmap region %d. ret=%pe\n", reg->regionid, ERR_PTR(ret));
-			goto reset_cur_osync;
+			access = vm_flags_to_access(vma->vm_flags);
+			ret = update_vma_perm_count(reg, vma->vm_pgoff, size >> PAGE_SHIFT,
+						    OBMM_SHM_MEM_NO_ACCESS, access, NULL,
+						    &done_npages);
+			if (ret) {
+				pr_err("mmap region %d: failed to update ownership counters. ret=%pe\n",
+				       reg->regionid, ERR_PTR(ret));
+				/* undo only the prefix of pages that was committed */
+				update_vma_perm_count(reg, vma->vm_pgoff, done_npages,
+						      access, OBMM_SHM_MEM_NO_ACCESS, NULL, NULL);
+				goto reset_cur_osync;
+			}
 		}
 	}
+
 	atomic_inc(&reg->mmap_count);
+	/* Tag the VMA with the authorizing gap generation; the fault gate
+	 * serves a gap-scoped VMA only while that generation is current.
+	 */
+	vma->vm_private_data = obmm_vma_gap_tag(reg->switch_generation);
 	mutex_unlock(&reg->state_mutex);
 
-	vma->vm_ops = &obmm_vm_ops;
+	vma->vm_ops = switch_map == OBMM_SWITCH_MAP_OLD ? &obmm_vm_ops_old :
+		      switch_map == OBMM_SWITCH_MAP_NEW ? &obmm_vm_ops_new :
+		      &obmm_vm_ops;
 
-	pr_debug("obmm_shmdev mmap: mem_id=%d pid=%d vma=[%#lx, %#lx] mapped: mem_state=%#x.\n",
+	pr_debug("obmm_shmdev mmap: mem_id=%d pid=%d vma=[%#lx, %#lx] mapped: mem_state=%#x, PTEs on fault.\n",
 		 reg->regionid, current->pid, vma->vm_start, vma->vm_end, mem_state);
 
 	return 0;
 
 reset_cur_osync:
-	if (old_mmap_mode == OBMM_MMAP_INIT)
-		reg->mmap_mode = OBMM_MMAP_INIT;
+	WRITE_ONCE(reg->mmap_mode, old_mmap_mode);
 err_mutex_unlock:
+	/* Unfreeze while state_mutex is still held: past the unlock a
+	 * concurrent mmap can adopt the frozen value, and this late reset
+	 * would clobber a live region's granularity (init was NONE then).
+	 */
+	if (init_mmap_granu == OBMM_MMAP_GRANU_NONE)
+		WRITE_ONCE(reg->mmap_granu, OBMM_MMAP_GRANU_NONE);
 	mutex_unlock(&reg->state_mutex);
-err_reset_mmap_granu:
-	reg->mmap_granu = init_mmap_granu;
+	return ret;
+
+err_rollback_unlock:
+	mutex_unlock(&reg->state_mutex);
 	return ret;
 }
 
 static bool validate_state(uint8_t mem_state)
 {
+	uint8_t cache_bits, access;
+
 	if (mem_state & ~(OBMM_SHM_MEM_CACHE_MASK | OBMM_SHM_MEM_ACCESS_MASK)) {
-		pr_err("Invalid mem_state: %#x", mem_state);
+		pr_err("Invalid mem_state: %#x\n", mem_state);
 		return false;
 	}
 
-	if ((mem_state & OBMM_SHM_MEM_CACHE_MASK) == OBMM_SHM_MEM_CACHE_RESV) {
-		pr_err("Invalid mem_state: %#x -- reserved cacheability", mem_state);
+	cache_bits = mem_state & OBMM_SHM_MEM_CACHE_MASK;
+	access = mem_state & OBMM_SHM_MEM_ACCESS_MASK;
+
+	/* UPDATE_RANGE only supports cacheable mappings: NORMAL, plus
+	 * NORMAL_NC for the PROT_NONE encoding libobmm uses. DEVICE was
+	 * never produced by mmap and must not be accepted from the raw
+	 * ioctl.
+	 */
+	if (cache_bits == OBMM_SHM_MEM_CACHE_RESV ||
+	    cache_bits == OBMM_SHM_MEM_DEVICE) {
+		pr_err("Invalid mem_state: %#x -- unsupported cacheability\n", mem_state);
 		return false;
 	}
 
-	if (((mem_state & OBMM_SHM_MEM_ACCESS_MASK) == OBMM_SHM_MEM_READEXEC) &&
-	    ((mem_state & OBMM_SHM_MEM_CACHE_MASK) == OBMM_SHM_MEM_DEVICE ||
-	     (mem_state & OBMM_SHM_MEM_CACHE_MASK) == OBMM_SHM_MEM_NORMAL_NC)) {
-		pr_err("NC memory cannot be executable\n");
-		return false;
-	}
-
-	if ((mem_state & OBMM_SHM_MEM_CACHE_MASK) == OBMM_SHM_MEM_NORMAL_NC &&
-	    (mem_state & OBMM_SHM_MEM_ACCESS_MASK) != OBMM_SHM_MEM_NO_ACCESS) {
+	/* Non-cacheable is only valid as PROT_NONE (no access). This also
+	 * rejects READEXEC, so NC memory can never be executable.
+	 */
+	if (cache_bits == OBMM_SHM_MEM_NORMAL_NC &&
+	    access != OBMM_SHM_MEM_NO_ACCESS) {
 		pr_err("Cannot set cacheable region to accessible but non-cacheable state\n");
 		return false;
 	}
@@ -649,22 +1111,19 @@ static bool validate_ownership_perm(struct file *file,
 				    const struct obmm_cmd_update_range *update_info)
 {
 	uint8_t access_param = update_info->mem_state & OBMM_SHM_MEM_ACCESS_MASK;
-	vm_flags_t tmp_vmflags = VM_NONE;
 
-	if (access_param == OBMM_SHM_MEM_READONLY)
-		tmp_vmflags |= VM_READ;
-	if (access_param == OBMM_SHM_MEM_READWRITE)
-		tmp_vmflags |= (VM_READ | VM_WRITE);
-	if (access_param == OBMM_SHM_MEM_READEXEC)
-		tmp_vmflags |= (VM_READ | VM_EXEC);
-	return validate_perm(file, tmp_vmflags);
+	return validate_perm(file, access_to_vm_flags(access_param));
 }
 
-/* Mask of vm_flags that ownership update is allowed to modify */
-#define OBMM_UPDATE_VM_FLAGS_MASK (VM_READ | VM_WRITE | VM_MAYREAD | VM_MAYWRITE)
+/* Mask of vm_flags that ownership update is allowed to modify. VM_EXEC is
+ * included so an access downgrade drops executable permission exactly like
+ * mprotect() would; READEXEC is the only request that sets it again.
+ */
+#define OBMM_UPDATE_VM_FLAGS_MASK \
+	(VM_READ | VM_WRITE | VM_MAYREAD | VM_MAYWRITE | VM_EXEC)
 
-static long obmm_shm_update_range(struct file *file,
-				  const struct obmm_cmd_update_range *update_info)
+static long update_range_managed(struct file *file,
+				 const struct obmm_cmd_update_range *update_info)
 {
 	struct obmm_region *reg = file->private_data;
 	struct mm_struct *mm = current->mm;
@@ -672,10 +1131,10 @@ static long obmm_shm_update_range(struct file *file,
 	uint8_t old_access, new_access;
 	vm_flags_t new_vm_flags, old_vm_flags;
 	unsigned long cursor, region_pgoff, npages, modified_end;
-	unsigned long region_offset, length;
-	uint8_t cache_ops, flush_op, old_mem_state, cache_bits;
+	unsigned long region_offset, length, done_npages;
+	uint8_t cache_ops, flush_op, old_mem_state, rollback_ops;
 	bool cacheable;
-	int ret;
+	int ret, rollback_ret = 0;
 
 	VMA_ITERATOR(vmi, mm, update_info->start);
 
@@ -693,12 +1152,36 @@ static long obmm_shm_update_range(struct file *file,
 	    !obmm_is_valid_cache_ops(update_info->cache_ops))
 		return -EINVAL;
 
+	/* validate_state() has pinned mem_state down to one of: NORMAL with
+	 * any access, or NORMAL_NC | NO_ACCESS (libobmm's PROT_NONE). So the
+	 * access bits below are the only part this update can change.
+	 */
 	new_access = update_info->mem_state & OBMM_SHM_MEM_ACCESS_MASK;
 	new_vm_flags = access_to_vm_flags(new_access);
-	cache_bits = update_info->mem_state & OBMM_SHM_MEM_CACHE_MASK;
 
 	mmap_write_lock(mm);
 	mutex_lock(&reg->state_mutex);
+
+	/* A swap in progress makes the backend unstable for the split, flush
+	 * and PTE rewrite below; retry once the gap closes (STRANDED: none).
+	 */
+	ret = obmm_switch_state_gate_err(READ_ONCE(reg->switch_state));
+	if (ret)
+		goto err_state_gate;
+
+	/* UPDATE_RANGE only handles cacheable mappings. The ioctl fd's
+	 * O_SYNC need not be the fd the target VMAs were mapped with, so
+	 * check the region's mode as well: an O_SYNC-mapped region is
+	 * refused here. INIT passes so that an unmapped range ends up as
+	 * -EFAULT in the traversal below.
+	 */
+	if (reg->mmap_mode != OBMM_MMAP_INIT &&
+	    reg->mmap_mode != OBMM_MMAP_NORMAL) {
+		pr_err("update range: fd cacheability does not match mapped mode %d\n",
+		       reg->mmap_mode);
+		ret = -EPERM;
+		goto err_state_gate;
+	}
 
 	/*
 	 * Phase 1: Single traversal - split, update, and flush per VMA
@@ -707,7 +1190,7 @@ static long obmm_shm_update_range(struct file *file,
 	 * 1. Validate continuity and ownership
 	 * 2. Split VMA at range boundaries if needed
 	 * 3. Update ownership counters and vm_flags
-	 * 4. Execute cache flush for this VMA
+	 * 4. Revoke the PTE/TLB permissions, then run the cache flush
 	 *
 	 * Rollback tracks modified_end to know which VMAs need restoration.
 	 */
@@ -723,7 +1206,7 @@ static long obmm_shm_update_range(struct file *file,
 			goto rollback;
 		}
 		/* Check VMA belongs to this region */
-		if (vma->vm_ops != &obmm_vm_ops ||
+		if (!obmm_vma_is_region(vma) ||
 		    !vma->vm_file ||
 		    vma->vm_file->private_data != reg) {
 			pr_err("VMA does not belong to this region: vma=[%#lx, %#lx)\n",
@@ -751,6 +1234,17 @@ static long obmm_shm_update_range(struct file *file,
 			}
 		}
 
+		/* Executable access needs the VMA to be allowed to become
+		 * executable, exactly like mprotect(PROT_EXEC); the PTE rewrite
+		 * below installs exec protection from mem_state.
+		 */
+		if (new_access == OBMM_SHM_MEM_READEXEC &&
+		    !(vma->vm_flags & VM_MAYEXEC)) {
+			pr_err("update range: VMA is not allowed to be executable\n");
+			ret = -EPERM;
+			goto rollback;
+		}
+
 		/*
 		 * Mark this VMA as being modified BEFORE we modify it.
 		 * This ensures rollback includes this VMA even if subsequent
@@ -765,40 +1259,73 @@ static long obmm_shm_update_range(struct file *file,
 		length = npages << PAGE_SHIFT;
 
 		/*
-		 * Temporarily stash vm_flags in vm_private_data for rollback.
-		 * This is safe because OBMM VMAs don't use vm_private_data.
+		 * Stash vm_flags in vm_private_data's low bits for rollback;
+		 * the upper bits keep the gap-generation tag the fault gate
+		 * checks (switch_generation cannot move here: transitional gaps
+		 * are rejected above).
 		 */
-		vma->vm_private_data = (void *)(uintptr_t)vma->vm_flags;
+		vma->vm_private_data =
+			(void *)((uintptr_t)obmm_vma_gap_tag(reg->switch_generation) |
+				 (vma->vm_flags & OBMM_VMA_STASH_MASK));
 
-		cache_ops = update_vma_perm_count(reg, region_pgoff, npages,
-						  old_access, new_access);
+		ret = update_vma_perm_count(reg, region_pgoff, npages,
+					    old_access, new_access, &cache_ops,
+					    &done_npages);
+		if (ret) {
+			pr_err("Failed to update ownership counters: vma=[%#lx, %#lx) ret=%pe\n",
+			       vma->vm_start, vma->vm_end, ERR_PTR(ret));
+			/*
+			 * Undo the prefix of pages committed inside this VMA;
+			 * its vm_flags and page tables are not touched yet, so
+			 * shrink modified_end to exclude it from rollback.
+			 * VMAs before it were fully updated and are restored
+			 * symmetrically by the rollback below.
+			 */
+			if (done_npages) {
+				int undo_ret = update_vma_perm_count(reg, region_pgoff,
+								    done_npages, new_access,
+								    old_access, NULL, NULL);
+
+				if (undo_ret && !rollback_ret)
+					rollback_ret = undo_ret;
+			}
+			modified_end = vma->vm_start;
+			goto rollback;
+		}
 
 		vm_flags_clear(vma, OBMM_UPDATE_VM_FLAGS_MASK);
 		vm_flags_set(vma, new_vm_flags & OBMM_UPDATE_VM_FLAGS_MASK);
 		vma->vm_page_prot = mem_state_to_pgprot(update_info->mem_state);
 
-		/* Determine flush operation for this VMA */
+		/* Determine flush operation for this VMA. The mapping mode is
+		 * always NORMAL here: validate_update_info() rejects an O_SYNC
+		 * fd, the mode check rejects an OSYNC region, and an INIT region
+		 * has no VMA to walk.
+		 */
 		if (update_info->cache_ops != OBMM_SHM_CACHE_INFER)
 			flush_op = update_info->cache_ops;  /* User-specified */
-		else if (cache_ops != OBMM_SHM_CACHE_NONE &&
-			 reg->mmap_mode == OBMM_MMAP_NORMAL)
+		else if (cache_ops != OBMM_SHM_CACHE_NONE)
 			flush_op = cache_ops;  /* INFER: per-VMA precise result */
 		else
 			flush_op = OBMM_SHM_CACHE_NONE;
+
+		/* Revoke first: rewrite the PTE/PMD and invalidate the TLB
+		 * before the cache maintenance below, so a writer using a stale
+		 * TLB entry cannot dirty a line after its range was flushed.
+		 */
+		ret = update_vma_page_range(vma, update_info->mem_state);
+		if (ret) {
+			pr_err("Failed to update page tables: vma=[%#lx, %#lx) mem_state=%#x ret=%d\n",
+			       vma->vm_start, vma->vm_end, update_info->mem_state, ret);
+			goto rollback;
+		}
+		obmm_flush_tlb(mm);
 
 		/* Execute cache flush immediately for this VMA */
 		if (flush_op != OBMM_SHM_CACHE_NONE) {
 			ret = obmm_region_flush_range(reg, region_offset, length, flush_op);
 			if (ret)
 				goto rollback;
-		}
-
-		/* Update page tables for this VMA */
-		ret = update_vma_page_range(vma, update_info->mem_state);
-		if (ret) {
-			pr_err("Failed to update page tables: vma=[%#lx, %#lx) mem_state=%#x ret=%d\n",
-			       vma->vm_start, vma->vm_end, update_info->mem_state, ret);
-			goto rollback;
 		}
 
 		cursor = vma->vm_end;
@@ -812,11 +1339,14 @@ static long obmm_shm_update_range(struct file *file,
 		goto rollback;
 	}
 
-	obmm_flush_tlb(mm);
-
 	mutex_unlock(&reg->state_mutex);
 	mmap_write_unlock(mm);
 	return 0;
+
+err_state_gate:
+	mutex_unlock(&reg->state_mutex);
+	mmap_write_unlock(mm);
+	return ret;
 
 rollback:
 	pr_debug("Rolling back ownership update: region=%d range=[%#llx, %#llx) modified_end=%#lx\n",
@@ -825,40 +1355,107 @@ rollback:
 	cursor = update_info->start;
 	while (cursor < modified_end) {
 		vma = find_vma(mm, cursor);
-		if (WARN_ON(!vma || vma->vm_start > cursor))
+		if (WARN_ON(!vma || vma->vm_start > cursor)) {
+			if (!rollback_ret)
+				rollback_ret = -ENOTRECOVERABLE;
 			break;
-		old_vm_flags = (vm_flags_t)(uintptr_t)vma->vm_private_data;
+		}
+		old_vm_flags = (vm_flags_t)((uintptr_t)vma->vm_private_data &
+					    OBMM_VMA_STASH_MASK);
 		old_access = vm_flags_to_access(old_vm_flags);
 		region_pgoff = vma->vm_pgoff;
 		npages = (vma->vm_end - vma->vm_start) >> PAGE_SHIFT;
 
-		/* Restore counters */
-		update_vma_perm_count(reg, region_pgoff, npages, new_access, old_access);
+		rollback_ops = OBMM_SHM_CACHE_NONE;
+		{
+			int restore_ret = update_vma_perm_count(reg, region_pgoff, npages,
+								new_access, old_access,
+								&rollback_ops, NULL);
+
+			if (restore_ret) {
+				pr_err("Failed to restore ownership counters: vma=[%#lx, %#lx)\n",
+				       vma->vm_start, vma->vm_end);
+				if (!rollback_ret)
+					rollback_ret = restore_ret;
+			}
+		}
 
 		/* Restore vm_flags */
 		vm_flags_clear(vma, OBMM_UPDATE_VM_FLAGS_MASK);
 		vm_flags_set(vma, old_vm_flags & OBMM_UPDATE_VM_FLAGS_MASK);
 
-		/* Restore vm_page_prot */
-		old_mem_state = old_access | cache_bits;
+		/* Restore vm_page_prot with the region's mapped cacheability,
+		 * not this request's: only a cacheable mapping can reach here,
+		 * and PROT_NONE arrives as NORMAL_NC | NO_ACCESS -- reusing
+		 * cache_bits would install a non-cacheable protection for a
+		 * writable VMA during the rollback.
+		 */
+		old_mem_state = old_access | OBMM_SHM_MEM_NORMAL;
 		vma->vm_page_prot = mem_state_to_pgprot(old_mem_state);
 
 		/*
-		 * Restore page tables.
-		 * Note: If failure occurred before page table update (e.g., cache flush
-		 * failed), this operation is redundant but harmless - it simply sets
-		 * the page tables to their original values.
+		 * Restore page tables.  If this VMA was not updated yet (failure
+		 * before update_vma_page_range()), the rewrite is a no-op;
+		 * otherwise it installs the old protection again.
 		 */
-		update_vma_page_range(vma, old_mem_state);
+		{
+			int restore_ret = update_vma_page_range(vma, old_mem_state);
+
+			if (restore_ret) {
+				pr_err("Failed to restore PTEs: vma=[%#lx, %#lx) ret=%pe\n",
+				       vma->vm_start, vma->vm_end, ERR_PTR(restore_ret));
+				if (!rollback_ret)
+					rollback_ret = restore_ret;
+			}
+		}
+
+		/* A previous VMA may have been upgraded to writable and dirtied
+		 * before this rollback. Revoke its PTE and stale TLB entry first,
+		 * then publish the release-side cache operation before restoring
+		 * the next VMA.
+		 */
+		if (rollback_ops != OBMM_SHM_CACHE_NONE) {
+			int flush_ret;
+
+			obmm_flush_tlb(mm);
+			flush_ret = obmm_region_flush_range(reg,
+							region_pgoff << PAGE_SHIFT,
+							npages << PAGE_SHIFT,
+							rollback_ops);
+
+			if (flush_ret) {
+				pr_err("rollback cache flush failed: vma=[%#lx, %#lx) ret=%pe\n",
+				       vma->vm_start, vma->vm_end, ERR_PTR(flush_ret));
+				if (!rollback_ret)
+					rollback_ret = flush_ret;
+			}
+		}
 
 		cursor = vma->vm_end;
 	}
 
 	obmm_flush_tlb(mm);
 
+	if (rollback_ret)
+		ret = -ENOTRECOVERABLE;
 	mutex_unlock(&reg->state_mutex);
 	mmap_write_unlock(mm);
 	return ret;
+}
+
+static long obmm_shm_update_range(struct file *file,
+				  const struct obmm_cmd_update_range *update_info)
+{
+	/* in userspace-coherence mode caches are maintained in user space and
+	 * the ownership machinery was never initialized. Must precede
+	 * validate_update_info, whose ownership_info check would misreport
+	 * -EINVAL instead of the agreed -EOPNOTSUPP; callers on old libobmm
+	 * fail loudly here.
+	 */
+	if (obmm_usp_cc_available())
+		return -EOPNOTSUPP;
+
+	return update_range_managed(file, update_info);
 }
 
 static long obmm_shm_fops_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
@@ -889,25 +1486,35 @@ const struct file_operations obmm_shm_fops = { .owner = THIS_MODULE,
 					       .flush = obmm_shm_fops_flush,
 					       .release = obmm_shm_fops_release };
 
+/* Free the region owned by the device core since obmm_shm_dev_init_device(). */
 static void obmm_shm_dev_release(struct device *dev)
 {
 	struct obmm_region *reg = container_of(dev, struct obmm_region, device);
+	struct obmm_backend *be;
 
-	atomic_set(&reg->device_released, 1);
+	/* Defensive: the backend must already be detached; drop the attachment
+	 * reference if not -- it may leak rather than free live state.
+	 */
+	/* region is being freed: exclusive access, no lock needed */
+	be = rcu_dereference_protected(reg->backend, true);
+	if (WARN_ON_ONCE(be)) {
+		pr_err("memid=%d: backend still attached at region free\n", reg->regionid);
+		obmm_backend_put(be);
+	}
+	kfree(reg);
+
+	/* pairs with try_module_get() in obmm_shm_dev_init_device(); must be last */
 	module_put(THIS_MODULE);
 }
 
-void wait_until_dev_released(struct obmm_region *reg)
+/*
+ * Initialize the cdev and the device embedded in @reg. Returns -EPERM with
+ * the device left uninitialized when the module is dying. Once initialized,
+ * the device core owns @reg's memory -- see the life-cycle rules in
+ * obmm_shm_dev.h.
+ */
+int obmm_shm_dev_init_device(struct obmm_region *reg)
 {
-	while (atomic_read(&reg->device_released) == 0)
-		cpu_relax();
-}
-
-int obmm_shm_dev_add(struct obmm_region *reg)
-{
-	int ret;
-	dev_t devt;
-
 	if (!try_module_get(THIS_MODULE)) {
 		pr_err("Module is dying. Reject all memory requests\n");
 		return -EPERM;
@@ -916,44 +1523,49 @@ int obmm_shm_dev_add(struct obmm_region *reg)
 	atomic_set(&reg->mmap_count, 0);
 	reg->mmap_mode = OBMM_MMAP_INIT;
 
-	devt = MKDEV(MAJOR(obmm_devt), reg->regionid);
 	cdev_init(&reg->cdevice, &obmm_shm_fops);
 	reg->cdevice.owner = THIS_MODULE;
-	reg->device.devt = devt;
+	reg->device.devt = MKDEV(MAJOR(obmm_devt), reg->regionid);
 	reg->device.release = obmm_shm_dev_release;
 	reg->device.groups = obmm_region_get_attr_groups(reg);
+	reg->sysfs_identity_group = obmm_region_identity_group(reg);
 	reg->device.parent = obmm_shm_rootdev;
 	device_initialize(&reg->device);
+
+	return 0;
+}
+
+/*
+ * Publish the device as /dev/obmm_shmdev<regionid> with its sysfs entry.
+ * On failure the device stays initialized-but-unpublished.
+ */
+int obmm_shm_dev_publish(struct obmm_region *reg)
+{
+	int ret;
 
 	ret = dev_set_name(&reg->device, "obmm_shmdev%d", reg->regionid);
 	if (ret) {
 		pr_err("Failed to set name for shmdev %d. ret=%pe\n", reg->regionid, ERR_PTR(ret));
-		goto err_put_dev;
+		return ret;
 	}
 
 	ret = cdev_device_add(&reg->cdevice, &reg->device);
 	if (ret) {
 		pr_err("Failed to add shm device %d. ret=%pe\n", reg->regionid, ERR_PTR(ret));
-		goto err_put_dev;
+		return ret;
 	}
 
-	atomic_set(&reg->device_released, 0);
-
 	return 0;
-
-	/* NOTE: If the device is properly initialized, the refcount of module
-	 * should be maintained by device kobject (and the associated
-	 * obmm_shm_dev_release function). The refcount of region is always
-	 * recovered by kobject-triggered release function.
-	 */
-err_put_dev:
-	put_device(&reg->device);
-	return ret;
 }
 
-void obmm_shm_dev_del(struct obmm_region *reg)
+void obmm_shm_dev_unpublish(struct obmm_region *reg)
 {
 	cdev_device_del(&reg->cdevice, &reg->device);
+}
+
+/* Drop the initial device reference; @reg must not be touched afterwards. */
+void obmm_shm_dev_put(struct obmm_region *reg)
+{
 	put_device(&reg->device);
 }
 

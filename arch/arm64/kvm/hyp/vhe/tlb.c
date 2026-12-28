@@ -9,6 +9,9 @@
 #include <asm/kvm_hyp.h>
 #include <asm/kvm_mmu.h>
 #include <asm/tlbflush.h>
+#include <asm/virt.h>
+
+#include "../../pvm/tlbi.h"
 
 struct tlb_inv_context {
 	unsigned long	flags;
@@ -79,10 +82,23 @@ static void __tlb_switch_to_host(struct tlb_inv_context *cxt)
 	local_irq_restore(cxt->flags);
 }
 
+static void pvm_tlb_flush_all(void)
+{
+	dsb(ishst);
+	__tlbi(vmalle1is);
+	dsb(ish);
+	isb();
+}
+
 void __kvm_tlb_flush_vmid_ipa(struct kvm_s2_mmu *mmu,
 			      phys_addr_t ipa, int level)
 {
 	struct tlb_inv_context cxt;
+
+	if (is_pvm_mode()) {
+		kvm_pvm_flush_shadow_tlb_ipa(mmu, ipa, level);
+		return;
+	}
 
 	dsb(ishst);
 
@@ -115,6 +131,11 @@ void __kvm_tlb_flush_vmid_ipa_nsh(struct kvm_s2_mmu *mmu,
 				  phys_addr_t ipa, int level)
 {
 	struct tlb_inv_context cxt;
+
+	if (is_pvm_mode()) {
+		kvm_pvm_flush_shadow_tlb_ipa_nsh(mmu, ipa, level);
+		return;
+	}
 
 	dsb(nshst);
 
@@ -149,6 +170,15 @@ void __kvm_tlb_flush_vmid_range(struct kvm_s2_mmu *mmu,
 	struct tlb_inv_context cxt;
 	unsigned long stride;
 
+	if (is_pvm_mode()) {
+		/* A main-MMU range is a GFN request, not a single shadow VA. */
+		if (mmu == &mmu->arch->mmu)
+			pvm_tlb_flush_all();
+		else
+			kvm_pvm_flush_shadow_tlb(mmu);
+		return;
+	}
+
 	/*
 	 * Since the range of addresses may not be mapped at
 	 * the same level, assume the worst case as PAGE_SIZE
@@ -175,6 +205,14 @@ void __kvm_tlb_flush_vmid(struct kvm_s2_mmu *mmu)
 {
 	struct tlb_inv_context cxt;
 
+	if (is_pvm_mode()) {
+		if (mmu == &mmu->arch->mmu)
+			pvm_tlb_flush_all();
+		else
+			kvm_pvm_flush_shadow_tlb(mmu);
+		return;
+	}
+
 	dsb(ishst);
 
 	/* Switch to requested VMID */
@@ -191,6 +229,16 @@ void __kvm_flush_cpu_context(struct kvm_s2_mmu *mmu)
 {
 	struct tlb_inv_context cxt;
 
+	if (is_pvm_mode()) {
+		pvm_tlb_flush_all();
+		if (!cpus_have_final_cap(ARM64_HAS_CACHE_DIC)) {
+			asm volatile("ic iallu");
+			dsb(ish);
+		}
+		isb();
+		return;
+	}
+
 	/* Switch to requested VMID */
 	__tlb_switch_to_guest(mmu, &cxt);
 
@@ -204,6 +252,11 @@ void __kvm_flush_cpu_context(struct kvm_s2_mmu *mmu)
 
 void __kvm_flush_vm_context(void)
 {
+	if (is_pvm_mode()) {
+		pvm_tlb_flush_all();
+		return;
+	}
+
 	dsb(ishst);
 	__tlbi(alle1is);
 	dsb(ish);

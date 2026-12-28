@@ -25,6 +25,10 @@
 #define CSV_EXT_CSV3_MULT_LUP_DATA	(1 << CSV_EXT_CSV3_MULT_LUP_DATA_BIT)
 #define CSV_EXT_CSV3_INJ_SECRET_BIT	1
 #define CSV_EXT_CSV3_INJ_SECRET		(1 << CSV_EXT_CSV3_INJ_SECRET_BIT)
+#define CSV_EXT_CSV3_LFINISH_EX_BIT	2
+#define CSV_EXT_CSV3_LFINISH_EX		(1 << CSV_EXT_CSV3_LFINISH_EX_BIT)
+#define CSV_EXT_CSV3_NPT_EX_BIT		3
+#define CSV_EXT_CSV3_NPT_EX		(1 << CSV_EXT_CSV3_NPT_EX_BIT)
 
 /**
  * Guest/platform management commands for CSV
@@ -45,7 +49,9 @@ enum csv3_cmd {
 	CSV3_CMD_LAUNCH_ENCRYPT_VMCB		= 0x202,
 	/* Guest NPT(Nested Page Table) management commands */
 	CSV3_CMD_UPDATE_NPT			= 0x203,
-
+	CSV3_CMD_LAUNCH_FINISH_EX		= 0x204,
+	CSV3_CMD_SET_GUEST_PRIVATE_MEMORY_EX	= 0x205,
+	CSV3_CMD_UPDATE_NPT_EX			= 0x206,
 	/* Guest migration commands */
 	CSV3_CMD_SEND_ENCRYPT_DATA		= 0x210,
 	CSV3_CMD_SEND_ENCRYPT_CONTEXT		= 0x211,
@@ -209,6 +215,21 @@ struct csv3_data_launch_encrypt_vmcb {
 } __packed;
 
 /**
+ * struct csv3_data_launch_finish_ex - CSV3_CMD_LAUNCH_FINISH_EX command
+ *
+ * @handle: handle assigned to the VM
+ * @reserved0: reserved field, for future use
+ * @host_data: the host supplied data
+ * @reserved1: reserved field, for future use
+ */
+struct csv3_data_launch_finish_ex {
+	u32 handle;			/* In */
+	u32 reserved0;			/* In */
+	u8  host_data[64];		/* In */
+	u8  reserved1[184];		/* In */
+} __packed;
+
+/**
  * struct csv3_data_update_npt - CSV3_CMD_UPDATE_NPT command
  *
  * @handle: handle assigned to the VM
@@ -233,6 +254,45 @@ struct csv3_data_update_npt {
 	u32 npages;			/* In/Out */
 } __packed;
 
+#define CSV3_UPDATE_NPT_TYPE_DEFAULT		0
+#define CSV3_UPDATE_NPT_TYPE_SECURE_CALL	1
+
+/**
+ * struct csv3_data_update_npt_ex - CSV3_CMD_UPDATE_NPT_EX command
+ *
+ * @handle: handle assigned to the VM
+ * @error_code: nested page fault error code
+ * @type: the trigger event of the npf, such as secure call
+ * @gpa: guest page address where npf happens
+ * @spa: physical address which maps to gpa in host page table
+ * @level: page level which can be mapped in nested page table
+ * @page_attr: page attribute for gpa
+ * @page_attr_mask: which page attribute bit should be set
+ * @npages: number of pages from gpa is handled.
+ * @sc_type: secure call command type, see enum csv_secure_command_type
+ * @sc_gpa: gpa of the memory region whose page attr are to be modified.
+ *	    Valid only when the @sc_type is %CSV_SECURE_CMD_ENC or
+ *	    %CSV_SECURE_CMD_DEC.
+ * @sc_size: size of the memory region whose page attr are to be modified.
+ *	     Valid only when the @sc_type is %CSV_SECURE_CMD_ENC or
+ *	     %CSV_SECURE_CMD_DEC.
+ */
+struct csv3_data_update_npt_ex {
+	u32 handle;			/* In */
+	u32 reserved;			/* In */
+	u32 error_code;			/* In */
+	u32 type;			/* Out */
+	u64 gpa;			/* In */
+	u64 spa;			/* In */
+	u64 level;			/* In */
+	u64 page_attr;			/* In */
+	u64 page_attr_mask;		/* In */
+	u32 npages;			/* In/Out */
+	u32 sc_type;			/* Out */
+	u64 sc_gpa;			/* Out */
+	u64 sc_size;			/* Out */
+} __packed;
+
 /**
  * struct csv3_data_mem_region - define a memory region
  *
@@ -241,6 +301,21 @@ struct csv3_data_update_npt {
  */
 struct csv3_data_memory_region {
 	u64 base_address;		/* In */
+	u64 size;			/* In */
+} __packed;
+
+/**
+ * struct csv3_data_mem_region_ex - define a memory region for extended memory
+ *				    management
+ *
+ * @base_address: base address of a memory region
+ * @guest_address: guest address of a memory region
+ * @size: size of memory region
+ */
+struct csv3_data_memory_region_ex {
+	u64 base_address;		/* In */
+	u64 guest_address;		/* In */
+	u64 reserved;			/* In */
 	u64 size;			/* In */
 } __packed;
 
@@ -262,11 +337,15 @@ struct csv3_data_set_guest_private_memory {
  * struct csv3_data_set_smr - CSV3_CMD_SET_SMR command parameters
  *
  * @smr_entry_size: size of SMR entry
+ * @smcr_flag: must be 0 for SMCR memory region
  * @nregions: number of memory regions
  * @regions_paddr: address of memory containing multiple memory regions
  */
 struct csv3_data_set_smr {
-	u32 smr_entry_size;		/* In */
+	union {
+		u32 smr_entry_size;	/* In */
+		u32 smcr_flag;		/* In */
+	};
 	u32 nregions;			/* In */
 	u64 regions_paddr;		/* In */
 } __packed;
@@ -674,6 +753,7 @@ struct kvm_vpsp {
 	kvm_pfn_t (*gfn_to_pfn)(struct kvm *kvm, gfn_t gfn);
 	u32 vm_handle;
 	u8 is_csv_guest;
+	u8 is_csv3_guest;
 };
 
 #ifdef CONFIG_CRYPTO_DEV_SP_PSP

@@ -804,6 +804,23 @@ static void hmat_hotplug_target(struct memory_target *target)
 	target->registered = true;
 }
 
+void hmat_restore_target(int nid)
+{
+	struct memory_target *target;
+	int pxm;
+
+	pxm = node_to_pxm(nid);
+	target = find_mem_target(pxm);
+	if (!target)
+		return;
+
+	mutex_lock(&target_lock);
+	hmat_register_target_cache(target);
+	hmat_register_target_perf(target, 0);
+	hmat_register_target_perf(target, 1);
+	mutex_unlock(&target_lock);
+}
+
 static void hmat_register_target(struct memory_target *target)
 {
 	/*
@@ -853,7 +870,7 @@ static int hmat_callback(struct notifier_block *self,
 	return NOTIFY_OK;
 }
 
-static int hmat_set_default_dram_perf(void)
+static __init int hmat_set_default_dram_perf(void)
 {
 	int rc;
 	int nid, pxm;
@@ -900,7 +917,7 @@ static int hmat_calculate_adistance(struct notifier_block *self,
 	return NOTIFY_STOP;
 }
 
-static struct notifier_block hmat_adist_nb __meminitdata = {
+static struct notifier_block hmat_adist_nb = {
 	.notifier_call = hmat_calculate_adistance,
 	.priority = 100,
 };

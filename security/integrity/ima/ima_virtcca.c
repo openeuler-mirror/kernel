@@ -4,9 +4,7 @@
  */
 #include <asm/virtcca_cvm_smc.h>
 #include <asm/virtcca_cvm_guest.h>
-#include "ima.h"
-
-#define DEFAULT_CCA_REM_IDX 4
+#include "ima_virtcca.h"
 
 static enum hash_algo virtcca_algo;
 
@@ -78,12 +76,12 @@ int ima_virtcca_extend(struct tpm_digest *digests_arg, const void *args)
 	const int pcr = *(const int *)args;
 	struct virtcca_cvm_measurement_extend cme;
 
-	if (pcr > DEFAULT_CCA_REM_IDX || pcr == 0) {
+	if (pcr < 1 || pcr > IMA_VIRTCCA_DEFAULT_PCR) {
 		pr_err("IMA: Extending measurement to CCA REM register index invalid, is 0 or exceeds max limit 4\n");
 		return -EINVAL;
 	}
 
-	if (pcr < DEFAULT_CCA_REM_IDX)
+	if (pcr < IMA_VIRTCCA_DEFAULT_PCR)
 		pr_info("IMA: Extending measurement to CCA REM register 1~3 may conflict with uefi measure\n");
 
 	cme.index = pcr;

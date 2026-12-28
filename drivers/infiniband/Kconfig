@@ -116,8 +116,10 @@ source "drivers/infiniband/hw/usnic/Kconfig"
 source "drivers/infiniband/hw/vmw_pvrdma/Kconfig"
 source "drivers/infiniband/hw/hiroce3/Kconfig"
 source "drivers/infiniband/hw/xsc/Kconfig"
+source "drivers/infiniband/hw/nbl/Kconfig"
 source "drivers/infiniband/sw/rdmavt/Kconfig"
 source "drivers/infiniband/hw/sxe2rdma/Kconfig"
+source "drivers/infiniband/hw/shca/Kconfig"
 endif # !UML
 source "drivers/infiniband/sw/rxe/Kconfig"
 source "drivers/infiniband/sw/siw/Kconfig"
@@ -133,5 +135,6 @@ source "drivers/infiniband/ulp/isert/Kconfig"
 source "drivers/infiniband/ulp/rtrs/Kconfig"
 
 source "drivers/infiniband/ulp/opa_vnic/Kconfig"
+source "drivers/infiniband/hw/zrdma/Kconfig"
 
 endif # INFINIBAND

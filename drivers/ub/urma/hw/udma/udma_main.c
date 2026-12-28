@@ -30,7 +30,6 @@
 #include "udma_common.h"
 #include "udma_ctrlq_tp.h"
 #include "udma_mue.h"
-#include "udma_safe_mode.h"
 #include "udma_jetty_group.h"
 
 #define UDMA_DRV_VER "1.0"
@@ -895,7 +894,7 @@ static int udma_construct_qos_param(struct udma_dev *dev)
 
 	for (i = 0; i < dev->udma_total_sl_num; i++) {
 		if (dev->udma_sl[i] >= UDMA_MAX_SL_NUM) {
-			dev_err(dev->dev, "sl %u out of range, expected [0, %u]\n",
+			dev_err(dev->dev, "sl %u out of range, expected [0, %d]\n",
 				dev->udma_sl[i], UDMA_MAX_SL_NUM - 1);
 			return -EINVAL;
 		}
@@ -995,9 +994,14 @@ static int udma_set_hw_caps(struct udma_dev *udma_dev)
 	udma_dev->caps.cqe_size = UDMA_CQE_SIZE;
 	udma_dev->caps.ipourma_en = ubase_adev_ip_over_urma_supported(udma_dev->comdev.adev);
 	udma_dev->caps.ctp_en = !(ubase_adev_ip_over_urma_utp_supported(udma_dev->comdev.adev));
+	udma_dev->caps.cont_hint_enable =
+		!!(ummu_sva_get_features(udma_dev->dev) & HW_CAP_CONT_HINT);
 	udma_dev->caps.rc_max_cnt = a_caps->rc_max_cnt;
 	udma_dev->caps.st64b_en = (udma_dev->hw_ver != UBASE_HW_VER_A_0) &&
 				  (udma_dev->hw_ver != UBASE_HW_VER_S_0);
+	/* TODO: get dwqe_multi_bb_en from IMP */
+	udma_dev->caps.multi_wqebb_dwqe = (udma_dev->hw_ver == UBASE_HW_VER_K_1) &&
+					  !!(udma_dev->caps.feature & UDMA_CAP_FEATURE_DIRECT_WQE);
 	ret = udma_construct_qos_param(udma_dev);
 	if (ret)
 		return ret;
@@ -1080,28 +1084,11 @@ static int udma_init_dev_param(struct udma_dev *udma_dev)
 	udma_init_hugepage(udma_dev);
 	spin_lock_init(&udma_dev->caps.udp.lock);
 
-	if (!ubase_adev_mbx_supported(udma_dev->comdev.adev)) {
-		ret = udma_init_mbox_over_cmdq(udma_dev);
-		if (ret) {
-			dev_err(udma_dev->dev,
-				"failed to init mbox over cmdq, ret = %d.\n", ret);
-			udma_destroy_hugepage(udma_dev);
-
-			mutex_destroy(&udma_dev->db_mutex);
-			dev_set_drvdata(&udma_dev->comdev.adev->dev, NULL);
-			udma_destroy_tables(udma_dev);
-			return ret;
-		}
-	}
-
 	return 0;
 }
 
 static void udma_uninit_dev_param(struct udma_dev *udma_dev)
 {
-	if (!ubase_adev_mbx_supported(udma_dev->comdev.adev))
-		udma_uninit_mbox_over_cmdq(udma_dev);
-
 	udma_destroy_hugepage(udma_dev);
 	mutex_destroy(&udma_dev->db_mutex);
 	dev_set_drvdata(&udma_dev->comdev.adev->dev, NULL);
@@ -1704,6 +1691,7 @@ void udma_remove(struct auxiliary_device *adev)
 {
 	uint32_t wait_time = UDMA_MIN_SLEEP_TIME;
 	struct udma_dev *udma_dev;
+	uint32_t ver;
 
 	ubase_reset_unregister(adev);
 	ubase_reinit_unregister(adev);
@@ -1761,7 +1749,10 @@ void udma_remove(struct auxiliary_device *adev)
 	/* Crq event should unregister after wait flush done,  */
 	udma_unregister_crq_event(adev);
 	udma_unregister_workqueue(udma_dev);
+	ver = udma_dev->hw_ver;
 	udma_destroy_dev(udma_dev);
+	if (ver == UBASE_HW_VER_A_1)
+		ubase_reset_event(adev, UBASE_ELR_RESET);
 	dev_info(&adev->dev, "udma device remove success.\n");
 }
 

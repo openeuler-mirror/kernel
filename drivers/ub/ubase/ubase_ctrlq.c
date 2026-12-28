@@ -2108,9 +2108,10 @@ int ubase_query_ctrl_plane_ver(struct ubase_dev *udev)
  *
  * This function is used by the auxiliary device driver module to get
  * negotiated version from ubase.
+ * This function is deprecated, call ubase_ctrlq_get_remote_ver instead.
  *
  * Context: Any context.
- * Return: negotiated version. For details, see the definition in ubase_comm_ctrlq.h.
+ * Return: negotiated version.
  */
 u32 ubase_ctrlq_get_negotiated_ver(struct auxiliary_device *adev)
 {
@@ -2125,3 +2126,26 @@ u32 ubase_ctrlq_get_negotiated_ver(struct auxiliary_device *adev)
 		min(udev->ctrlq.remote_ver, UBASE_CTRLQ_LOCAL_VERSION);
 }
 EXPORT_SYMBOL(ubase_ctrlq_get_negotiated_ver);
+
+/**
+ * ubase_ctrlq_get_remote_ver() - Get ctrlq remote version.
+ * @adev: auxiliary device
+ *
+ * This function is used by the auxiliary device driver module to get
+ * the remote version of ctrlq.
+ *
+ * Context: Any context.
+ * Return: remote version.
+ */
+u32 ubase_ctrlq_get_remote_ver(struct auxiliary_device *adev)
+{
+	struct ubase_dev *udev;
+
+	if (!adev)
+		return 0;
+
+	udev = __ubase_get_udev_by_adev(adev);
+
+	return udev->ctrlq.remote_ver == 0 ? 1 : udev->ctrlq.remote_ver;
+}
+EXPORT_SYMBOL(ubase_ctrlq_get_remote_ver);

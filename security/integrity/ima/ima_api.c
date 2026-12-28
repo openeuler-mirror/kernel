@@ -182,10 +182,10 @@ void ima_add_violation(struct file *file, const unsigned char *filename,
 	}
 #ifdef CONFIG_IMA_DIGEST_LIST
 	result = ima_store_template(entry, violation, inode, filename,
-				    CONFIG_IMA_MEASURE_PCR_IDX, NULL);
+				    ima_rot_get_default_pcr(), NULL);
 #else
 	result = ima_store_template(entry, violation, inode,
-				    filename, CONFIG_IMA_MEASURE_PCR_IDX);
+				    filename, ima_rot_get_default_pcr());
 #endif
 	if (result < 0)
 		ima_free_template_entry(entry);

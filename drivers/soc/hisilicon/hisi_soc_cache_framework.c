@@ -119,92 +119,10 @@ static int hisi_soc_cache_unlock(int cpu, phys_addr_t addr)
 	return ret;
 }
 
-int hisi_soc_cache_maintain(phys_addr_t addr, size_t size,
-			    enum hisi_soc_cache_maint_type mnt_type)
-{
-	struct hisi_soc_comp_inst *inst;
-	struct list_head *head;
-	int ret = -EOPNOTSUPP;
-
-	if (mnt_type >= HISI_CACHE_MAINT_MAX)
-		return -EINVAL;
-
-	guard(spinlock)(&soc_cache_devs[HISI_SOC_HHA].lock);
-
-	head = &soc_cache_devs[HISI_SOC_HHA].node;
-	list_for_each_entry(inst, head, node) {
-		ret = inst->comp->ops->do_maintain(inst->comp, addr, size,
-						   mnt_type);
-		if (ret)
-			return ret;
-	}
-
-	list_for_each_entry(inst, head, node) {
-		ret = inst->comp->ops->poll_maintain_done(inst->comp, addr,
-							  size, mnt_type);
-		if (ret)
-			return ret;
-	}
-
-	return ret;
-}
-EXPORT_SYMBOL_GPL(hisi_soc_cache_maintain);
-
-static int hisi_soc_cache_maint_pte_entry(pte_t *pte, unsigned long addr,
-				unsigned long next, struct mm_walk *walk)
-{
-#ifdef HISI_SOC_CACHE_LLT
-	struct hisi_soc_cache_ioctl_param *param = walk->priv;
-#else
-	struct hisi_soc_cache_ioctl_param *param = walk->private;
-#endif
-	size_t size = min(next - addr, param->size + param->addr - addr);
-	unsigned long offset = offset_in_page(max(addr, param->addr));
-	phys_addr_t paddr = PFN_PHYS(pte_pfn(*pte)) + offset;
-
-	if (!pte_present(ptep_get(pte)))
-		return -EINVAL;
-
-	return hisi_soc_cache_maintain(paddr, size, param->op_type);
-}
-
-static const struct mm_walk_ops hisi_soc_cache_maint_walk = {
-	.pte_entry = hisi_soc_cache_maint_pte_entry,
-	.walk_lock = PGWALK_RDLOCK,
-};
-
-static int hisi_soc_cache_inst_check(const struct hisi_soc_comp *comp,
-				     enum hisi_soc_comp_type comp_type)
-{
-	struct hisi_soc_comp_ops *ops = comp->ops;
-
-	/* Different types of component could have different ops. */
-	switch (comp_type) {
-	case HISI_SOC_L3C:
-		if (!ops->do_lock || !ops->poll_lock_done
-		    || !ops->do_unlock || !ops->poll_unlock_done)
-			return -EINVAL;
-		break;
-	case HISI_SOC_HHA:
-		if (!comp->ops->do_maintain || !comp->ops->poll_maintain_done)
-			return -EINVAL;
-		break;
-	default:
-		return -EINVAL;
-	}
-
-	return 0;
-}
-
 static int hisi_soc_cache_inst_add(struct hisi_soc_comp *comp,
 				   enum hisi_soc_comp_type comp_type)
 {
 	struct hisi_soc_comp_inst *comp_inst;
-	int ret;
-
-	ret = hisi_soc_cache_inst_check(comp, comp_type);
-	if (ret)
-		return ret;
 
 	comp_inst = kzalloc(sizeof(*comp_inst), GFP_KERNEL);
 	if (!comp_inst)
@@ -455,66 +373,8 @@ out_clr:
 	return ret;
 }
 
-static int __hisi_soc_cache_maintain(struct hisi_soc_cache_ioctl_param *param)
-{
-	unsigned long start = untagged_addr(param->addr);
-	struct vm_area_struct *vma;
-	int ret = 0;
-
-	/* MakeInvalid is not allowed for calls from userspace. */
-	if (param->op_type >= HISI_CACHE_MAINT_MAKEINVALID)
-		return -EINVAL;
-
-	/* Prevent overflow of vaddr + size. */
-	if (!param->size || start + param->size < start)
-		return -EINVAL;
-
-	if (mmap_read_lock_killable(current->mm))
-		return -EINTR;
-
-	vma = vma_lookup(current->mm, param->addr);
-	if (!range_in_vma(vma, start, start + param->size)) {
-		ret = -EINVAL;
-		goto out;
-	}
-
-	/* User should have the write permission of target memory */
-	if (!(vma->vm_flags & VM_WRITE)) {
-		ret = -EINVAL;
-		goto out;
-	}
-
-	ret = walk_page_range(current->mm, PAGE_ALIGN_DOWN(start),
-			PAGE_ALIGN(start + param->size),
-			&hisi_soc_cache_maint_walk, param);
-out:
-	mmap_read_unlock(current->mm);
-	return ret;
-}
-
-static long hisi_soc_cache_mgmt_ioctl(struct file *file, u32 cmd, unsigned long arg)
-{
-	struct hisi_soc_cache_ioctl_param param;
-	long ret;
-
-	if (copy_from_user(&param, (void __user *)arg, sizeof(param)))
-		return -EFAULT;
-
-	switch (cmd) {
-	case HISI_CACHE_MAINTAIN:
-		ret = __hisi_soc_cache_maintain(&param);
-		break;
-	default:
-		ret = -EINVAL;
-		break;
-	}
-
-	return ret;
-}
-
 static const struct file_operations soc_cache_dev_fops = {
 	.owner = THIS_MODULE,
-	.unlocked_ioctl = hisi_soc_cache_mgmt_ioctl,
 	.mmap = hisi_soc_cache_mmap,
 };
 

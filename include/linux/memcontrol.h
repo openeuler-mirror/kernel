@@ -33,6 +33,7 @@ struct obj_cgroup;
 struct page;
 struct mm_struct;
 struct kmem_cache;
+struct memcg_reclaim_state;
 struct oom_control;
 struct dynamic_pool;
 
@@ -412,11 +413,19 @@ struct mem_cgroup {
 	struct dynamic_pool *dpool;
 #endif
 
+#ifdef CONFIG_ZRAM_RECLAIM
+	KABI_USE(1, struct memcg_reclaim_state *memcg_reclaim_state)
+#else
 	KABI_RESERVE(1)
+#endif
 	KABI_RESERVE(2)
 	KABI_RESERVE(3)
 	KABI_RESERVE(4)
+#ifdef CONFIG_KSM
+	KABI_USE(5, bool auto_ksm_enabled)
+#else
 	KABI_RESERVE(5)
+#endif
 	KABI_RESERVE(6)
 	KABI_RESERVE(7)
 	KABI_RESERVE(8)
@@ -2087,6 +2096,16 @@ static inline void count_objcg_event(struct obj_cgroup *objcg,
 }
 
 #endif /* CONFIG_MEMCG_KMEM */
+
+#if defined(CONFIG_MEMCG) && defined(CONFIG_LRU_GEN)
+void mem_cgroup_calculate_protection_path(struct mem_cgroup *root,
+					  struct mem_cgroup *memcg);
+#else
+static inline void mem_cgroup_calculate_protection_path(struct mem_cgroup *root,
+							struct mem_cgroup *memcg)
+{
+}
+#endif
 
 #if defined(CONFIG_MEMCG_KMEM) && defined(CONFIG_ZSWAP)
 bool obj_cgroup_may_zswap(struct obj_cgroup *objcg);

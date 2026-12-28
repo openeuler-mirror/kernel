@@ -11,7 +11,16 @@ SCHED_FEAT(PLACE_DEADLINE_INITIAL, true)
  */
 SCHED_FEAT(PLACE_REL_DEADLINE, true)
 SCHED_FEAT(RUN_TO_PARITY, true)
+/*
+ * Disable wakeup slice protection on x86: in contended workloads it can
+ * delay futex waiters and amplify kernel futex hash-bucket spinlock
+ * contention. Keep it enabled on other architectures by default.
+ */
+#ifdef CONFIG_X86
+SCHED_FEAT(RUN_TO_PARITY_WAKEUP, false)
+#else
 SCHED_FEAT(RUN_TO_PARITY_WAKEUP, true)
+#endif
 /*
  * Allow wakeup of tasks with a shorter slice to cancel RESPECT_SLICE for
  * current.

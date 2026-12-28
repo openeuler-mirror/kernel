@@ -264,6 +264,7 @@ static bool ubase_is_udma_ras_event(struct ubase_dev *udev, u32 queue_id,
 		return ubase_is_udma_queue_id(queue_id,
 					      &udev->caps.udma_caps.jfc);
 	case UBASE_SUBEVENT_TYPE_JETTY_GROUP_CHECK_ERROR:
+	case UBASE_SUBEVENT_TYPE_CTP_RQE_NOT_ENOUGH_ERROR:
 		return true;
 	default:
 		break;
@@ -644,7 +645,7 @@ static void ubase_irq_set_affinity(struct ubase_dev *udev, int irqn,
 	if (ret) {
 		ubase_warn(udev,
 			   "failed to set irq %d affinity to %*pbl, ret = %d.\n",
-			   irqn, cpumask_pr_args(affinity), ret);
+			   irqn, (int)nr_cpu_ids, cpumask_bits(affinity), ret);
 		return;
 	}
 
@@ -935,17 +936,16 @@ static int ubase_request_ceq_irqs(struct ubase_dev *udev,
 	if (ubase_dev_pmu_supported(udev))
 		return 0;
 
+	ceq_irq_num = udev->caps.dev_caps.num_ceq_vectors;
 	if (!test_bit(UBASE_STATE_RST_HANDLING_B, &udev->state_bits)) {
-		ceq_irq_num = udev->caps.dev_caps.num_ceq_vectors;
 		ceqs->ceq = devm_kcalloc(udev->dev, ceq_irq_num,
 					 sizeof(struct ubase_ceq), GFP_KERNEL);
 		if (!ceqs->ceq)
 			return -ENOMEM;
-
-		ceqs->num = ceq_irq_num;
 	}
+	ceqs->num = ceq_irq_num;
 
-	for (i = 0; i < ceqs->num; i++) {
+	for (i = 0; i < ceq_irq_num; i++) {
 		ret = ubase_request_ceq_irq(udev, &ceqs->ceq[i], i, affinity);
 		if (ret) {
 			ubase_err(udev,

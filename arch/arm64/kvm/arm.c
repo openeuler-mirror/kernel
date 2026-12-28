@@ -41,17 +41,25 @@
 #include <asm/kvm_pkvm.h>
 #include <asm/kvm_emulate.h>
 #include <asm/kvm_rme.h>
+#include <asm/hisi_cca_da.h>
 #include <asm/sections.h>
 #include <asm/kvm_tmi.h>
+#include <asm/tlbid.h>
+#include <asm/kvm_pvm.h>
 #include <kvm/arm_hypercalls.h>
 #include <kvm/arm_pmu.h>
 #include <kvm/arm_psci.h>
 
+#include "pvm/mmu.h"
+#include "pvm/pvm.h"
+
 static enum kvm_mode kvm_mode = KVM_MODE_DEFAULT;
 
 #include "hisilicon/hisi_virt.h"
+#include "sys_regs.h"
 
 DEFINE_STATIC_KEY_FALSE(kvm_rme_is_available);
+EXPORT_SYMBOL_GPL(kvm_rme_is_available);
 
 DECLARE_KVM_HYP_PER_CPU(unsigned long, kvm_hyp_vector);
 
@@ -81,6 +89,25 @@ module_param(twed_enable, bool, 0644);
 
 unsigned int twedel;
 module_param(twedel, uint, 0644);
+#endif
+
+static const struct kernel_param_ops pv_preempted_enable_ops = {
+	.set = param_set_bool,
+	.get = param_get_bool,
+};
+
+bool pv_preempted_enable = true;
+MODULE_PARM_DESC(pv_preempted_enable, "bool");
+module_param_cb(pv_preempted_enable, &pv_preempted_enable_ops, &pv_preempted_enable, 0644);
+
+#ifdef CONFIG_PARAVIRT_SPINLOCKS
+bool __ro_after_init pv_qspinlock_force_enable;
+
+static int __init early_pv_qspinlock_cfg(char *buf)
+{
+	return strtobool(buf, &pv_qspinlock_force_enable);
+}
+early_param("kvm-arm.pv_qspinlock", early_pv_qspinlock_cfg);
 #endif
 
 static int vcpu_req_reload_wfi_traps(const char *val, const struct kernel_param *kp);
@@ -244,7 +271,8 @@ int kvm_vm_ioctl_enable_cap(struct kvm *kvm,
 		break;
 	case KVM_CAP_ARM_MTE:
 		mutex_lock(&kvm->lock);
-		if (!system_supports_mte() || kvm->created_vcpus) {
+		if (!system_supports_mte() || is_pvm_mode() ||
+		    kvm->created_vcpus) {
 			r = -EINVAL;
 		} else {
 			r = 0;
@@ -310,6 +338,111 @@ static int kvm_arm_default_max_vcpus(void)
 	return vgic_present ? kvm_vgic_get_max_vcpus() : KVM_MAX_VCPUS;
 }
 
+#ifdef CONFIG_KVM_ARM_VTLBID
+static int kvm_arm_init_tlbidomain(struct kvm *kvm)
+{
+	struct tlbidomain *vdomain = &kvm->arch.tlbidomain;
+	int i, max_vdomains;
+	u64 tlbididr;
+
+	if (!system_supports_tlbid())
+		return 0;
+
+	tlbididr = read_sysreg_s(SYS_TLBIDIDR_EL1);
+
+	vdomain->nis = FIELD_GET(TLBIDIDR_EL1_NIS_MASK, tlbididr);
+	vdomain->nvis = min_t(u8, FIELD_GET(TLBIDIDR_EL1_NVIS_MASK, tlbididr),
+			      KVM_VTLBID_MAX_NVIS);
+	vdomain->num_domains = -1;
+	/*
+	 * Guest-visible TLBIDIDR: the NIS/NOS fields carry the virtual
+	 * domain counts (NVIS/NVOS), since the guest uses vDomains.
+	 */
+	vdomain->tlbididr_val = FIELD_PREP(TLBIDIDR_EL1_NIS_MASK, vdomain->nvis) |
+				FIELD_PREP(TLBIDIDR_EL1_NOS_MASK,
+					   FIELD_GET(TLBIDIDR_EL1_NVOS_MASK, tlbididr));
+	max_vdomains = 1 << vdomain->nvis;
+
+	kvm_info("TLBIDIDR: 0x%llx, NIS: %d, NVIS: %d\n", tlbididr, vdomain->nis, vdomain->nvis);
+
+	xa_init(&vdomain->vcpu_data_array);
+
+	vdomain->domain_map = kcalloc(max_vdomains, sizeof(*vdomain->domain_map),
+				      GFP_KERNEL);
+	if (!vdomain->domain_map)
+		goto destroy_vcpu_data_array;
+
+	vdomain->vdomain_cpumasks = kcalloc(max_vdomains, sizeof(cpumask_var_t),
+				 GFP_KERNEL);
+	if (!vdomain->vdomain_cpumasks)
+		goto free_domain_map;
+
+	for (i = 0; i < max_vdomains; i++) {
+		if (!alloc_cpumask_var(&vdomain->vdomain_cpumasks[i], GFP_KERNEL))
+			goto free_vdomain_cpumasks;
+		cpumask_clear(vdomain->vdomain_cpumasks[i]);
+	}
+
+	for (i = 0; i < max_vdomains; i++)
+		vdomain->domain_map[i] = -1;
+
+	spin_lock_init(&vdomain->tlbid_lock);
+
+	vdomain->pcpu_vcpu_list = kcalloc(nr_cpu_ids,
+				sizeof(*vdomain->pcpu_vcpu_list), GFP_KERNEL);
+	if (!vdomain->pcpu_vcpu_list)
+		goto free_vdomain_cpumasks;
+
+	for (i = 0; i < nr_cpu_ids; i++)
+		INIT_LIST_HEAD(&vdomain->pcpu_vcpu_list[i]);
+
+	/* Enable vTLBID only after all resources are allocated. */
+	vdomain->kvm_tlbid_enabled = true;
+
+	return 0;
+
+free_vdomain_cpumasks:
+	while (--i >= 0)
+		free_cpumask_var(vdomain->vdomain_cpumasks[i]);
+	kfree(vdomain->vdomain_cpumasks);
+free_domain_map:
+	kfree(vdomain->domain_map);
+destroy_vcpu_data_array:
+	xa_destroy(&vdomain->vcpu_data_array);
+
+	kvm_err("vTLBID init failed with -ENOMEM, feature disabled\n");
+	return -ENOMEM;
+}
+
+static void free_tlbid_vdomain(struct kvm *kvm)
+{
+	struct tlbidomain *vdomain = &kvm->arch.tlbidomain;
+	struct vcpu_tlbid_data *data;
+	int i, max_vdomains;
+	unsigned long index;
+
+	if (!vdomain->kvm_tlbid_enabled)
+		return;
+
+	max_vdomains = 1 << vdomain->nvis;
+
+	kfree(vdomain->domain_map);
+
+	for (i = 0; i < max_vdomains; i++)
+		free_cpumask_var(vdomain->vdomain_cpumasks[i]);
+	kfree(vdomain->vdomain_cpumasks);
+
+	kfree(vdomain->pcpu_vcpu_list);
+
+	xa_for_each(&vdomain->vcpu_data_array, index, data)
+		kfree(data);
+	xa_destroy(&vdomain->vcpu_data_array);
+}
+#else
+static inline int kvm_arm_init_tlbidomain(struct kvm *kvm) { return 0; }
+static inline void free_tlbid_vdomain(struct kvm *kvm) { }
+#endif
+
 /**
  * kvm_arch_init_vm - initializes a VM data structure
  * @kvm:	pointer to the KVM struct
@@ -365,15 +498,18 @@ int kvm_arch_init_vm(struct kvm *kvm, unsigned long type)
 	if (ret)
 		goto err_free_cpumask;
 
+	if (is_pvm_mode()) {
+		ret = kvm_pvm_init_mmu(kvm);
+		if (ret)
+			goto err_uninit_mmu;
+	}
+
 	kvm_vgic_early_init(kvm);
 
 	kvm_timer_init_vm(kvm);
 
 	/* The maximum number of VCPUs is limited by the host's GIC model */
 	kvm->max_vcpus = kvm_arm_default_max_vcpus();
-
-	if (cpus_have_const_cap(ARM64_HAS_NMI) && !static_branch_unlikely(&vgic_v3_cpuif_trap))
-		kvm->arch.pfr1_nmi = ID_AA64PFR1_EL1_NMI_IMP;
 
 	kvm_arm_init_hypercalls(kvm);
 
@@ -389,8 +525,12 @@ int kvm_arch_init_vm(struct kvm *kvm, unsigned long type)
 			goto err_free_cpumask;
 	}
 
+	kvm_arm_init_tlbidomain(kvm);
+
 	return 0;
 
+err_uninit_mmu:
+	kvm_uninit_stage2_mmu(kvm);
 err_free_cpumask:
 	free_cpumask_var(kvm->arch.supported_cpus);
 err_unshare_kvm:
@@ -422,10 +562,16 @@ void kvm_arch_destroy_vm(struct kvm *kvm)
 
 	kvm_destroy_vcpus(kvm);
 
+	if (is_pvm_mode()) {
+		kvm_pvm_destroy_mmu(kvm);
+		kvm_uninit_stage2_mmu(kvm);
+	}
+
 	kvm_unshare_hyp(kvm, kvm + 1);
 
 	kvm_arm_teardown_hypercalls(kvm);
 	kvm_destroy_realm(kvm);
+	free_tlbid_vdomain(kvm);
 }
 
 #ifdef CONFIG_ARM64_HISI_IPIV
@@ -463,13 +609,17 @@ int kvm_vm_ioctl_check_extension(struct kvm *kvm, long ext)
 #ifdef CONFIG_VIRT_TIMER_EARLY_INJECT
 	case KVM_CAP_ARM_TIMER_EARLY_INJECT:
 #endif
-	case KVM_CAP_COUNTER_OFFSET:
 	case KVM_CAP_READONLY_MEM:
-	case KVM_CAP_SET_GUEST_DEBUG:
 		r = !kvm_is_realm(kvm);
 		break;
+	case KVM_CAP_SET_GUEST_DEBUG:
+		r = !kvm_is_realm(kvm) && !is_pvm_mode();
+		break;
+	case KVM_CAP_COUNTER_OFFSET:
+		r = !kvm_is_realm(kvm) && !is_pvm_mode();
+		break;
 	case KVM_CAP_SET_GUEST_DEBUG2:
-		return KVM_GUESTDBG_VALID_MASK;
+		return is_pvm_mode() ? 0 : KVM_GUESTDBG_VALID_MASK;
 	case KVM_CAP_ARM_SET_DEVICE_ADDR:
 		r = 1;
 		break;
@@ -501,10 +651,10 @@ int kvm_vm_ioctl_check_extension(struct kvm *kvm, long ext)
 		 * 1: EL1_VTIMER, EL1_PTIMER, and PMU.
 		 * (bump this number if adding more devices)
 		 */
-		r = 1;
+		r = !is_pvm_mode();
 		break;
 	case KVM_CAP_ARM_MTE:
-		r = system_supports_mte();
+		r = system_supports_mte() && !is_pvm_mode();
 		break;
 	case KVM_CAP_STEAL_TIME:
 		if (kvm_is_realm(kvm))
@@ -513,16 +663,16 @@ int kvm_vm_ioctl_check_extension(struct kvm *kvm, long ext)
 			r = kvm_arm_pvtime_supported();
 		break;
 	case KVM_CAP_ARM_EL1_32BIT:
-		r = cpus_have_const_cap(ARM64_HAS_32BIT_EL1);
+		r = cpus_have_const_cap(ARM64_HAS_32BIT_EL1) && !is_pvm_mode();
 		break;
 	case KVM_CAP_GUEST_DEBUG_HW_BPS:
-		r = kvm_is_realm(kvm) ? 0 : get_num_brps();
+		r = kvm_is_realm(kvm) || is_pvm_mode() ? 0 : get_num_brps();
 		break;
 	case KVM_CAP_GUEST_DEBUG_HW_WPS:
-		r = kvm_is_realm(kvm) ? 0 : get_num_wrps();
+		r = kvm_is_realm(kvm) || is_pvm_mode() ? 0 : get_num_wrps();
 		break;
 	case KVM_CAP_ARM_PMU_V3:
-		r = kvm_arm_support_pmu_v3();
+		r = !is_pvm_mode() && kvm_arm_support_pmu_v3();
 		break;
 	case KVM_CAP_ARM_INJECT_SERROR_ESR:
 		r = cpus_have_const_cap(ARM64_HAS_RAS_EXTN);
@@ -533,12 +683,14 @@ int kvm_vm_ioctl_check_extension(struct kvm *kvm, long ext)
 	case KVM_CAP_ARM_SVE:
 		if (kvm_is_realm(kvm))
 			r = kvm_rme_supports_sve();
+		else if (is_pvm_mode())
+			r = 0;
 		else
 			r = system_supports_sve();
 		break;
 	case KVM_CAP_ARM_PTRAUTH_ADDRESS:
 	case KVM_CAP_ARM_PTRAUTH_GENERIC:
-		r = system_has_full_ptr_auth();
+		r = system_has_full_ptr_auth() && !is_pvm_mode();
 		break;
 	case KVM_CAP_ARM_EAGER_SPLIT_CHUNK_SIZE:
 		if (kvm)
@@ -578,6 +730,12 @@ int kvm_vm_ioctl_check_extension(struct kvm *kvm, long ext)
 			r = 0;
 		break;
 #endif
+	case KVM_CAP_ARM_TLBIDOMAIN:
+		if (IS_ENABLED(CONFIG_KVM_ARM_VTLBID) && system_supports_tlbid())
+			r = 1;
+		else
+			r = 0;
+		break;
 	case KVM_CAP_ARM_RME:
 		r = static_key_enabled(&kvm_rme_is_available);
 		break;
@@ -598,7 +756,10 @@ struct kvm *kvm_arch_alloc_vm(void)
 {
 	size_t sz = sizeof(struct kvm);
 
-	if (!has_vhe())
+	if (is_pvm_mode())
+		sz = sizeof(struct kvm_pvm);
+
+	if (!has_vhe() && !is_pvm_mode())
 		return kzalloc(sz, GFP_KERNEL_ACCOUNT);
 
 	return __vmalloc(sz, GFP_KERNEL_ACCOUNT | __GFP_HIGHMEM | __GFP_ZERO);
@@ -631,6 +792,16 @@ int kvm_arch_vcpu_create(struct kvm_vcpu *vcpu)
 {
 	int err;
 
+	/*
+	 * PVM supports snapshot save and restore with the vCPUs paused, not
+	 * live migration.  PVM does not re-arm shadows after a dirty ring
+	 * reset, so refuse a VM that enabled one instead of losing writes.
+	 */
+	if (is_pvm_mode() && vcpu->kvm->dirty_ring_size) {
+		kvm_err("PVM: dirty-ring logging is not supported\n");
+		return -EINVAL;
+	}
+
 	spin_lock_init(&vcpu->arch.mp_state_lock);
 
 #ifdef CONFIG_LOCKDEP
@@ -657,6 +828,8 @@ int kvm_arch_vcpu_create(struct kvm_vcpu *vcpu)
 	kvm_arm_pvtime_vcpu_init(&vcpu->arch);
 
 	kvm_arm_pvsched_vcpu_init(&vcpu->arch);
+
+	kvm_arm_pvspin_vcpu_init(&vcpu->arch);
 
 #ifdef CONFIG_VIRT_VTIMER_PV_STATUS
 	if (!kvm_is_realm(vcpu->kvm))
@@ -703,6 +876,11 @@ void kvm_arch_vcpu_postcreate(struct kvm_vcpu *vcpu)
 
 void kvm_arch_vcpu_destroy(struct kvm_vcpu *vcpu)
 {
+	if (is_pvm_mode()) {
+		kvm_pvm_vcpu_put_mmu(vcpu);
+		kvm_pvm_rmap_free_cache(vcpu_to_pvm(vcpu)->rmap_cache);
+	}
+
 	kvm_mmu_free_memory_cache(&vcpu->arch.mmu_page_cache);
 	kvm_timer_vcpu_terminate(vcpu);
 	kvm_pmu_vcpu_destroy(vcpu);
@@ -736,6 +914,268 @@ static void update_steal_time(struct kvm_vcpu *vcpu)
 	vcpu->stat.steal = current->sched_info.run_delay;
 	vcpu->stat.st_max = max(vcpu->stat.st_max, delta);
 }
+#endif
+
+#ifdef CONFIG_KVM_ARM_VTLBID
+static bool is_vcpu_in_vdomain(u32 vdomain_bitmap, int vdomain_idx)
+{
+	return vdomain_bitmap & BIT(vdomain_idx);
+}
+
+static int update_domain_map(struct kvm_vcpu *vcpu, int vdomain_idx,
+				   int last_pcpu, bool clear_flag)
+{
+	struct tlbidomain *vdomain = &vcpu->kvm->arch.tlbidomain;
+	int pdomain = vdomain->domain_map[vdomain_idx];
+	cpumask_var_t new_cpus;
+
+	cpumask_copy(new_cpus, vdomain->vdomain_cpumasks[vdomain_idx]);
+
+	if (unlikely(pdomain == -1)) {
+		cpumask_set_cpu(vcpu->cpu, new_cpus);
+		goto update_mask;
+	}
+
+	if (last_pcpu != -1 && clear_flag) {
+		/* remove old_cpu, not need to do so when first load */
+		if (cpumask_test_cpu(last_pcpu, new_cpus))
+			cpumask_clear_cpu(last_pcpu, new_cpus);
+	}
+
+	cpumask_set_cpu(vcpu->cpu, new_cpus);
+
+update_mask:
+	cpumask_copy(vdomain->vdomain_cpumasks[vdomain_idx], new_cpus);
+	return pick_best_domain(vdomain->vdomain_cpumasks[vdomain_idx]);
+}
+
+static void vtlbidn_clear_set_s(int idx, u64 clear, u64 set)
+{
+	switch (idx) {
+	case 0:
+		sysreg_clear_set_s(SYS_VTLBID0_EL2, clear, set);
+		break;
+	case 1:
+		sysreg_clear_set_s(SYS_VTLBID1_EL2, clear, set);
+		break;
+	case 2:
+		sysreg_clear_set_s(SYS_VTLBID2_EL2, clear, set);
+		break;
+	case 3:
+		sysreg_clear_set_s(SYS_VTLBID3_EL2, clear, set);
+		break;
+	default:
+		WARN_ON_ONCE(1);
+	}
+}
+
+static void kvm_arm_update_tlbid_map(struct tlbidomain *vdomain)
+{
+	int i, pdomain, vtlbid_idx, offset;
+	int pdomain_bits, nis = vdomain->nis;
+	int max_vdomains = 1 << vdomain->nvis;
+	u64 clear, set;
+
+	if (nis >= NIS_RANGE_MIN_1_8 && nis <= NIS_RANGE_MAX_1_8)
+		pdomain_bits = VTLBID_TD_WIDTH_NIS_1_8;
+	else if (nis >= NIS_RANGE_MIN_9_16 && nis <= NIS_RANGE_MAX_9_16)
+		pdomain_bits = VTLBID_TD_WIDTH_NIS_9_16;
+
+	for (i = 0; i < max_vdomains; i++) {
+		pdomain = vdomain->domain_map[i];
+		if (pdomain == -1) {
+			if (vdomain->domain_map[0] != -1)
+				pdomain = vdomain->domain_map[0];
+			else
+				pdomain = 0;
+		}
+
+		vtlbid_idx = i * pdomain_bits / VTLBID_EL2_WIDTH;
+		offset = i * pdomain_bits % VTLBID_EL2_WIDTH;
+
+		clear = GENMASK(offset + pdomain_bits - 1, offset);
+		set = pdomain << offset;
+
+		vtlbidn_clear_set_s(vtlbid_idx, clear, set);
+	}
+}
+
+static void kvm_vcpu_reload_tlbid(struct kvm *kvm)
+{
+	struct tlbidomain *vdomain = &kvm->arch.tlbidomain;
+
+	if (WARN_ON_ONCE(!vdomain->kvm_tlbid_enabled))
+		return;
+
+	preempt_disable();
+	kvm_arm_update_tlbid_map(vdomain);
+	preempt_enable();
+}
+
+static inline void set_tlbididr_trap(void)
+{
+	u64 val;
+
+	val = read_sysreg_s(SYS_HFGRTR2_EL2);
+	val &= ~HFGRTR2_EL2_nTLBIDIDR_EL1_MASK;
+	write_sysreg_s(val, SYS_HFGRTR2_EL2);
+	isb();
+}
+
+static void kvm_tlbidomain_vcpu_load(struct kvm_vcpu *vcpu)
+{
+	struct kvm *kvm = vcpu->kvm;
+	struct tlbidomain *vdomain = &kvm->arch.tlbidomain;
+	int max_vdomains = 1 << vdomain->nvis;
+	DECLARE_BITMAP(clear_bits, KVM_VTLBID_MAX_VDOMAINS);
+	struct vcpu_tlbid_data *current_data, *other_data;
+	bool domain_map_changed = false;
+	int i, old_map;
+
+	/*
+	 * If we support tlbid, but user does not enable it, we can do
+	 * vdomain0 -> pdomainN as well by default.
+	 */
+	if (!vdomain->kvm_tlbid_enabled)
+		return;
+
+	set_tlbididr_trap();
+
+	current_data = xa_load(&vdomain->vcpu_data_array, vcpu->vcpu_idx);
+	if (WARN_ON_ONCE(!current_data))
+		return;
+
+	/*
+	 * Check if vCPU thread will move to another pCPU. Even when
+	 * staying on the same pCPU, another vCPU may have reprogrammed
+	 * the per-pCPU VTLBIDn registers in between, so reprogram them
+	 * before re-entering the guest.
+	 */
+	if (likely(vcpu->cpu == current_data->last_pcpu)) {
+		spin_lock(&vdomain->tlbid_lock);
+		kvm_arm_update_tlbid_map(vdomain);
+		spin_unlock(&vdomain->tlbid_lock);
+		return;
+	}
+
+	spin_lock(&vdomain->tlbid_lock);
+
+	bitmap_zero(clear_bits, max_vdomains);
+
+	/*
+	 * Remove current vCPU from its last_pcpu list and compute clear_bits
+	 * only when there was a previous pCPU. On first load (last_pcpu == -1),
+	 * no previous pCPU needs to be cleared from vdomain_cpumask.
+	 */
+	if (current_data->last_pcpu != -1) {
+		list_del_init(&current_data->pcpu_node);
+
+		/*
+		 * Iterate only vCPUs that share the same last_pcpu to compute
+		 * clear_bits. This is O(1) in the typical case since most pCPUs
+		 * host only one vCPU at a time.
+		 */
+		bitmap_fill(clear_bits, max_vdomains);
+		list_for_each_entry(other_data,
+				    &vdomain->pcpu_vcpu_list[current_data->last_pcpu],
+				    pcpu_node) {
+			bitmap_andnot(clear_bits, clear_bits,
+				(unsigned long *)&other_data->vdomain_bitmap, max_vdomains);
+		}
+	}
+	trace_kvm_tlbid_vcpu_info(vcpu->vcpu_idx, vcpu->cpu,
+				  current_data->last_pcpu,
+				  current_data->vdomain_bitmap);
+
+	if (!vdomain->guest_tlbid_enabled) {
+		old_map = vdomain->domain_map[0];
+
+		/*
+		 * If QEMU is not configured with vdomains, only vDomain0 needs
+		 * to be mapped.
+		 */
+		vdomain->domain_map[0] = update_domain_map(vcpu,
+							   0,
+							   current_data->last_pcpu,
+							   test_bit(0, clear_bits));
+		trace_kvm_tlbid_domain_mapping(0,
+					       vdomain->vdomain_cpumasks[0],
+					       vdomain->domain_map[0]);
+
+		if (vdomain->domain_map[0] == old_map)
+			goto unlock;
+	} else {
+		/*
+		 * If QEMU is configured with vdomains, all vdomains need to be
+		 * mapped. For all vdomains which includes this vCPU, check if
+		 * vdomain map should be changed as well.
+		 */
+		for (i = 0; i < vdomain->num_domains; i++) {
+			if (!is_vcpu_in_vdomain(current_data->vdomain_bitmap, i))
+				continue;
+
+			old_map = vdomain->domain_map[i];
+			vdomain->domain_map[i] = update_domain_map(vcpu,
+								   i,
+								   current_data->last_pcpu,
+								   test_bit(i, clear_bits));
+			trace_kvm_tlbid_domain_mapping(i,
+						       vdomain->vdomain_cpumasks[i],
+						       vdomain->domain_map[i]);
+
+			if (vdomain->domain_map[i] != old_map)
+				domain_map_changed = true;
+		}
+
+		if (!domain_map_changed)
+			goto unlock;
+	}
+
+	kvm_flush_remote_tlbs(kvm);
+
+	/*
+	 * Before this vcpu load, kick other vCPUs out, so maps for other vCPUs
+	 * will be updated during vCPU load.
+	 *
+	 * Add KVM_REQUEST_WAIT to make sure vCPU is out.
+	 */
+	kvm_make_all_cpus_request(kvm, KVM_REQ_RELOAD_VTLBID | KVM_REQUEST_WAIT);
+
+unlock:
+	/* update tlbid hardware map register */
+	kvm_arm_update_tlbid_map(vdomain);
+
+	current_data->last_pcpu = vcpu->cpu;
+	list_add_tail(&current_data->pcpu_node,
+		      &vdomain->pcpu_vcpu_list[vcpu->cpu]);
+
+	spin_unlock(&vdomain->tlbid_lock);
+}
+
+static inline void clear_tlbididr_trap(void)
+{
+	u64 val;
+
+	val = read_sysreg_s(SYS_HFGRTR2_EL2);
+	val |= HFGRTR2_EL2_nTLBIDIDR_EL1_MASK;
+	write_sysreg_s(val, SYS_HFGRTR2_EL2);
+	isb();
+}
+
+static void kvm_tlbidomain_vcpu_put(struct kvm_vcpu *vcpu)
+{
+	struct kvm *kvm = vcpu->kvm;
+	struct tlbidomain *vdomain = &kvm->arch.tlbidomain;
+
+	if (!vdomain->kvm_tlbid_enabled)
+		return;
+
+	clear_tlbididr_trap();
+}
+#else
+static inline void kvm_vcpu_reload_tlbid(struct kvm *kvm) { }
+static inline void kvm_tlbidomain_vcpu_load(struct kvm_vcpu *vcpu) { }
+static inline void kvm_tlbidomain_vcpu_put(struct kvm_vcpu *vcpu) { }
 #endif
 
 void kvm_arch_vcpu_load(struct kvm_vcpu *vcpu, int cpu)
@@ -783,7 +1223,7 @@ void kvm_arch_vcpu_load(struct kvm_vcpu *vcpu, int cpu)
 	if (vcpu_is_rec(vcpu))
 		return;
 
-	if (has_vhe())
+	if (has_vhe() || is_pvm_mode())
 		kvm_vcpu_load_sysregs_vhe(vcpu);
 	kvm_arch_vcpu_load_fp(vcpu);
 	kvm_vcpu_pmu_restore_guest(vcpu);
@@ -793,8 +1233,22 @@ void kvm_arch_vcpu_load(struct kvm_vcpu *vcpu, int cpu)
 
 	kvm_tlbi_dvmbm_vcpu_load(vcpu);
 
-	if (kvm_arm_is_pvsched_enabled(&vcpu->arch))
-		kvm_update_pvsched_preempted(vcpu, 0);
+	kvm_tlbidomain_vcpu_load(vcpu);
+
+	/*
+	 * When pv_preempted is changed from enabled to disabled, preempted
+	 * state will not be updated in kvm_arch_vcpu_put/load. So we must
+	 * update the preempted state to 0 for every vCPU in case some vCPUs'
+	 * preempted state will always be 1.
+	 */
+	if (kvm_arm_is_pvsched_valid(&vcpu->arch)) {
+		if (pv_preempted_enable)
+			kvm_update_pvsched_preempted(vcpu, 0);
+		else {
+			if (kvm_arm_vcpu_is_preempted(&vcpu->arch))
+				kvm_update_pvsched_preempted(vcpu, 0);
+		}
+	}
 }
 
 void kvm_arch_vcpu_put(struct kvm_vcpu *vcpu)
@@ -809,7 +1263,7 @@ void kvm_arch_vcpu_put(struct kvm_vcpu *vcpu)
 
 	kvm_arch_vcpu_put_debug_state_flags(vcpu);
 	kvm_arch_vcpu_put_fp(vcpu);
-	if (has_vhe())
+	if (has_vhe() || is_pvm_mode())
 		kvm_vcpu_put_sysregs_vhe(vcpu);
 
 	kvm_vcpu_pmu_restore_host(vcpu);
@@ -819,7 +1273,9 @@ void kvm_arch_vcpu_put(struct kvm_vcpu *vcpu)
 
 	kvm_tlbi_dvmbm_vcpu_put(vcpu);
 
-	if (kvm_arm_is_pvsched_enabled(&vcpu->arch))
+	kvm_tlbidomain_vcpu_put(vcpu);
+
+	if (kvm_arm_is_pvsched_valid(&vcpu->arch) && pv_preempted_enable)
 		kvm_update_pvsched_preempted(vcpu, 1);
 }
 
@@ -902,6 +1358,10 @@ int kvm_arch_vcpu_runnable(struct kvm_vcpu *v)
 	irq_lines |= (!irqchip_in_kernel(v->kvm) &&
 		      (kvm_timer_should_notify_user(v) ||
 		       kvm_pmu_should_notify_user(v)));
+
+#ifdef CONFIG_PARAVIRT_SPINLOCKS
+	irq_lines |= v->arch.pv.pv_unhalted;
+#endif
 
 	return ((irq_lines || kvm_vgic_vcpu_pending_irq(v))
 		&& !kvm_arm_vcpu_stopped(v) && !v->arch.pause);
@@ -988,6 +1448,8 @@ int kvm_arch_vcpu_run_pid_change(struct kvm_vcpu *vcpu)
 	}
 
 	mutex_lock(&kvm->arch.config_lock);
+	if (!kvm_vm_has_ran_once(kvm))
+		kvm_idregs_enforce_dependencies(kvm);
 	set_bit(KVM_ARCH_FLAG_HAS_RAN_ONCE, &kvm->arch.flags);
 	mutex_unlock(&kvm->arch.config_lock);
 
@@ -1084,6 +1546,10 @@ void kvm_vcpu_wfi(struct kvm_vcpu *vcpu)
 	kvm_vcpu_halt(vcpu);
 	vcpu_clear_flag(vcpu, IN_WFIT);
 
+#ifdef CONFIG_PARAVIRT_SPINLOCKS
+	vcpu->arch.pv.pv_unhalted = false;
+#endif
+
 	preempt_disable();
 	vcpu_clear_flag(vcpu, IN_WFI);
 	vgic_v4_load(vcpu);
@@ -1175,6 +1641,9 @@ static int check_vcpu_requests(struct kvm_vcpu *vcpu)
 
 		if (kvm_check_request(KVM_REQ_RELOAD_TLBI_DVMBM, vcpu))
 			kvm_hisi_reload_lsudvmbm(vcpu->kvm);
+
+		if (kvm_check_request(KVM_REQ_RELOAD_VTLBID, vcpu))
+			kvm_vcpu_reload_tlbid(vcpu->kvm);
 
 		if (kvm_check_request(KVM_REQ_RELOAD_WFI_TRAPS, vcpu)) {
 			if (single_task_running())
@@ -1324,6 +1793,15 @@ int kvm_arch_vcpu_ioctl_run(struct kvm_vcpu *vcpu)
 		if (ret > 0 && vcpu_is_rec(vcpu))
 			ret = kvm_rec_pre_enter(vcpu);
 
+		if (ret > 0 && is_pvm_mode()) {
+			int err = kvm_pvm_vcpu_select_mmu(vcpu, true);
+
+			if (err) {
+				ret = err == -EAGAIN ? 1 : err;
+				continue;
+			}
+		}
+
 		/*
 		 * Preparing the interrupts to be injected also
 		 * involves poking the GIC, which must be done in a
@@ -1349,29 +1827,32 @@ int kvm_arch_vcpu_ioctl_run(struct kvm_vcpu *vcpu)
 
 		local_irq_disable();
 
-		kvm_vgic_flush_hwstate(vcpu);
-
-		kvm_pmu_update_vcpu_events(vcpu);
-
 		/*
 		 * Ensure we set mode to IN_GUEST_MODE after we disable
 		 * interrupts and before the final VCPU requests check.
 		 * See the comment in kvm_vcpu_exiting_guest_mode() and
 		 * Documentation/virt/kvm/vcpu-requests.rst
+		 *
+		 * Requests to self must be posted before this point, or
+		 * won't be taken into account until the next exit. No state
+		 * loading other than what happens at vcpu_load() time can
+		 * be done before we have checked for pending requests.
 		 */
 		smp_store_mb(vcpu->mode, IN_GUEST_MODE);
 
 		if (ret <= 0 || kvm_vcpu_exit_request(vcpu, &ret)) {
-			vcpu->mode = OUTSIDE_GUEST_MODE;
-			isb(); /* Ensure work in x_flush_hwstate is committed */
-			kvm_pmu_sync_hwstate(vcpu);
 			if (unlikely(!irqchip_in_kernel(vcpu->kvm)))
 				kvm_timer_sync_user(vcpu);
-			kvm_vgic_sync_hwstate(vcpu);
+			smp_store_release(&vcpu->mode, OUTSIDE_GUEST_MODE);
 			local_irq_enable();
 			preempt_enable();
 			continue;
 		}
+
+		/* From here onwards, we are commited to entering the guest */
+		kvm_vgic_flush_hwstate(vcpu);
+
+		kvm_pmu_update_vcpu_events(vcpu);
 
 		kvm_arm_setup_debug(vcpu);
 		kvm_arch_vcpu_ctxflush_fp(vcpu);
@@ -1389,7 +1870,6 @@ int kvm_arch_vcpu_ioctl_run(struct kvm_vcpu *vcpu)
 		else
 			ret = kvm_arm_vcpu_enter_exit(vcpu);
 
-		vcpu->mode = OUTSIDE_GUEST_MODE;
 		vcpu->stat.exits++;
 		/*
 		 * Back from guest
@@ -1420,6 +1900,13 @@ int kvm_arch_vcpu_ioctl_run(struct kvm_vcpu *vcpu)
 			kvm_timer_sync_user(vcpu);
 
 		kvm_arch_vcpu_ctxsync_fp(vcpu);
+
+		/*
+		 * The state that was pushed into the CPU on entering
+		 * the guest has been synchronised back, let's
+		 * advertise we're outside of the guest.
+		 */
+		smp_store_release(&vcpu->mode, OUTSIDE_GUEST_MODE);
 
 		/*
 		 * We must ensure that any pending interrupts are taken before
@@ -1604,8 +2091,19 @@ static unsigned long system_supported_vcpu_features(struct kvm *kvm)
 {
 	unsigned long features = KVM_VCPU_VALID_FEATURES;
 
-	if (!cpus_have_final_cap(ARM64_HAS_32BIT_EL1))
+	/* PVM runs the guest EL1 at EL0 and can only project AArch64 modes */
+	if (!cpus_have_final_cap(ARM64_HAS_32BIT_EL1) || is_pvm_mode())
 		clear_bit(KVM_ARM_VCPU_EL1_32BIT, &features);
+
+	/* PVM does not switch the pointer authentication keys */
+	if (is_pvm_mode()) {
+		clear_bit(KVM_ARM_VCPU_PTRAUTH_ADDRESS, &features);
+		clear_bit(KVM_ARM_VCPU_PTRAUTH_GENERIC, &features);
+	}
+
+	/* PVM preserves only the FPSIMD state */
+	if (is_pvm_mode())
+		clear_bit(KVM_ARM_VCPU_SVE, &features);
 
 	if (!kvm_is_realm(kvm))
 		clear_bit(KVM_ARM_VCPU_REC, &features);
@@ -1678,6 +2176,9 @@ static int kvm_setup_vcpu(struct kvm_vcpu *vcpu)
 	if (kvm_vcpu_has_pmu(vcpu) && !kvm->arch.arm_pmu)
 		ret = kvm_arm_set_default_pmu(kvm);
 
+	if (!ret && is_pvm_mode())
+		ret = kvm_pvm_init_vcpu_mmu(vcpu);
+
 	return ret;
 }
 
@@ -1737,6 +2238,52 @@ static int kvm_vcpu_set_target(struct kvm_vcpu *vcpu,
 	return kvm_reset_vcpu(vcpu);
 }
 
+#ifdef CONFIG_KVM_ARM_VTLBID
+static int kvm_arm_tlbidomain_vcpu_init(struct kvm_vcpu *vcpu)
+{
+	struct tlbidomain *vdomain;
+	struct vcpu_tlbid_data *data;
+	int ret;
+
+	if (!system_supports_tlbid())
+		return 0;
+
+	data = kzalloc(sizeof(*data), GFP_KERNEL);
+	if (!data)
+		return -ENOMEM;
+
+	/*
+	 * When the host has enabled TLBID but the guest has not,
+	 * KVM can map vDomain0 to pDomainN to optimize the TLBI
+	 * instructions for the guest. Therefore, the value is set
+	 * to 0x1, indicating that the vCPU is in vDomain0. If QEMU
+	 * calls KVM_ARM_VCPU_SET_VDOMAIN to configure vdomains, this
+	 * value will be overwritten to support the guest enabling
+	 * TLBID.
+	 */
+	data->vdomain_bitmap = 0x1;
+	data->last_pcpu = -1;
+	INIT_LIST_HEAD(&data->pcpu_node);
+
+	vdomain = &vcpu->kvm->arch.tlbidomain;
+	if (!vdomain->kvm_tlbid_enabled) {
+		kfree(data);
+		return 0;
+	}
+
+	ret = xa_insert(&vdomain->vcpu_data_array,
+			vcpu->vcpu_idx, data, GFP_KERNEL);
+	if (ret) {
+		kfree(data);
+		return ret == -EBUSY ? 0 : ret;
+	}
+
+	return 0;
+}
+#else
+static inline int kvm_arm_tlbidomain_vcpu_init(struct kvm_vcpu *vcpu) { return 0; }
+#endif
+
 static int kvm_arch_vcpu_ioctl_vcpu_init(struct kvm_vcpu *vcpu,
 					 struct kvm_vcpu_init *init)
 {
@@ -1767,7 +2314,7 @@ static int kvm_arch_vcpu_ioctl_vcpu_init(struct kvm_vcpu *vcpu,
 	 * imply CTR_EL0.DIC.
 	 */
 	if (vcpu_has_run_once(vcpu)) {
-		if (!cpus_have_final_cap(ARM64_HAS_STAGE2_FWB))
+		if (!cpus_have_final_cap(ARM64_HAS_STAGE2_FWB) || is_pvm_mode())
 			stage2_unmap_vm(vcpu->kvm);
 		else
 			icache_inval_all_pou();
@@ -1790,12 +2337,16 @@ static int kvm_arch_vcpu_ioctl_vcpu_init(struct kvm_vcpu *vcpu,
 
 	kvm_arm_pvsched_vcpu_init(&vcpu->arch);
 
+	kvm_arm_pvspin_vcpu_init(&vcpu->arch);
+
 #ifdef CONFIG_VIRT_VTIMER_PV_STATUS
 	/* let's set active to false for vcpu reset */
 	kvm_arm_pvtimer_status_set_active(vcpu, false);
 #endif
 
-	return 0;
+	ret = kvm_arm_tlbidomain_vcpu_init(vcpu);
+
+	return ret;
 }
 
 static int kvm_arm_vcpu_set_attr(struct kvm_vcpu *vcpu,
@@ -1881,6 +2432,52 @@ static int kvm_arm_vcpu_rmm_psci_complete(struct kvm_vcpu *vcpu,
 	 */
 	return realm_psci_complete(vcpu, target, arg->psci_status);
 }
+
+#ifdef CONFIG_KVM_ARM_VTLBID
+static int kvm_arm_vcpu_set_vdomain(struct kvm_vcpu *vcpu,
+				     struct kvm_arm_set_vdomain *vdomain)
+{
+	struct tlbidomain *td = &vcpu->kvm->arch.tlbidomain;
+	u32 vdomain_bitmap = vdomain->vdomain_bitmap;
+	u8 num_vdomains = vdomain->num_vdomains;
+	u8 nvis, max_vdomains;
+	struct vcpu_tlbid_data *data;
+
+	if (!td->kvm_tlbid_enabled)
+		return -EINVAL;
+
+	nvis = td->nvis;
+	max_vdomains = 1 << nvis;
+
+	if (num_vdomains > max_vdomains)
+		return -EINVAL;
+
+	if (td->num_domains != -1 && td->num_domains != num_vdomains)
+		return -EINVAL;
+
+	data = xa_load(&td->vcpu_data_array, vcpu->vcpu_idx);
+	if (!data) {
+		kvm_err("vCPU%d: Failed to load vcpu_tlbid_data\n", vcpu->vcpu_idx);
+		return -EINVAL;
+	}
+
+	data->vdomain_bitmap = vdomain_bitmap;
+	td->num_domains = num_vdomains;
+	td->guest_tlbid_enabled = true;
+
+	kvm_info("vCPU%d: vDomain bitmap: 0x%x\n", vcpu->vcpu_idx, vdomain_bitmap);
+
+	kvm_update_aa64mmfr4_tlbid(vcpu->kvm);
+
+	return 0;
+}
+#else
+static inline int kvm_arm_vcpu_set_vdomain(struct kvm_vcpu *vcpu,
+					   struct kvm_arm_set_vdomain *vdomain)
+{
+	return -EINVAL;
+}
+#endif
 
 long kvm_arch_vcpu_ioctl(struct file *filp,
 			 unsigned int ioctl, unsigned long arg)
@@ -2015,6 +2612,17 @@ long kvm_arch_vcpu_ioctl(struct file *filp,
 			return -EFAULT;
 		return kvm_arm_vcpu_rmm_psci_complete(vcpu, &req);
 	}
+	case KVM_ARM_VCPU_SET_VDOMAIN: {
+		struct kvm_arm_set_vdomain vdomain;
+
+		if (!kvm_vcpu_initialized(vcpu))
+			return -ENOEXEC;
+
+		if (copy_from_user(&vdomain, argp, sizeof(vdomain)))
+			return -EFAULT;
+
+		return kvm_arm_vcpu_set_vdomain(vcpu, &vdomain);
+	}
 	default:
 		r = -EINVAL;
 	}
@@ -2079,6 +2687,27 @@ static int kvm_vm_set_attr(struct kvm *kvm, struct kvm_device_attr *attr)
 		return -ENXIO;
 	}
 }
+
+#ifdef CONFIG_KVM_ARM_VTLBID
+static int kvm_arm_get_vdomain_num(struct kvm *kvm,
+				   struct kvm_arm_get_vdomain *vdomain)
+{
+	struct tlbidomain *td = &kvm->arch.tlbidomain;
+
+	if (!td->kvm_tlbid_enabled)
+		return -EINVAL;
+
+	vdomain->max_vdomains = 1 << td->nvis;
+
+	return 0;
+}
+#else
+static inline int kvm_arm_get_vdomain_num(struct kvm *kvm,
+					  struct kvm_arm_get_vdomain *vdomain)
+{
+	return -EINVAL;
+}
+#endif
 
 int kvm_arch_vm_ioctl(struct file *filp, unsigned int ioctl, unsigned long arg)
 {
@@ -2187,6 +2816,36 @@ int kvm_arch_vm_ioctl(struct file *filp, unsigned int ioctl, unsigned long arg)
 			return -EFAULT;
 		return kvm_vm_ioctl_get_reg_writable_masks(kvm, &range);
 	}
+	case KVM_ARM_GET_VDOMAIN_NUM: {
+		struct kvm_arm_get_vdomain vdomain;
+		int ret;
+
+		ret = kvm_arm_get_vdomain_num(kvm, &vdomain);
+		if (ret)
+			return ret;
+
+		if (copy_to_user(argp, &vdomain, sizeof(vdomain)))
+			return -EFAULT;
+
+		return 0;
+	}
+#ifdef CONFIG_HISI_CCA_UB
+	case KVM_ARM_VUMMU_INIT: {
+		struct kvm_arm_vummu_init args;
+
+		if (copy_from_user(&args, argp, sizeof(args)))
+			return -EFAULT;
+		if (args.flags)
+			return -EINVAL;
+		if (!kvm_is_realm(kvm) || !kvm->arch.realm.rd)
+			return -EINVAL;
+		if (kvm_realm_state(kvm) != REALM_STATE_NEW)
+			return -EBUSY;
+		return realm_init_vummu(&kvm->arch.realm, args.ipa_base,
+					args.ipa_base + args.ipa_size);
+	}
+#endif
+
 	default:
 		return -EINVAL;
 	}
@@ -2261,13 +2920,20 @@ static int kvm_init_vector_slots(void)
 	int err;
 	void *base;
 
-	base = kern_hyp_va(kvm_ksym_ref(__kvm_hyp_vector));
+	if (is_pvm_mode())
+		base = __pvm_hyp_vector;
+	else
+		base = kern_hyp_va(kvm_ksym_ref(__kvm_hyp_vector));
 	kvm_init_vector_slot(base, HYP_VECTOR_DIRECT);
 
-	base = kern_hyp_va(kvm_ksym_ref(__bp_harden_hyp_vecs));
+	if (is_pvm_mode())
+		base = __bp_harden_pvm_vecs;
+	else
+		base = kern_hyp_va(kvm_ksym_ref(__bp_harden_hyp_vecs));
 	kvm_init_vector_slot(base, HYP_VECTOR_SPECTRE_DIRECT);
 
-	if (kvm_system_needs_idmapped_vectors() &&
+	/* PVM uses the kernel mappings, not an EL2 idmapped trampoline. */
+	if (!is_pvm_mode() && kvm_system_needs_idmapped_vectors() &&
 	    !is_protected_kvm_enabled()) {
 		err = create_hyp_exec_mappings(__pa_symbol(__bp_harden_hyp_vecs),
 					       __BP_HARDEN_HYP_VECS_SZ, &base);
@@ -2359,7 +3025,7 @@ static void cpu_init_hyp_mode(void)
 
 static void cpu_hyp_reset(void)
 {
-	if (!is_kernel_in_hyp_mode())
+	if (!is_kernel_in_hyp_mode() && !is_pvm_mode())
 		__hyp_reset_vectors();
 }
 
@@ -2398,7 +3064,7 @@ static void cpu_hyp_init_context(void)
 {
 	kvm_init_host_cpu_context(host_data_ptr(host_ctxt));
 
-	if (!is_kernel_in_hyp_mode())
+	if (!is_kernel_in_hyp_mode() && !is_pvm_mode())
 		cpu_init_hyp_mode();
 }
 
@@ -2966,7 +3632,13 @@ static __init int kvm_arm_init(void)
 	int err;
 	bool in_hyp_mode;
 
-	if (!is_hyp_mode_available()) {
+	if (kvm_get_mode() == KVM_MODE_PVM) {
+		kvm_arm_init_pvm();
+		if (is_hyp_mode_available())
+			kvm_mode = KVM_MODE_DEFAULT;
+	}
+
+	if (!is_hyp_mode_available() && !is_pvm_mode()) {
 		kvm_info("HYP mode not available\n");
 		return -ENODEV;
 	}
@@ -3015,7 +3687,7 @@ static __init int kvm_arm_init(void)
 		return err;
 	}
 
-	if (!in_hyp_mode) {
+	if (!in_hyp_mode && !is_pvm_mode()) {
 		err = init_hyp_mode();
 		if (err)
 			goto out_err;
@@ -3035,6 +3707,8 @@ static __init int kvm_arm_init(void)
 		kvm_info("Protected nVHE mode initialized successfully\n");
 	} else if (in_hyp_mode) {
 		kvm_info("VHE mode initialized successfully\n");
+	} else if (is_pvm_mode()) {
+		kvm_info("PVM mode initialized successfully\n");
 	} else {
 		kvm_info("Hyp mode initialized successfully\n");
 	}
@@ -3043,7 +3717,16 @@ static __init int kvm_arm_init(void)
 	 * FIXME: Do something reasonable if kvm_init() fails after pKVM
 	 * hypervisor protection is finalized.
 	 */
-	err = kvm_init(sizeof(struct kvm_vcpu), 0, THIS_MODULE);
+	if (is_pvm_mode()) {
+		err = kvm_pvm_sysfs_init();
+		if (err) {
+			kvm_err("Failed to initialize PVM sysfs: %d\n", err);
+			goto out_subs;
+		}
+	}
+
+	err = kvm_init(is_pvm_mode() ? sizeof(struct kvm_pvm_vcpu) :
+				      sizeof(struct kvm_vcpu), 0, THIS_MODULE);
 	if (err)
 		goto out_subs;
 
@@ -3062,6 +3745,8 @@ out_hyp:
 		teardown_hyp_mode();
 out_err:
 	kvm_arm_vmid_alloc_free();
+	if (is_pvm_mode())
+		kvm_arm_destroy_pvm();
 	return err;
 }
 
@@ -3072,6 +3757,11 @@ static int __init early_kvm_mode_cfg(char *arg)
 
 	if (strcmp(arg, "none") == 0) {
 		kvm_mode = KVM_MODE_NONE;
+		return 0;
+	}
+
+	if (strcmp(arg, "pvm") == 0) {
+		kvm_mode = KVM_MODE_PVM;
 		return 0;
 	}
 

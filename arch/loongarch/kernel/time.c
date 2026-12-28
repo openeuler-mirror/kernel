@@ -26,7 +26,6 @@ EXPORT_SYMBOL(const_clock_freq);
 
 static DEFINE_RAW_SPINLOCK(state_lock);
 static DEFINE_PER_CPU(struct clock_event_device, constant_clockevent_device);
-static enum cpuhp_state loongarch_timer_hp_state = CPUHP_INVALID;
 
 static void constant_event_handler(struct clock_event_device *dev)
 {
@@ -187,15 +186,9 @@ int constant_clockevent_init(void)
 	lpj_fine = get_loops_per_jiffy();
 	pr_info("Constant clock event device register\n");
 
-	if (loongarch_timer_hp_state == CPUHP_INVALID) {
-		loongarch_timer_hp_state = cpuhp_setup_state(CPUHP_AP_ONLINE_DYN,
-							     "clockevents/loongarch/timer:starting",
-							     arch_timer_starting,
-							     arch_timer_dying);
-		if (loongarch_timer_hp_state < 0)
-			pr_err("Failed to setup timer hotplug state: %d\n",
-			       loongarch_timer_hp_state);
-	}
+	cpuhp_setup_state(CPUHP_AP_LOONGARCH_ARCH_TIMER_STARTING,
+			  "clockevents/loongarch/timer:starting",
+			  arch_timer_starting, arch_timer_dying);
 
 	return 0;
 }

@@ -872,6 +872,10 @@ static struct ubase_crq_event_nb ubase_crq_events[] = {
 		.opcode = UBASE_OPC_UE_CMDQ_RATELIMIT,
 		.crq_handler = ubase_handle_ue_cmdq_ratelimit_notify,
 	},
+	{
+		.opcode = UBASE_OPC_UE_SELF_ISOLATED_NOTIFY,
+		.crq_handler = ubase_handle_self_isolated_notify_event,
+	},
 };
 
 static void ubase_unregister_cmdq_crq_event(struct ubase_dev *udev)

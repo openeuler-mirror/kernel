@@ -266,7 +266,7 @@ void ummu_page_response(struct device *dev, struct iopf_fault *evt,
 	default:
 		return;
 	}
-	ummu_mcmdq_issue_cmd(ummu, &cmd);
+	ummu_mcmdq_issue_cmd_with_sync(ummu, &cmd);
 }
 
 static inline void ummu_abort_page_fault(struct ummu_device *ummu,
@@ -279,7 +279,7 @@ static inline void ummu_abort_page_fault(struct ummu_device *ummu,
 	cmd.stall_resume.tect_tag = tect_tag;
 	cmd.stall_resume.abort = true;
 
-	ummu_mcmdq_issue_cmd(ummu, &cmd);
+	ummu_mcmdq_issue_cmd_with_sync(ummu, &cmd);
 }
 
 static bool ummu_report_iommu_fault(struct device *evt_src, u32 tid)
@@ -429,7 +429,7 @@ static void ummu_free_msis(void *data)
 	platform_msi_domain_free_irqs(dev);
 }
 
-static void ummu_write_msi_msg(struct msi_desc *desc, struct msi_msg *msg)
+void ummu_write_msi_msg(struct msi_desc *desc, struct msi_msg *msg)
 {
 	struct device *dev = msi_desc_to_dev(desc);
 	struct ummu_device *ummu = dev_get_drvdata(dev);
@@ -476,6 +476,8 @@ static int ummu_device_setup_msis(struct ummu_device *ummu)
 		dev_err(dev, "failed to allocate MSIs. ret = %d\n", ret);
 		return ret;
 	}
+
+	ummu_realm_set_msi_index(ummu, UMMU_MAX_MSIS);
 
 	/* Add callback to free MSIs on teardown */
 	ret = devm_add_action_or_reset(dev, ummu_free_msis, dev);
@@ -557,7 +559,7 @@ static void ummu_setup_irq_affinity(struct ummu_device *ummu, u32 evtq_irq,
 		ret = irq_set_affinity(evtq_irq, &affinity_mask);
 		if (ret)
 			dev_warn(ummu->dev,
-				 "failed to set irq%d affinity=%*pb, ret=%d\n",
+				 "failed to set irq%u affinity=%*pb, ret=%d\n",
 				 evtq_irq, cpumask_pr_args(&affinity_mask), ret);
 	}
 
@@ -565,7 +567,7 @@ static void ummu_setup_irq_affinity(struct ummu_device *ummu, u32 evtq_irq,
 		ret = irq_set_affinity(gerr_irq, &affinity_mask);
 		if (ret)
 			dev_warn(ummu->dev,
-				 "failed to set irq%d affinity=%*pb, ret=%d\n",
+				 "failed to set irq%u affinity=%*pb, ret=%d\n",
 				 gerr_irq, cpumask_pr_args(&affinity_mask), ret);
 	}
 }
@@ -574,6 +576,9 @@ void ummu_setup_irqs(struct ummu_device *ummu)
 {
 	u32 evtq_irq, gerr_irq;
 	int ret;
+
+	if (ummu_realm_skip_irqs())
+		return;
 
 	ummu_disable_irqs(ummu);
 

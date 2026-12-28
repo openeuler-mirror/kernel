@@ -59,7 +59,9 @@ int valid_phys_addr_range(phys_addr_t addr, size_t size)
  */
 int valid_mmap_phys_addr_range(unsigned long pfn, size_t size)
 {
-	return !(((pfn << PAGE_SHIFT) + size) & ~PHYS_MASK);
+	const phys_addr_t limit = PHYS_MASK + 1;
+
+	return size <= limit && pfn <= (limit - size) >> PAGE_SHIFT;
 }
 
 static int __init adjust_protection_map(void)
@@ -97,6 +99,9 @@ pgprot_t vm_get_page_prot(unsigned long vm_flags)
 	 */
 	if (vm_flags & VM_MTE)
 		prot |= PTE_ATTRINDX(MT_NORMAL_TAGGED);
+
+	if (vm_flags & VM_PBHA_BIT0)
+		prot |= PTE_PBHA0;
 
 	return __pgprot(prot);
 }

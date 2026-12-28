@@ -12,6 +12,7 @@
 #include <linux/kvm_host.h>
 
 #include <asm/esr.h>
+#include <asm/insn.h>
 #include <asm/exception.h>
 #include <asm/kvm_asm.h>
 #include <asm/kvm_emulate.h>
@@ -22,6 +23,9 @@
 #include <asm/traps.h>
 
 #include <kvm/arm_hypercalls.h>
+#include <pvm/mmu.h>
+#include <pvm/pvm.h>
+#include <pvm/tlbi.h>
 
 #define CREATE_TRACE_POINTS
 #include "trace_handle_exit.h"
@@ -199,6 +203,66 @@ static int kvm_handle_unknown_ec(struct kvm_vcpu *vcpu)
 	return 1;
 }
 
+static int kvm_handle_unknown(struct kvm_vcpu *vcpu)
+{
+	struct kvm_pvm_vcpu *pv;
+	u32 insn;
+	int ret;
+
+	if (!is_pvm_mode())
+		return kvm_handle_unknown_ec(vcpu);
+	pv = vcpu_to_pvm(vcpu);
+	if (pvm_vcpu_in_user_ctxt(vcpu)) {
+		pv->trapped_insn_valid = false;
+		kvm_inject_undefined(vcpu);
+		return 1;
+	}
+
+	if (pv->trapped_insn_valid) {
+		insn = pv->trapped_insn;
+		pv->trapped_insn_valid = false;
+	} else {
+		ret = kvm_pvm_read_guest_insn(vcpu, &insn);
+		if (ret)
+			return ret;
+	}
+
+	if (aarch64_insn_is_hvc(insn)) {
+		vcpu->arch.fault.esr_el2 = ESR_ELx_IL |
+			(ESR_ELx_EC_HVC64 << ESR_ELx_EC_SHIFT) |
+			aarch64_insn_decode_immediate(AARCH64_INSN_IMM_16, insn);
+		/* Unlike a hardware HVC trap, UNKNOWN leaves PC on the HVC. */
+		kvm_incr_pc(vcpu);
+		return handle_hvc(vcpu);
+	}
+
+	if (aarch64_insn_is_eret(insn)) {
+		kvm_pvm_emulate_eret(vcpu);
+		return 1;
+	}
+
+	if (aarch64_insn_is_dc_ivac(insn)) {
+		ret = kvm_pvm_emulate_dc_by_va(vcpu, insn);
+		if (ret)
+			return ret;
+	}
+
+	if (aarch64_insn_is_at_s1e1r(insn))
+		return kvm_pvm_emulate_at(vcpu, insn);
+
+	if (aarch64_insn_is_tlbi(insn)) {
+		ret = kvm_pvm_emulate_tlbi(vcpu, insn);
+		if (ret)
+			return ret;
+	}
+
+	if (aarch64_insn_is_mrs(insn) || aarch64_insn_is_msr_reg(insn) ||
+	    aarch64_insn_is_msr_imm(insn) || aarch64_insn_is_sys(insn))
+		return kvm_pvm_emulate_sysreg(vcpu, insn);
+
+	return kvm_handle_unknown_ec(vcpu);
+}
+
 /*
  * Guest access to SVE registers should be routed to this handler only
  * when the system doesn't support SVE.
@@ -223,6 +287,12 @@ static int kvm_handle_ptrauth(struct kvm_vcpu *vcpu)
 
 static int kvm_handle_eret(struct kvm_vcpu *vcpu)
 {
+	/* PVM guest ERET instructions are handled from the UNKNOWN path. */
+	if (is_pvm_mode()) {
+		kvm_pvm_emulate_eret(vcpu);
+		return 1;
+	}
+
 	if (kvm_vcpu_get_esr(vcpu) & ESR_ELx_ERET_ISS_ERET)
 		return kvm_handle_ptrauth(vcpu);
 
@@ -247,6 +317,9 @@ static int kvm_handle_eret(struct kvm_vcpu *vcpu)
 
 static int handle_svc(struct kvm_vcpu *vcpu)
 {
+	if (is_pvm_mode())
+		return kvm_pvm_inject_sync(vcpu, kvm_vcpu_get_esr(vcpu));
+
 	/*
 	 * So far, SVC traps only for NV via HFGITR_EL2. A SVC from a
 	 * 32bit guest would be caught by vpcu_mode_is_bad_32bit(), so
@@ -256,8 +329,25 @@ static int handle_svc(struct kvm_vcpu *vcpu)
 	return 1;
 }
 
+/*
+ * A PVM guest runs at physical EL0, so its alignment faults trap to the host
+ * instead of reaching the guest kernel's vector.  Reflect them, along with the
+ * faulting PC that the hypervisor recorded for a PC alignment fault.
+ */
+static int handle_align_fault(struct kvm_vcpu *vcpu)
+{
+	if (!is_pvm_mode())
+		return kvm_handle_unknown_ec(vcpu);
+
+	if (kvm_vcpu_trap_get_class(vcpu) == ESR_ELx_EC_PC_ALIGN)
+		__vcpu_sys_reg(vcpu, FAR_EL1) = kvm_vcpu_get_hfar(vcpu);
+
+	return kvm_pvm_inject_sync(vcpu, kvm_vcpu_get_esr(vcpu));
+}
+
 static exit_handle_fn arm_exit_handlers[] = {
 	[0 ... ESR_ELx_EC_MAX]	= kvm_handle_unknown_ec,
+	[ESR_ELx_EC_UNKNOWN]	= kvm_handle_unknown,
 	[ESR_ELx_EC_WFx]	= kvm_handle_wfx,
 	[ESR_ELx_EC_CP15_32]	= kvm_handle_cp15_32,
 	[ESR_ELx_EC_CP15_64]	= kvm_handle_cp15_64,
@@ -274,7 +364,9 @@ static exit_handle_fn arm_exit_handlers[] = {
 	[ESR_ELx_EC_SVE]	= handle_sve,
 	[ESR_ELx_EC_ERET]	= kvm_handle_eret,
 	[ESR_ELx_EC_IABT_LOW]	= kvm_handle_guest_abort,
+	[ESR_ELx_EC_PC_ALIGN]	= handle_align_fault,
 	[ESR_ELx_EC_DABT_LOW]	= kvm_handle_guest_abort,
+	[ESR_ELx_EC_SP_ALIGN]	= handle_align_fault,
 	[ESR_ELx_EC_SOFTSTP_LOW]= kvm_handle_guest_debug,
 	[ESR_ELx_EC_WATCHPT_LOW]= kvm_handle_guest_debug,
 	[ESR_ELx_EC_BREAKPT_LOW]= kvm_handle_guest_debug,

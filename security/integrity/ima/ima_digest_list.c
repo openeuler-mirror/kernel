@@ -65,7 +65,7 @@ static int __init digest_list_pcr_setup(char *str)
 		return 1;
 	}
 
-	if (pcr == CONFIG_IMA_MEASURE_PCR_IDX) {
+	if (pcr == CONFIG_IMA_TPM_MEASURE_PCR_IDX) {
 		pr_err("Default PCR cannot be used for digest lists\n");
 		return 1;
 	}

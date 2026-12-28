@@ -6,6 +6,7 @@
 
 #include <linux/slab.h>
 #include <linux/kernel.h>
+#include <linux/ktime.h>
 #include <linux/random.h>
 #include <ub/urma/ubcore_uapi.h>
 #include "udma_dev.h"
@@ -274,7 +275,7 @@ static int udma_alloc_normal_jetty_id(struct udma_dev *udma_dev, uint32_t *idx)
 	if (ret == 0)
 		return 0;
 
-	dev_err(udma_dev->dev, "udma alloc jetty id failed, ret = %d.\n", ret);
+	udma_err_rl(udma_dev->dev, "udma alloc jetty id failed, ret = %d.\n", ret);
 
 	return ret;
 }
@@ -803,26 +804,14 @@ void udma_clean_cqe_for_jetty(struct udma_dev *dev, struct udma_jetty_queue *sq,
 	}
 }
 
-static bool udma_wait_timeout(uint32_t *sum_times, uint32_t times, uint32_t ta_timeout)
-{
-	uint32_t wait_time;
-
-	if (*sum_times > ta_timeout)
-		return true;
-
-	wait_time = 1 << times;
-	msleep(wait_time);
-	*sum_times += wait_time;
-
-	return false;
-}
-
 static bool udma_query_jetty_fd(struct udma_dev *dev, struct udma_jetty_queue *sq)
 {
 	struct udma_jetty_ctx ctx = {};
-	uint32_t sum_times = 0;
 	uint32_t times = 0;
+	ktime_t start_time;
+	uint64_t total_ms;
 
+	start_time = ktime_get();
 	while (true) {
 		if (udma_query_jetty_ctx(dev, &ctx, sq->id))
 			return false;
@@ -830,7 +819,9 @@ static bool udma_query_jetty_fd(struct udma_dev *dev, struct udma_jetty_queue *s
 		if (ctx.flush_cqe_done)
 			return true;
 
-		if (udma_wait_timeout(&sum_times, times, UDMA_TA_TIMEOUT_64000MS))
+		msleep(1 << times);
+		total_ms = ktime_ms_delta(ktime_get(), start_time);
+		if (total_ms > UDMA_TA_TIMEOUT_64000MS)
 			break;
 
 		times++;
@@ -843,10 +834,12 @@ void udma_modify_jetty_precondition(struct udma_dev *dev, struct udma_jetty_queu
 {
 	struct udma_jetty_ctx ctx = {};
 	uint16_t rcv_send_diff = 0;
-	uint32_t sum_times = 0;
 	uint32_t times = 0;
+	ktime_t start_time;
+	uint64_t total_ms;
 	int ret;
 
+	start_time = ktime_get();
 	while (true) {
 		ret = udma_query_jetty_ctx(dev, &ctx, sq->id);
 		if (ret) {
@@ -863,7 +856,9 @@ void udma_modify_jetty_precondition(struct udma_dev *dev, struct udma_jetty_queu
 				break;
 		}
 
-		if (udma_wait_timeout(&sum_times, times, sq->ta_timeout)) {
+		msleep(1 << times);
+		total_ms = ktime_ms_delta(ktime_get(), start_time);
+		if (total_ms > sq->ta_timeout) {
 			udma_warn_rl(dev->dev,
 				     "TA context, id = %u. PI = %u, CI = %u. nxt_ssn: send = %u, rcv = %u. state = %u.\n",
 				     sq->id, ctx.PI, ctx.CI, ctx.next_send_ssn, ctx.next_rcv_ssn,
@@ -1061,12 +1056,14 @@ static bool udma_batch_query_jetty_fd(struct udma_dev *dev,
 	uint32_t ta_timeout = batch_flush_query_timeout;
 	struct udma_jetty_ctx ctx = {};
 	struct udma_jetty_queue *sq;
-	uint32_t sum_times = 0;
 	uint32_t flush_cnt = 0;
 	uint32_t times = 0;
+	ktime_t start_time;
+	uint64_t total_ms;
 	bool *jetty_flag;
 	uint32_t i;
 
+	start_time = ktime_get();
 	if (dev->caps.feature & UDMA_CAP_FEATURE_UE_RX_CLOSE)
 		times = jetty_cnt < UDMA_BATCH_DEL_BACKOFF_MAX ?
 			jetty_cnt / UDMA_BATCH_DEL_BACKOFF_STEP :
@@ -1103,10 +1100,12 @@ static bool udma_batch_query_jetty_fd(struct udma_dev *dev,
 			return true;
 		}
 
-		if (udma_wait_timeout(&sum_times, times, ta_timeout)) {
+		msleep(1 << times);
+		total_ms = ktime_ms_delta(ktime_get(), start_time);
+		if (total_ms > ta_timeout) {
 			udma_warn_rl(dev->dev,
-					     "timeout after %u ms, not all jetty get flush done.\n",
-					     sum_times);
+				     "timeout after %llu ms, not all jetty get flush done.\n",
+				     total_ms);
 			break;
 		}
 		times++;
@@ -1151,7 +1150,8 @@ static int udma_batch_modify_jetty_precondition(struct udma_dev *dev,
 {
 	uint32_t ta_timeout = get_max_jetty_ta_timeout(sq_list, jetty_cnt);
 	uint32_t times = batch_flush_query_freq;
-	uint32_t sum_times = 0;
+	ktime_t start_time;
+	uint64_t total_ms;
 	bool *jetty_flag;
 	int ret;
 
@@ -1164,6 +1164,7 @@ static int udma_batch_modify_jetty_precondition(struct udma_dev *dev,
 		return -ENOMEM;
 	}
 
+	start_time = ktime_get();
 	while (true) {
 		ret = udma_batch_jetty_get_ack(dev, sq_list, jetty_cnt, jetty_flag,
 					       bad_jetty_index);
@@ -1172,10 +1173,12 @@ static int udma_batch_modify_jetty_precondition(struct udma_dev *dev,
 			return ret;
 		}
 
-		if (udma_wait_timeout(&sum_times, times, ta_timeout)) {
+		msleep(1 << times);
+		total_ms = ktime_ms_delta(ktime_get(), start_time);
+		if (total_ms > ta_timeout) {
 			udma_warn_rl(dev->dev,
-					     "timeout after %u ms, not all jetty get ack.\n",
-					     sum_times);
+				     "timeout after %llu ms, not all jetty get ack.\n",
+				     total_ms);
 			break;
 		}
 		times++;
@@ -1775,6 +1778,7 @@ int udma_active_jetty(struct ubcore_jetty *jetty, struct ubcore_udata *udata)
 
 int udma_get_jetty_field(struct udma_dev *dev, struct udma_jetty_queue *sq, uint64_t opt, void *buf)
 {
+	struct udma_jetty_ctx *full_ctx = (struct udma_jetty_ctx *)buf;
 	struct udma_jetty_ctx ctx = {};
 	int ret;
 
@@ -1810,20 +1814,28 @@ int udma_get_jetty_field(struct udma_dev *dev, struct udma_jetty_queue *sq, uint
 		*(uint16_t *)buf = ctx.CI;
 		break;
 	case UBCORE_JFS_FULL_CTX:
-		ret = udma_query_jetty_ctx(dev, (struct udma_jetty_ctx *)buf, sq->id);
+		ret = udma_query_jetty_ctx(dev, full_ctx, sq->id);
 		if (ret) {
 			udma_err_rl(dev->dev, "failed to query JFS ctx, id = %u, ret = %d.\n",
 				    sq->id, ret);
 			return ret;
 		}
+		full_ctx->sqe_base_addr_l = 0;
+		full_ctx->sqe_base_addr_h = 0;
+		full_ctx->user_data_l = 0;
+		full_ctx->user_data_h = 0;
 		break;
 	case UBCORE_JETTY_FULL_CTX:
-		ret = udma_query_jetty_ctx(dev, (struct udma_jetty_ctx *)buf, sq->id);
+		ret = udma_query_jetty_ctx(dev, full_ctx, sq->id);
 		if (ret) {
 			udma_err_rl(dev->dev, "query jetty context not ready, id = %u, ret = %d.\n",
 				    sq->id, ret);
 			return ret;
 		}
+		full_ctx->sqe_base_addr_l = 0;
+		full_ctx->sqe_base_addr_h = 0;
+		full_ctx->user_data_l = 0;
+		full_ctx->user_data_h = 0;
 		break;
 	default:
 		break;

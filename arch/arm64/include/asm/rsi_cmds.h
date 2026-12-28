@@ -88,6 +88,56 @@ static inline long rsi_set_addr_range_state(phys_addr_t start,
 	return res.a0;
 }
 
+#define RSI_ATTEST_CHALLENGE_MIN_SIZE	32
+#define RSI_ATTEST_CHALLENGE_MAX_SIZE	64
+
+struct rsi_attestation_token_init_args {
+	unsigned long fid;
+	u8 challenge[RSI_ATTEST_CHALLENGE_MAX_SIZE];
+};
+
+#ifdef CONFIG_HISI_CCA
+/* Read RIM (index 0) or a REM (indices 1-4) through RSI. */
+static inline unsigned long rsi_measurement_read(unsigned long index,
+						 u8 *measurement,
+						 unsigned long size)
+{
+	struct arm_smccc_1_2_regs regs = { 0 };
+
+	if (!measurement || !size || size > 64 || index > 4)
+		return RSI_ERROR_INPUT;
+
+	regs.a0 = SMC_RSI_MEASUREMENT_READ;
+	regs.a1 = index;
+	arm_smccc_1_2_smc(&regs, &regs);
+	if (regs.a0 == RSI_SUCCESS)
+		memcpy(measurement, (u8 *)&regs +
+		       offsetof(struct arm_smccc_1_2_regs, a1), size);
+
+	return regs.a0;
+}
+
+static inline unsigned long rsi_measurement_extend(unsigned long index,
+						    const u8 *measurement,
+						    unsigned long size)
+{
+	struct arm_smccc_1_2_regs regs = { 0 };
+
+	if (!measurement || size == 0 || size > 64)
+		return RSI_ERROR_INPUT;
+
+	regs.a0 = SMC_RSI_MEASUREMENT_EXTEND;
+	regs.a1 = index;
+	regs.a2 = size;
+	memcpy((u8 *)&regs + offsetof(struct arm_smccc_1_2_regs, a3),
+	       measurement, size);
+
+	arm_smccc_1_2_smc(&regs, &regs);
+
+	return regs.a0;
+}
+#endif
+
 /**
  * rsi_attestation_token_init - Initialise the operation to retrieve an
  * attestation token.
@@ -109,18 +159,21 @@ static inline long rsi_set_addr_range_state(phys_addr_t start,
 static inline long
 rsi_attestation_token_init(const u8 *challenge, unsigned long size)
 {
-	struct arm_smccc_1_2_regs regs = { 0 };
+	union {
+		struct arm_smccc_1_2_regs regs;
+		struct rsi_attestation_token_init_args init;
+	} args = { 0 };
 
-	/* The challenge must be at least 32bytes and at most 64bytes */
-	if (!challenge || size < 32 || size > 64)
+	if (!challenge || size < RSI_ATTEST_CHALLENGE_MIN_SIZE ||
+	    size > RSI_ATTEST_CHALLENGE_MAX_SIZE)
 		return -EINVAL;
 
-	regs.a0 = SMC_RSI_ATTESTATION_TOKEN_INIT;
-	memcpy(&regs.a1, challenge, size);
-	arm_smccc_1_2_smc(&regs, &regs);
+	args.init.fid = SMC_RSI_ATTESTATION_TOKEN_INIT;
+	memcpy(args.init.challenge, challenge, size);
+	arm_smccc_1_2_smc(&args.regs, &args.regs);
 
-	if (regs.a0 == RSI_SUCCESS)
-		return regs.a1;
+	if (args.regs.a0 == RSI_SUCCESS)
+		return args.regs.a1;
 
 	return -EINVAL;
 }
@@ -171,6 +224,22 @@ static inline unsigned long rsi_validate_dev(unsigned long bdf, bool *is_realm_d
 	struct arm_smccc_1_2_regs regs = {
 		SMC_RSI_VALIDATE_DEV,
 		bdf
+	};
+
+	arm_smccc_1_2_smc(&regs, &regs);
+
+	if (is_realm_dev)
+		*is_realm_dev = !!regs.a1;
+	return regs.a0;
+}
+
+static inline unsigned long rsi_validate_ub_dev(u64 entity_lo, u64 entity_hi,
+						u64 bi_lo, u64 bi_hi,
+						bool *is_realm_dev)
+{
+	struct arm_smccc_1_2_regs regs = {
+		SMC_RSI_VALIDATE_UB_DEV,
+		entity_lo, entity_hi, bi_lo, bi_hi
 	};
 
 	arm_smccc_1_2_smc(&regs, &regs);

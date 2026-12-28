@@ -382,7 +382,7 @@ static int pkcs1pad_sign(struct akcipher_request *req)
 	int err;
 	unsigned int ps_end, digest_info_size = 0;
 
-	if (!ctx->key_size)
+	if (ctx->key_size < 11)
 		return -EINVAL;
 
 	if (digest_info)
@@ -535,7 +535,7 @@ static int pkcs1pad_verify(struct akcipher_request *req)
 	int err;
 
 	if (WARN_ON(req->dst) || !digest_size ||
-	    !ctx->key_size || sig_size != ctx->key_size)
+	    ctx->key_size < 11 || sig_size != ctx->key_size)
 		return -EINVAL;
 
 	req_ctx->out_buf = kmalloc(ctx->key_size + digest_size, GFP_KERNEL);

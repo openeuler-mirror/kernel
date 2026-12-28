@@ -45,6 +45,20 @@
 #define KVM_VCPU_MAX_FEATURES 9
 #define KVM_VCPU_VALID_FEATURES	(BIT(KVM_VCPU_MAX_FEATURES) - 1)
 
+#define NIS_RANGE_MIN_1_8 1
+#define NIS_RANGE_MAX_1_8 8
+#define NIS_RANGE_MIN_9_16 9
+#define NIS_RANGE_MAX_9_16 16
+#define VTLBID_TD_WIDTH_NIS_1_8 8
+#define VTLBID_TD_WIDTH_NIS_9_16 16
+#define VTLBID_EL2_WIDTH 64
+/*
+ * Cap the supported NVIS so per-vDomain bitmaps have a compile-time
+ * upper bound; the hardware field itself is 5 bits wide.
+ */
+#define KVM_VTLBID_MAX_NVIS		5
+#define KVM_VTLBID_MAX_VDOMAINS		(1U << KVM_VTLBID_MAX_NVIS)
+
 #define KVM_REQ_SLEEP \
 	KVM_ARCH_REQ_FLAGS(0, KVM_REQUEST_WAIT | KVM_REQUEST_NO_WAKEUP)
 #define KVM_REQ_IRQ_PENDING	KVM_ARCH_REQ(1)
@@ -57,6 +71,7 @@
 #define KVM_REQ_RELOAD_TLBI_DVMBM	KVM_ARCH_REQ(8)
 #define KVM_REQ_RELOAD_WFI_TRAPS       KVM_ARCH_REQ(9)
 #define KVM_REQ_RELOAD_TIMER_EARLY_INJECT KVM_ARCH_REQ(10)
+#define KVM_REQ_RELOAD_VTLBID	KVM_ARCH_REQ(11)
 
 #define KVM_DIRTY_LOG_MANUAL_CAPS   (KVM_DIRTY_LOG_MANUAL_PROTECT_ENABLE | \
 				     KVM_DIRTY_LOG_INITIALLY_SET)
@@ -71,6 +86,7 @@ enum kvm_mode {
 	KVM_MODE_DEFAULT,
 	KVM_MODE_PROTECTED,
 	KVM_MODE_NV,
+	KVM_MODE_PVM,
 	KVM_MODE_NONE,
 };
 #ifdef CONFIG_KVM
@@ -208,6 +224,40 @@ struct kvm_protected_vm {
 	struct kvm_hyp_memcache teardown_mc;
 };
 
+struct vcpu_tlbid_data {
+	/* Node in per-pCPU vCPU list of tlbidomain */
+	struct list_head pcpu_node;
+	/* Store vDomain bitmap, indexed by vCPU ID */
+	u32 vdomain_bitmap;
+	/* Record the last pCPU where vCPU was running, indexed by vCPU ID */
+	int last_pcpu;
+};
+
+struct tlbidomain {
+	/* Using xarray to dynamically allocate vCPU-related TLBID info */
+	struct xarray vcpu_data_array;
+	/* The number of vDomains */
+	int num_domains;
+	/* Mapping of pDomain to vDomain, indexed by vDomain ID */
+	int *domain_map;
+	/* Record the bitmap of pCPUs mapped to vDomain, indexed by vDomain ID */
+	cpumask_var_t *vdomain_cpumasks;
+	/* Whether virt-TLBID is enabled by KVM */
+	bool kvm_tlbid_enabled;
+	/* Whether virt-TLBID is enabled by Guest */
+	bool guest_tlbid_enabled;
+	/* TLBIDIDR.NVIS */
+	u8 nvis;
+	/* TLBIDIDR.NIS */
+	u8 nis;
+	/* Guest-visible TLBIDIDR value (NIS/NOS carry virtual domain counts) */
+	u64 tlbididr_val;
+	/* Used to prevent concurrent modifications to the domain mapping. */
+	spinlock_t tlbid_lock;
+	/* Per-pCPU list of vCPUs whose last_pcpu equals this pCPU */
+	struct list_head *pcpu_vcpu_list;
+};
+
 struct kvm_arch {
 	struct kvm_s2_mmu mmu;
 
@@ -332,6 +382,10 @@ struct kvm_arch {
 	KABI_EXTEND(u64 midr_el1)
 	KABI_EXTEND(u64 revidr_el1)
 	KABI_EXTEND(u64 aidr_el1)
+
+#ifdef CONFIG_KVM_ARM_VTLBID
+	struct tlbidomain tlbidomain;
+#endif
 };
 
 struct kvm_vcpu_fault_info {
@@ -418,6 +472,10 @@ enum vcpu_sysreg {
 	PIR_EL1,       /* Permission Indirection Register 1 (EL1) */
 	PIRE0_EL1,     /*  Permission Indirection Register 0 (EL1) */
 
+#ifdef CONFIG_ENABLE_KVM_FPMR
+	FPMR,
+#endif
+
 	/* 32bit specific registers. */
 	DACR32_EL2,	/* Domain Access Control Register */
 	IFSR32_EL2,	/* Instruction Fault Status Register */
@@ -497,6 +555,10 @@ struct kvm_cpu_context {
 struct kvm_host_data {
 	struct kvm_cpu_context host_ctxt;
 	struct user_fpsimd_state *fpsimd_state;	/* hyp VA */
+
+#ifdef CONFIG_ENABLE_KVM_FPMR
+	u64 fpmr;
+#endif
 
 	/* Ownership of the FP regs */
 	enum {
@@ -598,7 +660,14 @@ struct kvm_vcpu_arch {
 	 * themselves (or the flag accesses need to be made atomic).
 	 */
 	bool pause;
-
+	/* Shadow copy of pvsched preempted state for module param toggle */
+	KABI_FILL_HOLE(bool pv_preempted)
+#ifdef CONFIG_PARAVIRT_SPINLOCKS
+	/* pv related host specific info */
+	KABI_FILL_HOLE(struct {
+		bool pv_unhalted;
+	} pv)
+#endif
 	/*
 	 * We maintain more than a single set of debug registers to support
 	 * debugging the guest from the host and to maintain separate host and
@@ -926,7 +995,7 @@ static inline bool __vcpu_read_sys_reg_from_cpu(int reg, u64 *val)
 	 * own MPIDR_EL1 and MPIDR_EL1 is accessed for VCPU A from VCPU B's
 	 * thread when emulating cross-VCPU communication.
 	 */
-	if (!has_vhe())
+	if (!has_vhe() || is_pvm_mode())
 		return false;
 
 	switch (reg) {
@@ -970,7 +1039,7 @@ static inline bool __vcpu_write_sys_reg_to_cpu(u64 val, int reg)
 	 * should never be listed below, because the MPIDR should only be set
 	 * once, before running the VCPU, and never changed later.
 	 */
-	if (!has_vhe())
+	if (!has_vhe() || is_pvm_mode())
 		return false;
 
 	switch (reg) {
@@ -1052,8 +1121,6 @@ int __kvm_arm_vcpu_get_events(struct kvm_vcpu *vcpu,
 int __kvm_arm_vcpu_set_events(struct kvm_vcpu *vcpu,
 			      struct kvm_vcpu_events *events);
 
-#define KVM_ARCH_WANT_MMU_NOTIFIER
-
 void kvm_arm_halt_guest(struct kvm *kvm);
 void kvm_arm_resume_guest(struct kvm *kvm);
 
@@ -1078,7 +1145,7 @@ void kvm_arm_resume_guest(struct kvm *kvm);
  */
 #define kvm_call_hyp(f, ...)						\
 	do {								\
-		if (has_vhe()) {					\
+		if (has_vhe() || is_pvm_mode()) {					\
 			f(__VA_ARGS__);					\
 			isb();						\
 		} else {						\
@@ -1090,7 +1157,7 @@ void kvm_arm_resume_guest(struct kvm *kvm);
 	({								\
 		typeof(f(__VA_ARGS__)) ret;				\
 									\
-		if (has_vhe()) {					\
+		if (has_vhe() || is_pvm_mode()) {					\
 			ret = f(__VA_ARGS__);				\
 			isb();						\
 		} else {						\
@@ -1217,14 +1284,21 @@ static inline int kvm_arm_timer_early_inject_has_attr(struct kvm *kvm,
 long kvm_hypercall_pvsched_features(struct kvm_vcpu *vcpu);
 void kvm_update_pvsched_preempted(struct kvm_vcpu *vcpu, u32 preempted);
 
+extern bool pv_preempted_enable;
 static inline void kvm_arm_pvsched_vcpu_init(struct kvm_vcpu_arch *vcpu_arch)
 {
 	vcpu_arch->pvsched.base = INVALID_GPA;
+	vcpu_arch->pv_preempted = false;
 }
 
-static inline bool kvm_arm_is_pvsched_enabled(struct kvm_vcpu_arch *vcpu_arch)
+static inline bool kvm_arm_is_pvsched_valid(struct kvm_vcpu_arch *vcpu_arch)
 {
 	return (vcpu_arch->pvsched.base != INVALID_GPA);
+}
+
+static inline bool kvm_arm_vcpu_is_preempted(struct kvm_vcpu_arch *vcpu_arch)
+{
+	return !!vcpu_arch->pv_preempted;
 }
 #else
 static inline long kvm_hypercall_pvsched_features(struct kvm_vcpu *vcpu)
@@ -1234,10 +1308,24 @@ static inline long kvm_hypercall_pvsched_features(struct kvm_vcpu *vcpu)
 static inline void kvm_update_pvsched_preempted(struct kvm_vcpu *vcpu,
 						u32 preempted) {}
 static inline void kvm_arm_pvsched_vcpu_init(struct kvm_vcpu_arch *vcpu_arch) {}
-static inline bool kvm_arm_is_pvsched_enabled(struct kvm_vcpu_arch *vcpu_arch)
+static inline bool kvm_arm_is_pvsched_valid(struct kvm_vcpu_arch *vcpu_arch)
 {
 	return false;
 }
+static inline bool kvm_arm_vcpu_is_preempted(struct kvm_vcpu_arch *vcpu_arch)
+{
+	return false;
+}
+#endif
+
+#ifdef CONFIG_PARAVIRT_SPINLOCKS
+extern bool pv_qspinlock_force_enable;
+static inline void kvm_arm_pvspin_vcpu_init(struct kvm_vcpu_arch *vcpu_arch)
+{
+	vcpu_arch->pv.pv_unhalted = false;
+}
+#else
+static inline void kvm_arm_pvspin_vcpu_init(struct kvm_vcpu_arch *vcpu_arch) {}
 #endif
 
 void kvm_set_sei_esr(struct kvm_vcpu *vcpu, u64 syndrome);
@@ -1351,6 +1439,20 @@ struct kvm *kvm_arch_alloc_vm(void);
 
 #define __KVM_HAVE_ARCH_FLUSH_REMOTE_TLBS_RANGE
 
+/*
+ * A PVM remote flush invalidates every context on the host. Clearing the
+ * access flag needs no flush for correctness: an access through a stale
+ * young entry raises no access fault, so the page may only look old for a
+ * while. Unmapping it still goes through the precise invalidation path.
+ */
+#define kvm_arch_flush_on_young() (!is_pvm_mode())
+
+#define __KVM_HAVE_ARCH_FINISH_DIRTY_LOG
+#define kvm_arch_manual_dirty_log_supported() (!is_pvm_mode())
+struct kvm_memory_slot;
+void kvm_arch_finish_dirty_log(struct kvm *kvm,
+			       struct kvm_memory_slot *memslot);
+
 static inline bool kvm_vm_is_protected(struct kvm *kvm)
 {
 	return false;
@@ -1366,7 +1468,7 @@ bool kvm_arm_vcpu_is_finalized(struct kvm_vcpu *vcpu);
 	 test_bit(KVM_ARCH_FLAG_MTE_ENABLED, &(kvm)->arch.flags))
 
 #define kvm_supports_32bit_el0()				\
-	(system_supports_32bit_el0() &&				\
+	(!is_pvm_mode() && system_supports_32bit_el0() &&		\
 	 !static_branch_unlikely(&arm64_mismatched_32bit_el0))
 
 #define kvm_vm_has_ran_once(kvm)					\
@@ -1414,10 +1516,18 @@ static inline u64 *__vm_id_reg(struct kvm_arch *ka, u32 reg)
 	({ u64 __val = *__vm_id_reg(&(kvm)->arch, reg); __val; })
 
 void kvm_set_vm_id_reg(struct kvm *kvm, u32 reg, u64 val);
+void kvm_idregs_enforce_dependencies(struct kvm *kvm);
 
 extern bool force_wfi_trap;
 extern bool kvm_ncsnp_support;
 extern bool kvm_dvmbm_support;
 extern bool enable_vmovp_elision;
 
+#ifdef CONFIG_ENABLE_KVM_FPMR
+#define kvm_has_fpmr(k)				\
+	(system_supports_fpmr() &&		\
+	 (FIELD_GET(ID_AA64PFR2_EL1_FPMR_MASK,			\
+		    kvm_read_vm_id_reg((k), SYS_ID_AA64PFR2_EL1)) >= \
+	  ID_AA64PFR2_EL1_FPMR_IMP))
+#endif
 #endif /* __ARM64_KVM_HOST_H__ */

@@ -411,6 +411,12 @@ extern unsigned int kobjsize(const void *objp);
 # define VM_SHARE_POOL VM_NONE
 #endif
 
+#if defined(CONFIG_ARM64_PBHA)
+# define VM_PBHA_BIT0	VM_HIGH_ARCH_5	/* Page Based Hardware Attributes bit 0 */
+#else
+# define VM_PBHA_BIT0	VM_NONE
+#endif
+
 #ifndef VM_GROWSUP
 # define VM_GROWSUP	VM_NONE
 #endif
@@ -482,7 +488,7 @@ extern unsigned int kobjsize(const void *objp);
 #define VM_NO_KHUGEPAGED (VM_SPECIAL | VM_HUGETLB)
 
 /* This mask defines which mm->def_flags a process can inherit its parent */
-#define VM_INIT_DEF_MASK	VM_NOHUGEPAGE
+#define VM_INIT_DEF_MASK	(VM_NOHUGEPAGE | VM_PBHA_BIT0)
 
 /* This mask represents all the VMA flag bits used by mlock */
 #define VM_LOCKED_MASK	(VM_LOCKED | VM_LOCKONFAULT)
@@ -1500,9 +1506,55 @@ static inline bool put_devmap_managed_page(struct page *page)
 	return put_devmap_managed_page_refs(page, 1);
 }
 
-/* 127: arbitrary random number, small enough to assemble well */
-#define folio_ref_zero_or_close_to_overflow(folio) \
-	((unsigned int) folio_ref_count(folio) + 127u <= 127u)
+/* Leave separate reserves for administrators and concurrent reference gains. */
+#define FOLIO_REF_COUNT_LIMIT		(INT_MAX - (1U << 26))
+#define FOLIO_REF_COUNT_ADMIN_LIMIT	(INT_MAX - (1U << 25))
+
+bool folio_ref_count_over_limit_slowpath(const struct folio *folio,
+		unsigned int ref_count);
+
+/**
+ * __folio_ref_count_over_limit - Check whether to refuse more folio references.
+ * @folio: The folio.
+ * @ref_count: The sampled folio reference count.
+ *
+ * Check before adding page table mappings or other significant refcount users
+ * to pagecache folios (!hugetlb), either before acquiring references or
+ * afterwards with rollback if the operation is refused.
+ *
+ * Also required when pinning folios without a dedicated pincount that use
+ * GUP_PIN_COUNTING_BIAS.
+ *
+ * Checking other folios does no harm.
+ *
+ * This check is an approximation; we leave some headroom such that concurrent
+ * increments, batches, temporary references, or other bounded refcount
+ * consumers are not a problem.
+ *
+ * Return: True if the caller should refuse the operation, false otherwise.
+ */
+static inline bool __folio_ref_count_over_limit(const struct folio *folio,
+		unsigned int ref_count)
+{
+	if (likely(ref_count < FOLIO_REF_COUNT_LIMIT))
+		return false;
+	return folio_ref_count_over_limit_slowpath(folio, ref_count);
+}
+
+#define FOLIO_REF_COUNT_FLUSH_LIMIT	(INT_MAX - (1U << 27))
+
+/**
+ * folio_ref_count_over_limit - Check whether to refuse more folio references.
+ * @folio: The folio.
+ *
+ * See __folio_ref_count_over_limit().
+ *
+ * Return: True if the caller should refuse the operation, false otherwise.
+ */
+static inline bool folio_ref_count_over_limit(const struct folio *folio)
+{
+	return __folio_ref_count_over_limit(folio, folio_ref_count(folio));
+}
 
 /**
  * folio_get - Increment the reference count on a folio.
@@ -1514,7 +1566,7 @@ static inline bool put_devmap_managed_page(struct page *page)
  */
 static inline void folio_get(struct folio *folio)
 {
-	VM_BUG_ON_FOLIO(folio_ref_zero_or_close_to_overflow(folio), folio);
+	VM_WARN_ON_FOLIO(folio_ref_count(folio) <= 0, folio);
 	folio_ref_inc(folio);
 }
 
@@ -1523,13 +1575,33 @@ static inline void get_page(struct page *page)
 	folio_get(page_folio(page));
 }
 
+/**
+ * folio_get_checked - Try to acquire a reference to a live folio.
+ * @folio: The folio.
+ *
+ * The caller must already hold a reference to @folio. Warn and fail on a
+ * non-positive refcount, and refuse additional references at the limit.
+ *
+ * Use folio_try_get() for speculative reference acquisition where the
+ * refcount can legitimately be zero.
+ *
+ * Return: True if the refcount was incremented, false otherwise.
+ */
+static inline __must_check bool folio_get_checked(struct folio *folio)
+{
+	const int ref_count = folio_ref_count(folio);
+
+	if (WARN_ON_ONCE(ref_count <= 0))
+		return false;
+	if (unlikely(__folio_ref_count_over_limit(folio, ref_count)))
+		return false;
+	folio_ref_inc(folio);
+	return true;
+}
+
 static inline __must_check bool try_get_page(struct page *page)
 {
-	page = compound_head(page);
-	if (WARN_ON_ONCE(page_ref_count(page) <= 0))
-		return false;
-	page_ref_inc(page);
-	return true;
+	return folio_get_checked(page_folio(page));
 }
 
 /**
@@ -2008,12 +2080,8 @@ static inline bool folio_maybe_dma_pinned(struct folio *folio)
 		return atomic_read(&folio->_pincount) > 0;
 
 	/*
-	 * folio_ref_count() is signed. If that refcount overflows, then
-	 * folio_ref_count() returns a negative value, and callers will avoid
-	 * further incrementing the refcount.
-	 *
-	 * Here, for that overflow case, use the sign bit to count a little
-	 * bit higher via unsigned math, and thus still get an accurate result.
+	 * Use unsigned math so even an unexpected negative refcount is
+	 * treated as possibly pinned.
 	 */
 	return ((unsigned int)folio_ref_count(folio)) >=
 		GUP_PIN_COUNTING_BIAS;
@@ -2063,10 +2131,57 @@ static inline bool is_zero_folio(const struct folio *folio)
 	return is_zero_page(&folio->page);
 }
 
+#ifdef CONFIG_DYNAMIC_POOL
+DECLARE_STATIC_KEY_FALSE(dynamic_pool_key);
+#define dpool_enabled (static_branch_unlikely(&dynamic_pool_key))
+
+static inline bool page_from_dynamic_pool(struct page *page)
+{
+	if (!dpool_enabled)
+		return false;
+
+	return PagePool(page);
+}
+
+bool __mm_in_dynamic_pool(struct mm_struct *mm);
+#else
+#define dpool_enabled	0
+
+static inline bool page_from_dynamic_pool(struct page *page)
+{
+	return false;
+}
+
+static inline bool __mm_in_dynamic_pool(struct mm_struct *mm)
+{
+	return false;
+}
+#endif
+
+extern bool movable_pinnable;
+
+/*
+ * Movable zone folios are not pinnable by default.
+ * The "movable_pinnable" command line parameter allows them.
+ */
+static inline bool is_movable_pinnable(void)
+{
+	return movable_pinnable;
+}
+
 /* MIGRATE_CMA and ZONE_MOVABLE do not allow pin folios */
 #ifdef CONFIG_MIGRATION
 static inline bool folio_is_longterm_pinnable(struct folio *folio)
 {
+	/*
+	 * Memory migration and offlining will be prevented if a page is
+	 * pinned. However dpool memory must be unpinned and related
+	 * processes terminated before taking the dpool offline, which
+	 * avoids this interference.
+	 */
+	if (page_from_dynamic_pool(&folio->page))
+		return true;
+
 #ifdef CONFIG_CMA
 	int mt = folio_migratetype(folio);
 
@@ -2088,6 +2203,14 @@ static inline bool folio_is_longterm_pinnable(struct folio *folio)
 	/* Coherent device memory must always allow eviction. */
 	if (folio_is_device_coherent(folio))
 		return false;
+
+	/*
+	 * "movable_pinnable" opts into pinning movable zone
+	 * folios. __gup_longterm_locked() then skips the
+	 * migration attempt.
+	 */
+	if (is_movable_pinnable())
+		return true;
 
 	/* Otherwise, non-movable zone folios can be pinned. */
 	return !folio_is_zone_movable(folio);
@@ -2539,6 +2662,40 @@ int follow_pte(struct mm_struct *mm, unsigned long address,
 	       pte_t **ptepp, spinlock_t **ptlp);
 int follow_pfn(struct vm_area_struct *vma, unsigned long address,
 	unsigned long *pfn);
+
+struct follow_pfnmap_args {
+	/**
+	 * Inputs:
+	 * @vma: Pointer to @vm_area_struct struct
+	 * @address: the virtual address to walk
+	 */
+	struct vm_area_struct *vma;
+	unsigned long address;
+	/**
+	 * Internals:
+	 *
+	 * The caller shouldn't touch any of these.
+	 */
+	spinlock_t *lock;
+	pte_t *ptep;
+	/**
+	 * Outputs:
+	 *
+	 * @pfn: the PFN of the address
+	 * @addr_mask: address mask covering pfn
+	 * @pgprot: the pgprot_t of the mapping
+	 * @writable: whether the mapping is writable
+	 * @special: whether the mapping is a special mapping (real PFN maps)
+	 */
+	unsigned long pfn;
+	unsigned long addr_mask;
+	pgprot_t pgprot;
+	bool writable;
+	bool special;
+};
+int follow_pfnmap_start(struct follow_pfnmap_args *args);
+void follow_pfnmap_end(struct follow_pfnmap_args *args);
+
 int follow_phys(struct vm_area_struct *vma, unsigned long address,
 		unsigned int flags, unsigned long *prot, resource_size_t *phys);
 int generic_access_phys(struct vm_area_struct *vma, unsigned long addr,
@@ -3634,10 +3791,10 @@ struct vm_unmapped_area_info {
 extern unsigned long vm_unmapped_area(struct vm_unmapped_area_info *info);
 
 /* truncate.c */
-extern void truncate_inode_pages(struct address_space *, loff_t);
-extern void truncate_inode_pages_range(struct address_space *,
-				       loff_t lstart, loff_t lend);
-extern void truncate_inode_pages_final(struct address_space *);
+void truncate_inode_pages(struct address_space *mapping, loff_t lstart);
+void truncate_inode_pages_range(struct address_space *mapping, loff_t lstart,
+		uoff_t lend);
+void truncate_inode_pages_final(struct address_space *mapping);
 
 /* generic vm_area_ops exported for stackable file systems */
 extern vm_fault_t filemap_fault(struct vm_fault *vmf);
@@ -4093,7 +4250,8 @@ void vmemmap_free(unsigned long start, unsigned long end,
 #endif
 
 #define VMEMMAP_RESERVE_NR	2
-#ifdef CONFIG_ARCH_WANT_OPTIMIZE_DAX_VMEMMAP
+#if defined(CONFIG_ARCH_WANT_OPTIMIZE_DAX_VMEMMAP) || \
+	defined(CONFIG_ARCH_WANT_OPTIMIZE_P2PDMA_VMEMMAP)
 static inline bool __vmemmap_can_optimize(struct vmem_altmap *altmap,
 					  struct dev_pagemap *pgmap)
 {
@@ -4103,11 +4261,23 @@ static inline bool __vmemmap_can_optimize(struct vmem_altmap *altmap,
 	if (!pgmap || !is_power_of_2(sizeof(struct page)))
 		return false;
 
+	/*
+	 * DAX and P2PDMA share the metadata layout but have separate
+	 * architecture opt-ins, so only allow the pgmap types whose
+	 * capability is enabled.
+	 */
+	if (pgmap->type == MEMORY_DEVICE_PCI_P2PDMA) {
+		if (!IS_ENABLED(CONFIG_ARCH_WANT_OPTIMIZE_P2PDMA_VMEMMAP))
+			return false;
+	} else if (!IS_ENABLED(CONFIG_ARCH_WANT_OPTIMIZE_DAX_VMEMMAP)) {
+		return false;
+	}
+
 	nr_pages = pgmap_vmemmap_nr(pgmap);
 	nr_vmemmap_pages = ((nr_pages * sizeof(struct page)) >> PAGE_SHIFT);
 	/*
-	 * For vmemmap optimization with DAX we need minimum 2 vmemmap
-	 * pages. See layout diagram in Documentation/mm/vmemmap_dedup.rst
+	 * Vmemmap optimization needs a minimum of 2 vmemmap pages. See the
+	 * layout diagram in Documentation/mm/vmemmap_dedup.rst.
 	 */
 	return !altmap && (nr_vmemmap_pages > VMEMMAP_RESERVE_NR);
 }
@@ -4148,6 +4318,30 @@ extern atomic_long_t num_poisoned_pages __read_mostly;
 extern int soft_offline_page(unsigned long pfn, int flags);
 extern int soft_online_page(unsigned long pfn);
 int kill_accessing_process(unsigned long pfn, int flags, bool force_kill);
+
+struct hwpoison_event {
+	u64 phys_base;
+	u64 size_mask;
+	bool hard;
+	bool online;
+	bool success;
+	int reason;
+};
+
+#ifdef CONFIG_MEMORY_FAILURE
+extern int register_hwpoison_notifier(struct notifier_block *nb);
+extern int unregister_hwpoison_notifier(struct notifier_block *nb);
+#else
+static inline int register_hwpoison_notifier(struct notifier_block *nb)
+{
+	return 0;
+}
+static inline int unregister_hwpoison_notifier(struct notifier_block *nb)
+{
+	return 0;
+}
+#endif
+
 #ifdef CONFIG_MEMORY_FAILURE
 /*
  * Sysfs entries for memory failure handling statistics.
@@ -4379,8 +4573,6 @@ enum reclaim_reason {
 	RR_TYPES
 };
 
-#ifdef CONFIG_RECLAIM_NOTIFY
-
 struct reclaim_notify_data {
 	int nr_nid;		/* Number of nodes in nid[] */
 	int nid[MAX_NUMNODES];	/* Nodes who getting trouble in reclaiming */
@@ -4406,6 +4598,7 @@ struct reclaim_notify_data {
 	unsigned long nr_freed;
 };
 
+#ifdef CONFIG_RECLAIM_NOTIFY
 int register_reclaim_notifier(struct notifier_block *nb);
 int unregister_reclaim_notifier(struct notifier_block *nb);
 unsigned long do_reclaim_notify(enum reclaim_reason reason,

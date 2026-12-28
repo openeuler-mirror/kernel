@@ -1325,6 +1325,37 @@ PAGE_SIZE multiple when read back.
 	to kill any tasks outside of this cgroup, regardless
 	memory.oom.group values of ancestor cgroups.
 
+  memory.qos_level
+	A read-write single value file which exists on non-root
+	cgroups.  The default value is "0".
+
+	Controls the OOM priority level of the cgroup.  When the
+	system or a cgroup tree is under OOM, the kernel prefers to
+	kill tasks from cgroups with the lower priority (that is,
+	the cgroup whose ``qos_level`` is set to -1) before killing
+	tasks from cgroups at the default level.  Among tasks at
+	the same priority level, the regular OOM badness score is
+	used to pick the victim.
+
+	The following values are defined:
+
+	  -1  Low priority.  Tasks in this cgroup and its
+	      descendants are preferred OOM victims.
+	  0   Default/high priority.  Tasks are killed only after
+	      all low-priority cgroups have been exhausted.
+
+	When a value is written, it is applied to the cgroup and
+	propagated to all its descendants.  A newly created cgroup
+	inherits the ``qos_level`` of its parent.
+
+	This interface is gated by the ``memcg_qos_enable`` sysctl
+	(see Documentation/admin-guide/sysctl/vm.rst).  When the
+	sysctl is 0, reading this file returns 0 and writing to it
+	returns -EACCES.  Writing to the root cgroup, or writing a
+	value other than 0 and -1, returns -EINVAL.  When the
+	sysctl is switched from 1 to 0, ``qos_level`` of all memory
+	cgroups is reset to 0.
+
   memory.events
 	A read-only flat-keyed file which exists on non-root cgroups.
 	The following entries are defined.  Unless specified
@@ -1675,6 +1706,30 @@ PAGE_SIZE multiple when read back.
 	limit, it will refuse to take any more stores before existing
 	entries fault back in or are written out to disk.
 
+  memory.zram_reclaim
+	A read-write file which exists on non-root cgroups on supported
+	ARM64 platforms when ``CONFIG_ZRAM_RECLAIM=y``.
+
+	Controls a memcg-scoped reclaim policy tuned for compressed-swap
+	environments.  Reading returns two whitespace-separated fields::
+
+	  <enabled> <limit_ratio>
+
+	Writing accepts the following forms::
+
+	  echo 1 > memory.zram_reclaim
+	  echo "1 <limit_ratio>" > memory.zram_reclaim
+	  echo "0 0" > memory.zram_reclaim
+
+	``echo 1`` enables the policy with the default ``limit_ratio``
+	of ``30``.  ``limit_ratio`` may be set explicitly in the range
+	``1`` to ``60``.  Disabling requires writing ``0 0``.
+
+	Changing ``limit_ratio`` while enabled is rejected; disable and
+	re-enable the policy to apply a different value.
+
+	See Documentation/admin-guide/mm/zram_reclaim.rst for details.
+
   memory.pressure
 	A read-only nested-keyed file.
 
@@ -1730,9 +1785,13 @@ IO
 
 The "io" controller regulates the distribution of IO resources.  This
 controller implements both weight based and absolute bandwidth or IOPS
-limit distribution; however, weight based distribution is available
-only if cfq-iosched is in use and neither scheme is available for
-blk-mq devices.
+limit distribution.  Absolute BPS and IOPS limits are enforced by
+blk-throttle and apply to all devices, while weight based proportional
+distribution is provided by the iocost cost model controller
+(CONFIG_BLK_CGROUP_IOCOST) and, when the BFQ I/O scheduler is in use
+for a device, by BFQ's own cgroup support.  Latency-based protection
+(CONFIG_BLK_CGROUP_IOLATENCY) and I/O priority assignment
+(CONFIG_BLK_CGROUP_IOPRIO) are also available.
 
 
 IO Interface Files

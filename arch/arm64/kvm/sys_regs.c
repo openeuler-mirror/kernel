@@ -27,8 +27,12 @@
 #include <asm/kvm_hyp.h>
 #include <asm/kvm_mmu.h>
 #include <asm/kvm_nested.h>
+#include <asm/kvm_pvm.h>
 #include <asm/perf_event.h>
 #include <asm/sysreg.h>
+
+#include <pvm/id_regs.h>
+#include <pvm/pvm.h>
 
 #include <trace/events/kvm.h>
 
@@ -180,6 +184,17 @@ static int set_ccsidr(struct kvm_vcpu *vcpu, u32 csselr, u32 val)
 	return 0;
 }
 
+static bool access_mpidr(struct kvm_vcpu *vcpu,
+			 struct sys_reg_params *p,
+			 const struct sys_reg_desc *r)
+{
+	if (p->is_write)
+		return write_to_read_only(vcpu, p, r);
+
+	p->regval = vcpu_read_sys_reg(vcpu, r->reg);
+	return true;
+}
+
 static bool access_rw(struct kvm_vcpu *vcpu,
 		      struct sys_reg_params *p,
 		      const struct sys_reg_desc *r)
@@ -189,6 +204,18 @@ static bool access_rw(struct kvm_vcpu *vcpu,
 	else
 		p->regval = vcpu_read_sys_reg(vcpu, r->reg);
 
+	return true;
+}
+
+/* PVM guest kernel IC IALLU and IALLUIS, on the shared instruction cache */
+static bool pvm_access_ic_iallu(struct kvm_vcpu *vcpu,
+				struct sys_reg_params *p,
+				const struct sys_reg_desc *r)
+{
+	if (!p->is_write)
+		return read_from_write_only(vcpu, p, r);
+
+	icache_inval_all_pou();
 	return true;
 }
 
@@ -208,8 +235,11 @@ static bool access_dcsw(struct kvm_vcpu *vcpu,
 	 * be done by firmware, knowing that there is only a single
 	 * CPU left in the system, and certainly not from non-secure
 	 * software).
+	 *
+	 * A PVM guest owns neither a stage-2 nor the physical caches, so
+	 * kvm_set_way_flush() does not apply to it.
 	 */
-	if (!cpus_have_const_cap(ARM64_HAS_STAGE2_FWB))
+	if (!cpus_have_const_cap(ARM64_HAS_STAGE2_FWB) && !is_pvm_mode())
 		kvm_set_way_flush(vcpu);
 
 	return true;
@@ -275,6 +305,34 @@ static bool access_vm_reg(struct kvm_vcpu *vcpu,
 	kvm_toggle_cache(vcpu, was_enabled);
 	return true;
 }
+
+#ifdef CONFIG_KVM_ARM_VTLBID
+static bool access_tlbididr(struct kvm_vcpu *vcpu,
+			 struct sys_reg_params *p,
+			 const struct sys_reg_desc *r)
+{
+	struct tlbidomain *vdomain = &vcpu->kvm->arch.tlbidomain;
+
+	if (p->is_write)
+		return ignore_write(vcpu, p);
+
+	if (!vdomain->kvm_tlbid_enabled) {
+		kvm_inject_undefined(vcpu);
+		return false;
+	}
+
+	p->regval = vdomain->tlbididr_val;
+	return true;
+}
+#else
+static bool access_tlbididr(struct kvm_vcpu *vcpu,
+			 struct sys_reg_params *p,
+			 const struct sys_reg_desc *r)
+{
+	kvm_inject_undefined(vcpu);
+	return false;
+}
+#endif
 
 static bool access_actlr(struct kvm_vcpu *vcpu,
 			 struct sys_reg_params *p,
@@ -365,6 +423,19 @@ static bool access_gic_sre(struct kvm_vcpu *vcpu,
 		return ignore_write(vcpu, p);
 
 	p->regval = vcpu->arch.vgic_cpu.vgic_v3.vgic_sre;
+	return true;
+}
+
+static bool access_pvm_vgic_cpuif(struct kvm_vcpu *vcpu,
+				  struct sys_reg_params *p,
+				  const struct sys_reg_desc *r)
+{
+	if (!kvm_pvm_vgic_cpuif_access(vcpu, reg_to_encoding(r),
+				       p->is_write, &p->regval)) {
+		kvm_inject_undefined(vcpu);
+		return false;
+	}
+
 	return true;
 }
 
@@ -1254,6 +1325,18 @@ static bool access_arch_timer(struct kvm_vcpu *vcpu,
 	u64 reg = reg_to_encoding(r);
 
 	switch (reg) {
+	case SYS_CNTV_TVAL_EL0:
+		tmr = TIMER_VTIMER;
+		treg = TIMER_REG_TVAL;
+		break;
+	case SYS_CNTV_CTL_EL0:
+		tmr = TIMER_VTIMER;
+		treg = TIMER_REG_CTL;
+		break;
+	case SYS_CNTV_CVAL_EL0:
+		tmr = TIMER_VTIMER;
+		treg = TIMER_REG_CVAL;
+		break;
 	case SYS_CNTP_TVAL_EL0:
 	case SYS_AARCH32_CNTP_TVAL:
 		tmr = TIMER_PTIMER;
@@ -1281,11 +1364,75 @@ static bool access_arch_timer(struct kvm_vcpu *vcpu,
 		return false;
 	}
 
+	/* Architectural counters are read-only, including in the guest kernel. */
+	if (is_pvm_mode() && treg == TIMER_REG_CNT && p->is_write) {
+		kvm_inject_undefined(vcpu);
+		return false;
+	}
+
+	/*
+	 * A PVM guest's userspace traps at the same physical EL0 as its kernel,
+	 * so apply the guest's own CNTKCTL_EL1 EL0 access controls, as the
+	 * hardware would for a native EL0 access.
+	 */
+	if (pvm_vcpu_in_user_ctxt(vcpu)) {
+		u64 en;
+
+		if (treg == TIMER_REG_CNT)
+			en = tmr == TIMER_VTIMER ? ARCH_TIMER_USR_VCT_ACCESS_EN :
+						     ARCH_TIMER_USR_PCT_ACCESS_EN;
+		else
+			en = tmr == TIMER_VTIMER ? ARCH_TIMER_USR_VT_ACCESS_EN :
+						     ARCH_TIMER_USR_PT_ACCESS_EN;
+
+		if (!(__vcpu_sys_reg(vcpu, CNTKCTL_EL1) & en)) {
+			kvm_inject_undefined(vcpu);
+			return false;
+		}
+	}
+
 	if (p->is_write)
 		kvm_arm_timer_write_sysreg(vcpu, tmr, treg, p->regval);
 	else
 		p->regval = kvm_arm_timer_read_sysreg(vcpu, tmr, treg);
 
+	return true;
+}
+
+/*
+ * PVM clears the hardware EL0VCTEN bit to trap guest CNTVCT reads.  When
+ * guest userspace traps, apply the guest's virtual CNTKCTL permission before
+ * returning the RV timer count used by the virtual timer KVM ABI.
+ */
+static bool access_pvm_vcounter(struct kvm_vcpu *vcpu,
+				struct sys_reg_params *p,
+				const struct sys_reg_desc *r)
+{
+	if (!is_pvm_mode() || p->is_write ||
+	    (pvm_vcpu_in_user_ctxt(vcpu) &&
+	     !(__vcpu_sys_reg(vcpu, CNTKCTL_EL1) &
+	       ARCH_TIMER_USR_VCT_ACCESS_EN))) {
+		kvm_inject_undefined(vcpu);
+		return false;
+	}
+
+	p->regval = kvm_arm_timer_get_reg(vcpu, KVM_REG_ARM_TIMER_CNT);
+	return true;
+}
+
+static bool access_pvm_counter_freq(struct kvm_vcpu *vcpu,
+				    struct sys_reg_params *p,
+				    const struct sys_reg_desc *r)
+{
+	if (!is_pvm_mode() || p->is_write ||
+	    (pvm_vcpu_in_user_ctxt(vcpu) &&
+	     !(__vcpu_sys_reg(vcpu, CNTKCTL_EL1) &
+	       (ARCH_TIMER_USR_PCT_ACCESS_EN | ARCH_TIMER_USR_VCT_ACCESS_EN)))) {
+		kvm_inject_undefined(vcpu);
+		return false;
+	}
+
+	p->regval = read_sysreg(cntfrq_el0);
 	return true;
 }
 
@@ -1435,6 +1582,9 @@ static u64 __kvm_read_sanitised_id_reg(const struct kvm_vcpu *vcpu,
 			val &= ~ARM64_FEATURE_MASK(ID_AA64ISAR2_EL1_WFxT);
 		val &= ~ARM64_FEATURE_MASK(ID_AA64ISAR2_EL1_MOPS);
 		break;
+	case SYS_ID_AA64ISAR3_EL1:
+		val &= ID_AA64ISAR3_EL1_FAMINMAX | ID_AA64ISAR3_EL1_LSUI;
+		break;
 	case SYS_ID_AA64MMFR2_EL1:
 		val &= ~ID_AA64MMFR2_EL1_CCIDX_MASK;
 		break;
@@ -1442,11 +1592,25 @@ static u64 __kvm_read_sanitised_id_reg(const struct kvm_vcpu *vcpu,
 		val &= ID_AA64MMFR3_EL1_TCRX | ID_AA64MMFR3_EL1_S1POE |
 			ID_AA64MMFR3_EL1_S1PIE;
 		break;
+	case SYS_ID_AA64MMFR4_EL1:
+	{
+#ifdef CONFIG_KVM_ARM_VTLBID
+		struct tlbidomain *vdomain = &vcpu->kvm->arch.tlbidomain;
+
+		if (!vdomain->guest_tlbid_enabled)
+			val &= ~ID_AA64MMFR4_EL1_TLBID;
+#else
+		val &= ~ID_AA64MMFR4_EL1_TLBID;
+#endif
+		break;
+	}
 	case SYS_ID_MMFR4_EL1:
 		val &= ~ARM64_FEATURE_MASK(ID_MMFR4_EL1_CCIDX);
 		break;
+	case SYS_ID_AA64PFR2_EL1:
+		val &= ID_AA64PFR2_EL1_FPMR_MASK;
+		break;
 	}
-
 	return val;
 }
 
@@ -1526,9 +1690,9 @@ static unsigned int aa32_id_visibility(const struct kvm_vcpu *vcpu,
 	/*
 	 * AArch32 ID registers are UNKNOWN if AArch32 isn't implemented at any
 	 * EL. Promote to RAZ/WI in order to guarantee consistency between
-	 * systems.
+	 * systems.  PVM does not support AArch32 at all.
 	 */
-	if (!kvm_supports_32bit_el0())
+	if (!kvm_supports_32bit_el0() || is_pvm_mode())
 		return REG_RAZ | REG_USER_WI;
 
 	return id_visibility(vcpu, r);
@@ -1556,6 +1720,29 @@ static bool access_id_reg(struct kvm_vcpu *vcpu,
 	return true;
 }
 
+static bool pvm_access_id_reg(struct kvm_vcpu *vcpu,
+			      struct sys_reg_params *p,
+			      const struct sys_reg_desc *r)
+{
+	if (p->is_write)
+		return write_to_read_only(vcpu, p, r);
+
+	p->regval = kvm_pvm_filter_id_reg(reg_to_encoding(r),
+					  read_id_reg(vcpu, r));
+	return true;
+}
+
+static bool pvm_access_raz_id_reg(struct kvm_vcpu *vcpu,
+				  struct sys_reg_params *p,
+				  const struct sys_reg_desc *r)
+{
+	if (p->is_write)
+		return write_to_read_only(vcpu, p, r);
+
+	p->regval = 0;
+	return true;
+}
+
 /* Visibility overrides for SVE-specific control registers */
 static unsigned int sve_visibility(const struct kvm_vcpu *vcpu,
 				   const struct sys_reg_desc *rd)
@@ -1566,10 +1753,30 @@ static unsigned int sve_visibility(const struct kvm_vcpu *vcpu,
 	return REG_HIDDEN;
 }
 
+#ifdef CONFIG_ENABLE_KVM_FPMR
+static unsigned int fp8_visibility(const struct kvm_vcpu *vcpu,
+				   const struct sys_reg_desc *rd)
+{
+	if (kvm_has_fpmr(vcpu->kvm))
+		return 0;
+
+	return REG_HIDDEN;
+}
+#endif
+
 static u64 read_sanitised_id_aa64pfr0_el1(struct kvm_vcpu *vcpu,
 					  const struct sys_reg_desc *rd)
 {
 	u64 val = read_sanitised_ftr_reg(SYS_ID_AA64PFR0_EL1);
+
+	/* PVM supports only AArch64, at both virtual EL0 and EL1. */
+	if (is_pvm_mode()) {
+		val &= ~(ID_AA64PFR0_EL1_EL0_MASK | ID_AA64PFR0_EL1_EL1_MASK);
+		val |= SYS_FIELD_PREP(ID_AA64PFR0_EL1, EL0,
+				      ID_AA64PFR0_EL1_ELx_64BIT_ONLY);
+		val |= SYS_FIELD_PREP(ID_AA64PFR0_EL1, EL1,
+				      ID_AA64PFR0_EL1_ELx_64BIT_ONLY);
+	}
 
 	if (!vcpu_has_sve(vcpu))
 		val &= ~ID_AA64PFR0_EL1_SVE_MASK;
@@ -1875,6 +2082,57 @@ void kvm_set_vm_id_reg(struct kvm *kvm, u32 reg, u64 val)
 	*p = val;
 }
 
+static bool kvm_idreg_has_feat(struct kvm *kvm, u32 reg, u64 mask, u64 imp)
+{
+	return FIELD_GET(mask, kvm_read_vm_id_reg(kvm, reg)) >= imp;
+}
+
+/*
+ * S1PIE and S1POE imply TCR2 and ATS1A, and S1POE also implies HPDS, but
+ * userspace can set them independently.
+ */
+static bool kvm_idreg_s1pie(struct kvm *kvm)
+{
+	return (kvm_idreg_has_feat(kvm, SYS_ID_AA64MMFR3_EL1,
+				    ID_AA64MMFR3_EL1_S1PIE_MASK,
+				    ID_AA64MMFR3_EL1_S1PIE_IMP) &&
+		kvm_idreg_has_feat(kvm, SYS_ID_AA64MMFR3_EL1,
+				   ID_AA64MMFR3_EL1_TCRX_MASK,
+				   ID_AA64MMFR3_EL1_TCRX_IMP) &&
+		kvm_idreg_has_feat(kvm, SYS_ID_AA64ISAR2_EL1,
+				   ID_AA64ISAR2_EL1_ATS1A_MASK,
+				   ID_AA64ISAR2_EL1_ATS1A_IMP));
+}
+
+static bool kvm_idreg_s1poe(struct kvm *kvm)
+{
+	return (kvm_idreg_has_feat(kvm, SYS_ID_AA64MMFR3_EL1,
+				    ID_AA64MMFR3_EL1_S1POE_MASK,
+				    ID_AA64MMFR3_EL1_S1POE_IMP) &&
+		kvm_idreg_has_feat(kvm, SYS_ID_AA64MMFR3_EL1,
+				   ID_AA64MMFR3_EL1_TCRX_MASK,
+				   ID_AA64MMFR3_EL1_TCRX_IMP) &&
+		kvm_idreg_has_feat(kvm, SYS_ID_AA64ISAR2_EL1,
+				   ID_AA64ISAR2_EL1_ATS1A_MASK,
+				   ID_AA64ISAR2_EL1_ATS1A_IMP) &&
+		kvm_idreg_has_feat(kvm, SYS_ID_AA64MMFR1_EL1,
+				   ID_AA64MMFR1_EL1_HPDS_MASK,
+				   ID_AA64MMFR1_EL1_HPDS_IMP));
+}
+
+void kvm_idregs_enforce_dependencies(struct kvm *kvm)
+{
+	u64 val = kvm_read_vm_id_reg(kvm, SYS_ID_AA64MMFR3_EL1);
+
+	if (!kvm_idreg_s1pie(kvm))
+		val &= ~ID_AA64MMFR3_EL1_S1PIE;
+
+	if (!kvm_idreg_s1poe(kvm))
+		val &= ~ID_AA64MMFR3_EL1_S1POE;
+
+	kvm_set_vm_id_reg(kvm, SYS_ID_AA64MMFR3_EL1, val);
+}
+
 static int get_raz_reg(struct kvm_vcpu *vcpu, const struct sys_reg_desc *rd,
 		       u64 *val)
 {
@@ -2084,6 +2342,7 @@ static unsigned int elx2_visibility(const struct kvm_vcpu *vcpu,
 	.visibility = id_visibility,		\
 	.reset = kvm_read_sanitised_id_reg,	\
 	.val = 0,				\
+	.pvm_access = pvm_access_id_reg,	\
 }
 
 /* sys_reg_desc initialiser for known cpufeature ID registers */
@@ -2102,6 +2361,7 @@ static unsigned int elx2_visibility(const struct kvm_vcpu *vcpu,
 	.visibility = id_visibility,		\
 	.reset = kvm_read_sanitised_id_reg,	\
 	.val = mask,				\
+	.pvm_access = pvm_access_id_reg,	\
 }
 
 /*
@@ -2117,6 +2377,7 @@ static unsigned int elx2_visibility(const struct kvm_vcpu *vcpu,
 	.visibility = raz_visibility,			\
 	.reset = kvm_read_sanitised_id_reg,		\
 	.val = 0,					\
+	.pvm_access = pvm_access_raz_id_reg,		\
 }
 
 /*
@@ -2130,6 +2391,7 @@ static unsigned int elx2_visibility(const struct kvm_vcpu *vcpu,
 	.visibility = raz_visibility,		\
 	.reset = kvm_read_sanitised_id_reg,	\
 	.val = 0,				\
+	.pvm_access = pvm_access_raz_id_reg,	\
 }
 
 static bool access_sp_el1(struct kvm_vcpu *vcpu,
@@ -2140,6 +2402,55 @@ static bool access_sp_el1(struct kvm_vcpu *vcpu,
 		__vcpu_sys_reg(vcpu, SP_EL1) = p->regval;
 	else
 		p->regval = __vcpu_sys_reg(vcpu, SP_EL1);
+
+	return true;
+}
+
+static bool access_currentel(struct kvm_vcpu *vcpu,
+			     struct sys_reg_params *p,
+			     const struct sys_reg_desc *r)
+{
+	if (p->is_write)
+		return write_to_read_only(vcpu, p, r);
+
+	p->regval = CurrentEL_EL1;
+	return true;
+}
+
+static bool access_spsel(struct kvm_vcpu *vcpu,
+			 struct sys_reg_params *p,
+			 const struct sys_reg_desc *r)
+{
+	u64 spsel;
+
+	/* The guest kernel always runs in EL1h, see below. */
+	if (!p->is_write) {
+		p->regval = 1;
+		return true;
+	}
+
+	switch (reg_to_encoding(r)) {
+	case SYS_SPSel_EL0:
+		spsel = 0;
+		break;
+	case SYS_SPSel_EL1:
+		spsel = 1;
+		break;
+	default:
+		spsel = p->regval & 1;
+		break;
+	}
+
+	/*
+	 * PVM does not support EL1t: the guest kernel always runs on its
+	 * SP_EL1, and the only other mode PVM tracks, EL0t, would mark the
+	 * kernel as its own userspace.  Refuse SPSel = 0 instead of disguising
+	 * EL1t as EL0t; SPSel = 1 leaves the guest in EL1h.
+	 */
+	if (!spsel) {
+		kvm_inject_undefined(vcpu);
+		return false;
+	}
 
 	return true;
 }
@@ -2164,6 +2475,37 @@ static bool access_spsr(struct kvm_vcpu *vcpu,
 		__vcpu_sys_reg(vcpu, SPSR_EL1) = p->regval;
 	else
 		p->regval = __vcpu_sys_reg(vcpu, SPSR_EL1);
+
+	return true;
+}
+
+static bool access_sp_el0(struct kvm_vcpu *vcpu,
+			  struct sys_reg_params *p,
+			  const struct sys_reg_desc *r)
+{
+	if (p->is_write)
+		*vcpu_sp(vcpu) = p->regval;
+	else
+		p->regval = *vcpu_sp(vcpu);
+
+	return true;
+}
+
+static bool access_tpidrro(struct kvm_vcpu *vcpu,
+			   struct sys_reg_params *p,
+			   const struct sys_reg_desc *r)
+{
+	if (p->is_write) {
+		/* TPIDRRO_EL0 is read-only at EL0. */
+		if (pvm_vcpu_in_user_ctxt(vcpu)) {
+			kvm_inject_undefined(vcpu);
+			return false;
+		}
+
+		write_sysreg_s(p->regval, SYS_TPIDRRO_EL0);
+	} else {
+		p->regval = read_sysreg_s(SYS_TPIDRRO_EL0);
+	}
 
 	return true;
 }
@@ -2281,6 +2623,7 @@ static int set_imp_id_reg(struct kvm_vcpu *vcpu, const struct sys_reg_desc *r,
 	.set_user = set_imp_id_reg,			\
 	.reset = reset_imp_id_reg,			\
 	.val = mask,					\
+	.pvm_access = pvm_access_id_reg,		\
 }
 
 /*
@@ -2295,16 +2638,29 @@ static int set_imp_id_reg(struct kvm_vcpu *vcpu, const struct sys_reg_desc *r,
  * guest...
  */
 static const struct sys_reg_desc sys_reg_descs[] = {
+	{ SYS_DESC(SYS_SPSel_EL0), undef_access,
+	  .pvm_access = access_spsel },
+	{ SYS_DESC(SYS_SPSel_EL1), undef_access,
+	  .pvm_access = access_spsel },
+
 	{ SYS_DESC(SYS_ALLINT_CLR), undef_access },
 	{ SYS_DESC(SYS_ALLINT_SET), undef_access },
 
-	{ SYS_DESC(SYS_DC_ISW), access_dcsw },
+	{ SYS_DESC(SYS_IC_IALLUIS), undef_access,
+	  .pvm_access = pvm_access_ic_iallu },
+	{ SYS_DESC(SYS_IC_IALLU), undef_access,
+	  .pvm_access = pvm_access_ic_iallu },
+
+	{ SYS_DESC(SYS_DC_ISW), access_dcsw,
+	  .pvm_access = access_dcsw },
 	{ SYS_DESC(SYS_DC_IGSW), access_dcgsw },
 	{ SYS_DESC(SYS_DC_IGDSW), access_dcgsw },
-	{ SYS_DESC(SYS_DC_CSW), access_dcsw },
+	{ SYS_DESC(SYS_DC_CSW), access_dcsw,
+	  .pvm_access = access_dcsw },
 	{ SYS_DESC(SYS_DC_CGSW), access_dcgsw },
 	{ SYS_DESC(SYS_DC_CGDSW), access_dcgsw },
-	{ SYS_DESC(SYS_DC_CISW), access_dcsw },
+	{ SYS_DESC(SYS_DC_CISW), access_dcsw,
+	  .pvm_access = access_dcsw },
 	{ SYS_DESC(SYS_DC_CIGSW), access_dcgsw },
 	{ SYS_DESC(SYS_DC_CIGDSW), access_dcgsw },
 	{ SYS_DESC(OP_BRB_IALL), undef_access },
@@ -2313,7 +2669,8 @@ static const struct sys_reg_desc sys_reg_descs[] = {
 	DBG_BCR_BVR_WCR_WVR_EL1(0),
 	DBG_BCR_BVR_WCR_WVR_EL1(1),
 	{ SYS_DESC(SYS_MDCCINT_EL1), trap_debug_regs, reset_val, MDCCINT_EL1, 0 },
-	{ SYS_DESC(SYS_MDSCR_EL1), trap_debug_regs, reset_val, MDSCR_EL1, 0 },
+	{ SYS_DESC(SYS_MDSCR_EL1), trap_debug_regs, reset_val, MDSCR_EL1, 0,
+	  .pvm_access = trap_debug_regs },
 	DBG_BCR_BVR_WCR_WVR_EL1(2),
 	DBG_BCR_BVR_WCR_WVR_EL1(3),
 	DBG_BCR_BVR_WCR_WVR_EL1(4),
@@ -2330,14 +2687,21 @@ static const struct sys_reg_desc sys_reg_descs[] = {
 	DBG_BCR_BVR_WCR_WVR_EL1(15),
 
 	{ SYS_DESC(SYS_MDRAR_EL1), trap_raz_wi },
-	{ SYS_DESC(SYS_OSLAR_EL1), trap_oslar_el1 },
+	{ SYS_DESC(SYS_OSLAR_EL1), trap_oslar_el1,
+	  .pvm_access = trap_oslar_el1 },
 	{ SYS_DESC(SYS_OSLSR_EL1), trap_oslsr_el1, reset_val, OSLSR_EL1,
-		OSLSR_EL1_OSLM_IMPLEMENTED, .set_user = set_oslsr_el1, },
-	{ SYS_DESC(SYS_OSDLR_EL1), trap_raz_wi },
-	{ SYS_DESC(SYS_DBGPRCR_EL1), trap_raz_wi },
-	{ SYS_DESC(SYS_DBGCLAIMSET_EL1), trap_raz_wi },
-	{ SYS_DESC(SYS_DBGCLAIMCLR_EL1), trap_raz_wi },
-	{ SYS_DESC(SYS_DBGAUTHSTATUS_EL1), trap_dbgauthstatus_el1 },
+	  OSLSR_EL1_OSLM_IMPLEMENTED, .set_user = set_oslsr_el1,
+	  .pvm_access = trap_oslsr_el1, },
+	{ SYS_DESC(SYS_OSDLR_EL1), trap_raz_wi,
+	  .pvm_access = trap_raz_wi },
+	{ SYS_DESC(SYS_DBGPRCR_EL1), trap_raz_wi,
+	  .pvm_access = trap_raz_wi },
+	{ SYS_DESC(SYS_DBGCLAIMSET_EL1), trap_raz_wi,
+	  .pvm_access = trap_raz_wi },
+	{ SYS_DESC(SYS_DBGCLAIMCLR_EL1), trap_raz_wi,
+	  .pvm_access = trap_raz_wi },
+	{ SYS_DESC(SYS_DBGAUTHSTATUS_EL1), trap_dbgauthstatus_el1,
+	  .pvm_access = trap_dbgauthstatus_el1 },
 
 	/*
 	 * BRBE branch record sysreg address space is interleaved between
@@ -2394,9 +2758,11 @@ static const struct sys_reg_desc sys_reg_descs[] = {
 	IMPLEMENTATION_ID(MIDR_EL1, GENMASK_ULL(31, 0)),
 #ifdef CONFIG_ARM64_HISI_IPIV
 	{ SYS_DESC(SYS_MPIDR_EL1),
-	  .reset = reset_mpidr, .reg = MPIDR_EL1, .set_user = set_mpidr},
+	  .reset = reset_mpidr, .reg = MPIDR_EL1,
+	  .set_user = set_mpidr, .pvm_access = access_mpidr },
 #else
-	{ SYS_DESC(SYS_MPIDR_EL1), NULL, reset_mpidr, MPIDR_EL1 },
+	{ SYS_DESC(SYS_MPIDR_EL1), NULL, reset_mpidr, MPIDR_EL1,
+	  .pvm_access = access_mpidr },
 #endif
 	IMPLEMENTATION_ID(REVIDR_EL1, GENMASK_ULL(63, 0)),
 
@@ -2456,19 +2822,21 @@ static const struct sys_reg_desc sys_reg_descs[] = {
 		   ID_AA64PFR0_EL1_RAS |
 		   ID_AA64PFR0_EL1_GIC |
 		   ID_AA64PFR0_EL1_AdvSIMD |
-		   ID_AA64PFR0_EL1_FP), },
+		   ID_AA64PFR0_EL1_FP),
+	  .pvm_access = pvm_access_id_reg, },
 	{ SYS_DESC(SYS_ID_AA64PFR1_EL1),
 	  .access = access_id_reg,
 	  .get_user = get_id_reg,
 	  .set_user = set_id_aa64pfr1_el1,
 	  .reset = kvm_read_sanitised_id_reg,
-	  .val = ID_AA64PFR1_EL1_NMI},
-	ID_UNALLOCATED(4,2),
+	  .val = ID_AA64PFR1_EL1_NMI,
+	  .pvm_access = pvm_access_id_reg, },
+	ID_WRITABLE(ID_AA64PFR2_EL1, ID_AA64PFR2_EL1_FPMR),
 	ID_UNALLOCATED(4,3),
 	ID_WRITABLE(ID_AA64ZFR0_EL1, ~ID_AA64ZFR0_EL1_RES0),
 	ID_HIDDEN(ID_AA64SMFR0_EL1),
 	ID_UNALLOCATED(4,6),
-	ID_UNALLOCATED(4,7),
+	ID_WRITABLE(ID_AA64FPFR0_EL1, ~ID_AA64FPFR0_EL1_RES0),
 
 	/* CRm=5 */
 	{ SYS_DESC(SYS_ID_AA64DFR0_EL1),
@@ -2491,7 +2859,8 @@ static const struct sys_reg_desc sys_reg_descs[] = {
 	  .val = ID_AA64DFR0_EL1_DoubleLock_MASK |
 		 ID_AA64DFR0_EL1_WRPs_MASK |
 		 ID_AA64DFR0_EL1_PMUVer_MASK |
-		 ID_AA64DFR0_EL1_DebugVer_MASK, },
+		 ID_AA64DFR0_EL1_DebugVer_MASK,
+	  .pvm_access = pvm_access_id_reg, },
 	ID_SANITISED(ID_AA64DFR1_EL1),
 	ID_UNALLOCATED(5,2),
 	ID_UNALLOCATED(5,3),
@@ -2510,7 +2879,8 @@ static const struct sys_reg_desc sys_reg_descs[] = {
 					ID_AA64ISAR2_EL1_MOPS |
 					ID_AA64ISAR2_EL1_APA3 |
 					ID_AA64ISAR2_EL1_GPA3)),
-	ID_UNALLOCATED(6,3),
+	ID_WRITABLE(ID_AA64ISAR3_EL1, (ID_AA64ISAR3_EL1_FAMINMAX |
+					ID_AA64ISAR3_EL1_LSUI)),
 	ID_UNALLOCATED(6,4),
 	ID_UNALLOCATED(6,5),
 	ID_UNALLOCATED(6,6),
@@ -2535,14 +2905,16 @@ static const struct sys_reg_desc sys_reg_descs[] = {
 	ID_WRITABLE(ID_AA64MMFR3_EL1, (ID_AA64MMFR3_EL1_TCRX	|
 				       ID_AA64MMFR3_EL1_S1PIE   |
 				       ID_AA64MMFR3_EL1_S1POE)),
-	ID_UNALLOCATED(7,4),
+	ID_WRITABLE(ID_AA64MMFR4_EL1, ID_AA64MMFR4_EL1_TLBID_MASK),
 	ID_UNALLOCATED(7,5),
 	ID_UNALLOCATED(7,6),
 	ID_UNALLOCATED(7,7),
 
-	{ SYS_DESC(SYS_SCTLR_EL1), access_vm_reg, reset_val, SCTLR_EL1, 0x00C50078 },
+	{ SYS_DESC(SYS_SCTLR_EL1), access_vm_reg, reset_val, SCTLR_EL1,
+	  0x00C50078, .pvm_access = access_rw },
 	{ SYS_DESC(SYS_ACTLR_EL1), access_actlr, reset_actlr, ACTLR_EL1 },
-	{ SYS_DESC(SYS_CPACR_EL1), NULL, reset_val, CPACR_EL1, 0 },
+	{ SYS_DESC(SYS_CPACR_EL1), NULL, reset_val, CPACR_EL1, 0,
+	  .pvm_access = access_rw },
 
 	MTE_REG(RGSR_EL1),
 	MTE_REG(GCR_EL1),
@@ -2551,9 +2923,12 @@ static const struct sys_reg_desc sys_reg_descs[] = {
 	{ SYS_DESC(SYS_TRFCR_EL1), undef_access },
 	{ SYS_DESC(SYS_SMPRI_EL1), undef_access },
 	{ SYS_DESC(SYS_SMCR_EL1), undef_access },
-	{ SYS_DESC(SYS_TTBR0_EL1), access_vm_reg, reset_unknown, TTBR0_EL1 },
-	{ SYS_DESC(SYS_TTBR1_EL1), access_vm_reg, reset_unknown, TTBR1_EL1 },
-	{ SYS_DESC(SYS_TCR_EL1), access_vm_reg, reset_val, TCR_EL1, 0 },
+	{ SYS_DESC(SYS_TTBR0_EL1), access_vm_reg, reset_unknown, TTBR0_EL1,
+	  .pvm_access = access_rw },
+	{ SYS_DESC(SYS_TTBR1_EL1), access_vm_reg, reset_unknown, TTBR1_EL1,
+	  .pvm_access = access_rw },
+	{ SYS_DESC(SYS_TCR_EL1), access_vm_reg, reset_val, TCR_EL1, 0,
+	  .pvm_access = access_rw },
 	{ SYS_DESC(SYS_TCR2_EL1), access_vm_reg, reset_val, TCR2_EL1, 0 },
 
 	PTRAUTH_KEY(APIA),
@@ -2562,14 +2937,29 @@ static const struct sys_reg_desc sys_reg_descs[] = {
 	PTRAUTH_KEY(APDB),
 	PTRAUTH_KEY(APGA),
 
-	{ SYS_DESC(SYS_SPSR_EL1), access_spsr},
-	{ SYS_DESC(SYS_ELR_EL1), access_elr},
+	{ SYS_DESC(SYS_SPSR_EL1), access_spsr,
+	  .pvm_access = access_spsr },
+	{ SYS_DESC(SYS_ELR_EL1), access_elr,
+	  .pvm_access = access_elr },
+
+	{ SYS_DESC(SYS_SP_EL0), undef_access,
+	  .pvm_access = access_sp_el0 },
+
+	{ SYS_DESC(SYS_SPSel), undef_access,
+	  .pvm_access = access_spsel },
+
+	{ SYS_DESC(SYS_CurrentEL), undef_access,
+	  .pvm_access = access_currentel },
 
 	{ SYS_DESC(SYS_ALLINT), undef_access },
 
+	{ SYS_DESC(SYS_ICC_PMR_EL1), undef_access,
+	  .pvm_access = access_pvm_vgic_cpuif },
+
 	{ SYS_DESC(SYS_AFSR0_EL1), access_vm_reg, reset_unknown, AFSR0_EL1 },
 	{ SYS_DESC(SYS_AFSR1_EL1), access_vm_reg, reset_unknown, AFSR1_EL1 },
-	{ SYS_DESC(SYS_ESR_EL1), access_vm_reg, reset_unknown, ESR_EL1 },
+	{ SYS_DESC(SYS_ESR_EL1), access_vm_reg, reset_unknown, ESR_EL1,
+	  .pvm_access = access_rw },
 
 	{ SYS_DESC(SYS_ERRIDR_EL1), trap_raz_wi },
 	{ SYS_DESC(SYS_ERRSELR_EL1), trap_raz_wi },
@@ -2583,8 +2973,10 @@ static const struct sys_reg_desc sys_reg_descs[] = {
 	MTE_REG(TFSR_EL1),
 	MTE_REG(TFSRE0_EL1),
 
-	{ SYS_DESC(SYS_FAR_EL1), access_vm_reg, reset_unknown, FAR_EL1 },
-	{ SYS_DESC(SYS_PAR_EL1), NULL, reset_unknown, PAR_EL1 },
+	{ SYS_DESC(SYS_FAR_EL1), access_vm_reg, reset_unknown, FAR_EL1,
+	  .pvm_access = access_rw },
+	{ SYS_DESC(SYS_PAR_EL1), NULL, reset_unknown, PAR_EL1,
+	  .pvm_access = access_rw },
 
 	{ SYS_DESC(SYS_PMSCR_EL1), undef_access },
 	{ SYS_DESC(SYS_PMSNEVFR_EL1), undef_access },
@@ -2597,6 +2989,7 @@ static const struct sys_reg_desc sys_reg_descs[] = {
 	{ SYS_DESC(SYS_PMBLIMITR_EL1), undef_access },
 	{ SYS_DESC(SYS_PMBPTR_EL1), undef_access },
 	{ SYS_DESC(SYS_PMBSR_EL1), undef_access },
+	{ SYS_DESC(SYS_PMSDSFR_EL1), undef_access },
 	/* PMBIDR_EL1 is not trapped */
 
 	{ PMU_SYS_REG(PMINTENSET_EL1),
@@ -2605,7 +2998,8 @@ static const struct sys_reg_desc sys_reg_descs[] = {
 	  .access = access_pminten, .reg = PMINTENSET_EL1 },
 	{ SYS_DESC(SYS_PMMIR_EL1), trap_raz_wi },
 
-	{ SYS_DESC(SYS_MAIR_EL1), access_vm_reg, reset_unknown, MAIR_EL1 },
+	{ SYS_DESC(SYS_MAIR_EL1), access_vm_reg, reset_unknown, MAIR_EL1,
+	  .pvm_access = access_rw },
 	{ SYS_DESC(SYS_PIRE0_EL1), NULL, reset_unknown, PIRE0_EL1 },
 	{ SYS_DESC(SYS_PIR_EL1), NULL, reset_unknown, PIR_EL1 },
 	{ SYS_DESC(SYS_AMAIR_EL1), access_vm_reg, reset_amair_el1, AMAIR_EL1 },
@@ -2615,49 +3009,97 @@ static const struct sys_reg_desc sys_reg_descs[] = {
 	{ SYS_DESC(SYS_LORN_EL1), trap_loregion },
 	{ SYS_DESC(SYS_LORC_EL1), trap_loregion },
 	{ SYS_DESC(SYS_MPAMIDR_EL1), workaround_bad_mpam_abi },
+	{ SYS_DESC(SYS_TLBIDIDR_EL1), access_tlbididr },
 	{ SYS_DESC(SYS_LORID_EL1), trap_loregion },
 
 	{ SYS_DESC(SYS_MPAM1_EL1), workaround_bad_mpam_abi },
 	{ SYS_DESC(SYS_MPAM0_EL1), workaround_bad_mpam_abi },
-	{ SYS_DESC(SYS_VBAR_EL1), access_rw, reset_val, VBAR_EL1, 0 },
+	{ SYS_DESC(SYS_VBAR_EL1), access_rw, reset_val, VBAR_EL1, 0,
+	  .pvm_access = access_rw },
 	{ SYS_DESC(SYS_DISR_EL1), NULL, reset_val, DISR_EL1, 0 },
 
-	{ SYS_DESC(SYS_ICC_IAR0_EL1), write_to_read_only },
-	{ SYS_DESC(SYS_ICC_EOIR0_EL1), read_from_write_only },
-	{ SYS_DESC(SYS_ICC_HPPIR0_EL1), write_to_read_only },
+	{ SYS_DESC(SYS_ICC_IAR0_EL1), write_to_read_only,
+	  .pvm_access = access_pvm_vgic_cpuif },
+	{ SYS_DESC(SYS_ICC_EOIR0_EL1), read_from_write_only,
+	  .pvm_access = access_pvm_vgic_cpuif },
+	{ SYS_DESC(SYS_ICC_HPPIR0_EL1), write_to_read_only,
+	  .pvm_access = access_pvm_vgic_cpuif },
+	{ SYS_DESC(SYS_ICC_BPR0_EL1), undef_access,
+	  .pvm_access = access_pvm_vgic_cpuif },
+	{ SYS_DESC(SYS_ICC_AP0R0_EL1), undef_access,
+	  .pvm_access = access_pvm_vgic_cpuif },
+	{ SYS_DESC(SYS_ICC_AP0R1_EL1), undef_access,
+	  .pvm_access = access_pvm_vgic_cpuif },
+	{ SYS_DESC(SYS_ICC_AP0R2_EL1), undef_access,
+	  .pvm_access = access_pvm_vgic_cpuif },
+	{ SYS_DESC(SYS_ICC_AP0R3_EL1), undef_access,
+	  .pvm_access = access_pvm_vgic_cpuif },
+	{ SYS_DESC(SYS_ICC_AP1R0_EL1), undef_access,
+	  .pvm_access = access_pvm_vgic_cpuif },
+	{ SYS_DESC(SYS_ICC_AP1R1_EL1), undef_access,
+	  .pvm_access = access_pvm_vgic_cpuif },
+	{ SYS_DESC(SYS_ICC_AP1R2_EL1), undef_access,
+	  .pvm_access = access_pvm_vgic_cpuif },
+	{ SYS_DESC(SYS_ICC_AP1R3_EL1), undef_access,
+	  .pvm_access = access_pvm_vgic_cpuif },
 	{ SYS_DESC(SYS_ICC_NMIAR1_EL1), undef_access },
-	{ SYS_DESC(SYS_ICC_DIR_EL1), read_from_write_only },
-	{ SYS_DESC(SYS_ICC_RPR_EL1), write_to_read_only },
+	{ SYS_DESC(SYS_ICC_DIR_EL1), read_from_write_only,
+	  .pvm_access = access_pvm_vgic_cpuif },
+	{ SYS_DESC(SYS_ICC_RPR_EL1), write_to_read_only,
+	  .pvm_access = access_pvm_vgic_cpuif },
 	{ SYS_DESC(SYS_ICC_SGI1R_EL1), access_gic_sgi },
 	{ SYS_DESC(SYS_ICC_ASGI1R_EL1), access_gic_sgi },
 	{ SYS_DESC(SYS_ICC_SGI0R_EL1), access_gic_sgi },
-	{ SYS_DESC(SYS_ICC_IAR1_EL1), write_to_read_only },
-	{ SYS_DESC(SYS_ICC_EOIR1_EL1), read_from_write_only },
-	{ SYS_DESC(SYS_ICC_HPPIR1_EL1), write_to_read_only },
-	{ SYS_DESC(SYS_ICC_SRE_EL1), access_gic_sre },
+	{ SYS_DESC(SYS_ICC_IAR1_EL1), write_to_read_only,
+	  .pvm_access = access_pvm_vgic_cpuif },
+	{ SYS_DESC(SYS_ICC_EOIR1_EL1), read_from_write_only,
+	  .pvm_access = access_pvm_vgic_cpuif },
+	{ SYS_DESC(SYS_ICC_HPPIR1_EL1), write_to_read_only,
+	  .pvm_access = access_pvm_vgic_cpuif },
+	{ SYS_DESC(SYS_ICC_BPR1_EL1), undef_access,
+	  .pvm_access = access_pvm_vgic_cpuif },
+	{ SYS_DESC(SYS_ICC_CTLR_EL1), undef_access,
+	  .pvm_access = access_pvm_vgic_cpuif },
+	{ SYS_DESC(SYS_ICC_SRE_EL1), access_gic_sre,
+	  .pvm_access = access_pvm_vgic_cpuif },
+	{ SYS_DESC(SYS_ICC_IGRPEN0_EL1), undef_access,
+	  .pvm_access = access_pvm_vgic_cpuif },
+	{ SYS_DESC(SYS_ICC_IGRPEN1_EL1), undef_access,
+	  .pvm_access = access_pvm_vgic_cpuif },
 
-	{ SYS_DESC(SYS_CONTEXTIDR_EL1), access_vm_reg, reset_val, CONTEXTIDR_EL1, 0 },
-	{ SYS_DESC(SYS_TPIDR_EL1), NULL, reset_unknown, TPIDR_EL1 },
+	{ SYS_DESC(SYS_CONTEXTIDR_EL1), access_vm_reg, reset_val, CONTEXTIDR_EL1,
+	  0, .pvm_access = access_rw },
+	{ SYS_DESC(SYS_TPIDR_EL1), NULL, reset_unknown, TPIDR_EL1,
+	  .pvm_access = access_rw },
 
 	{ SYS_DESC(SYS_ACCDATA_EL1), undef_access },
 
 	{ SYS_DESC(SYS_SCXTNUM_EL1), undef_access },
 
-	{ SYS_DESC(SYS_CNTKCTL_EL1), NULL, reset_val, CNTKCTL_EL1, 0},
+	{ SYS_DESC(SYS_CNTKCTL_EL1), NULL, reset_val, CNTKCTL_EL1, 0,
+	  .pvm_access = access_rw },
 
-	{ SYS_DESC(SYS_CCSIDR_EL1), access_ccsidr },
+	{ SYS_DESC(SYS_CCSIDR_EL1), access_ccsidr,
+	  .pvm_access = access_ccsidr },
 	{ SYS_DESC(SYS_CLIDR_EL1), access_clidr, reset_clidr, CLIDR_EL1,
-	  .set_user = set_clidr, .val = ~CLIDR_EL1_RES0 },
+	  .set_user = set_clidr, .val = ~CLIDR_EL1_RES0,
+	  .pvm_access = access_clidr },
 	{ SYS_DESC(SYS_CCSIDR2_EL1), undef_access },
 	{ SYS_DESC(SYS_SMIDR_EL1), undef_access },
 	IMPLEMENTATION_ID(AIDR_EL1, GENMASK_ULL(63, 0)),
-	{ SYS_DESC(SYS_CSSELR_EL1), access_csselr, reset_unknown, CSSELR_EL1 },
+	{ SYS_DESC(SYS_CSSELR_EL1), access_csselr, reset_unknown, CSSELR_EL1,
+	  .pvm_access = access_csselr },
 	ID_WRITABLE(CTR_EL0, CTR_EL0_DIC_MASK |
 					CTR_EL0_IDC_MASK |
 					CTR_EL0_DminLine_MASK |
 					CTR_EL0_L1Ip_MASK |
 					CTR_EL0_IminLine_MASK),
 	{ SYS_DESC(SYS_SVCR), undef_access },
+
+#ifdef CONFIG_ENABLE_KVM_FPMR
+	{ SYS_DESC(SYS_FPMR), undef_access, reset_val, FPMR, 0,
+	  .visibility = fp8_visibility },
+#endif
 
 	{ PMU_SYS_REG(PMCR_EL0), .access = access_pmcr, .reset = reset_pmcr,
 	  .reg = PMCR_EL0, .get_user = get_pmcr, .set_user = set_pmcr },
@@ -2697,7 +3139,8 @@ static const struct sys_reg_desc sys_reg_descs[] = {
 	  .access = access_pmovs, .reg = PMOVSSET_EL0 },
 
 	{ SYS_DESC(SYS_TPIDR_EL0), NULL, reset_unknown, TPIDR_EL0 },
-	{ SYS_DESC(SYS_TPIDRRO_EL0), NULL, reset_unknown, TPIDRRO_EL0 },
+	{ SYS_DESC(SYS_TPIDRRO_EL0), NULL, reset_unknown, TPIDRRO_EL0,
+	  .pvm_access = access_tpidrro },
 	{ SYS_DESC(SYS_TPIDR2_EL0), undef_access },
 
 	{ SYS_DESC(SYS_SCXTNUM_EL0), undef_access },
@@ -2775,11 +3218,28 @@ static const struct sys_reg_desc sys_reg_descs[] = {
 	AMU_AMEVTYPER1_EL0(14),
 	AMU_AMEVTYPER1_EL0(15),
 
-	{ SYS_DESC(SYS_CNTPCT_EL0), access_arch_timer },
-	{ SYS_DESC(SYS_CNTPCTSS_EL0), access_arch_timer },
-	{ SYS_DESC(SYS_CNTP_TVAL_EL0), access_arch_timer },
-	{ SYS_DESC(SYS_CNTP_CTL_EL0), access_arch_timer },
-	{ SYS_DESC(SYS_CNTP_CVAL_EL0), access_arch_timer },
+	{ SYS_DESC(SYS_CNTFRQ_EL0), access_pvm_counter_freq,
+	  .pvm_access = access_pvm_counter_freq },
+	{ SYS_DESC(SYS_CNTPCT_EL0), access_arch_timer,
+	  .pvm_access = access_arch_timer },
+	{ SYS_DESC(SYS_CNTVCT_EL0), access_pvm_vcounter,
+	  .pvm_access = access_pvm_vcounter },
+	{ SYS_DESC(SYS_CNTPCTSS_EL0), access_arch_timer,
+	  .pvm_access = access_arch_timer },
+	{ SYS_DESC(SYS_CNTVCTSS_EL0), access_pvm_vcounter,
+	  .pvm_access = access_pvm_vcounter },
+	{ SYS_DESC(SYS_CNTP_TVAL_EL0), access_arch_timer,
+	  .pvm_access = access_arch_timer },
+	{ SYS_DESC(SYS_CNTP_CTL_EL0), access_arch_timer,
+	  .pvm_access = access_arch_timer },
+	{ SYS_DESC(SYS_CNTP_CVAL_EL0), access_arch_timer,
+	  .pvm_access = access_arch_timer },
+	{ SYS_DESC(SYS_CNTV_TVAL_EL0), access_arch_timer,
+	  .pvm_access = access_arch_timer },
+	{ SYS_DESC(SYS_CNTV_CTL_EL0), access_arch_timer,
+	  .pvm_access = access_arch_timer },
+	{ SYS_DESC(SYS_CNTV_CVAL_EL0), access_arch_timer,
+	  .pvm_access = access_arch_timer },
 
 	/* PMEVCNTRn_EL0 */
 	PMU_PMEVCNTR_EL0(0),
@@ -3286,6 +3746,33 @@ static void perform_access(struct kvm_vcpu *vcpu,
 	}
 
 	/*
+	 * Only system registers with Op1 == 3 are architecturally accessible
+	 * from EL0.  Refuse any other access from a PVM guest's userspace, as
+	 * the hardware would, rather than emulate it with kernel privilege.
+	 */
+	if (pvm_vcpu_in_user_ctxt(vcpu) && params->Op1 != 3) {
+		kvm_inject_undefined(vcpu);
+		return;
+	}
+
+	/*
+	 * A PVM guest kernel runs at EL0, so all its EL1 system register
+	 * accesses trap, including those KVM never traps otherwise and has no
+	 * accessor for.  Inject an UNDEF for these rather than BUG().
+	 */
+	if (is_pvm_mode() && unlikely(!r->pvm_access && !r->access)) {
+		print_sys_reg_msg(params, "%s", "Unhandled PVM sys_reg access");
+		kvm_inject_undefined(vcpu);
+		return;
+	}
+
+	if (is_pvm_mode() && r->pvm_access) {
+		if (likely(r->pvm_access(vcpu, params, r)))
+			kvm_incr_pc(vcpu);
+		return;
+	}
+
+	/*
 	 * Not having an accessor means that we have configured a trap
 	 * that we don't know how to handle. This certainly qualifies
 	 * as a gross bug that should be fixed right away.
@@ -3693,6 +4180,29 @@ int kvm_handle_sys_reg(struct kvm_vcpu *vcpu)
 		return 1;
 
 	params = esr_sys64_to_params(esr);
+
+	/* Forward the guest EL0 trap rather than emulate a privileged access. */
+	if (pvm_vcpu_in_user_ctxt(vcpu) && params.is_write) {
+		u64 sctlr = vcpu_read_sys_reg(vcpu, SCTLR_EL1);
+
+		switch (sys_reg(params.Op0, params.Op1, params.CRn,
+				params.CRm, params.Op2)) {
+		case SYS_DC_CVAC:
+		case SYS_DC_CVAU:
+		case SYS_DC_CIVAC:
+		case SYS_DC_CVAP:
+		case SYS_DC_CVADP:
+		case SYS_IC_IVAU:
+			if (!(sctlr & SCTLR_EL1_UCI))
+				return kvm_pvm_inject_sync(vcpu, esr);
+			break;
+		case SYS_DC_ZVA:
+			if (!(sctlr & SCTLR_EL1_DZE))
+				return kvm_pvm_inject_sync(vcpu, esr);
+			break;
+		}
+	}
+
 	params.regval = vcpu_get_reg(vcpu, Rt);
 
 	if (!emulate_sys_reg(vcpu, &params))
@@ -3747,6 +4257,42 @@ const struct sys_reg_desc *get_reg_by_id(u64 id,
 
 	return find_reg(&params, table, num);
 }
+
+/*
+ * Update the VM's stored value for an ID register.
+ */
+#ifdef CONFIG_KVM_ARM_VTLBID
+void kvm_update_aa64mmfr4_tlbid(struct kvm *kvm)
+{
+	struct tlbidomain *vdomain = &kvm->arch.tlbidomain;
+	u64 val, tlbid_val;
+
+	mutex_lock(&kvm->arch.config_lock);
+
+	if (kvm_vm_has_ran_once(kvm)) {
+		/*
+		 * ID_AA64MMFR4 is a VM-level register already set during
+		 * the first vCPU init. Skip the write to avoid triggering
+		 * KVM_BUG_ON in kvm_set_vm_id_reg(). The per-vCPU
+		 * vdomain_bitmap is still updated by the caller.
+		 */
+		mutex_unlock(&kvm->arch.config_lock);
+		return;
+	}
+
+	val = kvm_read_vm_id_reg(kvm, SYS_ID_AA64MMFR4_EL1);
+	tlbid_val = read_sanitised_ftr_reg(SYS_ID_AA64MMFR4_EL1);
+	tlbid_val &= ID_AA64MMFR4_EL1_TLBID_MASK;
+
+	val &= ~ID_AA64MMFR4_EL1_TLBID_MASK;
+	if (vdomain->guest_tlbid_enabled)
+		val |= tlbid_val;
+
+	kvm_set_vm_id_reg(kvm, SYS_ID_AA64MMFR4_EL1, val);
+
+	mutex_unlock(&kvm->arch.config_lock);
+}
+#endif
 
 /* Decode an index value, and find the sys_reg_desc entry. */
 static const struct sys_reg_desc *

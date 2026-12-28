@@ -152,15 +152,18 @@ extern void *__vhe_undefined_symbol;
  * - Don't let the nVHE hypervisor have access to this, as it will
  *   pick the *wrong* symbol (yes, it runs at EL2...).
  */
-#define CHOOSE_HYP_SYM(sym)		(is_kernel_in_hyp_mode()	\
+#define CHOOSE_HYP_SYM(sym)		((is_kernel_in_hyp_mode() ||	\
+					  is_pvm_mode())		\
 					   ? CHOOSE_VHE_SYM(sym)	\
 					   : CHOOSE_NVHE_SYM(sym))
 
-#define this_cpu_ptr_hyp_sym(sym)	(is_kernel_in_hyp_mode()	\
+#define this_cpu_ptr_hyp_sym(sym)	((is_kernel_in_hyp_mode() ||	\
+					  is_pvm_mode())		\
 					   ? this_cpu_ptr(&sym)		\
 					   : this_cpu_ptr_nvhe_sym(sym))
 
-#define per_cpu_ptr_hyp_sym(sym, cpu)	(is_kernel_in_hyp_mode()	\
+#define per_cpu_ptr_hyp_sym(sym, cpu)	((is_kernel_in_hyp_mode() ||	\
+					  is_pvm_mode())		\
 					   ? per_cpu_ptr(&sym, cpu)	\
 					   : per_cpu_ptr_nvhe_sym(sym, cpu))
 
@@ -179,6 +182,7 @@ struct kvm_nvhe_init_params {
 	unsigned long hcr_el2;
 	unsigned long vttbr;
 	unsigned long vtcr;
+	unsigned long tmp;
 };
 
 /*
@@ -201,7 +205,7 @@ struct kvm_nvhe_stacktrace_info {
 #define kvm_ksym_ref(ptr)						\
 	({								\
 		void *val = (ptr);					\
-		if (!is_kernel_in_hyp_mode())				\
+		if (!is_kernel_in_hyp_mode() && !is_pvm_mode())	\
 			val = lm_alias((ptr));				\
 		val;							\
 	 })
@@ -213,6 +217,8 @@ struct kvm_s2_mmu;
 
 DECLARE_KVM_NVHE_SYM(__kvm_hyp_init);
 DECLARE_KVM_HYP_SYM(__kvm_hyp_vector);
+DECLARE_KVM_VHE_SYM(__pvm_hyp_vector);
+DECLARE_KVM_VHE_SYM(__bp_harden_pvm_vecs);
 #define __kvm_hyp_init		CHOOSE_NVHE_SYM(__kvm_hyp_init)
 #define __kvm_hyp_vector	CHOOSE_HYP_SYM(__kvm_hyp_vector)
 
@@ -368,6 +374,17 @@ void __noreturn __cold nvhe_hyp_panic_handler(u64 esr, u64 spsr, u64 elr_virt,
 .macro restore_sp_el0 ctxt, tmp
 	ldr	\tmp,	  [\ctxt, #CPU_SP_EL0_OFFSET]
 	msr	sp_el0, \tmp
+.endm
+
+/* PVM mode: the L2 kernel's virtual SP_EL1 physically lives in sp_el0 */
+.macro save_sp_el1 ctxt, tmp
+	mrs	\tmp,	sp_el0
+	str	\tmp,	[\ctxt, #CPU_SP_EL1]
+.endm
+
+.macro restore_sp_el1 ctxt, tmp
+	ldr	\tmp,	[\ctxt, #CPU_SP_EL1]
+	msr	sp_el0,	\tmp
 .endm
 
 #endif

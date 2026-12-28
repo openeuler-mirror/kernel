@@ -327,6 +327,9 @@ static int ummu_domain_context_set(struct ummu_domain *u_domain,
 			return ret;
 		set_dev_tid(master->dev, u_domain->base_domain.tid);
 	} else {
+		/* RMM installs the Realm TECTE using the RD, not this Host domain. */
+		if (ummu_domain_is_realm(u_domain))
+			return 0;
 		ummu_build_s2_domain_tecte(u_domain, &tect_data);
 		ummu_device_write_tecte(core_to_ummu_device(
 					u_domain->base_domain.core_dev),
@@ -405,14 +408,21 @@ static int ummu_attach_dev(struct iommu_domain *domain, struct device *dev)
 	/* if the pgtable has been set, clean up the data structures */
 	ummu_detach_dev(core_to_ummu_device(u_domain->base_domain.core_dev), master);
 
+	ummu_realm_attach_prepare(u_domain, dev);
+
 	guard(mutex)(&u_domain->init_mutex);
 	if (!u_domain->has_cfged) {
+		/* marked by ummu-core on the tdev of a local tid */
+		u_domain->no_cont_hint =
+			device_property_read_bool(dev, "no-cont-hint");
 		ret = ummu_domain_context_prepare(u_domain);
 		if (ret) {
 			pr_err("prepare domain ctx failed, ret = %d\n", ret);
 			return ret;
 		}
 	}
+
+	ummu_realm_attach_complete(u_domain, dev);
 
 	return ummu_domain_context_set(u_domain, master);
 }
@@ -547,6 +557,7 @@ static void ummu_get_resv_regions(struct device *device, struct list_head *head)
 
 	list_add_tail(&region->list, head);
 
+	ummu_realm_get_resv_regions(head, prot);
 	ubrt_iommu_get_resv_regions(device, head);
 }
 
@@ -633,6 +644,9 @@ const struct iommu_domain_ops default_domain_ops = {
 	.flush_iotlb_all = ummu_flush_iotlb_all,
 	.iotlb_sync = ummu_iotlb_sync,
 	.iova_to_phys = ummu_iova_to_phys,
+#ifdef CONFIG_HISI_CCA_UB
+	.enable_rme = ummu_enable_rme,
+#endif
 	.free = ummu_domain_free,
 };
 
@@ -820,6 +834,8 @@ static int ummu_device_get_hw_cap(struct device *dev, u32 *hw_cap)
 		feature |= HW_CAP_IOPF;
 	if (cap->features & UMMU_FEAT_FREE_BIT)
 		feature |= HW_CAP_FREE_BIT;
+	if (ummu_cont_hint_enabled())
+		feature |= HW_CAP_CONT_HINT;
 
 	*hw_cap = feature;
 

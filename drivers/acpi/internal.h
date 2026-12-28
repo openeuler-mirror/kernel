@@ -153,6 +153,12 @@ bool processor_physically_present(acpi_handle handle);
 static inline void acpi_early_processor_control_setup(void) {}
 #endif
 
+#ifdef CONFIG_ACPI_PROCESSOR_CSTATE
+void acpi_idle_rescan_dead_smt_siblings(void);
+#else
+static inline void acpi_idle_rescan_dead_smt_siblings(void) {}
+#endif
+
 /* --------------------------------------------------------------------------
                                   Embedded Controller
    -------------------------------------------------------------------------- */
@@ -272,6 +278,11 @@ static inline void acpi_watchdog_init(void) {}
 void acpi_init_lpit(void);
 #else
 static inline void acpi_init_lpit(void) { }
+#endif
+#ifdef CONFIG_ACPI_HMAT
+void hmat_restore_target(int nid);
+#else
+static inline void hmat_restore_target(int nid) {}
 #endif
 
 #endif /* _ACPI_INTERNAL_H_ */

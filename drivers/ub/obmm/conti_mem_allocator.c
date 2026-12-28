@@ -91,10 +91,14 @@ size_t conti_mem_allocator_expand(struct conti_mem_allocator *allocator, size_t 
 
 	count = size / allocator->granu;
 	while (count > 0 && atomic_read(&pool_thread_should_pause) == 0) {
+		if (!conti_can_grow_pooled(allocator, allocator->granu))
+			break;
 		node = conti_pool_alloc_memseg(allocator);
 		if (!node)
 			break;
 
+		atomic64_add(allocator->granu, &allocator->pooled_mem_size);
+		atomic64_add(allocator->granu, &allocator->uncleared_mem_size);
 		spin_lock_irqsave(&allocator->lock, flags);
 		list_add_tail(&node->list, &allocator->memseg_uncleared);
 		spin_unlock_irqrestore(&allocator->lock, flags);
@@ -105,8 +109,6 @@ size_t conti_mem_allocator_expand(struct conti_mem_allocator *allocator, size_t 
 		wake_up_interruptible(&allocator->clear_wq);
 
 	expand_size = size - count * allocator->granu;
-	atomic64_add(expand_size, &allocator->pooled_mem_size);
-	atomic64_add(expand_size, &allocator->uncleared_mem_size);
 	if (expand_size > 0)
 		pr_debug("%s: expand expect size %#zx, actual size %#zx\n", current->comm, size,
 			expand_size);
@@ -227,6 +229,8 @@ static size_t conti_alloc_memory_slow(struct conti_mem_allocator *allocator, siz
 	int ret;
 
 	while (size) {
+		if (!conti_can_grow_pooled(allocator, allocator->granu))
+			break;
 		node = conti_pool_alloc_memseg(allocator);
 		if (!node)
 			break;
@@ -239,12 +243,12 @@ static size_t conti_alloc_memory_slow(struct conti_mem_allocator *allocator, siz
 			}
 		}
 		allocated += allocator->granu;
+		atomic64_add(allocator->granu, &allocator->pooled_mem_size);
+		atomic64_add(allocator->granu, &allocator->used_mem_size);
 		list_add_tail(&node->list, head);
 		size -= allocator->granu;
 	}
 
-	atomic64_add(allocated, &allocator->pooled_mem_size);
-	atomic64_add(allocated, &allocator->used_mem_size);
 	pr_debug("%s: slow allocate %#zx from node %d\n", current->comm, allocated, allocator->nid);
 	return allocated;
 }
@@ -253,10 +257,11 @@ size_t conti_alloc_memory(struct conti_mem_allocator *allocator, size_t size,
 			  struct list_head *head, bool clear, bool allow_slow)
 {
 	struct list_head *first, *second, *entry, temp_list;
-	struct memseg_node *node;
+	struct memseg_node *node, *tmp;
 	size_t allocated = 0;
 	size_t first_allocated = 0, second_allocated = 0;
 	unsigned long flags;
+	bool requeued = false;
 
 	atomic_inc(&pool_thread_should_pause);
 	INIT_LIST_HEAD(&temp_list);
@@ -315,10 +320,30 @@ size_t conti_alloc_memory(struct conti_mem_allocator *allocator, size_t size,
 	/* Synchronously clear memory from uncleared list when clear=true.
 	 * head: memory from first list
 	 * temp_list: memory from second list (uncleared), needs clearing
+	 *
+	 * A failed clear must not hand stale data to the consumer: return the
+	 * node to the uncleared pool and account it as unallocated; the slow
+	 * path below makes up the shortfall.
 	 */
-	if (clear)
-		list_for_each_entry(node, &temp_list, list)
-			conti_clear_memseg(allocator, node);
+	if (clear) {
+		list_for_each_entry_safe(node, tmp, &temp_list, list) {
+			if (!conti_clear_memseg(allocator, node))
+				continue;
+
+			pr_err_ratelimited("%s: clearing memseg failed on nid %d; returning it to the pool.\n",
+					   __func__, allocator->nid);
+			list_del(&node->list);
+			spin_lock_irqsave(&allocator->lock, flags);
+			list_add_tail(&node->list, &allocator->memseg_uncleared);
+			spin_unlock_irqrestore(&allocator->lock, flags);
+			atomic64_add(allocator->granu, &allocator->uncleared_mem_size);
+			atomic64_sub(allocator->granu, &allocator->used_mem_size);
+			allocated -= allocator->granu;
+			requeued = true;
+		}
+		if (requeued)
+			wake_up_interruptible(&allocator->clear_wq);
+	}
 	list_splice(&temp_list, head);
 
 	/* Slow path: allocate new memory via ops when pools are exhausted */
@@ -508,7 +533,6 @@ static int pool_thread_init(struct conti_mem_allocator *allocator)
 {
 	struct task_struct *work;
 
-	init_waitqueue_head(&allocator->pool_wq);
 	work = kthread_create_on_node(conti_pool_thread, allocator, allocator->nid,
 				      "pooling-%s", allocator->name);
 	if (IS_ERR(work)) {
@@ -571,18 +595,52 @@ static ssize_t available_uncleared_show(struct kobject *kobj,
 	return sysfs_emit(buf, "0x%llx\n", atomic64_read(&allocator->uncleared_mem_size));
 }
 
+static ssize_t max_total_store(struct kobject *kobj, struct kobj_attribute *attr,
+			       const char *buf, size_t count)
+{
+	struct conti_mem_allocator *allocator;
+	u64 val;
+
+	allocator = container_of(kobj, struct conti_mem_allocator, kobj);
+
+	/* Rejects garbage and empty writes. */
+	if (conti_parse_max_total(buf, &val))
+		return -EINVAL;
+
+	if (val == 0)
+		val = LLONG_MAX;		/* 0 = clear cap */
+	else if (val < conti_get_used(allocator))
+		return -EINVAL;		/* cannot set cap below current usage */
+
+	atomic64_set(&allocator->max_total, (s64)val);
+	wake_up_interruptible(&allocator->pool_wq);
+	return count;
+}
+
+static ssize_t max_total_show(struct kobject *kobj, struct kobj_attribute *attr,
+			      char *buf)
+{
+	struct conti_mem_allocator *allocator;
+
+	allocator = container_of(kobj, struct conti_mem_allocator, kobj);
+	return sysfs_emit(buf, "0x%llx\n", conti_get_max_total(allocator));
+}
+
 static struct kobj_attribute total_attr = __ATTR(total, 0400, total_show, NULL);
 static struct kobj_attribute used_attr = __ATTR(used, 0400, used_show, NULL);
 static struct kobj_attribute available_cleared_attr =
 	__ATTR(available_cleared, 0400, available_cleared_show, NULL);
 static struct kobj_attribute available_uncleared_attr =
 	__ATTR(available_uncleared, 0400, available_uncleared_show, NULL);
+static struct kobj_attribute max_total_attr =
+	__ATTR(max_total, 0600, max_total_show, max_total_store);
 
 static struct attribute *conti_attrs[] = {
 	&total_attr.attr,
 	&used_attr.attr,
 	&available_cleared_attr.attr,
 	&available_uncleared_attr.attr,
+	&max_total_attr.attr,
 	NULL,
 };
 
@@ -624,61 +682,64 @@ int conti_mem_allocator_init(struct conti_mem_allocator *allocator, int nid, siz
 	atomic64_set(&allocator->used_mem_size, 0);
 	atomic64_set(&allocator->ready_mem_size, 0);
 	atomic64_set(&allocator->uncleared_mem_size, 0);
+	atomic64_set(&allocator->max_total, LLONG_MAX);	/* uncapped until configured */
 	spin_lock_init(&allocator->lock);
 	INIT_LIST_HEAD(&allocator->memseg_ready);
 	init_waitqueue_head(&allocator->clear_wq);
+	init_waitqueue_head(&allocator->pool_wq);
 	INIT_LIST_HEAD(&allocator->memseg_uncleared);
 	INIT_LIST_HEAD(&allocator->memseg_poisoned);
 	allocator->memseg_clearing = NULL;
 	allocator->ops = ops;
 
-	if (ops->clear_memseg) {
-		ret = clear_thread_init(allocator);
-		if (ret)
-			goto err_free_name;
-	}
-
-	ret = pool_thread_init(allocator);
-	if (ret)
-		goto err_stop_clear_thread;
-
-	/* Initialize sysfs */
+	/* Initialize sysfs before starting workers: a worker may expand the
+	 * pool immediately, and a sysfs failure must not leak those memsegs.
+	 */
 	if (parent) {
 		ret = kobject_init_and_add(&allocator->kobj, &conti_ktype,
 					   parent, "%s", allocator->name);
 		if (ret) {
 			pr_err("Failed to create sysfs directory for %s: %d\n",
 			       allocator->name, ret);
-			goto err_stop_pool_thread;
+			kobject_put(&allocator->kobj);
+			goto err_free_name;
 		}
 
 		ret = sysfs_create_group(&allocator->kobj, &conti_attr_group);
 		if (ret) {
 			pr_err("Failed to create sysfs attributes for %s: %d\n",
 			       allocator->name, ret);
-			goto err_cleanup_sysfs;
+			kobject_put(&allocator->kobj);
+			goto err_free_name;
 		}
 
 		allocator->sysfs_initialized = true;
 	}
 
+	if (ops->clear_memseg) {
+		ret = clear_thread_init(allocator);
+		if (ret)
+			goto err_cleanup_sysfs;
+	}
+
+	ret = pool_thread_init(allocator);
+	if (ret)
+		goto err_stop_clear_thread;
+
 	allocator->initialized = true;
 	return 0;
 
 /* Exception paths: cleanup in reverse order of initialization */
-err_cleanup_sysfs:
-	kobject_put(&allocator->kobj);
-
-err_stop_pool_thread:
-	if (allocator->pool_work) {
-		kthread_stop(allocator->pool_work);
-		allocator->pool_work = NULL;
-	}
-
 err_stop_clear_thread:
 	if (allocator->clear_work) {
 		kthread_stop(allocator->clear_work);
 		allocator->clear_work = NULL;
+	}
+
+err_cleanup_sysfs:
+	if (allocator->sysfs_initialized) {
+		kobject_put(&allocator->kobj);
+		allocator->sysfs_initialized = false;
 	}
 
 err_free_name:

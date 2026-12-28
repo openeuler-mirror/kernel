@@ -6,6 +6,10 @@
 #include <linux/dma-mapping.h>
 #include <linux/interrupt.h>
 
+#ifdef CONFIG_HISI_CCADA_GUEST
+#include <asm/realm_ub.h>
+#endif
+
 #include "../../ubus.h"
 #include "../../msg.h"
 #include "../../enum.h"
@@ -48,6 +52,9 @@ static int hi_msg_queue_sw_init(struct hi_msg_core *hmc, int user,
 	};
 	struct hi_msg_queue *q = &hmc->queue[idx];
 	struct device *dev = hmc->dev;
+#ifdef CONFIG_HISI_CCADA_GUEST
+	int ret;
+#endif
 
 	q->ci = 0;
 	q->pi = 0;
@@ -64,6 +71,15 @@ static int hi_msg_queue_sw_init(struct hi_msg_core *hmc, int user,
 	if (!q->entry)
 		return -ENOMEM;
 
+#ifdef CONFIG_HISI_CCADA_GUEST
+	ret = ccada_ub_share_queue(dev, &q->entry, q->total_size, &q->dma_addr);
+	if (ret) {
+		dma_free_coherent(dev, q->total_size, q->entry, q->dma_addr);
+		q->entry = NULL;
+		return ret;
+	}
+#endif
+
 	dev_info(dev, "%s queue=%d, ci=%#x, pi=%#x, depth=%#x, entry_size=%#x, size=%#lx\n",
 		 msgq_user_name[user], idx, q->ci, q->pi, q->depth,
 		 q->entry_size, q->total_size);
@@ -75,6 +91,15 @@ static void hi_msg_queue_sw_uninit(struct hi_msg_core *hmc, int idx)
 {
 	struct hi_msg_queue *q = &hmc->queue[idx];
 
+#ifdef CONFIG_HISI_CCADA_GUEST
+	/*
+	 * Unshare keeps the DMA address canonical in every outcome, so the
+	 * buffer can be released here regardless of whether re-encryption
+	 * succeeded.
+	 */
+	(void)ccada_ub_unshare_queue(hmc->dev, q->entry, q->total_size,
+				     &q->dma_addr);
+#endif
 	dma_free_coherent(hmc->dev, q->total_size, q->entry, q->dma_addr);
 }
 

@@ -23,7 +23,7 @@ menuconfig KVM
 	bool "Kernel-based Virtual Machine (KVM) support"
 	depends on HAVE_KVM
 	select KVM_GENERIC_HARDWARE_ENABLING
-	select MMU_NOTIFIER
+	select KVM_GENERIC_MMU_NOTIFIER
 	select PREEMPT_NOTIFIERS
 	select HAVE_KVM_CPU_RELAX_INTERCEPT
 	select KVM_MMIO
@@ -39,6 +39,7 @@ menuconfig KVM
 	select HAVE_KVM_IRQ_ROUTING
 	select IRQ_BYPASS_MANAGER
 	select HAVE_KVM_IRQ_BYPASS
+	select HAVE_KVM_READONLY_MEM
 	select HAVE_KVM_VCPU_RUN_PID_CHANGE
 	select SCHED_INFO
 	select GUEST_PERF_EVENTS if PERF_EVENTS
@@ -58,19 +59,9 @@ config HISI_VIRTCCA_HOST
 
 	  If unsure, say N.
 
-config HISI_CCA
-	bool "Enable hisi cca page mapping for Realm VMs"
-	depends on KVM
-	help
-	  Say Y here to enable hisi cca (level-1 or level-2) page mapping
-	  support for Realm VMs. It allows the use of mapping hugepages
-	  to accelerate Realm VM startup.
-
-	  If unsure, say N.
-
 config HISI_CCADA_HOST
 	bool "Enable hisilicon CCA device assignment host feature"
-	depends on KVM && ARM_SMMU_V3
+	depends on KVM && ARM_SMMU_V3 && HISI_CCA
 	help
 	  Support hisilicon CCA device assignment in the host
 
@@ -102,6 +93,11 @@ config PROTECTED_NVHE_STACKTRACE
 config KVM_ARM_MULTI_LPI_TRANSLATE_CACHE
 	bool "Multi LPI translation caches"
 	depends on ARM_GIC_V3_ITS
+	default n
+
+config ENABLE_KVM_FPMR
+	bool "Enable FEAT_FPMR in KVM"
+	depends on KVM
 	default n
 
 config ARCH_VCPU_STAT
@@ -138,5 +134,17 @@ config VIRT_TIMER_EARLY_INJECT
 
 	  The hypervisor can control the early injection latency via
 	  the module parameter: timer_early_inject_ns
+
+config KVM_ARM_VTLBID
+	bool "Virtual TLBID support for KVM guests"
+	depends on KVM && ARM64_TLBID
+	default n
+	help
+	  Enable virtualization of FEAT_TLBID so that each KVM guest can
+	  use TLBI Domains independently of the host. The host TLBID
+	  hardware is partitioned per-VM through VTLBID_EL2 registers
+	  managed on the vCPU load/put path.
+
+	  If unsure, say N.
 
 endif # VIRTUALIZATION

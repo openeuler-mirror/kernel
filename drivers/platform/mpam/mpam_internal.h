@@ -7,6 +7,7 @@
 #include <linux/arm_mpam.h>
 #include <linux/atomic.h>
 #include <linux/cpumask.h>
+#include <linux/debugfs.h>
 #include <linux/io.h>
 #include <linux/jump_label.h>
 #include <linux/mailbox_client.h>
@@ -25,6 +26,11 @@ DECLARE_STATIC_KEY_FALSE(mpam_enabled);
  * data is being written back, these will show up as a write.
  */
 #define MPAM_RESTRL_EVT_CONFIG_VALID	(READS_TO_LOCAL_MEM | NON_TEMP_WRITE_TO_LOCAL_MEM)
+
+/* Values for the HISI workaround */
+extern u16 hisi_config_cpbm_wd;
+extern u16 hisi_hardware_cpbm_wd;
+extern u32 hisi_valid_cpbm_mask;
 
 static inline bool mpam_is_enabled(void)
 {
@@ -58,9 +64,12 @@ struct mpam_msc
 	bool			error_irq_requested;
 	bool			error_irq_hw_enabled;
 	u16			partid_max;
+	u16			intpartid_max;
 	u8			pmg_max;
 	unsigned long		ris_idxs[128 / BITS_PER_LONG];
 	u32			ris_max;
+	u32			iidr;
+	u16			quirks;
 
 	/* mpam_msc_ris of this component */
 	struct list_head	ris;
@@ -74,6 +83,8 @@ struct mpam_msc
 	spinlock_t		mon_sel_lock;
 	void __iomem *		mapped_hwpage;
 	size_t			mapped_hwpage_sz;
+
+	struct dentry		*debugfs;
 };
 
 /*
@@ -109,6 +120,7 @@ enum mpam_device_features {
 	mpam_feat_msmon_mbwu_63counter,
 	mpam_feat_msmon_mbwu_capture,
 	mpam_feat_msmon_mbwu_rwbw,
+	mpam_feat_msmon_mbwu_scale,
 	mpam_feat_msmon_capt,
 	mpam_feat_partid_nrw,
 	MPAM_FEATURE_LAST,
@@ -127,6 +139,7 @@ struct mpam_props
 	u16			dspri_wd;
 	u16			num_csu_mon;
 	u16			num_mbwu_mon;
+	u8			mbwu_scale;
 };
 
 #define mpam_has_feature(_feat, x)	((1<<_feat) & (x)->features)
@@ -138,6 +151,35 @@ static inline void mpam_clear_feature(enum mpam_device_features feat,
 	*supported &= ~(1<<feat);
 }
 
+/* Workaround bits for msc->quirks */
+enum mpam_device_quirks {
+	HISI_SHRINK_PMG_MAX,
+	HISI_EXPAND_CPBM_WD,
+	HISI_SHRINK_MIN_CBM,
+	HISI_CSU_WORKAROUND,
+	HISI_EXPAND_LLC_GRAN,
+	HISI_SKIP_MBM_OVERFLOW,
+	MPAM_QUIRK_LAST
+};
+
+#define mpam_has_quirk(_quirk, x)	(1 << (_quirk) & (x)->quirks)
+#define mpam_set_quirk(_quirk, x)	((x)->quirks |= (1 << (_quirk)))
+
+struct mpam_quirk {
+	int (*init)(struct mpam_msc *msc, const struct mpam_quirk *quirk);
+
+	u32 iidr;
+	u32 iidr_mask;
+
+	struct acpi_platform_list *plat;
+	enum mpam_device_quirks workaround;
+};
+
+#define MPAM_IIDR_MATCH_ONE	(FIELD_PREP_CONST(MPAMF_IIDR_PRODUCTID,   0xfff) | \
+				 FIELD_PREP_CONST(MPAMF_IIDR_VARIANT,     0xf)	 | \
+				 FIELD_PREP_CONST(MPAMF_IIDR_REVISION,    0xf)	 | \
+				 FIELD_PREP_CONST(MPAMF_IIDR_IMPLEMENTER, 0xfff))
+
 struct mpam_class
 {
 	/* mpam_components in this class */
@@ -147,6 +189,7 @@ struct mpam_class
 
 	struct mpam_props	props;
 	u32			nrdy_usec;
+	u16			quirks;
 	u8			level;
 	enum mpam_class_types	type;
 
@@ -155,6 +198,8 @@ struct mpam_class
 
 	struct ida		ida_csu_mon;
 	struct ida		ida_mbwu_mon;
+
+	struct dentry		*debugfs;
 };
 
 struct mpam_config {
@@ -197,6 +242,8 @@ struct mpam_component
 
 	/* parent: */
 	struct mpam_class	*class;
+
+	struct dentry		*debugfs;
 };
 
 /* The values for MSMON_CFG_MBWU_FLT.RWBW */
@@ -231,9 +278,15 @@ struct msmon_mbwu_state {
 	u64		correction;
 };
 
+struct msmon_csu_state {
+	bool		reset_on_next_read;
+};
+
 struct mpam_msc_ris {
 	u8			ris_idx;
 	u64			idr;
+	u32			cpor_idr;
+	u32			ccap_idr;
 	struct mpam_props	props;
 	bool			in_reset_state;
 
@@ -251,6 +304,9 @@ struct mpam_msc_ris {
 
 	/* msmon mbwu configuration is preserved over reset */
 	struct msmon_mbwu_state	*mbwu_state;
+	struct msmon_csu_state	*csu_state;
+
+	struct dentry		*debugfs;
 };
 
 struct mpam_resctrl_dom {
@@ -303,6 +359,7 @@ extern struct srcu_struct mpam_srcu;
 
 /* System wide partid/pmg values */
 extern u16 mpam_partid_max;
+extern u16 mpam_intpartid_max;
 extern u8 mpam_pmg_max;
 
 /* Scheduled work callback to enable mpam once all MSC have been probed */
@@ -312,7 +369,7 @@ void mpam_disable(struct work_struct *work);
 void mpam_reset_class(struct mpam_class *class);
 
 int mpam_apply_config(struct mpam_component *comp, u16 partid,
-		      struct mpam_config *cfg);
+		      struct mpam_config *cfg, bool sync);
 
 int mpam_msmon_read(struct mpam_component *comp, struct mon_cfg *ctx,
 		    enum mpam_device_features, u64 *val);
@@ -324,9 +381,6 @@ int mpam_resctrl_offline_cpu(unsigned int cpu);
 
 int mpam_resctrl_setup(void);
 void mpam_resctrl_exit(void);
-
-u16 mpam_cpbm_wd_hisi_workaround(u16 cpbm_wd, enum mpam_device_features feat, u8 cache_level);
-bool mpam_cpbm_hisi_check_invalid(struct rdt_resource *r, unsigned long val);
 
 /*
  * MPAM MSCs have the following register layout. See:
@@ -432,6 +486,7 @@ bool mpam_cpbm_hisi_check_invalid(struct rdt_resource *r, unsigned long val);
 
 /* MPAMF_MBWUMON_IDR - MPAM memory bandwidth usage monitor ID register */
 #define MPAMF_MBWUMON_IDR_NUM_MON       GENMASK(15, 0)
+#define MPAMF_MBWUMON_IDR_SCALE         GENMASK(20, 16)
 #define MPAMF_MBWUMON_IDR_HAS_RWBW      BIT(28)
 #define MPAMF_MBWUMON_IDR_LWD           BIT(29)
 #define MPAMF_MBWUMON_IDR_HAS_LONG      BIT(30)
@@ -445,8 +500,8 @@ bool mpam_cpbm_hisi_check_invalid(struct rdt_resource *r, unsigned long val);
 #define MPAMF_IIDR_PRODUCTID_SHIFT	20
 #define MPAMF_IIDR_VARIANT      GENMASK(19, 16)
 #define MPAMF_IIDR_VARIANT_SHIFT	16
-#define MPAMF_IIDR_REVISON      GENMASK(15, 12)
-#define MPAMF_IIDR_REVISON_SHIFT	12
+#define MPAMF_IIDR_REVISION      GENMASK(15, 12)
+#define MPAMF_IIDR_REVISION_SHIFT	12
 #define MPAMF_IIDR_IMPLEMENTER  GENMASK(11, 0)
 #define MPAMF_IIDR_IMPLEMENTER_SHIFT	0
 
@@ -591,5 +646,7 @@ bool mpam_cpbm_hisi_check_invalid(struct rdt_resource *r, unsigned long val);
 #define MSMON_CAPT_EVNT_NOW    BIT(0)
 
 int mpam_resctrl_prepare_offline(void);
+
+u32 get_num_reqpartid(void);
 
 #endif /* MPAM_INTERNAL_H */

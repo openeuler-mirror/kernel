@@ -195,4 +195,6 @@ u16 ubase_ctrlq_ue_msg_header_len(void);
 void ubase_ctrlq_parse_ue_msg(struct auxiliary_device *adev, void *data, u16 len,
 			      struct ubase_ctrlq_ue_msg_info *info);
 u32 ubase_ctrlq_get_negotiated_ver(struct auxiliary_device *adev);
+u32 ubase_ctrlq_get_remote_ver(struct auxiliary_device *adev);
+
 #endif /* _UB_UBASE_COMM_CTRLQ_H_ */

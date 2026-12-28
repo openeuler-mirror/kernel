@@ -39,6 +39,8 @@
 
 #ifdef CONFIG_HISI_CCADA_HOST
 #include "arm-r-smmu-v3.h"
+#endif
+#if defined(CONFIG_HISI_CCADA_HOST) || defined(CONFIG_HISI_CCADA_GUEST)
 #include <asm/hisi_cca_da.h>
 #endif
 
@@ -982,7 +984,7 @@ int arm_smmu_cmdq_issue_cmdlist(struct arm_smmu_device *smmu,
 	int ret = 0;
 
 #ifdef CONFIG_HISI_CCADA_HOST
-	if (smmu->realm.forward_cmd) {
+	if (smmu->realm.legacy.forward_cmd) {
 		ret = realm_smmu_cmdq_issue_cmdlist(smmu, cmds, n, sync);
 		if (ret)
 			return ret;
@@ -1450,6 +1452,9 @@ static void arm_smmu_write_cd_l1_desc(struct arm_smmu_cdtab_l1 *dst,
 {
 	u64 val = (l2ptr_dma & CTXDESC_L1_DESC_L2PTR_MASK) | CTXDESC_L1_DESC_V;
 
+	/* Ensure the zero-cleared L2 table is fully visible. */
+	dma_wmb();
+
 	/* The HW has 64 bit atomicity with stores to the L2 CD table */
 	WRITE_ONCE(dst->l2ptr, cpu_to_le64(val));
 }
@@ -1720,6 +1725,9 @@ static void arm_smmu_write_strtab_l1_desc(struct arm_smmu_strtab_l1 *dst,
 
 	val |= FIELD_PREP(STRTAB_L1_DESC_SPAN, STRTAB_SPLIT + 1);
 	val |= l2ptr_dma & STRTAB_L1_DESC_L2PTR_MASK;
+
+	/* Ensure the new L2 table is fully visible. */
+	dma_wmb();
 
 	/* The HW has 64 bit atomicity with stores to the L2 STE table */
 	WRITE_ONCE(dst->l2ptr, cpu_to_le64(val));
@@ -2408,7 +2416,7 @@ static void arm_smmu_tlb_inv_context(void *cookie)
 
 static void __arm_smmu_tlb_inv_range(struct arm_smmu_cmdq_ent *cmd,
 				     unsigned long iova, size_t size,
-				     size_t granule,
+				     size_t granule, bool single_range_inv,
 				     struct arm_smmu_domain *smmu_domain)
 {
 	struct arm_smmu_device *smmu = smmu_domain->smmu;
@@ -2444,6 +2452,45 @@ static void __arm_smmu_tlb_inv_range(struct arm_smmu_cmdq_ent *cmd,
 
 	arm_smmu_cmdq_batch_init(smmu, &cmds);
 
+	/*
+	 * Generate a range invalidation for ARM_SMMU_OPT_FULL_CONT_RANGE_INV by
+	 * ensuring the entire SVA requested range is covered with a single range
+	 * invalidation command. The scale is adjusted so that the range
+	 * invalidation may extend past the end of the requested range. This
+	 * ensures that any CONT the MM is invalidating is covered by a single
+	 * range invalidation. TTL and LEAF are always 0 because this is only
+	 * used by SVA.
+	 */
+	if (single_range_inv && size > granule) {
+		u8 tgsz_lg2 = __ffs(smmu_domain->domain.pgsize_bitmap);
+		u64 cur_tg = iova >> tgsz_lg2;
+		u64 num_tg = ((iova + size - 1) >> tgsz_lg2) - cur_tg + 1;
+		unsigned int scale = fls64((num_tg - 1) / 32);
+
+		if (scale <= 31) {
+			cmd->tlbi.num = DIV_ROUND_UP_ULL(num_tg,
+							 1ULL << scale) - 1;
+			cmd->tlbi.scale = scale;
+			cmd->tlbi.tg = (tgsz_lg2 - 10) / 2;
+			cmd->tlbi.ttl = 0;
+			cmd->tlbi.leaf = 0;
+			cmd->tlbi.addr = cur_tg << tgsz_lg2;
+			cmds.num = 0;
+			arm_smmu_preempt_disable(smmu);
+			arm_smmu_cmdq_batch_add(smmu, &cmds, cmd);
+			arm_smmu_cmdq_batch_submit(smmu, &cmds);
+			arm_smmu_preempt_enable(smmu);
+			return;
+		}
+
+		/*
+		 * Too big for a single range, fall back to an ASID invalidation
+		 * which is guaranteed to cover every CONT.
+		 */
+		if (cmd->tlbi.asid)
+			return arm_smmu_tlb_inv_asid(smmu, cmd->tlbi.asid);
+	}
+
 	arm_smmu_preempt_disable(smmu);
 	while (iova < end) {
 		if (smmu->features & ARM_SMMU_FEAT_RANGE_INV) {
@@ -2458,7 +2505,8 @@ static void __arm_smmu_tlb_inv_range(struct arm_smmu_cmdq_ent *cmd,
 
 			/* Determine the power of 2 multiple number of pages */
 			scale = __ffs(num_pages);
-			cmd->tlbi.scale = scale;
+			/* Keep the pre-DS 5-bit truncation when scale > 31 */
+			cmd->tlbi.scale = scale & 0x1f;
 
 			/* Determine how many chunks of 2^scale size we have */
 			num = (num_pages >> scale) & CMDQ_TLBI_RANGE_NUM_MAX;
@@ -2497,7 +2545,7 @@ static void arm_smmu_tlb_inv_range_domain(unsigned long iova, size_t size,
 		cmd.opcode	= CMDQ_OP_TLBI_S2_IPA;
 		cmd.tlbi.vmid	= smmu_domain->s2_cfg.vmid;
 	}
-	__arm_smmu_tlb_inv_range(&cmd, iova, size, granule, smmu_domain);
+	__arm_smmu_tlb_inv_range(&cmd, iova, size, granule, false, smmu_domain);
 
 	if (smmu_domain->nest_parent) {
 		/*
@@ -2519,6 +2567,8 @@ void arm_smmu_tlb_inv_range_asid(unsigned long iova, size_t size, int asid,
 				 size_t granule, bool leaf,
 				 struct arm_smmu_domain *smmu_domain)
 {
+	bool single_range_inv =
+		smmu_domain->smmu->options & ARM_SMMU_OPT_FULL_CONT_RANGE_INV;
 	struct arm_smmu_cmdq_ent cmd = {
 		.opcode	= smmu_domain->smmu->features & ARM_SMMU_FEAT_E2H ?
 			  CMDQ_OP_TLBI_EL2_VA : CMDQ_OP_TLBI_NH_VA,
@@ -2528,7 +2578,8 @@ void arm_smmu_tlb_inv_range_asid(unsigned long iova, size_t size, int asid,
 		},
 	};
 
-	__arm_smmu_tlb_inv_range(&cmd, iova, size, granule, smmu_domain);
+	__arm_smmu_tlb_inv_range(&cmd, iova, size, granule, single_range_inv,
+				 smmu_domain);
 }
 
 static void arm_smmu_tlb_inv_page_nosync(struct iommu_iotlb_gather *gather,
@@ -3615,6 +3666,9 @@ static int arm_smmu_insert_master(struct arm_smmu_device *smmu,
 		return -ENOMEM;
 	master->num_streams = fwspec->num_ids;
 
+	for (i = 0; i < fwspec->num_ids; i++)
+		RB_CLEAR_NODE(&master->streams[i].node);
+
 	mutex_lock(&smmu->streams_mutex);
 	for (i = 0; i < fwspec->num_ids; i++) {
 		struct arm_smmu_stream *new_stream = &master->streams[i];
@@ -3650,7 +3704,9 @@ static int arm_smmu_insert_master(struct arm_smmu_device *smmu,
 
 	if (ret) {
 		for (i--; i >= 0; i--)
-			rb_erase(&master->streams[i].node, &smmu->streams);
+			if (!RB_EMPTY_NODE(&master->streams[i].node))
+				rb_erase(&master->streams[i].node,
+					 &smmu->streams);
 		kfree(master->streams);
 	}
 	mutex_unlock(&smmu->streams_mutex);
@@ -3669,7 +3725,8 @@ static void arm_smmu_remove_master(struct arm_smmu_master *master)
 
 	mutex_lock(&smmu->streams_mutex);
 	for (i = 0; i < fwspec->num_ids; i++)
-		rb_erase(&master->streams[i].node, &smmu->streams);
+		if (!RB_EMPTY_NODE(&master->streams[i].node))
+			rb_erase(&master->streams[i].node, &smmu->streams);
 	mutex_unlock(&smmu->streams_mutex);
 
 	kfree(master->streams);
@@ -4027,6 +4084,18 @@ static void arm_smmu_get_resv_regions(struct device *dev,
 
 	list_add_tail(&region->list, head);
 
+#ifdef CONFIG_HISI_CCADA_GUEST
+	if (is_realm_world()) {
+		region = iommu_alloc_resv_region(REALM_MSI_IOVA_BASE,
+						 MAX_MSI_PAGE * MSI_PAGE_SIZE,
+						 prot,
+						 IOMMU_RESV_DIRECT_RELAXABLE,
+						 GFP_KERNEL);
+		if (region)
+			list_add_tail(&region->list, head);
+	}
+#endif
+
 	iommu_dma_get_resv_regions(dev, head);
 }
 
@@ -4154,6 +4223,9 @@ static int arm_smmu_group_set_mpam(struct iommu_group *group, u16 partid,
 		for (i = 0; i < master->num_streams; i++) {
 			sid = master->streams[i].id;
 			step = arm_smmu_get_step_for_sid(smmu, sid);
+
+			pr_debug("smmu feat 0x%x bind partid %d pmg %d to sid %d\n",
+				  smmu->features, partid, pmg, sid);
 
 			/* These need locking if the VMSPtr is ever used */
 			step->data[4] = FIELD_PREP(STRTAB_STE_4_PARTID, partid);
@@ -4352,6 +4424,20 @@ static int arm_smmu_ecmdq_init(struct arm_smmu_cmdq *cmdq)
 }
 #endif
 
+static void arm_smmu_free_iopf_action(void *data)
+{
+	struct iopf_queue *queue = data;
+
+	iopf_queue_free(queue);
+}
+
+static void arm_smmu_destroy_vmid_map(void *data)
+{
+	struct ida *ida = data;
+
+	ida_destroy(ida);
+}
+
 static int arm_smmu_init_queues(struct arm_smmu_device *smmu)
 {
 	int ret;
@@ -4379,6 +4465,11 @@ static int arm_smmu_init_queues(struct arm_smmu_device *smmu)
 		smmu->evtq.iopf = iopf_queue_alloc(dev_name(smmu->dev));
 		if (!smmu->evtq.iopf)
 			return -ENOMEM;
+		ret = devm_add_action_or_reset(smmu->dev,
+					       arm_smmu_free_iopf_action,
+					       smmu->evtq.iopf);
+		if (ret)
+			return ret;
 	}
 
 	/* priq */
@@ -4507,7 +4598,8 @@ static int arm_smmu_init_strtab(struct arm_smmu_device *smmu)
 
 	ida_init(&smmu->vmid_map);
 
-	return 0;
+	return devm_add_action_or_reset(smmu->dev, arm_smmu_destroy_vmid_map,
+					&smmu->vmid_map);
 }
 
 static int arm_smmu_init_structures(struct arm_smmu_device *smmu)
@@ -4530,8 +4622,9 @@ static int arm_smmu_write_reg_sync(struct arm_smmu_device *smmu, u32 val,
 	u32 reg;
 
 	writel_relaxed(val, smmu->base + reg_off);
-	return readl_relaxed_poll_timeout(smmu->base + ack_off, reg, reg == val,
-					  1, ARM_SMMU_POLL_TIMEOUT_US);
+	return readl_relaxed_poll_timeout_atomic(smmu->base + ack_off, reg,
+						reg == val, 1,
+						ARM_SMMU_POLL_TIMEOUT_US);
 }
 
 /* GBPA is "special" */
@@ -4831,6 +4924,13 @@ static int arm_smmu_ecmdq_reset(struct arm_smmu_device *smmu)
 }
 #endif
 
+static void arm_smmu_disable_action(void *data)
+{
+	struct arm_smmu_device *smmu = data;
+
+	arm_smmu_device_disable(smmu);
+}
+
 static void arm_smmu_write_strtab(struct arm_smmu_device *smmu)
 {
 	struct arm_smmu_strtab_cfg *cfg = &smmu->strtab_cfg;
@@ -5114,6 +5214,8 @@ static int arm_smmu_ecmdq_probe(struct arm_smmu_device *smmu)
 #define IIDR_IMPLEMENTER_ARM		0x43b
 #define IIDR_PRODUCTID_ARM_MMU_600	0x483
 #define IIDR_PRODUCTID_ARM_MMU_700	0x487
+#define IIDR_PRODUCTID_ARM_MMU_L1	0x48a
+#define IIDR_PRODUCTID_ARM_MMU_S3	0x498
 
 static void arm_smmu_device_iidr_probe(struct arm_smmu_device *smmu)
 {
@@ -5143,6 +5245,20 @@ static void arm_smmu_device_iidr_probe(struct arm_smmu_device *smmu)
 			smmu->options |= ARM_SMMU_OPT_CMDQ_FORCE_SYNC;
 			/* Arm errata 2268618, 2812531 */
 			smmu->features &= ~ARM_SMMU_FEAT_NESTING;
+			/* Arm errata 3777127 */
+			smmu->options |= ARM_SMMU_OPT_FULL_CONT_RANGE_INV;
+			break;
+		case IIDR_PRODUCTID_ARM_MMU_L1:
+			/* Arm errata 3878312 */
+			smmu->features &= ~ARM_SMMU_FEAT_BTM;
+			break;
+		case IIDR_PRODUCTID_ARM_MMU_S3:
+			/* Arm errata 3995052 */
+			smmu->features &= ~ARM_SMMU_FEAT_BTM;
+			/* Arm errata 3673557 */
+			if (variant < 1 || (variant == 1 && revision < 1))
+				smmu->options |=
+					ARM_SMMU_OPT_FULL_CONT_RANGE_INV;
 			break;
 		}
 		break;
@@ -5409,6 +5525,9 @@ static int arm_smmu_device_hw_probe(struct arm_smmu_device *smmu)
 
 	/* Maximum number of outstanding stalls */
 	smmu->evtq.max_stalls = FIELD_GET(IDR5_STALL_MAX, reg);
+
+	if (reg & IDR5_DS)
+		smmu->features |= ARM_SMMU_FEAT_DS;
 
 	/* Page sizes */
 	if (reg & IDR5_GRAN64K)
@@ -5799,7 +5918,7 @@ static int arm_smmu_device_probe(struct platform_device *pdev)
 	/* Initialise in-memory data structures */
 	ret = arm_smmu_init_structures(smmu);
 	if (ret)
-		goto err_free_iopf;
+		return ret;
 
 	/* Record our private device structure */
 	platform_set_drvdata(pdev, smmu);
@@ -5809,8 +5928,15 @@ static int arm_smmu_device_probe(struct platform_device *pdev)
 
 	/* Reset the device */
 	ret = arm_smmu_device_reset(smmu, false);
+	if (ret) {
+		arm_smmu_device_disable(smmu);
+		return ret;
+	}
+
+	/* Register last so it unwinds first, while the CMDQ is still up. */
+	ret = devm_add_action_or_reset(smmu->dev, arm_smmu_disable_action, smmu);
 	if (ret)
-		goto err_disable;
+		return ret;
 
 #ifdef CONFIG_HISI_VIRTCCA_CODA
 	virtcca_smmu_device_init(pdev, smmu, ioaddr, false);
@@ -5824,23 +5950,16 @@ static int arm_smmu_device_probe(struct platform_device *pdev)
 	ret = iommu_device_sysfs_add(&smmu->iommu, dev, NULL,
 				     "smmu3.%pa", &ioaddr);
 	if (ret)
-		goto err_disable;
+		return ret;
 
 	ret = iommu_device_register(&smmu->iommu, &arm_smmu_ops, dev);
 	if (ret) {
 		dev_err(dev, "Failed to register iommu\n");
-		goto err_free_sysfs;
+		iommu_device_sysfs_remove(&smmu->iommu);
+		return ret;
 	}
 
 	return 0;
-
-err_free_sysfs:
-	iommu_device_sysfs_remove(&smmu->iommu);
-err_disable:
-	arm_smmu_device_disable(smmu);
-err_free_iopf:
-	iopf_queue_free(smmu->evtq.iopf);
-	return ret;
 }
 
 static void arm_smmu_device_remove(struct platform_device *pdev)
@@ -5853,9 +5972,6 @@ static void arm_smmu_device_remove(struct platform_device *pdev)
 
 	iommu_device_unregister(&smmu->iommu);
 	iommu_device_sysfs_remove(&smmu->iommu);
-	arm_smmu_device_disable(smmu);
-	iopf_queue_free(smmu->evtq.iopf);
-	ida_destroy(&smmu->vmid_map);
 }
 
 static void arm_smmu_device_shutdown(struct platform_device *pdev)

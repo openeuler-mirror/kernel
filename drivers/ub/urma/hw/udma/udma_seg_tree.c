@@ -200,6 +200,10 @@ static void udma_rollback_seg_tree(struct udma_seg_tree_node *root,
 		    ul <= cur->start && cur->end <= ur) {
 			cur->ref_count -= val;
 			cur->lazy -= val;
+			if (cur->ref_count == 0) {
+				cur->vm_start = ULONG_MAX;
+				cur->vm_end = ULONG_MAX;
+			}
 		}
 
 		if (cur->right)
@@ -301,13 +305,17 @@ struct udma_seg_tree *udma_seg_tree_init(void)
 	return tree;
 }
 
-typedef int (*range_check)(struct udma_seg_tree_node *, struct udma_segment *);
+typedef int (*range_check)(struct udma_context *, struct udma_seg_tree_node *,
+			   struct udma_segment *);
 
-static int range_check_occupy(struct udma_seg_tree_node *node,
+static int range_check_occupy(struct udma_context *ctx, struct udma_seg_tree_node *node,
 			      struct udma_segment *seg)
 {
 	if (node->vm_start == ULONG_MAX || node->vm_end == ULONG_MAX)
 		return 0;
+
+	if (ctx->dev->caps.cont_hint_enable)
+		return -EINVAL;
 
 	if (node->vm_start == seg->vm_start && node->vm_end == seg->vm_end)
 		return 0;
@@ -343,7 +351,7 @@ static int udma_seg_range_check(struct udma_context *ctx,
 
 		if (!cur->left && !cur->right &&
 		    !(cur->start >= end || cur->end < start) &&
-		    check(cur, seg))
+		    check(ctx, cur, seg))
 			return -EINVAL;
 	}
 
@@ -359,9 +367,15 @@ int udma_seg_range_occupy(struct udma_context *ctx, struct udma_segment *seg,
 
 	list->head = list->tail = NULL;
 
-	if (udma_seg_range_check(ctx, seg, range_check_occupy) != 0)
-		udma_info_rl(ctx->dev->dev,
-			"the mv_start and/or mv_end of VMA was modified.\n");
+	if (udma_seg_range_check(ctx, seg, range_check_occupy) != 0) {
+		if (ctx->dev->caps.cont_hint_enable) {
+			udma_err_rl(ctx->dev->dev,
+				    "VMA cannot overlap when UMMU cont hint is enabled.\n");
+			return -EINVAL;
+		}
+
+		udma_info_rl(ctx->dev->dev, "the mv_start and/or mv_end of VMA was modified.\n");
+	}
 
 	return udma_seg_update_range(ctx, seg, 1, list);
 }

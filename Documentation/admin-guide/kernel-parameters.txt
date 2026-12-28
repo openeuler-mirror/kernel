@@ -363,6 +363,18 @@
 			  selects a performance level in this range and appropriate
 			  to the current workload.
 
+	amd_prefcore=
+			[X86]
+			disable
+			  Disable amd-pstate preferred core.
+
+	amd_dynamic_epp=
+			[X86]
+			disable
+			  Disable amd-pstate dynamic EPP.
+			enable
+			  Enable amd-pstate dynamic EPP.
+
 	amijoy.map=	[HW,JOY] Amiga joystick support
 			Map of devices attached to JOY0DAT and JOY1DAT
 			Format: <a>,<b>
@@ -867,12 +879,16 @@
 			the parameter has no effect.
 
 	crash_kexec_post_notifiers
-			Run kdump after running panic-notifiers and dumping
-			kmsg. This only for the users who doubt kdump always
-			succeeds in any situation.
-			Note that this also increases risks of kdump failure,
-			because some panic notifiers can make the crashed
-			kernel more unstable.
+			Only jump to kdump kernel after running the panic
+			notifiers and dumping kmsg. This option increases
+			the risks of a kdump failure, since some panic
+			notifiers can make the crashed kernel more unstable.
+			In configurations where kdump may not be reliable,
+			running the panic notifiers could allow collecting
+			more data on dmesg, like stack traces from other CPUS
+			or extra data dumped by panic_print. Note that some
+			configurations enable this option unconditionally,
+			like Hyper-V, PowerPC (fadump) and AMD SEV-SNP.
 
 	crashkernel=size[KMG][@offset[KMG]]
 			[KNL] Using kexec, Linux can switch to a 'crash kernel'
@@ -2685,6 +2701,9 @@
 				virtualization. Requires at least ARMv8.3
 				hardware.
 
+			pvm: software hypervisor mode that does not
+			     rely on EL2.
+
 			Defaults to VHE/nVHE based on hardware support. Setting
 			mode to "protected" will disable kexec and hibernation
 			for the host. "nested" is experimental and should be
@@ -2712,6 +2731,14 @@
 	kvm-arm.dvmbm_enabled=
 			[KVM,ARM] Allow use of HiSilicon DVMBM capability.
 			Default: 0
+
+	kvm-arm.pv_qspinlock=
+			[KVM,ARM] Force enable the PV queued spinlock
+			(KICK_CPU hypercall) for guests, even if userspace
+			did not enable it. Needed on setups where the VMM
+			cannot configure it, e.g. sandboxes that do not use
+			QEMU.
+			Default is 0 (disabled).
 
 	kvm_cma_resv_ratio=n [PPC]
 			Reserves given percentage from system memory area for
@@ -3990,9 +4017,13 @@
 	nosmt		[KNL,MIPS,PPC,S390] Disable symmetric multithreading (SMT).
 			Equivalent to smt=1.
 
-			[KNL,X86,PPC] Disable symmetric multithreading (SMT).
+			[KNL,LOONGARCH,X86,PPC] Disable symmetric multithreading (SMT).
 			nosmt=force: Force disable SMT, cannot be undone
 				     via the sysfs control file.
+
+	novipsmt	[ARM64] Disable VIP-SMT sysfs interface at boot.
+			When specified, vip_smt directory will not be created
+			under /sys/devices/system/cpu/cpuX/regs/.
 
 	nosoftlockup	[KNL] Disable the soft-lockup detector.
 
@@ -6505,7 +6536,7 @@
 			Execution Facility on pSeries.
 
 	swiotlb=	[ARM,IA-64,PPC,MIPS,X86]
-			Format: { <int> [,<int>] | force | noforce }
+			Format: { <int> [,<int>] | force | noforce | any }
 			<int> -- Number of I/O TLB slabs
 			<int> -- Second integer after comma. Number of swiotlb
 				 areas with their own lock. Will be rounded up
@@ -6513,6 +6544,7 @@
 			force -- force using of bounce buffers even if they
 			         wouldn't be automatically used by the kernel
 			noforce -- Never use bounce buffers (for debugging)
+			any -- Reserve memory without limitation
 
 	switches=	[HW,M68k]
 
@@ -7077,6 +7109,11 @@
 				q = USB_QUIRK_FORCE_ONE_CONFIG (Device
 					claims zero configurations,
 					forcing to 1);
+				r = USB_QUIRK_WINDOWS_CONFIG_REQ_SIZE (Device
+					fails during initialization when asked for
+					9-bytes configuration descriptor request.
+					Ask for 255-bytes request instead to mirror
+					Windows' behavior);
 			Example: quirks=0781:5580:bk,0a5c:5834:gij
 
 	usbhid.mousepoll=
@@ -7544,3 +7581,115 @@
 				xmon commands.
 			off	xmon is disabled.
 
+	ps3stor.cli_ver=
+			[HW] Version used for the communication between
+			the driver and the CLI.
+			Format: <uint>
+
+	ps3stor.g_aer_handle_support=
+			[HW] Enable/disable PCIe AER handling by the driver.
+			Format: <uint> {0 = disable, 1 = enable}
+			Default: 1
+
+	ps3stor.g_device_busy_threshold=
+			[HW] Device busy threshold value.
+			Format: <uint>
+			Default: 8
+
+	ps3stor.g_direct_check_stream_enable=
+			[HW] Enable/disable stream detection on the direct path.
+			Format: <uint> {0 = disable, 1 = enable}
+			Default: 1
+
+	ps3stor.g_direct_to_normal_enable=
+			[HW] Enable/disable switching from the direct
+			path to the normal path.
+			Format: <uint> {0 = disable, 1 = enable}
+			Default: 1
+
+	ps3stor.g_enable_heartbeat=
+			[HW] Enable/disable the heartbeat query feature.
+			Format: <uint> {0 = disable, 1 = enable}
+			Default: 1
+
+	ps3stor.g_latency_perf_mode_enable=
+			[HW] Enable/disable latency performance mode.
+			Format: <uint> {0 = disable, 1 = enable}
+			Default: 0
+
+	ps3stor.g_log_path=
+			[HW] Directory the host driver log file is saved
+			in. The path must be shorter than 80 chars.
+			Format: <string>
+			Default: /var/log
+
+	ps3stor.g_ps3_r1x_lock_enable=
+			[HW] R1x write conflict check feature enable/disable.
+			Format: <uint> {0 = disable, 1 = enable}
+			Default: 0
+
+	ps3stor.g_ps3_tagset_enable=
+			[HW] Enable/disable the shared host tagset.
+			Format: <int> {0 = disable, 1 = enable}
+			Default: 0
+
+	ps3stor.g_scsi_cmd_timeout=
+			[HW] SCSI command timeout, in seconds.
+			Format: <uint> {10-255}
+			Default: 0 (the driver default of 90s is used)
+
+	ps3stor.g_smp_affinity_enable=
+			[HW] Enable/disable the SMP affinity feature.
+			Format: <int> {0 = disable, 1 = enable}
+			Default: 1
+
+	ps3stor.g_throttle_que_depth=
+			[HW] IOC queue depth used when throttled due to
+			SCSI command timeouts.
+			Format: <uint>
+			Default: 16
+
+	ps3stor.g_use_clustering=
+			[HW] Enable/disable the SCSI mid-layer bio merge
+			feature.
+			Format: <uint> {0 = disable, 1 = enable}
+			Default: 1
+
+	ps3stor.g_version_verbose=
+			[HW] Display detailed version information about
+			the ps3stor driver.
+			Format: <string>
+
+	ps3stor.max_sgl_entries=
+			[HW] Preferred maximum number of SGEs used for a
+			single I/O. The actual value is determined by the
+			driver.
+			Format: <int> {128, 256, 262, 512}
+			Default: 262
+
+	pbha=		[ARM64]
+			Format: { enable | user }
+			Enabled PBHA bit0.
+			enable	kernel and user will update PBHA bit0 for their
+				pte entry.
+			user	only select user task will update PBHA bit0 for
+				their pte entry.
+
+	zstd.crypto_zstd_level=
+			[KNL] Set the zstd compression level used by the zstd
+			crypto compressor. Valid values are 1-22. Default is 3.
+			The parameter is set at boot time (or when the module is
+			loaded) and cannot be changed at run time via sysfs.
+
+			When zstd is built in, an invalid value on the kernel
+			command line is rejected and the default 3 is kept.
+			When zstd is built as a module, pass the parameter when
+			loading it; an invalid value makes the load fail and the
+			algorithm stays unavailable.
+
+			Higher levels compress better but need much more memory
+			for the compression workspace: about 0.6 MiB at level 1,
+			1.3 MiB at level 3, 12 MiB at level 9 and hundreds of
+			MiB at level 22 per compression context. Consumers such
+			as zram and zswap create one context per CPU, so the
+			total memory grows accordingly.

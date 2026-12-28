@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0+
 /*
- * Copyright (c) Huawei Technologies Co., Ltd. 2023-2025. All rights reserved.
+ * Copyright (c) Huawei Technologies Co., Ltd. 2023-2026. All rights reserved.
  * Description：OBMM Framework's implementations.
  */
 
@@ -18,14 +18,17 @@
 #include <linux/rwlock.h>
 #include <linux/idr.h>
 
+#include <asm/cputype.h>
+
 #include <ub/ubus/ub-mem-decoder.h>
 #include <ub/ubus/ubus.h>
 
 #include "obmm_shm_dev.h"
 #include "obmm_cache.h"
-#include "obmm_export_region_ops.h"
+#include "obmm_backend.h"
 #include "ubmempool_allocator.h"
 #include "obmm_import.h"
+#include "obmm_switch.h"
 #include "obmm_ownership.h"
 #include "obmm_lowmem.h"
 #include "obmm_preimport.h"
@@ -35,6 +38,9 @@
 #include "obmm_core.h"
 
 size_t __obmm_memseg_size;
+
+/* dedicated wq: a blocked switch finisher must not starve unrelated work */
+struct workqueue_struct *obmm_switch_wq;
 
 #define UB_MEM_FEATURE_MASK (UB_MEM_BORROW_NC | UB_MEM_BORROW_CC | \
 			     UB_MEM_SHARE_NC | UB_MEM_SHARE_CC)
@@ -78,6 +84,63 @@ DEFINE_STATIC_KEY_FALSE(obmm_enabled);
 
 static struct obmm_ctx_info g_obmm_ctx_info;
 static DEFINE_IDA(g_obmm_region_ida);
+
+/* Hardware capabilities, probed once at load time and independent of the
+ * deployment mode:
+ *
+ * CLEAN_NO_FLUSH: a kernel clean by PA does not flush the data back to the
+ * remote node, so the provider may keep its linear mapping and publishing is
+ * left to the user-space maintenance primitive.
+ * WB_NEEDS_DRAIN: write-back maintenance needs an explicit UB write-queue
+ * drain. The drain is unconditional; the bit marks the platforms the
+ * userspace-coherence protocol is offered on.
+ */
+#define OBMM_HW_CAP_CLEAN_NO_FLUSH	BIT(0)
+#define OBMM_HW_CAP_WB_NEEDS_DRAIN	BIT(1)
+
+static unsigned long obmm_hw_caps __read_mostly;
+
+bool obmm_hw_clean_no_flush(void)
+{
+	return obmm_hw_caps & OBMM_HW_CAP_CLEAN_NO_FLUSH;
+}
+
+bool obmm_hw_wb_needs_drain(void)
+{
+	return obmm_hw_caps & OBMM_HW_CAP_WB_NEEDS_DRAIN;
+}
+
+static void __init obmm_hw_capability_init(void)
+{
+	static const struct midr_range clean_no_flush_cpus[] = {
+		MIDR_ALL_VERSIONS(MIDR_HISI_HIP13),
+		{ }
+	};
+	static const struct midr_range wb_needs_drain_cpus[] = {
+		MIDR_ALL_VERSIONS(MIDR_HISI_HIP13),
+		{ }
+	};
+
+	if (is_midr_in_range_list(clean_no_flush_cpus))
+		obmm_hw_caps |= OBMM_HW_CAP_CLEAN_NO_FLUSH;
+	if (is_midr_in_range_list(wb_needs_drain_cpus))
+		obmm_hw_caps |= OBMM_HW_CAP_WB_NEEDS_DRAIN;
+}
+
+/* Effective userspace-coherence mode: derived once at load time from the
+ * hardware capability probed above and never from a user-supplied value. The
+ * parameter is only a read-only mirror of that decision for libobmm; a value
+ * passed at load time is overwritten before any gate can read it.
+ */
+static bool userspace_coherence_mode;
+module_param(userspace_coherence_mode, bool, 0444);
+MODULE_PARM_DESC(userspace_coherence_mode,
+		 "effective user-space cache-coherence mode (read-only, derived from the hardware capability)");
+
+bool obmm_usp_cc_available(void)
+{
+	return userspace_coherence_mode;
+}
 
 /* Return the pointer to region only if the region is active: not in initialization or
  * destruction process.
@@ -149,7 +212,7 @@ struct obmm_region *search_deactivate_obmm_region(int regionid)
 
 	if (!success) {
 		pr_err("failed to deactivate: region %d is being used or in creation/destruction process.\n",
-		       region->regionid);
+		       regionid);
 		return ERR_PTR(-EBUSY);
 	}
 
@@ -159,54 +222,72 @@ struct obmm_region *search_deactivate_obmm_region(int regionid)
 int obmm_query_by_offset(struct obmm_region *reg, unsigned long offset,
 			 struct obmm_ext_addr *ext_addr)
 {
+	struct obmm_backend *be;
 	int ret;
-	struct obmm_export_region *e_reg;
-	struct obmm_import_region *i_reg;
 
-	if (reg->type == OBMM_EXPORT_REGION) {
-		e_reg = container_of(reg, struct obmm_export_region, region);
-		ret = get_offset_detail_export_region(e_reg, offset, ext_addr);
-	} else {
-		i_reg = container_of(reg, struct obmm_import_region, region);
-		ret = get_offset_detail_import(i_reg, offset, ext_addr);
+	mutex_lock(&reg->state_mutex);
+	if (READ_ONCE(reg->switch_state) == OBMM_SWITCH_STRANDED) {
+		mutex_unlock(&reg->state_mutex);
+		return -ENOTRECOVERABLE;
 	}
+	if (region_switch_in_flight(reg)) {
+		mutex_unlock(&reg->state_mutex);
+		return -EAGAIN;
+	}
+	be = rcu_dereference_protected(reg->backend,
+			       lockdep_is_held(&reg->state_mutex));
+	if (!be || !be->ops->query) {
+		mutex_unlock(&reg->state_mutex);
+		return -EINVAL;
+	}
+	ext_addr->offset = offset;
+	ret = be->ops->query(be, ext_addr);
+	mutex_unlock(&reg->state_mutex);
+
 	return ret;
 }
 
+/*
+ * Lockless by-PA walk: the RCU read section keeps a concurrently detached
+ * backend alive through covers_pa (its destroy waits out a grace period
+ * before releasing resources), and the ctx spinlock keeps the region list
+ * stable. A transitional shell is recorded as -EAGAIN and a later match
+ * still wins. Only the current backend is consulted, so after a committed
+ * switch the old PA no longer resolves.
+ */
 int obmm_query_by_pa(unsigned long pa, struct obmm_ext_addr *ext_addr)
 {
-	int ret = -ENOENT;
 	struct obmm_region *region;
+	struct obmm_backend *be;
 	unsigned long flags;
-	spinlock_t *lock;
+	int ret = -ENOENT;
 
-	lock = &g_obmm_ctx_info.lock;
-
-	spin_lock_irqsave(lock, flags);
+	rcu_read_lock();
+	spin_lock_irqsave(&g_obmm_ctx_info.lock, flags);
 	list_for_each_entry(region, &g_obmm_ctx_info.regions, node) {
-		if (!try_get_obmm_region(region))
+		if (region_switch_in_flight(region)) {
+			ret = -EAGAIN;
 			continue;
-		if (region->type == OBMM_IMPORT_REGION) {
-			struct obmm_import_region *i_reg;
-
-			i_reg = container_of(region, struct obmm_import_region, region);
-			ret = get_pa_detail_import(i_reg, pa, ext_addr);
 		}
-		if (region->type == OBMM_EXPORT_REGION) {
-			struct obmm_export_region *e_reg;
-
-			e_reg = container_of(region, struct obmm_export_region, region);
-			ret = get_pa_detail_export_region(e_reg, pa, ext_addr);
+		be = rcu_dereference(region->backend);
+		if (READ_ONCE(region->switch_state) == OBMM_SWITCH_STRANDED) {
+			if (be && be->ops->covers_pa &&
+			    be->ops->covers_pa(be, pa, 1, ext_addr)) {
+				ret = -ENOTRECOVERABLE;
+				break;
+			}
+			continue;
 		}
-		put_obmm_region(region);
-		if (ret == 0)
+		if (be && be->ops->covers_pa &&
+		    be->ops->covers_pa(be, pa, 1, ext_addr)) {
+			ret = 0;
 			break;
+		}
 	}
-	spin_unlock_irqrestore(lock, flags);
+	spin_unlock_irqrestore(&g_obmm_ctx_info.lock, flags);
+	rcu_read_unlock();
 
-	if (ret)
-		return -ENOENT;
-	return 0;
+	return ret;
 }
 
 static int nid_to_package_id(int nid)
@@ -308,6 +389,13 @@ static void remove_obmm_region(struct obmm_region *reg)
 
 void uninit_obmm_region(struct obmm_region *region)
 {
+	cancel_work_sync(&region->switch_work);
+	/* live mappings keep the file -- hence the region -- referenced */
+	if (region->i_inode) {
+		iput(region->i_inode);
+		region->i_inode = NULL;
+		region->i_mapping = NULL;
+	}
 	if (region->ownership_info)
 		release_ownership_info(region);
 	ida_free(&g_obmm_region_ida, region->regionid);
@@ -318,9 +406,19 @@ int init_obmm_region(struct obmm_region *region)
 {
 	int retval;
 
+	/*
+	 * Shells come from kzalloc; only the fields zeroing cannot set --
+	 * refcount, locks, work, list heads and switch state -- are set here.
+	 */
 	refcount_set(&region->refcnt, 0);
 	mutex_init(&region->state_mutex);
 	INIT_LIST_HEAD(&region->node);
+
+	init_rwsem(&region->switch_lock);
+	init_waitqueue_head(&region->switch_wqh);
+	INIT_WORK(&region->switch_work, obmm_switch_finish_fn);
+	WRITE_ONCE(region->switch_state, OBMM_SWITCH_IDLE);
+	seqcount_init(&region->priv_seq);
 
 	retval = ida_alloc_range(&g_obmm_region_ida, OBMM_MIN_VALID_REGIONID,
 				 OBMM_MAX_VALID_REGIONID, GFP_KERNEL);
@@ -333,12 +431,15 @@ int init_obmm_region(struct obmm_region *region)
 	return 0;
 }
 
+/*
+ * Publish the region device and insert the region on the global list;
+ * on failure the caller unwinds, finishing with obmm_shm_dev_put().
+ */
 int register_obmm_region(struct obmm_region *region)
 {
 	int retval;
 
-	/* create device */
-	retval = obmm_shm_dev_add(region);
+	retval = obmm_shm_dev_publish(region);
 	if (retval) {
 		pr_err("Failed to create device %d. ret=%pe\n", region->regionid, ERR_PTR(retval));
 		return retval;
@@ -349,19 +450,87 @@ int register_obmm_region(struct obmm_region *region)
 	if (retval < 0) {
 		pr_err("Failed to insert obmm region %d on creation. ret=%pe\n", region->regionid,
 		       ERR_PTR(retval));
-		obmm_shm_dev_del(region);
+		obmm_shm_dev_unpublish(region);
 		return retval;
 	}
 
 	return 0;
 }
 
+/* Remove the region from the global list and unpublish its device. */
 void deregister_obmm_region(struct obmm_region *region)
 {
 	remove_obmm_region(region);
-	obmm_shm_dev_del(region);
+	obmm_shm_dev_unpublish(region);
 }
 
+/*
+ * Teardown identity: created_as never changes across a switch, but the
+ * live backend may be of the other kind; either identity accepts the
+ * teardown (a STRANDED region has no backend and falls back to its
+ * creation identity). The caller has deactivated the region, so no
+ * switch can be in flight: the gap reference would have kept the
+ * deactivate itself failing -EBUSY.
+ */
+bool obmm_region_teardown_matches(struct obmm_region *region,
+				  enum obmm_region_type kind)
+{
+	struct obmm_backend *be;
+	bool live;
+
+	mutex_lock(&region->state_mutex);
+	be = rcu_dereference_protected(region->backend,
+				       lockdep_is_held(&region->state_mutex));
+	mutex_unlock(&region->state_mutex);
+
+	live = be && ((be->type == OBMM_BACKEND_IMPORT) ==
+		      (kind == OBMM_IMPORT_REGION));
+	return live || region->created_as == kind;
+}
+
+/*
+ * Shared shell teardown for unimport/unexport: drain the switch, release
+ * any attached backend under the abort policy in
+ * obmm_region_release_backend, then deregister and uninit. A detach failure
+ * or a successful first import rollback (-EAGAIN) keeps the backend attached
+ * and re-activates the region for a user retry. Later destroy failures leak the
+ * detached backend without a second rollback. Returns the first release errno.
+ */
+int obmm_region_teardown(struct obmm_region *region)
+{
+	int ret = 0;
+
+	/* a switch gap blocks deactivate itself (-EBUSY via the gap
+	 * reference); once it succeeds only a pending finisher remains. A
+	 * STRANDED region may still own a live backend after a failed detach or
+	 * rollback flush; release it normally when present.
+	 */
+	obmm_switch_force_strand(region);
+
+	if (rcu_access_pointer(region->backend)) {
+		ret = obmm_region_release_backend(region);
+		if (ret && rcu_access_pointer(region->backend)) {
+			/* Detach failed, or import returned -EAGAIN after the first
+			 * rollback. The backend is attached again, so only deactivate
+			 * needs undoing. A deactivated region cannot hold a switch gap.
+			 */
+			activate_obmm_region(region);
+			pr_err("mem_id=%d: teardown aborted, region restored, ret=%pe.\n",
+			       region->regionid, ERR_PTR(ret));
+			return ret;
+		}
+	}
+
+	deregister_obmm_region(region);
+	uninit_obmm_region(region);
+	/* the region is freed by the device release callback */
+	obmm_shm_dev_put(region);
+	return ret;
+}
+
+/* creation-time only; runtime priv is committed via
+ * commit_switch_priv() (priv_seq)
+ */
 int set_obmm_region_priv(struct obmm_region *region, unsigned int priv_len, const void __user *priv)
 {
 	region->priv_len = 0;
@@ -433,6 +602,8 @@ static long obmm_dev_ioctl(struct file *file __always_unused, unsigned int cmd, 
 		struct obmm_cmd_addr_query query;
 		struct obmm_cmd_export_pid export_pid;
 		struct obmm_cmd_preimport preimport;
+		struct obmm_cmd_switch_begin switch_begin;
+		struct obmm_cmd_switch_end switch_end;
 	} cmd_param;
 
 	if (!static_branch_likely(&obmm_enabled)) {
@@ -454,9 +625,9 @@ static long obmm_dev_ioctl(struct file *file __always_unused, unsigned int cmd, 
 			return ret;
 
 		ret = (int)copy_to_user((void __user *)arg, &cmd_param.create,
-					sizeof(struct obmm_cmd_export));
+					sizeof(cmd_param.create));
 		if (ret) {
-			pr_err("failed to write export result\n");
+			pr_err("failed to write export result; object stays published\n");
 			return -EFAULT;
 		}
 	} break;
@@ -473,9 +644,9 @@ static long obmm_dev_ioctl(struct file *file __always_unused, unsigned int cmd, 
 			return ret;
 
 		ret = (int)copy_to_user((void __user *)arg, &cmd_param.import,
-					sizeof(struct obmm_cmd_import));
+					sizeof(cmd_param.import));
 		if (ret) {
-			pr_err("failed to write import result\n");
+			pr_err("failed to write import result; object stays published\n");
 			return -EFAULT;
 		}
 	} break;
@@ -531,9 +702,9 @@ static long obmm_dev_ioctl(struct file *file __always_unused, unsigned int cmd, 
 			return ret;
 
 		ret = (int)copy_to_user((void __user *)arg, &cmd_param.export_pid,
-					sizeof(struct obmm_cmd_export_pid));
+					sizeof(cmd_param.export_pid));
 		if (ret) {
-			pr_err("failed to write export_pid result.\n");
+			pr_err("failed to write export_pid result; object stays published\n");
 			return -EFAULT;
 		}
 	} break;
@@ -549,13 +720,17 @@ static long obmm_dev_ioctl(struct file *file __always_unused, unsigned int cmd, 
 		if (ret)
 			return ret;
 
-		ret = (int)copy_to_user((void __user *)arg, &cmd_param.preimport,
-					sizeof(struct obmm_cmd_preimport));
-		if (ret) {
-			pr_err("failed to write preimport result\n");
+		if (copy_to_user((void __user *)arg, &cmd_param.preimport,
+				 sizeof(cmd_param.preimport))) {
+			/* The range is already published; the handle is lost. There is
+			 * no safe undo that cannot fail itself, so warn and leave it to
+			 * the accepted-leak class.
+			 */
+			pr_warn("failed to write preimport result; the declared range has no handle\n");
 			return -EFAULT;
 		}
-	} break;
+		return 0;
+	}
 	case OBMM_CMD_UNDECLARE_PREIMPORT: {
 		ret = (int)copy_from_user(&cmd_param.preimport, (void __user *)arg,
 					  sizeof(struct obmm_cmd_preimport));
@@ -565,6 +740,39 @@ static long obmm_dev_ioctl(struct file *file __always_unused, unsigned int cmd, 
 		}
 
 		ret = obmm_unpreimport(&cmd_param.preimport);
+	} break;
+	case OBMM_CMD_SWITCH_BEGIN: {
+		/* pre-check CAP_SYS_ADMIN so non-root never reaches copy_from_user */
+		if (!capable(CAP_SYS_ADMIN)) {
+			pr_err_ratelimited("switch_begin: no CAP_SYS_ADMIN\n");
+			return -EPERM;
+		}
+		ret = (int)copy_from_user(&cmd_param.switch_begin, (void __user *)arg,
+					  sizeof(struct obmm_cmd_switch_begin));
+		if (ret) {
+			pr_err("failed to load switch_begin argument\n");
+			return -EFAULT;
+		}
+
+		/* obmm_switch_begin copies outputs after releasing the locks, so a
+		 * faulting user destination cannot wedge the gap.
+		 */
+		ret = obmm_switch_begin(&cmd_param.switch_begin,
+					(void __user *)arg);
+	} break;
+	case OBMM_CMD_SWITCH_END: {
+		if (!capable(CAP_SYS_ADMIN)) {
+			pr_err_ratelimited("switch_end: no CAP_SYS_ADMIN\n");
+			return -EPERM;
+		}
+		ret = (int)copy_from_user(&cmd_param.switch_end, (void __user *)arg,
+					  sizeof(struct obmm_cmd_switch_end));
+		if (ret) {
+			pr_err("failed to load switch_end argument\n");
+			return -EFAULT;
+		}
+
+		ret = obmm_switch_end(&cmd_param.switch_end);
 	} break;
 	default:
 		ret = -ENOTTY;
@@ -600,7 +808,11 @@ static int __init obmm_init(void)
 	pr_info("obmm_module: init started\n");
 
 	ubmem_feature_probe();
-
+	/* must precede allocator init: the memseg gates read the hardware
+	 * capability (and the mode derived from it).
+	 */
+	obmm_hw_capability_init();
+	userspace_coherence_mode = obmm_hw_clean_no_flush() && obmm_hw_wb_needs_drain();
 	ret = ubmempool_allocator_init();
 	if (ret) {
 		pr_err("Failed to init allocator. ret=%pe\n", ERR_PTR(ret));
@@ -630,16 +842,24 @@ static int __init obmm_init(void)
 		goto out_module_import_exit;
 	}
 
+	obmm_switch_wq = alloc_workqueue("obmm_switch", 0, 0);
+	if (!obmm_switch_wq) {
+		pr_err("failed to allocate obmm_switch workqueue\n");
+		ret = -ENOMEM;
+		goto out_lowmem_exit;
+	}
+
 	/* Register last: no ioctl may arrive before init is complete. */
 	ret = misc_register(&obmm_dev_handle);
 	if (ret) {
 		pr_err("Failed to register root device. ret=%pe\n", ERR_PTR(ret));
-		goto out_lowmem_exit;
+		goto out_switch_wq_exit;
 	}
-
 	pr_info("obmm_module: init completed\n");
 	return ret;
 
+out_switch_wq_exit:
+	destroy_workqueue(obmm_switch_wq);
 out_lowmem_exit:
 	lowmem_notify_exit();
 out_module_import_exit:
@@ -656,11 +876,13 @@ static void __exit obmm_exit(void)
 {
 	pr_info("obmm_module: exit started\n");
 
+	misc_deregister(&obmm_dev_handle);
+	/* no new switch can begin after misc_deregister: drain pending finishers */
+	destroy_workqueue(obmm_switch_wq);
 	lowmem_notify_exit();
 	module_preimport_exit();
 	module_addr_check_exit();
 	obmm_shm_dev_exit();
-	misc_deregister(&obmm_dev_handle);
 	ubmempool_allocator_exit();
 
 	pr_info("obmm_module: exit completed\n");

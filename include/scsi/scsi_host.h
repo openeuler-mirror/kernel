@@ -538,6 +538,11 @@ enum scsi_host_state {
 	SHOST_DEL_RECOVERY,
 };
 
+struct scsi_host_eh_work {
+	struct Scsi_Host        *shost;         /* back-pointer for callback */
+	struct work_struct      work;
+};
+
 struct Scsi_Host {
 	/*
 	 * __devices is protected by the host_lock, but you should
@@ -716,7 +721,7 @@ struct Scsi_Host {
 	 */
 	struct device *dma_dev;
 
-	KABI_RESERVE(1)
+	KABI_USE(1, struct scsi_host_eh_work *eh_work)
 	KABI_RESERVE(2)
 	KABI_RESERVE(3)
 	KABI_RESERVE(4)

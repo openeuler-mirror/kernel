@@ -2136,7 +2136,7 @@ static int prctl_set_auxv(struct mm_struct *mm, unsigned long addr,
 	BUILD_BUG_ON(sizeof(user_auxv) != sizeof(mm->saved_auxv));
 
 	task_lock(current);
-	memcpy(mm->saved_auxv, user_auxv, len);
+	memcpy(mm->saved_auxv, user_auxv, sizeof(user_auxv));
 	task_unlock(current);
 
 	return 0;
@@ -2767,6 +2767,16 @@ SYSCALL_DEFINE5(prctl, int, option, unsigned long, arg2, unsigned long, arg3,
 	case PR_RISCV_V_GET_CONTROL:
 		error = RISCV_V_GET_CONTROL();
 		break;
+#ifdef CONFIG_ARM64_PBHA
+	case PR_UPDATE_PBHA_BIT0:
+		if (arg3 || arg4 || arg5)
+			return -EINVAL;
+		if (arg2 != 0 && arg2 != 1)
+			return -EINVAL;
+
+		error = pbha_bit0_update_vma(me->mm, arg2);
+		break;
+#endif
 	default:
 		error = -EINVAL;
 		break;

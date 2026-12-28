@@ -26,8 +26,16 @@ struct ummu_sub_table {
 #define UBRT_UMMU_PXM_VALID		0xFFFF
 #define ACPI_UMMU_DEVICE_HID		"HISI0551"
 #define ACPI_UMMU_PMU_DEVICE_HID	"HISI0571"
-#define UMMU_INDEX_MASK			GENMASK(31, 0)
-#define UMMU_TYPE_MASK			GENMASK_ULL(63, 32)
+
+/* UMMU sub table version that reports ummuUniqueID in each node */
+#define UMMU_TABLE_VER			2
+
+struct ummu_match_ctx {
+	u32 index;
+	u32 uid;
+	u32 nr_match;
+	enum ubrt_node_type type;
+};
 
 struct ummu_type_info {
 	enum ubrt_node_type type;
@@ -188,26 +196,15 @@ static int ummu_config_update(struct platform_device *pdev,
 static acpi_status acpi_processor_ummu(acpi_handle handle, u32 lvl,
 				       void *context, void **rv)
 {
+	struct ummu_match_ctx *ctx = context;
 	struct platform_device *pdev;
 	struct acpi_device *adev;
-	enum ubrt_node_type type;
-	struct ummu_node *node;
-	struct ubrt_fwnode *fw;
 	unsigned long long uid;
+	struct ubrt_fwnode *fw;
+	struct ummu_node *node;
 	acpi_status status;
 	struct device *dev;
-	u64 *node_flag;
-	u32 index;
 	int ret;
-
-	node_flag = context;
-	index = FIELD_GET(UMMU_INDEX_MASK, *node_flag);
-	type = FIELD_GET(UMMU_TYPE_MASK, *node_flag);
-	fw = ubrt_fwnode_get_by_idx(index, type);
-	if (!fw) {
-		pr_err("can not get ubrt fwnode for index=%u, type=%d\n", index, type);
-		return AE_CTRL_FALSE;
-	}
 
 	status = acpi_evaluate_integer(handle, "_UID", NULL, &uid);
 	if (ACPI_FAILURE(status)) {
@@ -215,8 +212,17 @@ static acpi_status acpi_processor_ummu(acpi_handle handle, u32 lvl,
 		return AE_CTRL_TERMINATE;
 	}
 
-	if (index != (u32)uid)
+	if (ctx->uid != (u32)uid)
 		return AE_OK;
+
+	ctx->nr_match++;
+
+	fw = ubrt_fwnode_get_by_idx(ctx->index, ctx->type);
+	if (!fw) {
+		pr_err("can not get ubrt fwnode for index=%u, type=%d\n",
+		       ctx->index, ctx->type);
+		return AE_CTRL_FALSE;
+	}
 
 	adev = acpi_get_acpi_dev(handle);
 	if (!adev) {
@@ -233,33 +239,42 @@ static acpi_status acpi_processor_ummu(acpi_handle handle, u32 lvl,
 	pdev = to_platform_device(dev);
 	node = (struct ummu_node *)fw->ubrt_node;
 
-	ret = ummu_config_update(pdev, node, type);
+	ret = ummu_config_update(pdev, node, ctx->type);
 	if (ret) {
 		dev_err(dev, "update config failed, ret[%d]\n", ret);
-		put_device(dev);
 		status = AE_CTRL_FALSE;
 		goto out;
 	}
 
-	ret = ubrt_fwnode_set(index, type, dev->fwnode);
+	ret = ubrt_fwnode_set(ctx->index, ctx->type, dev->fwnode);
 	if (ret) {
 		dev_err(dev, "update fwnode failed, ret[%d]\n", ret);
-		put_device(dev);
 		status = AE_CTRL_FALSE;
 	}
 
 out:
+	put_device(dev);
 	acpi_put_acpi_dev(adev);
 	return status;
 }
 
-static int acpi_update_ummu_config(struct ummu_node *ummu_node, u32 index)
+static int acpi_update_ummu_config(struct ummu_node *ummu_node, u32 index,
+				   u8 version)
 {
+	bool by_uid = version >= UMMU_TABLE_VER;
+	struct ummu_match_ctx ctx;
 	acpi_status status;
-	u64 node_flag;
 	int ret, i;
 
+	ctx.index = index;
+	ctx.uid = by_uid ? ummu_node->unique_id : index;
+	pr_debug("ummu[%u]: match by _UID %u from %s\n", index, ctx.uid,
+		 by_uid ? "UmuUniqueID" : "node index");
+
 	for (i = 0; i < ARRAY_SIZE(ummu_types); i++) {
+		ctx.type = ummu_types[i].type;
+		ctx.nr_match = 0;
+
 		ret = ubrt_fwnode_add(ummu_node, index, sizeof(*ummu_node),
 				      ummu_types[i].type);
 		if (ret) {
@@ -268,14 +283,25 @@ static int acpi_update_ummu_config(struct ummu_node *ummu_node, u32 index)
 			goto rollback;
 		}
 
-		node_flag = index | ((u64)ummu_types[i].type << SZ_32);
-
 		status = acpi_get_devices(ummu_types[i].acpi_hid,
-					  acpi_processor_ummu,
-					  &node_flag, NULL);
+					  acpi_processor_ummu, &ctx, NULL);
 		if (ACPI_FAILURE(status)) {
 			pr_err("acpi get devices error for type %d, status[%u]\n",
 			       ummu_types[i].type, status);
+			ubrt_fwnode_del(index, ummu_types[i].type);
+			ret = -ENODEV;
+			goto rollback;
+		}
+
+		/*
+		 * Each node must claim exactly one device of the type: none
+		 * leaves the node without a device, several mean the key is
+		 * not unique and the node gets applied to the wrong ones.
+		 */
+		if (ctx.nr_match != 1) {
+			pr_err("ummu[%u] %s: _UID %u matches %u devices\n",
+			       index, ummu_types[i].name, ctx.uid,
+			       ctx.nr_match);
 			ubrt_fwnode_del(index, ummu_types[i].type);
 			ret = -ENODEV;
 			goto rollback;
@@ -290,7 +316,8 @@ rollback:
 	return ret;
 }
 #else
-static inline int acpi_update_ummu_config(struct ummu_node *ummu_node, u32 index)
+static inline int acpi_update_ummu_config(struct ummu_node *ummu_node, u32 index,
+					  u8 version)
 {
 	return -ENODEV;
 }
@@ -368,8 +395,11 @@ static int of_update_ummu_config(struct ummu_node *ummu_node, u32 index)
 
 			ret = ummu_of_update_config(pdev, ummu_node, index,
 						    ummu_types[i].type);
-			if (ret)
+			put_device(&pdev->dev);
+			if (ret) {
+				of_node_put(dn);
 				goto rollback;
+			}
 		}
 	}
 
@@ -390,19 +420,22 @@ static inline int of_update_ummu_config(struct ummu_node *ummu_node, u32 index)
 static int parse_ummu(void *info_node)
 {
 	struct ummu_sub_table *sub_table = (struct ummu_sub_table *)info_node;
+	u8 version = sub_table->header.version;
 	struct ummu_node *ummu_node;
-	int ret;
 	u32 index;
+	int ret;
 
 	if (!sub_table->count) {
 		pr_warn("info table has no ummu.\n");
 		return 0;
 	}
 
+	pr_info("ummu node num: %u, table version: %u\n", sub_table->count,
+		version);
 	ummu_node = (struct ummu_node *)sub_table->node_data;
 	for (index = 0; index < sub_table->count; index++, ummu_node++) {
 		if (firmware_mode == ACPI)
-			ret = acpi_update_ummu_config(ummu_node, index);
+			ret = acpi_update_ummu_config(ummu_node, index, version);
 		else
 			ret = of_update_ummu_config(ummu_node, index);
 

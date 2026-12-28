@@ -377,7 +377,7 @@ config CRYPTO_CHACHA20_X86_64
 	  - AVX-512VL (Advanced Vector Extensions-512VL)
 
 config CRYPTO_AEGIS128_AESNI_SSE2
-	tristate "AEAD ciphers: AEGIS-128 (AES-NI/SSE2)"
+	tristate "AEAD ciphers: AEGIS-128 (AES-NI/SSE4.1)"
 	depends on X86 && 64BIT
 	select CRYPTO_AEAD
 	select CRYPTO_SIMD
@@ -386,7 +386,7 @@ config CRYPTO_AEGIS128_AESNI_SSE2
 
 	  Architecture: x86_64 using:
 	  - AES-NI (AES New Instructions)
-	  - SSE2 (Streaming SIMD Extensions 2)
+	  - SSE4.1 (Streaming SIMD Extensions 4.1)
 
 config CRYPTO_NHPOLY1305_SSE2
 	tristate "Hash functions: NHPoly1305 (SSE2)"
@@ -550,6 +550,31 @@ config CRYPTO_CRCT10DIF_PCLMUL
 
 	  Architecture: x86_64 using:
 	  - PCLMULQDQ (carry-less multiplication)
+
+config CRYPTO_SM3_CIS_X86_64
+	tristate "Hash functions: SM3 (Hygon CIS)"
+	depends on X86 && 64BIT
+	select CRYPTO_HASH
+	select CRYPTO_SM3
+	help
+	  SM3 secure hash function as defined by OSCCA GM/T 0004-2012 SM3
+
+	  Architecture: x86_64 using:
+	  - CIS (Crypto Instruction Set)
+
+config CRYPTO_SM4_CIS_X86_64
+	tristate "Ciphers: SM4 (Hygon CIS)"
+	depends on X86 && 64BIT
+	select CRYPTO_SKCIPHER
+	select CRYPTO_AEAD
+	select CRYPTO_SIMD
+	select CRYPTO_GHASH_CLMUL_NI_INTEL
+	help
+	  Length-preserving ciphers: SM4 cipher algorithms
+	  (OSCCA GB/T 32907-2016) with ECB, CBC, CFB, OFB, CTR, XTS and GCM modes
+
+	  Architecture: x86_64 using:
+	  - CIS (Crypto Instruction Set)
 
 config CRYPTO_SM2_ZHAOXIN_GMI
 	tristate "SM2 Cipher algorithm (Zhaoxin GMI Instruction)"

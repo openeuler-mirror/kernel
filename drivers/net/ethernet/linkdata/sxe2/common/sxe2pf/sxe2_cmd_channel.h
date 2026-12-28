@@ -4,7 +4,7 @@
  *
  * @file: sxe2_cmd_channel.h
  * @author: Linkdata
- * @date: 2025.02.16
+ * @date: 2026.11.02
  * @brief:
  * @note:
  */
@@ -229,6 +229,8 @@ s32 sxe2_cmd_mbx_reply(struct sxe2_adapter *adapter, struct sxe2_cmd_params *cmd
 s32 sxe2_cmd_mbx_exec(struct sxe2_adapter *adapter, struct sxe2_cmd_params *cmd_params);
 
 s32 sxe2_cmd_cli_exec(struct sxe2_adapter *adapter, struct sxe2_cmd_params *cmd_params);
+
+bool sxe2_dev_state_check(struct sxe2_adapter *adapter);
 
 void sxe2_wait_task_cancel(struct sxe2_cmd_channel *channel);
 

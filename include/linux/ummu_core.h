@@ -497,6 +497,11 @@ int ummu_get_sva_mode(struct device *dev);
  * ummu_sva_get_features() - Get the sva feature of a peripheral.
  * @dev: the device that work on sva mode
  * Return: 32-bit value. bit HW_CAP_IOPF: 0- no IOPF cap; 1- with IOPF cap
+ *	   bit HW_CAP_CONT_HINT: 0- disabled; 1- the stage-1 page
+ *	   tables of the tdev allocated through the kernel-mode API for sva
+ *	   separated mode are built with the contiguous hint
+ *	   (ummu.cont_hint_enabled=1), so a contiguous block cannot be
+ *	   unmapped partially.
  */
 u32 ummu_sva_get_features(struct device *dev);
 
@@ -629,7 +634,8 @@ void ummu_core_free_tid(struct ummu_core_device *dev, u32 tid);
  * @dev: the ummu_core device tid belongs to.
  * @tid: token id.
  *
- * Return: ummu_mapt_mode, negative for an error.
+ * Return: the MAPT mode of @tid, or MAPT_MODE_END if @tid is invalid or no
+ * mode has been recorded.
  */
 enum ummu_mapt_mode ummu_core_get_mapt_mode(struct ummu_core_device *dev,
 					    u32 tid);

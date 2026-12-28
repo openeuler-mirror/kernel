@@ -21,6 +21,7 @@
 
 #include <kvm/arm_vgic.h>
 #include <kvm/arm_arch_timer.h>
+#include <kvm/arm_rv_timer.h>
 
 #include "trace.h"
 
@@ -243,11 +244,64 @@ static void soft_timer_cancel(struct hrtimer *hrt)
 	hrtimer_cancel(hrt);
 }
 
+/*
+ * The timer PPI descriptor is shared by CPUs, but on GICv3 its active
+ * state is local to the CPU's redistributor. Allow hosts with CPU-local
+ * state callbacks to avoid serializing concurrent vCPU loads.
+ */
+static bool timer_irq_lockless;
+module_param(timer_irq_lockless, bool, 0644);
+MODULE_PARM_DESC(timer_irq_lockless, "Poke timer PPI active state without the global irq_desc lock");
+
+static struct irq_data *host_vtimer_irqd;
+static struct irq_data *host_ptimer_irqd;
+
+static struct irq_data *__init timer_irqd_lookup(unsigned int irq)
+{
+	struct irq_data *d;
+
+	if (!irq || !irq_is_percpu_devid(irq) ||
+	    kvm_vgic_global_state.no_hw_deactivation)
+		return NULL;
+
+	for (d = irq_get_irq_data(irq); d; ) {
+		struct irq_chip *chip = irq_data_get_irq_chip(d);
+
+		if (chip && chip->irq_set_irqchip_state)
+			return d;
+#ifdef CONFIG_IRQ_DOMAIN_HIERARCHY
+		d = d->parent_data;
+#else
+		d = NULL;
+#endif
+	}
+	return NULL;
+}
+
 static inline void set_timer_irq_phys_active(struct arch_timer_context *ctx, bool active)
 {
+	struct irq_data *d = NULL;
 	int r;
 
-	r = irq_set_irqchip_state(ctx->host_timer_irq, IRQCHIP_STATE_ACTIVE, active);
+	if (READ_ONCE(timer_irq_lockless)) {
+		if (ctx->host_timer_irq == host_vtimer_irq)
+			d = host_vtimer_irqd;
+		else if (ctx->host_timer_irq == host_ptimer_irq)
+			d = host_ptimer_irqd;
+	}
+
+	if (d) {
+		unsigned long flags;
+
+		/* Keep the GIC write and read-back together on this CPU. */
+		local_irq_save(flags);
+		r = irq_data_get_irq_chip(d)->irq_set_irqchip_state(d,
+						IRQCHIP_STATE_ACTIVE, active);
+		local_irq_restore(flags);
+	} else {
+		r = irq_set_irqchip_state(ctx->host_timer_irq,
+					  IRQCHIP_STATE_ACTIVE, active);
+	}
 	WARN_ON(r);
 }
 
@@ -256,6 +310,9 @@ static irqreturn_t kvm_arch_timer_handler(int irq, void *dev_id)
 	struct kvm_vcpu *vcpu = *(struct kvm_vcpu **)dev_id;
 	struct arch_timer_context *ctx;
 	struct timer_map map;
+
+	if (is_pvm_mode())
+		return IRQ_HANDLED;
 
 	/*
 	 * We may see a timer interrupt after vcpu_put() has been called which
@@ -454,6 +511,9 @@ static bool kvm_timer_should_fire(struct arch_timer_context *timer_ctx)
 
 int kvm_cpu_has_pending_timer(struct kvm_vcpu *vcpu)
 {
+	if (is_pvm_mode())
+		return kvm_cpu_has_pending_rv_timer(vcpu);
+
 	return vcpu_has_wfit_active(vcpu) && wfit_delay_ns(vcpu) == 0;
 }
 
@@ -465,6 +525,9 @@ void kvm_timer_update_run(struct kvm_vcpu *vcpu)
 	struct arch_timer_context *vtimer = vcpu_vtimer(vcpu);
 	struct arch_timer_context *ptimer = vcpu_ptimer(vcpu);
 	struct kvm_sync_regs *regs = &vcpu->run->s.regs;
+
+	if (is_pvm_mode())
+		return;
 
 	/* Populate the device bitmap with the timer states */
 	regs->device_irq_level &= ~(KVM_ARM_DEV_EL1_VTIMER |
@@ -966,6 +1029,11 @@ void kvm_timer_vcpu_load(struct kvm_vcpu *vcpu)
 	struct arch_timer_cpu *timer = vcpu_timer(vcpu);
 	struct timer_map map;
 
+	if (is_pvm_mode()) {
+		kvm_rv_timer_vcpu_load(vcpu);
+		return;
+	}
+
 #if defined(CONFIG_HISI_VIRTCCA_HOST) || defined(CONFIG_HISI_CCA)
 	if (vcpu_is_rec(vcpu)) {
 		cvm_vcpu_load_timer_callback(vcpu);
@@ -1032,6 +1100,9 @@ bool kvm_timer_should_notify_user(struct kvm_vcpu *vcpu)
 	struct kvm_sync_regs *sregs = &vcpu->run->s.regs;
 	bool vlevel, plevel;
 
+	if (is_pvm_mode())
+		return false;
+
 	if (likely(irqchip_in_kernel(vcpu->kvm)))
 		return false;
 
@@ -1067,6 +1138,11 @@ void kvm_timer_vcpu_put(struct kvm_vcpu *vcpu)
 {
 	struct arch_timer_cpu *timer = vcpu_timer(vcpu);
 	struct timer_map map;
+
+	if (is_pvm_mode()) {
+		kvm_rv_timer_vcpu_put(vcpu);
+		return;
+	}
 
 #if defined(CONFIG_HISI_VIRTCCA_HOST) || defined(CONFIG_HISI_CCA)
 	if (vcpu_is_rec(vcpu)) {
@@ -1142,6 +1218,9 @@ void kvm_timer_sync_user(struct kvm_vcpu *vcpu)
 {
 	struct arch_timer_cpu *timer = vcpu_timer(vcpu);
 
+	if (is_pvm_mode())
+		return;
+
 	if (unlikely(!timer->enabled))
 		return;
 
@@ -1153,6 +1232,9 @@ int kvm_timer_vcpu_reset(struct kvm_vcpu *vcpu)
 {
 	struct arch_timer_cpu *timer = vcpu_timer(vcpu);
 	struct timer_map map;
+
+	if (is_pvm_mode())
+		return kvm_rv_timer_vcpu_reset(vcpu);
 
 	get_timer_map(vcpu, &map);
 
@@ -1245,6 +1327,11 @@ void kvm_timer_vcpu_init(struct kvm_vcpu *vcpu)
 	struct arch_timer_cpu *timer = vcpu_timer(vcpu);
 	u64 cntvoff;
 
+	if (is_pvm_mode()) {
+		kvm_rv_timer_vcpu_init(vcpu);
+		return;
+	}
+
 	for (int i = 0; i < NR_KVM_TIMERS; i++)
 		timer_context_init(vcpu, i);
 
@@ -1265,12 +1352,20 @@ void kvm_timer_vcpu_init(struct kvm_vcpu *vcpu)
 
 void kvm_timer_init_vm(struct kvm *kvm)
 {
+	if (is_pvm_mode()) {
+		kvm_rv_timer_init_vm(kvm);
+		return;
+	}
+
 	for (int i = 0; i < NR_KVM_TIMERS; i++)
 		kvm->arch.timer_data.ppi[i] = default_ppi[i];
 }
 
 void kvm_timer_cpu_up(void)
 {
+	if (is_pvm_mode())
+		return;
+
 #ifdef CONFIG_VIRT_VTIMER_IRQ_BYPASS
 	if (vtimer_is_irqbypass()) {
 		enable_percpu_irq(host_ptimer_irq, host_ptimer_irq_flags);
@@ -1284,6 +1379,9 @@ void kvm_timer_cpu_up(void)
 
 void kvm_timer_cpu_down(void)
 {
+	if (is_pvm_mode())
+		return;
+
 #ifdef CONFIG_VIRT_VTIMER_IRQ_BYPASS
 	if (vtimer_is_irqbypass())
 		return;
@@ -1296,6 +1394,9 @@ void kvm_timer_cpu_down(void)
 int kvm_arm_timer_set_reg(struct kvm_vcpu *vcpu, u64 regid, u64 value)
 {
 	struct arch_timer_context *timer;
+
+	if (is_pvm_mode())
+		return kvm_rv_timer_set_reg(vcpu, regid, value);
 
 	switch (regid) {
 	case KVM_REG_ARM_TIMER_CTL:
@@ -1354,6 +1455,9 @@ static u64 read_timer_ctl(struct arch_timer_context *timer)
 
 u64 kvm_arm_timer_get_reg(struct kvm_vcpu *vcpu, u64 regid)
 {
+	if (is_pvm_mode())
+		return kvm_rv_timer_get_reg(vcpu, regid);
+
 	switch (regid) {
 	case KVM_REG_ARM_TIMER_CTL:
 		return kvm_arm_timer_read(vcpu,
@@ -1420,6 +1524,9 @@ u64 kvm_arm_timer_read_sysreg(struct kvm_vcpu *vcpu,
 	struct timer_map map;
 	u64 val;
 
+	if (is_pvm_mode())
+		return kvm_rv_timer_read_sysreg(vcpu, tmr, treg);
+
 	get_timer_map(vcpu, &map);
 	timer = vcpu_get_timer(vcpu, tmr);
 
@@ -1471,6 +1578,11 @@ void kvm_arm_timer_write_sysreg(struct kvm_vcpu *vcpu,
 {
 	struct arch_timer_context *timer;
 	struct timer_map map;
+
+	if (is_pvm_mode()) {
+		kvm_rv_timer_write_sysreg(vcpu, tmr, treg, val);
+		return;
+	}
 
 	get_timer_map(vcpu, &map);
 	timer = vcpu_get_timer(vcpu, tmr);
@@ -1625,6 +1737,9 @@ int __init kvm_timer_hyp_init(bool has_gic)
 		return -ENODEV;
 	}
 
+	if (is_pvm_mode())
+		return 0;
+
 #ifdef CONFIG_VIRT_VTIMER_IRQ_BYPASS
 	/*
 	 * vtimer-irqbypass depends on:
@@ -1676,6 +1791,7 @@ int __init kvm_timer_hyp_init(bool has_gic)
 		static_branch_enable(&has_gic_active_state);
 	}
 
+	host_vtimer_irqd = timer_irqd_lookup(host_vtimer_irq);
 	kvm_debug("virtual timer IRQ%d\n", host_vtimer_irq);
 
 #ifdef CONFIG_VIRT_VTIMER_IRQ_BYPASS
@@ -1701,6 +1817,7 @@ ptimer_irq_init:
 			}
 		}
 
+		host_ptimer_irqd = timer_irqd_lookup(host_ptimer_irq);
 		kvm_debug("physical timer IRQ%d\n", host_ptimer_irq);
 	} else if (has_vhe()) {
 		kvm_err("kvm_arch_timer: invalid physical timer IRQ: %d\n",
@@ -1722,6 +1839,11 @@ out_free_vtimer_irq:
 void kvm_timer_vcpu_terminate(struct kvm_vcpu *vcpu)
 {
 	struct arch_timer_cpu *timer = vcpu_timer(vcpu);
+
+	if (is_pvm_mode()) {
+		kvm_rv_timer_vcpu_terminate(vcpu);
+		return;
+	}
 
 	soft_timer_cancel(&timer->bg_timer);
 }
@@ -1851,6 +1973,9 @@ int kvm_timer_enable(struct kvm_vcpu *vcpu)
 	struct timer_map map;
 	int ret = 0;
 
+	if (is_pvm_mode())
+		return kvm_rv_timer_enable(vcpu);
+
 	if (timer->enabled)
 		return 0;
 
@@ -1922,6 +2047,9 @@ int kvm_arm_timer_set_attr(struct kvm_vcpu *vcpu, struct kvm_device_attr *attr)
 	int __user *uaddr = (int __user *)(long)attr->addr;
 	int irq, idx, ret = 0;
 
+	if (is_pvm_mode())
+		return -ENXIO;
+
 	if (!irqchip_in_kernel(vcpu->kvm))
 		return -EINVAL;
 
@@ -1975,6 +2103,9 @@ int kvm_arm_timer_get_attr(struct kvm_vcpu *vcpu, struct kvm_device_attr *attr)
 	struct arch_timer_context *timer;
 	int irq;
 
+	if (is_pvm_mode())
+		return -ENXIO;
+
 	switch (attr->attr) {
 	case KVM_ARM_VCPU_TIMER_IRQ_VTIMER:
 		timer = vcpu_vtimer(vcpu);
@@ -1998,6 +2129,9 @@ int kvm_arm_timer_get_attr(struct kvm_vcpu *vcpu, struct kvm_device_attr *attr)
 
 int kvm_arm_timer_has_attr(struct kvm_vcpu *vcpu, struct kvm_device_attr *attr)
 {
+	if (is_pvm_mode())
+		return -ENXIO;
+
 	switch (attr->attr) {
 	case KVM_ARM_VCPU_TIMER_IRQ_VTIMER:
 	case KVM_ARM_VCPU_TIMER_IRQ_PTIMER:
@@ -2013,6 +2147,9 @@ int kvm_vm_ioctl_set_counter_offset(struct kvm *kvm,
 				    struct kvm_arm_counter_offset *offset)
 {
 	int ret = 0;
+
+	if (is_pvm_mode())
+		return -EINVAL;
 
 	if (offset->reserved)
 		return -EINVAL;

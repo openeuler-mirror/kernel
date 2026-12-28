@@ -135,7 +135,7 @@ static uint64_t udma_k_pin_pages(struct udma_dev *dev, struct udma_umem *umem,
 
 	ret = sg_alloc_table(&umem->append.sgt, (unsigned int)npages, GFP_KERNEL);
 	if (ret) {
-		dev_err(dev->dev, "failed to SG alloc table.\n");
+		udma_err_rl(dev->dev, "failed to SG alloc table.\n");
 		return 0;
 	}
 	sg_cur = umem->append.sgt.sgl;
@@ -146,7 +146,7 @@ static uint64_t udma_k_pin_pages(struct udma_dev *dev, struct udma_umem *umem,
 		else
 			pg = kmap_to_page((void *)(uintptr_t)cur_base);
 		if (!pg) {
-			dev_err(dev->dev, "vmalloc or kmap to page failed.\n");
+			udma_err_rl(dev->dev, "vmalloc or kmap to page failed.\n");
 			break;
 		}
 		get_page(pg);
@@ -276,7 +276,7 @@ int udma_id_alloc_auto_grow(struct udma_dev *udma_dev, struct udma_ida *ida_tabl
 				     GFP_ATOMIC);
 		if (id < 0) {
 			spin_unlock(&ida_table->lock);
-			dev_err(udma_dev->dev, "failed to alloc id, ret = %d.\n", id);
+			udma_err_rl(udma_dev->dev, "failed to alloc id, ret = %d.\n", id);
 			return id == -ENOSPC ? -ENOSR : id;
 		}
 	}
@@ -298,7 +298,7 @@ int udma_id_alloc(struct udma_dev *udma_dev, struct udma_ida *ida_table,
 	id = ida_alloc_range(&ida_table->ida, ida_table->min, ida_table->max,
 			     GFP_ATOMIC);
 	if (id < 0) {
-		dev_err(udma_dev->dev, "failed to alloc id, ret = %d.\n", id);
+		udma_err_rl(udma_dev->dev, "failed to alloc id, ret = %d.\n", id);
 		return id;
 	}
 
@@ -320,7 +320,7 @@ int udma_specify_adv_id(struct udma_dev *udma_dev, struct udma_group_bitmap *bit
 		spin_unlock(&bitmap_table->lock);
 		dev_err(udma_dev->dev,
 			"user specify id %u been used.\n", user_id);
-		return -ENOMEM;
+		return -ENOSR;
 	}
 
 	bit[block] &= ~(1U << bit_idx);
@@ -468,12 +468,11 @@ void udma_destroy_udma_table(struct udma_dev *dev, struct udma_table *table,
 				    const char *table_name)
 {
 	if (!ida_is_empty(&table->ida_table.ida))
-		dev_err(dev->dev, "IDA not empty in clean up %s table.\n",
-			table_name);
+		udma_err_rl(dev->dev, "IDA not empty in clean up %s table.\n", table_name);
 	ida_destroy(&table->ida_table.ida);
 
 	if (!xa_empty(&table->xa))
-		dev_err(dev->dev, "%s not empty.\n", table_name);
+		udma_err_rl(dev->dev, "%s not empty.\n", table_name);
 	xa_destroy(&table->xa);
 }
 
@@ -619,9 +618,8 @@ int udma_alloc_normal_buf(struct udma_dev *udma_dev, size_t memory_size,
 
 	buf->kva = vmalloc(buf->len);
 	if (!buf->kva) {
-		dev_err(udma_dev->dev,
-			"failed to vmalloc kernel buf, size = %llu.\n",
-			buf->len);
+		udma_err_rl(udma_dev->dev,
+			    "failed to vmalloc kernel buf, size = %llu.\n", buf->len);
 		return -ENOMEM;
 	}
 
@@ -632,7 +630,7 @@ int udma_alloc_normal_buf(struct udma_dev *udma_dev, size_t memory_size,
 		ret = PTR_ERR(buf->umem);
 		vfree(buf->kva);
 		buf->kva = NULL;
-		dev_err(udma_dev->dev, "pin kernel buffer failed, ret = %d.\n", ret);
+		udma_err_rl(udma_dev->dev, "pin kernel buffer failed, ret = %d.\n", ret);
 		return ret;
 	}
 
@@ -664,14 +662,14 @@ udma_alloc_hugepage_priv(struct udma_dev *dev, uint32_t len)
 	priv->left_va_len = priv->va_len;
 	priv->va_base = vmalloc_huge(priv->va_len, GFP_KERNEL);
 	if (!priv->va_base) {
-		dev_err(dev->dev, "failed to vmalloc_huge, size=%u.\n", priv->va_len);
+		udma_err_rl(dev->dev, "failed to vmalloc_huge, size=%u.\n", priv->va_len);
 		goto err_vmalloc_huge;
 	}
 	memset(priv->va_base, 0, priv->va_len);
 
 	priv->umem = udma_pin_k_addr(&dev->ub_dev, (uint64_t)priv->va_base, priv->va_len);
 	if (IS_ERR(priv->umem)) {
-		dev_err(dev->dev, "pin kernel buffer failed.\n");
+		udma_err_rl(dev->dev, "pin kernel buffer failed.\n");
 		goto err_pin;
 	}
 
@@ -1008,7 +1006,7 @@ int udma_dtu_uva_remap(struct udma_context *ctx, struct udma_buf *buf,
 	dtu_pg_info->pg = alloc_pages_node(dev->dtu_info.dtu_mem_node_id,
 					   flag, dtu_pg_info->order);
 	if (dtu_pg_info->pg == NULL) {
-		dev_err(dev->dev, "failed to alloc pages, order = %d.\n", dtu_pg_info->order);
+		udma_err_rl(dev->dev, "failed to alloc pages, order = %d.\n", dtu_pg_info->order);
 		ret = -ENOMEM;
 		goto err_unlock;
 	}
@@ -1030,7 +1028,7 @@ int udma_dtu_uva_remap(struct udma_context *ctx, struct udma_buf *buf,
 	ret = remap_pfn_range(vma, buf->addr, (uint64_t)page_to_pfn(dtu_pg_info->pg),
 			      buf_len, vma->vm_page_prot);
 	if (ret) {
-		dev_err(dev->dev, "failed to remap PFN, ret = %d.\n", ret);
+		udma_err_rl(dev->dev, "failed to remap PFN, ret = %d.\n", ret);
 		goto err_free_pages;
 	}
 	mmap_write_unlock(ctx->mm);

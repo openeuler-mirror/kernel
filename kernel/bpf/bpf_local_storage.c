@@ -523,7 +523,6 @@ int bpf_local_storage_alloc(void *owner,
 
 	b = select_bucket(smap, storage);
 	raw_spin_lock_irqsave(&b->lock, flags);
-	bpf_selem_link_map_nolock(b, first_selem);
 
 	owner_storage_ptr =
 		(struct bpf_local_storage **)owner_storage(smap, owner);
@@ -539,7 +538,6 @@ int bpf_local_storage_alloc(void *owner,
 	 */
 	prev_storage = cmpxchg(owner_storage_ptr, NULL, storage);
 	if (unlikely(prev_storage)) {
-		bpf_selem_unlink_map_nolock(first_selem);
 		raw_spin_unlock_irqrestore(&b->lock, flags);
 		err = -EAGAIN;
 		goto uncharge;
@@ -554,6 +552,13 @@ int bpf_local_storage_alloc(void *owner,
 		 * bucket->list under rcu_read_lock().
 		 */
 	}
+	/*
+	 * Not before the storage is published: the owner does not wait for
+	 * users of a storage that it knows nothing of, so that nobody may find
+	 * such a storage through the map. b->lock holds off those who find
+	 * first_selem through the owner and want to unlink it.
+	 */
+	bpf_selem_link_map_nolock(b, first_selem);
 	raw_spin_unlock_irqrestore(&b->lock, flags);
 
 	return 0;
@@ -915,7 +920,11 @@ void bpf_local_storage_map_free(struct bpf_map *map,
 				migrate_disable();
 				this_cpu_inc(*busy_counter);
 			}
-			bpf_selem_unlink(selem, true);
+			/* The owner is alive and a sleepable program may still walk
+			 * its list under rcu_read_lock_trace(), so free the selem
+			 * and storage only after an RCU Tasks Trace grace period.
+			 */
+			bpf_selem_unlink(selem, false);
 			if (busy_counter) {
 				this_cpu_dec(*busy_counter);
 				migrate_enable();

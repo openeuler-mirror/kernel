@@ -102,7 +102,10 @@ static void rpc_unregister_client(struct rpc_clnt *clnt)
 
 static void __rpc_clnt_remove_pipedir(struct rpc_clnt *clnt)
 {
-	rpc_remove_client_dir(clnt);
+	if (clnt->pipefs_sb) {
+		rpc_remove_client_dir(clnt);
+		clnt->pipefs_sb = NULL;
+	}
 }
 
 static void rpc_clnt_remove_pipedir(struct rpc_clnt *clnt)
@@ -184,20 +187,28 @@ static int rpc_clnt_skip_event(struct rpc_clnt *clnt, unsigned long event)
 }
 
 static int __rpc_clnt_handle_event(struct rpc_clnt *clnt, unsigned long event,
-				   struct super_block *sb)
+				    struct super_block *sb)
 {
 	struct dentry *dentry;
 
 	switch (event) {
 	case RPC_PIPEFS_MOUNT:
+		clnt->pipefs_sb = sb;
 		dentry = rpc_setup_pipedir_sb(sb, clnt);
-		if (!dentry)
+		if (!dentry) {
+			clnt->pipefs_sb = NULL;
 			return -ENOENT;
-		if (IS_ERR(dentry))
+		}
+		if (IS_ERR(dentry)) {
+			clnt->pipefs_sb = NULL;
 			return PTR_ERR(dentry);
+		}
 		break;
 	case RPC_PIPEFS_UMOUNT:
-		__rpc_clnt_remove_pipedir(clnt);
+		if (clnt->pipefs_sb == sb) {
+			__rpc_clnt_remove_pipedir(clnt);
+			clnt->pipefs_sb = NULL;
+		}
 		break;
 	default:
 		printk(KERN_ERR "%s: unknown event: %ld\n", __func__, event);
@@ -649,6 +660,9 @@ static struct rpc_clnt *__rpc_clone_client(struct rpc_create_args *args,
 	}
 	args->servername = xprt->servername;
 	args->nodename = clnt->cl_nodename;
+	args->xprtsec = clnt->cl_xprtsec;
+	if (!args->timeout)
+		args->timeout = clnt->cl_timeout;
 
 	new = rpc_new_client(args, xps, xprt, clnt);
 	if (IS_ERR(new))
@@ -1183,7 +1197,7 @@ void rpc_task_set_transport(struct rpc_task *task, struct rpc_clnt *clnt)
 		      (task->tk_flags & RPC_TASK_MOVEABLE)))
 			return;
 		xprt_release(task);
-		xprt_put(task->tk_xprt);
+		rpc_task_release_xprt(clnt, task->tk_xprt);
 	}
 	if (task->tk_flags & RPC_TASK_NO_ROUND_ROBIN)
 		task->tk_xprt = rpc_task_get_first_xprt(clnt);
@@ -2277,6 +2291,7 @@ call_connect_status(struct rpc_task *task)
 
 				xprt_release(task);
 				value = atomic_long_dec_return(&xprt->queuelen);
+				atomic_long_dec(&xps->xps_queuelen);
 				if (value == 0)
 					rpc_xprt_switch_remove_xprt(xps, saved,
 								    true);
@@ -2709,12 +2724,7 @@ rpc_encode_header(struct rpc_task *task, struct xdr_stream *xdr)
 	*p++ = req->rq_xid;
 	*p++ = rpc_call;
 	*p++ = cpu_to_be32(RPC_VERSION);
-#if IS_ENABLED(CONFIG_SUNRPC_ENFS)
 	RPC_MULTIPAHT_UPDATE_RPC_PROC(task, p, clnt);
-#else
-	*p++ = cpu_to_be32(clnt->cl_prog);
-	*p++ = cpu_to_be32(clnt->cl_vers);
-#endif
 	*p   = cpu_to_be32(task->tk_msg.rpc_proc->p_proc);
 
 	error = rpcauth_marshcred(task, xdr);
@@ -3197,11 +3207,7 @@ int rpc_clnt_add_xprt(struct rpc_clnt *clnt,
 				connect_timeout,
 				reconnect_timeout);
 
-#if IS_ENABLED(CONFIG_SUNRPC_ENFS)
 	rpc_multipath_switch_set_roundrobin(clnt, xps);
-#else
-	rpc_xprt_switch_set_roundrobin(xps);
-#endif
 
 	if (setup) {
 		ret = setup(clnt, xps, xprt, data);

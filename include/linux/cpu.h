@@ -20,6 +20,8 @@
 #include <linux/cpuhotplug.h>
 #include <linux/cpuhplock.h>
 #include <linux/cpu_smt.h>
+#include <linux/kabi.h>
+#include KABI_HIDE_INCLUDE(<linux/tick.h>)
 
 struct device;
 struct device_node;
@@ -118,6 +120,7 @@ extern void cpu_maps_update_begin(void);
 extern void cpu_maps_update_done(void);
 int bringup_hibernate_cpu(unsigned int sleep_cpu);
 void bringup_nonboot_cpus(unsigned int setup_max_cpus);
+int arch_cpu_rescan_dead_smt_siblings(void);
 
 #else	/* CONFIG_SMP */
 #define cpuhp_tasks_frozen	0
@@ -132,6 +135,8 @@ static inline void cpu_maps_update_done(void)
 
 static inline int add_cpu(unsigned int cpu) { return 0;}
 
+static inline int arch_cpu_rescan_dead_smt_siblings(void) { return 0; }
+
 #endif /* CONFIG_SMP */
 extern struct bus_type cpu_subsys;
 
@@ -143,7 +148,7 @@ static inline int suspend_disable_secondary_cpus(void)
 {
 	int cpu = 0;
 
-	if (IS_ENABLED(CONFIG_PM_SLEEP_SMP_NONZERO_CPU))
+	if (support_cpu0_nohz_full && IS_ENABLED(CONFIG_PM_SLEEP_SMP_NONZERO_CPU))
 		cpu = -1;
 
 	return freeze_secondary_cpus(cpu);

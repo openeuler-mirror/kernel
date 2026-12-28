@@ -8,9 +8,15 @@
  */
 
 #include <linux/bitfield.h>
+#include <asm/cacheflush.h>
+#include <asm/cpufeature.h>
 #include <asm/kvm_pgtable.h>
+#include <asm/kvm_pvm.h>
+#include <asm/memory.h>
 #include <asm/stage2_pgtable.h>
 
+#include "../pvm/rmap.h"
+#include "../pvm/tlbi.h"
 
 #define KVM_PTE_TYPE			BIT(1)
 #define KVM_PTE_TYPE_BLOCK		0
@@ -25,9 +31,16 @@
 	({ cpus_have_final_cap(ARM64_KVM_HVHE) ? 2 : 3; })
 #define KVM_PTE_LEAF_ATTR_LO_S1_AP_RW		\
 	({ cpus_have_final_cap(ARM64_KVM_HVHE) ? 0 : 1; })
+/* AP field values for the EL0-only encoding installed in PVM mode. */
+#define KVM_PTE_LEAF_ATTR_LO_S1_AP_EL0_RW	1
+#define KVM_PTE_LEAF_ATTR_LO_S1_AP_EL0_RO	3
+#define KVM_PTE_LEAF_ATTR_LO_S1_AP_EL0_NONE	2
+#define KVM_PTE_LEAF_ATTR_LO_S1_AP2	BIT(7)
+
 #define KVM_PTE_LEAF_ATTR_LO_S1_SH	GENMASK(9, 8)
 #define KVM_PTE_LEAF_ATTR_LO_S1_SH_IS	3
 #define KVM_PTE_LEAF_ATTR_LO_S1_AF	BIT(10)
+#define KVM_PTE_LEAF_ATTR_LO_S1_NG	BIT(11)
 
 #define KVM_PTE_LEAF_ATTR_LO_S2_MEMATTR	GENMASK(5, 2)
 #define KVM_PTE_LEAF_ATTR_LO_S2_S2AP_R	BIT(6)
@@ -41,6 +54,8 @@
 #define KVM_PTE_LEAF_ATTR_HI_SW		GENMASK(58, 55)
 
 #define KVM_PTE_LEAF_ATTR_HI_S1_XN	BIT(54)
+#define KVM_PTE_LEAF_ATTR_HI_S1_UXN	KVM_PTE_LEAF_ATTR_HI_S1_XN
+#define KVM_PTE_LEAF_ATTR_HI_S1_PXN	BIT(53)
 
 #define KVM_PTE_LEAF_ATTR_HI_S2_XN	BIT(54)
 
@@ -626,7 +641,7 @@ struct stage2_map_data {
 u64 kvm_get_vtcr(u64 mmfr0, u64 mmfr1, u32 phys_shift)
 {
 	u64 vtcr = VTCR_EL2_FLAGS;
-	u8 lvls;
+	u8 lvls, pbha = 0xf;
 
 	vtcr |= kvm_get_parange(mmfr0) << VTCR_EL2_PS_SHIFT;
 	vtcr |= VTCR_EL2_T0SZ(phys_shift);
@@ -655,6 +670,19 @@ u64 kvm_get_vtcr(u64 mmfr0, u64 mmfr1, u32 phys_shift)
 	if (!cpus_have_final_cap(ARM64_WORKAROUND_AMPERE_AC03_CPU_38))
 		vtcr |= VTCR_EL2_HA;
 #endif /* CONFIG_ARM64_HW_AFDBM */
+
+	/*
+	 * Enable PBHA for stage2 on systems that support it. The configured
+	 * value will always be 0, which is defined as the safe default
+	 * setting. On Cortex cores, enabling PBHA for stage2 effectively
+	 * disables it for stage1.
+	 * When the HAS_PBHA_STAGE2 feature is supported, clear the 'safe'
+	 * bits to allow the guest's stage1 to use these bits.
+	 */
+	if (cpus_have_final_cap(ARM64_HAS_PBHA_STAGE2))
+		pbha = pbha ^ arm64_pbha_stage2_safe_bits;
+	if (cpus_have_final_cap(ARM64_HAS_PBHA))
+		vtcr |= FIELD_PREP(VTCR_EL2_PBHA_MASK, pbha);
 
 	/* Set the vmid bits */
 	vtcr |= (get_vmid_bits(mmfr1) == 16) ?
@@ -732,6 +760,67 @@ static int stage2_set_prot_attr(struct kvm_pgtable *pgt, enum kvm_pgtable_prot p
 	return 0;
 }
 
+static int pvm_s1_set_prot_attr(enum kvm_pgtable_prot prot,
+				kvm_pte_t *ptep)
+{
+	bool device = prot & KVM_PGTABLE_PROT_DEVICE;
+	bool write = prot & KVM_PGTABLE_PROT_W;
+	bool read = prot & KVM_PGTABLE_PROT_R;
+	u32 mtype;
+	u32 ap;
+	kvm_pte_t attr;
+
+	if (prot & KVM_PGTABLE_PROT_NORMAL_NC)
+		mtype = MT_NORMAL_NC;
+	else if (device)
+		mtype = MT_DEVICE_nGnRnE;
+	else
+		mtype = MT_NORMAL;
+
+	if (device && (prot & KVM_PGTABLE_PROT_X))
+		return -EINVAL;
+
+	if (write && !read)
+		return -EINVAL;
+
+	/*
+	 * The caller supplies the union of the virtual EL0/EL1 permissions.
+	 * Project data access onto physical EL0, retaining no-data-access
+	 * leaves for execute-only mappings. E0PD1 isolates the kernel window.
+	 */
+	if (!read)
+		ap = KVM_PTE_LEAF_ATTR_LO_S1_AP_EL0_NONE;
+	else
+		ap = write ? KVM_PTE_LEAF_ATTR_LO_S1_AP_EL0_RW :
+			     KVM_PTE_LEAF_ATTR_LO_S1_AP_EL0_RO;
+
+	attr = FIELD_PREP(KVM_PTE_LEAF_ATTR_LO_S1_ATTRIDX, mtype);
+	attr |= FIELD_PREP(KVM_PTE_LEAF_ATTR_LO_S1_AP, ap);
+	attr |= FIELD_PREP(KVM_PTE_LEAF_ATTR_LO_S1_SH,
+			   KVM_PTE_LEAF_ATTR_LO_S1_SH_IS);
+	/* Private hardware tags isolate guest translations from host and peers. */
+	attr |= KVM_PTE_LEAF_ATTR_LO_S1_NG;
+	/*
+	 * A leaf executable by either guest privilege stays executable
+	 * at EL0: the virtual EL1 consumes the UXN bit too.
+	 */
+	if (!(prot & KVM_PGTABLE_PROT_X)) {
+		attr |= KVM_PTE_LEAF_ATTR_HI_S1_PXN;
+		attr |= KVM_PTE_LEAF_ATTR_HI_S1_UXN;
+	}
+	if (prot & KVM_PGTABLE_PROT_AF)
+		attr |= KVM_PTE_LEAF_ATTR_LO_S1_AF;
+	attr |= prot & KVM_PTE_LEAF_ATTR_HI_SW;
+
+	*ptep = attr;
+	return 0;
+}
+
+/*
+ * PVM installs only 4 KiB leaves and does not reach the block-split
+ * path that uses this decoder and creates unlinked child tables.
+ * Both helpers therefore handle stage-2 attributes only.
+ */
 enum kvm_pgtable_prot kvm_pgtable_stage2_pte_prot(kvm_pte_t pte)
 {
 	enum kvm_pgtable_prot prot = pte & KVM_PTE_LEAF_ATTR_HI_SW;
@@ -849,6 +938,10 @@ static void stage2_make_pte(const struct kvm_pgtable_visit_ctx *ctx, kvm_pte_t n
 
 static bool stage2_unmap_defer_tlb_flush(struct kvm_pgtable *pgt)
 {
+	/* PVM must complete TLBI before cleaning the backing memory. */
+	if (is_pvm_mode())
+		return false;
+
 	/*
 	 * If FEAT_TLBIRANGE is implemented, defer the individual
 	 * TLB invalidations until the entire walk is finished, and
@@ -872,11 +965,17 @@ static void stage2_unmap_put_pte(const struct kvm_pgtable_visit_ctx *ctx,
 	 * for the same until the entire unmap walk is completed.
 	 */
 	if (kvm_pte_valid(ctx->old)) {
+		/* Revoke the borrowed parent before the owner or subtree disappears. */
+		if (is_pvm_mode() && !ctx->level &&
+		    kvm_pte_table(ctx->old, ctx->level))
+			kvm_pvm_unlink_kernel_pgd(mmu, ctx->addr);
 		kvm_clear_pte(ctx->ptep);
 
 		if (kvm_pte_table(ctx->old, ctx->level)) {
-			kvm_call_hyp(__kvm_tlb_flush_vmid_ipa, mmu, ctx->addr,
-				     0);
+			if (is_pvm_mode())
+				kvm_pvm_flush_shadow_tlb_ipa(mmu, ctx->addr, ctx->level);
+			else
+				kvm_call_hyp(__kvm_tlb_flush_vmid_ipa, mmu, ctx->addr, 0);
 		} else if (!stage2_unmap_defer_tlb_flush(pgt)) {
 			kvm_call_hyp(__kvm_tlb_flush_vmid_ipa, mmu, ctx->addr,
 				     ctx->level);
@@ -890,6 +989,29 @@ static bool stage2_pte_cacheable(struct kvm_pgtable *pgt, kvm_pte_t pte)
 {
 	u64 memattr = pte & KVM_PTE_LEAF_ATTR_LO_S2_MEMATTR;
 	return memattr == KVM_S2_MEMATTR(pgt, NORMAL);
+}
+
+/*
+ * PVM leaves use stage-1 attributes. Even NC or Device aliases of RAM
+ * need cleaning because the host may hold dirty cache lines. MMIO has
+ * no cacheable host alias.
+ */
+static bool pvm_pte_needs_clean(kvm_pte_t pte)
+{
+	return kvm_pte_valid(pte) && pfn_is_map_memory(kvm_pte_to_pfn(pte));
+}
+
+static void pvm_clean_dcache(kvm_pte_t pte,
+			     struct kvm_pgtable_mm_ops *mm_ops, u64 size)
+{
+	unsigned long addr;
+
+	if (!pvm_pte_needs_clean(pte))
+		return;
+
+	/* Do not use stage-2 callbacks that can skip maintenance. */
+	addr = (unsigned long)kvm_pte_follow(pte, mm_ops);
+	dcache_clean_inval_poc(addr, addr + size);
 }
 
 static bool stage2_pte_executable(kvm_pte_t pte)
@@ -951,6 +1073,27 @@ static int stage2_map_walker_try_leaf(const struct kvm_pgtable_visit_ctx *ctx,
 	 * the vCPU will exit one more time from guest if still needed
 	 * and then go through the path of relaxing permissions.
 	 */
+	if (is_pvm_mode() && kvm_pte_valid(new)) {
+		kvm_pte_t meta = KVM_PGTABLE_PROT_PVM_GLOBAL_MASK;
+		kvm_pte_t perms = KVM_PTE_LEAF_ATTR_LO_S1_AP |
+				  KVM_PTE_LEAF_ATTR_HI_S1_UXN |
+				  KVM_PTE_LEAF_ATTR_HI_S1_PXN;
+
+		/* Proofs apply only to the 4KiB leaves used by PVM shadows. */
+		if (PAGE_SHIFT != 12 || ctx->level != KVM_PGTABLE_MAX_LEVELS - 1)
+			new &= ~meta;
+		if (kvm_pte_valid(ctx->old))
+			new &= ~(meta & ~ctx->old);
+		if (kvm_pte_valid(ctx->old) && ((ctx->old ^ new) & meta) &&
+		    !((ctx->old ^ new) & ~(meta | perms))) {
+			/* Drop proof without changing permissions or translation. */
+			new = (ctx->old & ~meta) | (new & meta);
+			kvm_pvm_note_shadow_leaf(data->mmu, new);
+			stage2_try_set_pte(ctx, new);
+			return -EAGAIN;
+		}
+	}
+
 	if (!stage2_pte_needs_update(ctx->old, new))
 		return -EAGAIN;
 
@@ -958,8 +1101,10 @@ static int stage2_map_walker_try_leaf(const struct kvm_pgtable_visit_ctx *ctx,
 		return -EAGAIN;
 
 	/* Perform CMOs before installation of the guest stage-2 PTE */
-	if (!kvm_pgtable_walk_skip_cmo(ctx) && mm_ops->dcache_clean_inval_poc &&
-	    stage2_pte_cacheable(pgt, new))
+	if (is_pvm_mode())
+		pvm_clean_dcache(new, mm_ops, granule);
+	else if (!kvm_pgtable_walk_skip_cmo(ctx) && mm_ops->dcache_clean_inval_poc &&
+		 stage2_pte_cacheable(pgt, new))
 		mm_ops->dcache_clean_inval_poc(kvm_pte_follow(new, mm_ops),
 					       granule);
 
@@ -967,6 +1112,15 @@ static int stage2_map_walker_try_leaf(const struct kvm_pgtable_visit_ctx *ctx,
 	    stage2_pte_executable(new))
 		mm_ops->icache_inval_pou(kvm_pte_follow(new, mm_ops), granule);
 
+	if (is_pvm_mode()) {
+		int ret = kvm_pvm_rmap_map(data->mmu, ctx->addr,
+					 kvm_pte_valid(new) ? granule : 0);
+
+		if (ret) {
+			stage2_make_pte(ctx, 0);
+			return ret;
+		}
+	}
 	stage2_make_pte(ctx, new);
 
 	return 0;
@@ -1073,7 +1227,10 @@ int kvm_pgtable_stage2_map(struct kvm_pgtable *pgt, u64 addr, u64 size,
 	if (WARN_ON((pgt->flags & KVM_PGTABLE_S2_IDMAP) && (addr != phys)))
 		return -EINVAL;
 
-	ret = stage2_set_prot_attr(pgt, prot, &map_data.attr);
+	if (is_pvm_mode())
+		ret = pvm_s1_set_prot_attr(prot, &map_data.attr);
+	else
+		ret = stage2_set_prot_attr(pgt, prot, &map_data.attr);
 	if (ret)
 		return ret;
 
@@ -1107,8 +1264,8 @@ int kvm_pgtable_stage2_set_owner(struct kvm_pgtable *pgt, u64 addr, u64 size,
 	return ret;
 }
 
-static int stage2_unmap_walker(const struct kvm_pgtable_visit_ctx *ctx,
-			       enum kvm_pgtable_walk_flags visit)
+static int stage2_unmap_one(const struct kvm_pgtable_visit_ctx *ctx,
+			    enum kvm_pgtable_walk_flags visit, bool invalidated)
 {
 	struct kvm_pgtable *pgt = ctx->arg;
 	struct kvm_s2_mmu *mmu = pgt->mmu;
@@ -1138,16 +1295,32 @@ static int stage2_unmap_walker(const struct kvm_pgtable_visit_ctx *ctx,
 	 * block entry and rely on the remaining portions being faulted
 	 * back lazily.
 	 */
-	stage2_unmap_put_pte(ctx, mmu, mm_ops);
+	if (invalidated)
+		mm_ops->put_page(ctx->ptep);
+	else
+		stage2_unmap_put_pte(ctx, mmu, mm_ops);
 
-	if (need_flush && mm_ops->dcache_clean_inval_poc)
+	if (is_pvm_mode() && !childp)
+		kvm_pvm_rmap_unmap(mmu, ctx->addr, kvm_granule_size(ctx->level));
+	if (is_pvm_mode()) {
+		if (!childp)
+			pvm_clean_dcache(ctx->old, mm_ops,
+					 kvm_granule_size(ctx->level));
+	} else if (need_flush && mm_ops->dcache_clean_inval_poc) {
 		mm_ops->dcache_clean_inval_poc(kvm_pte_follow(ctx->old, mm_ops),
 					       kvm_granule_size(ctx->level));
+	}
 
 	if (childp)
 		mm_ops->put_page(childp);
 
 	return 0;
+}
+
+static int stage2_unmap_walker(const struct kvm_pgtable_visit_ctx *ctx,
+			       enum kvm_pgtable_walk_flags visit)
+{
+	return stage2_unmap_one(ctx, visit, false);
 }
 
 int kvm_pgtable_stage2_unmap(struct kvm_pgtable *pgt, u64 addr, u64 size)
@@ -1167,7 +1340,155 @@ int kvm_pgtable_stage2_unmap(struct kvm_pgtable *pgt, u64 addr, u64 size)
 	return ret;
 }
 
+struct pvm_unmap_pages_data {
+	struct kvm_pgtable *pgt;
+	struct kvm_pgtable_visit_ctx *scratch;
+	unsigned int nr;
+};
+
+static int pvm_unmap_pages_leaf(const struct kvm_pgtable_visit_ctx *ctx,
+				enum kvm_pgtable_walk_flags visit)
+{
+	struct pvm_unmap_pages_data *data = ctx->arg;
+	struct kvm_pgtable_visit_ctx *saved;
+
+	if (!kvm_pte_valid(ctx->old))
+		return 0;
+	if (ctx->level != KVM_PGTABLE_MAX_LEVELS - 1)
+		return -EINVAL;
+	saved = &data->scratch[data->nr++];
+	*saved = *ctx;
+	saved->arg = data->pgt;
+	/* Retain page-table references until invalidation completes. */
+	kvm_clear_pte(ctx->ptep);
+	return 0;
+}
+
+int kvm_pvm_unmap_shadow_pages(struct kvm_pvm_unmap_page *pages,
+			       unsigned int nr,
+			       struct kvm_pgtable_visit_ctx *scratch)
+{
+	struct pvm_unmap_pages_data data = { .scratch = scratch };
+	struct kvm_pgtable_walker walker = {
+		.cb = pvm_unmap_pages_leaf,
+		.arg = &data,
+		.flags = KVM_PGTABLE_WALK_LEAF,
+	};
+	struct kvm_arch *arch;
+	unsigned int i;
+	int ret = 0;
+
+	if (!is_pvm_mode() || PAGE_SHIFT != 12 || !pages || !scratch ||
+	    !nr || nr > KVM_PVM_UNMAP_BATCH_SIZE || !pages[0].pgt)
+		return -EINVAL;
+	arch = pages[0].pgt->mmu->arch;
+	for (i = 0; i < nr; i++) {
+		if (!pages[i].pgt || !IS_ALIGNED(pages[i].addr, PAGE_SIZE) ||
+		    pages[i].pgt->mmu->arch != arch)
+			return -EINVAL;
+	}
+	if (nr == 1)
+		return kvm_pgtable_stage2_unmap(pages[0].pgt, pages[0].addr, PAGE_SIZE);
+	for (i = 0; i < nr; i++) {
+		data.pgt = pages[i].pgt;
+		ret = kvm_pgtable_walk(data.pgt, pages[i].addr, PAGE_SIZE, &walker);
+		if (ret)
+			break;
+	}
+	if (data.nr) {
+		kvm_pvm_flush_shadow_tlb_batch(pages, nr);
+		for (i = 0; i < data.nr; i++)
+			stage2_unmap_one(&scratch[i], KVM_PGTABLE_WALK_LEAF, true);
+	}
+	/* Reclaim empty tables only after all queued leaf references are dropped. */
+	for (i = 0; i < nr; i++) {
+		int err = kvm_pgtable_stage2_unmap(pages[i].pgt, pages[i].addr,
+						 PAGE_SIZE);
+
+		if (!ret)
+			ret = err;
+	}
+	return ret;
+}
+
+struct stage2_unmap_selected_data {
+	struct kvm_pgtable *pgt;
+	kvm_pte_t keep_mask;
+	struct kvm_pgtable_visit_ctx *batch;
+	unsigned int nr;
+};
+
+static void stage2_unmap_drain(struct stage2_unmap_selected_data *data)
+{
+	unsigned int i;
+
+	if (!data->nr)
+		return;
+
+	/* Complete invalidation before cleaning memory or dropping references. */
+	kvm_pvm_flush_shadow_tlb_entries(data->pgt->mmu, data->batch, data->nr);
+	for (i = 0; i < data->nr; i++)
+		stage2_unmap_one(&data->batch[i], KVM_PGTABLE_WALK_LEAF, true);
+	data->nr = 0;
+}
+
+static int stage2_unmap_selected_walker(const struct kvm_pgtable_visit_ctx *ctx,
+					enum kvm_pgtable_walk_flags visit)
+{
+	struct stage2_unmap_selected_data *data = ctx->arg;
+	struct kvm_pgtable_visit_ctx unmap_ctx = *ctx;
+
+	if (kvm_pte_valid(ctx->old) &&
+	    ctx->level == KVM_PGTABLE_MAX_LEVELS - 1 &&
+	    (ctx->old & data->keep_mask))
+		return 0;
+
+	/* Preserve the ordinary walker and its rmap/borrowed-parent hooks. */
+	unmap_ctx.arg = data->pgt;
+	if (data->batch) {
+		if (kvm_pte_valid(ctx->old) &&
+		    ctx->level == KVM_PGTABLE_MAX_LEVELS - 1) {
+			data->batch[data->nr++] = unmap_ctx;
+			kvm_clear_pte(ctx->ptep);
+			if (data->nr == KVM_PVM_UNMAP_BATCH_SIZE)
+				stage2_unmap_drain(data);
+			return 0;
+		}
+
+		/* Drop leaf references before checking or freeing a child table. */
+		stage2_unmap_drain(data);
+	}
+	return stage2_unmap_walker(&unmap_ctx, visit);
+}
+
+int kvm_pvm_unmap_shadow_selected(struct kvm_pgtable *pgt, u64 addr,
+				  u64 size, kvm_pte_t keep_mask,
+				  struct kvm_pgtable_visit_ctx *batch)
+{
+	struct stage2_unmap_selected_data data = {
+		.pgt = pgt,
+		.keep_mask = keep_mask,
+		.batch = batch,
+	};
+	struct kvm_pgtable_walker walker = {
+		.cb = stage2_unmap_selected_walker,
+		.arg = &data,
+		.flags = KVM_PGTABLE_WALK_LEAF | KVM_PGTABLE_WALK_TABLE_POST,
+	};
+	int ret;
+
+	if (!is_pvm_mode() || PAGE_SHIFT != 12 ||
+	    (keep_mask & ~KVM_PGTABLE_PROT_PVM_GLOBAL_MASK))
+		return -EINVAL;
+
+	ret = kvm_pgtable_walk(pgt, addr, size, &walker);
+	stage2_unmap_drain(&data);
+
+	return ret;
+}
+
 struct stage2_attr_data {
+	struct kvm_s2_mmu		*mmu;
 	kvm_pte_t			attr_set;
 	kvm_pte_t			attr_clr;
 	kvm_pte_t			pte;
@@ -1188,6 +1509,10 @@ static int stage2_attr_walker(const struct kvm_pgtable_visit_ctx *ctx,
 	data->pte = pte;
 	pte &= ~data->attr_clr;
 	pte |= data->attr_set;
+
+	if (is_pvm_mode() &&
+	    (data->attr_clr & KVM_PGTABLE_PROT_PVM_GLOBAL_MASK))
+		kvm_pvm_note_shadow_leaf(data->mmu, pte);
 
 	/*
 	 * We may race with the CPU trying to set the access flag here,
@@ -1219,6 +1544,7 @@ static int stage2_update_leaf_attrs(struct kvm_pgtable *pgt, u64 addr,
 	int ret;
 	kvm_pte_t attr_mask = KVM_PTE_LEAF_ATTR_LO | KVM_PTE_LEAF_ATTR_HI;
 	struct stage2_attr_data data = {
+		.mmu		= pgt->mmu,
 		.attr_set	= attr_set & attr_mask,
 		.attr_clr	= attr_clr & attr_mask,
 	};
@@ -1242,6 +1568,11 @@ static int stage2_update_leaf_attrs(struct kvm_pgtable *pgt, u64 addr,
 
 int kvm_pgtable_stage2_wrprotect(struct kvm_pgtable *pgt, u64 addr, u64 size)
 {
+	if (is_pvm_mode())
+		return stage2_update_leaf_attrs(pgt, addr, size,
+					       KVM_PTE_LEAF_ATTR_LO_S1_AP2, 0,
+					       NULL, NULL, 0);
+
 	return stage2_update_leaf_attrs(pgt, addr, size, 0,
 					KVM_PTE_LEAF_ATTR_LO_S2_S2AP_W,
 					NULL, NULL, 0);
@@ -1272,6 +1603,9 @@ static int stage2_age_walker(const struct kvm_pgtable_visit_ctx *ctx,
 {
 	kvm_pte_t new = ctx->old & ~KVM_PTE_LEAF_ATTR_LO_S2_AF;
 	struct stage2_age_data *data = ctx->arg;
+
+	/* PVM ages stage-1 format shadow leaves with this walker. */
+	BUILD_BUG_ON(KVM_PTE_LEAF_ATTR_LO_S2_AF != PTE_AF);
 
 	if (!kvm_pte_valid(ctx->old) || new == ctx->old)
 		return 0;
@@ -1319,28 +1653,49 @@ int kvm_pgtable_stage2_relax_perms(struct kvm_pgtable *pgt, u64 addr,
 	u32 level;
 	kvm_pte_t set = 0, clr = 0;
 
-	if (prot & KVM_PTE_LEAF_ATTR_HI_SW)
+	if (prot & KVM_PTE_LEAF_ATTR_HI_SW &
+	    ~(is_pvm_mode() ? KVM_PGTABLE_PROT_PVM_GLOBAL_MASK : 0))
 		return -EINVAL;
 
-	if (prot & KVM_PGTABLE_PROT_R)
-		set |= KVM_PTE_LEAF_ATTR_LO_S2_S2AP_R;
+	if (is_pvm_mode()) {
+		kvm_pte_t attr;
 
-	if (prot & KVM_PGTABLE_PROT_W)
-		set |= KVM_PTE_LEAF_ATTR_LO_S2_S2AP_W;
-
+		ret = pvm_s1_set_prot_attr(prot, &attr);
+		if (ret)
+			return ret;
+		/*
+		 * Relax within the current shadow context; guest permission
+		 * revocation requires invalidation. AP=2 retains XOM until a
+		 * data grant sets AP[2:1] to RO (3) or RW (1). Do not set AP2
+		 * for a read grant: that would revoke an existing write grant.
+		 */
+		if (prot & KVM_PGTABLE_PROT_R)
+			set |= FIELD_PREP(KVM_PTE_LEAF_ATTR_LO_S1_AP, 1);
+		if (prot & KVM_PGTABLE_PROT_W)
+			clr |= KVM_PTE_LEAF_ATTR_LO_S1_AP2;
+		clr |= ~attr & (KVM_PTE_LEAF_ATTR_HI_S1_UXN |
+				KVM_PTE_LEAF_ATTR_HI_S1_PXN);
+		/* Intersect provenance; never promote an existing unknown leaf. */
+		clr |= KVM_PGTABLE_PROT_PVM_GLOBAL_MASK & ~prot;
+	} else {
+		if (prot & KVM_PGTABLE_PROT_R)
+			set |= KVM_PTE_LEAF_ATTR_LO_S2_S2AP_R;
+		if (prot & KVM_PGTABLE_PROT_W)
+			set |= KVM_PTE_LEAF_ATTR_LO_S2_S2AP_W;
 #ifdef CONFIG_ARM64_HDBSS
-	if (prot & KVM_PGTABLE_PROT_DBM)
-		set |= KVM_PTE_LEAF_ATTR_HI_S2_DBM;
+		if (prot & KVM_PGTABLE_PROT_DBM)
+			set |= KVM_PTE_LEAF_ATTR_HI_S2_DBM;
 #endif
-
-	if (prot & KVM_PGTABLE_PROT_X)
-		clr |= KVM_PTE_LEAF_ATTR_HI_S2_XN;
+		if (prot & KVM_PGTABLE_PROT_X)
+			clr |= KVM_PTE_LEAF_ATTR_HI_S2_XN;
+	}
 
 	ret = stage2_update_leaf_attrs(pgt, addr, 1, set, clr, NULL, &level,
 				       KVM_PGTABLE_WALK_HANDLE_FAULT |
 				       KVM_PGTABLE_WALK_SHARED);
 	if (!ret || ret == -EAGAIN)
-		kvm_call_hyp(__kvm_tlb_flush_vmid_ipa_nsh, pgt->mmu, addr, level);
+		kvm_call_hyp(__kvm_tlb_flush_vmid_ipa_nsh, pgt->mmu, addr,
+				(ret == -EAGAIN) ? 0 : level);
 	return ret;
 }
 
@@ -1350,12 +1705,16 @@ static int stage2_flush_walker(const struct kvm_pgtable_visit_ctx *ctx,
 	struct kvm_pgtable *pgt = ctx->arg;
 	struct kvm_pgtable_mm_ops *mm_ops = pgt->mm_ops;
 
-	if (!kvm_pte_valid(ctx->old) || !stage2_pte_cacheable(pgt, ctx->old))
-		return 0;
+	if (is_pvm_mode()) {
+		pvm_clean_dcache(ctx->old, mm_ops, kvm_granule_size(ctx->level));
+	} else {
+		if (!kvm_pte_valid(ctx->old) || !stage2_pte_cacheable(pgt, ctx->old))
+			return 0;
 
-	if (mm_ops->dcache_clean_inval_poc)
-		mm_ops->dcache_clean_inval_poc(kvm_pte_follow(ctx->old, mm_ops),
-					       kvm_granule_size(ctx->level));
+		if (mm_ops->dcache_clean_inval_poc)
+			mm_ops->dcache_clean_inval_poc(kvm_pte_follow(ctx->old, mm_ops),
+						       kvm_granule_size(ctx->level));
+	}
 	return 0;
 }
 
@@ -1367,7 +1726,8 @@ int kvm_pgtable_stage2_flush(struct kvm_pgtable *pgt, u64 addr, u64 size)
 		.arg	= pgt,
 	};
 
-	if (kvm_ncsnp_support || stage2_has_fwb(pgt))
+	if (!is_pvm_mode() &&
+	    (kvm_ncsnp_support || stage2_has_fwb(pgt)))
 		return 0;
 
 	return kvm_pgtable_walk(pgt, addr, size, &walker);
@@ -1538,6 +1898,11 @@ int __kvm_pgtable_stage2_init(struct kvm_pgtable *pgt, struct kvm_s2_mmu *mmu,
 	u32 ia_bits = VTCR_EL2_IPA(vtcr);
 	u32 sl0 = FIELD_GET(VTCR_EL2_SL0_MASK, vtcr);
 	u32 start_level = VTCR_EL2_TGRAN_SL0_BASE - sl0;
+
+	if (is_pvm_mode()) {
+		ia_bits = PVM_SHADOW_S1_VA_BITS;
+		start_level = 0;
+	}
 
 	pgd_sz = kvm_pgd_pages(ia_bits, start_level) * PAGE_SIZE;
 	pgt->pgd = (kvm_pteref_t)mm_ops->zalloc_pages_exact(pgd_sz);

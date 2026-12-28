@@ -102,6 +102,7 @@
 #include <linux/resctrl.h>
 #include <linux/cn_proc.h>
 #include <linux/ksm.h>
+#include <linux/pbha.h>
 #include <trace/events/oom.h>
 #include "internal.h"
 #include "fd.h"
@@ -1932,8 +1933,6 @@ void proc_pid_evict_inode(struct proc_inode *ei)
 		hlist_del_init_rcu(&ei->sibling_inodes);
 		spin_unlock(&pid->lock);
 	}
-
-	put_pid(pid);
 }
 
 struct inode *proc_pid_make_inode(struct super_block *sb,
@@ -2533,6 +2532,7 @@ static int show_timer(struct seq_file *m, void *v)
 	struct k_itimer *timer;
 	struct timers_private *tp = m->private;
 	int notify;
+	pid_t nr = 0;
 	static const char * const nstr[] = {
 		[SIGEV_SIGNAL] = "signal",
 		[SIGEV_NONE] = "none",
@@ -2542,6 +2542,12 @@ static int show_timer(struct seq_file *m, void *v)
 	timer = list_entry((struct list_head *)v, struct k_itimer, list);
 	notify = timer->it_sigev_notify;
 
+	if (timer->it_pid && pid_has_task(timer->it_pid,
+			(notify & SIGEV_THREAD_ID) ? PIDTYPE_PID : PIDTYPE_TGID))
+		nr = pid_nr_ns(timer->it_pid, tp->ns);
+	else
+		notify = SIGEV_NONE;
+
 	seq_printf(m, "ID: %d\n", timer->it_id);
 	seq_printf(m, "signal: %d/%px\n",
 		   timer->sigq->info.si_signo,
@@ -2549,7 +2555,7 @@ static int show_timer(struct seq_file *m, void *v)
 	seq_printf(m, "notify: %s/%s.%d\n",
 		   nstr[notify & ~SIGEV_THREAD_ID],
 		   (notify & SIGEV_THREAD_ID) ? "tid" : "pid",
-		   pid_nr_ns(timer->it_pid, tp->ns));
+		   nr);
 	seq_printf(m, "ClockID: %d\n", timer->it_clock);
 
 	return 0;
@@ -2703,6 +2709,9 @@ static struct dentry *proc_pident_instantiate(struct dentry *dentry,
 
 static bool proc_hide_pidents(const struct pid_entry *p)
 {
+	if (pbha_bit0_hide_file(p->name))
+		return true;
+
 	if (mem_reliable_hide_file(p->name))
 		return true;
 
@@ -3596,6 +3605,9 @@ static const struct pid_entry tgid_base_stuff[] = {
 #ifdef CONFIG_MEMORY_RELIABLE
 	REG("reliable", S_IRUGO|S_IWUSR, proc_reliable_operations),
 #endif
+#ifdef CONFIG_ARM64_PBHA
+	REG("pbha_bit0", 0644, proc_pbha_bit0_ops),
+#endif
 #ifdef CONFIG_AUDIT
 	REG("loginuid",   S_IWUSR|S_IRUGO, proc_loginuid_operations),
 	REG("sessionid",  S_IRUGO, proc_sessionid_operations),
@@ -4018,6 +4030,9 @@ static const struct pid_entry tid_base_stuff[] = {
 	REG("oom_score_adj", S_IRUGO|S_IWUSR, proc_oom_score_adj_operations),
 #ifdef CONFIG_MEMORY_RELIABLE
 	REG("reliable", S_IRUGO|S_IWUSR, proc_reliable_operations),
+#endif
+#ifdef CONFIG_ARM64_PBHA
+	REG("pbha_bit0", 0644, proc_pbha_bit0_ops),
 #endif
 #ifdef CONFIG_AUDIT
 	REG("loginuid",  S_IWUSR|S_IRUGO, proc_loginuid_operations),

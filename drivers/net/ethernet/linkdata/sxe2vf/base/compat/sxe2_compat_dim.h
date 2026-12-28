@@ -4,7 +4,7 @@
  *
  * @file: sxe2_compat_dim.h
  * @author: Linkdata
- * @date: 2025.02.16
+ * @date: 2026.11.02
  * @brief:
  * @note:
  */
@@ -118,7 +118,7 @@ dim_update_sample(u16 event_ctr, u64 packets, u64 bytes, struct dim_sample *s)
 	s->event_ctr = event_ctr;
 }
 
-void net_dim(struct dim *dim, const struct dim_sample end_sample);
+void net_dim(struct dim *dim, const struct dim_sample *end_sample);
 #endif
 #endif
 

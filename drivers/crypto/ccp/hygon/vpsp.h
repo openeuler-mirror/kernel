@@ -176,7 +176,7 @@ int vpsp_try_do_cmd(int cmd, phys_addr_t phy_addr,
 		struct vpsp_cmd_ctx *cmd_ctx, struct vpsp_ret *psp_ret);
 void vpsp_cmd_ctx_obj_get(struct vpsp_cmd_ctx *cmd_ctx);
 
-void vpsp_cmd_ctx_obj_put(struct vpsp_cmd_ctx *cmd_ctx, bool force);
+void vpsp_cmd_ctx_obj_put(struct vpsp_cmd_ctx *cmd_ctx);
 int vpsp_get_dev_ctx(struct vpsp_dev_ctx **ctx, pid_t pid);
 int vpsp_get_default_vid_permission(void);
 int do_vpsp_op_ioctl(struct vpsp_dev_ctrl *ctrl);

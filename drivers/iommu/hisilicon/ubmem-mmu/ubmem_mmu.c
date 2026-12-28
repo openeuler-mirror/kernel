@@ -923,6 +923,7 @@ static int ubmem_mmu_init(struct platform_device *pdev,
 	struct resource *res;
 	int ret;
 
+	spin_lock_init(&mmu->pte_lock);
 	mmu->base = devm_ioremap(&pdev->dev, info->reg_base, info->reg_size);
 	if (!mmu->base)
 		return -ENOMEM;
@@ -1039,6 +1040,7 @@ static void ubmem_mmu_device_remove(struct ummu_device *ummu)
 	if (!mmu->ate_bitmap)
 		return;
 
+	list_del_init(&mmu->list);
 	ummu_core_device_unregister(&mmu->ummu_core);
 	ummu_core_device_deinit(&mmu->ummu_core);
 	iommu_device_sysfs_remove(&mmu->ummu_core.iommu);

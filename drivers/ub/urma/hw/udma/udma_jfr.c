@@ -1214,6 +1214,7 @@ static struct udma_jfr_opt_info opt_k_jfr_table[] = {
 static int udma_k_get_jfr_param(struct udma_dev *dev, struct ubcore_jfr *ubcore_jfr,
 				uint64_t opt, void *buf)
 {
+	struct udma_jfr_ctx *full_ctx = (struct udma_jfr_ctx *)buf;
 	struct udma_jfr *udma_jfr = to_udma_jfr(ubcore_jfr);
 	struct udma_jfr_ctx jfr_ctx = {};
 	int ret;
@@ -1279,13 +1280,23 @@ static int udma_k_get_jfr_param(struct udma_dev *dev, struct ubcore_jfr *ubcore_
 		*(uint16_t *)buf = jfr_ctx.ci;
 		break;
 	case UBCORE_JFR_FULL_CTX:
-		ret = udma_query_jfr_ctx(dev, (struct udma_jfr_ctx *)buf, udma_jfr->rq.id);
+		ret = udma_query_jfr_ctx(dev, full_ctx, udma_jfr->rq.id);
 		if (ret) {
 			udma_err_rl(dev->dev,
 				"failed to query JFR context, id = %u, ret = %d.\n",
 				udma_jfr->rq.id, ret);
 			return ret;
 		}
+		full_ctx->rqe_base_addr_l = 0;
+		full_ctx->rqe_base_addr_h = 0;
+		full_ctx->token_value = 0;
+		full_ctx->user_data_l = 0;
+		full_ctx->user_data_h = 0;
+		full_ctx->idx_que_addr_l = 0;
+		full_ctx->idx_que_addr_h = 0;
+		full_ctx->record_db_addr_l = 0;
+		full_ctx->record_db_addr_m = 0;
+		full_ctx->record_db_addr_h = 0;
 		break;
 	default:
 		dev_err(dev->dev, "invalid parameter, option=%llu.\n", opt);
@@ -1452,7 +1463,7 @@ int udma_set_jfr_opt(struct ubcore_jfr *jfr, uint64_t opt, void *buf, uint32_t l
 
 	ret = udma_k_set_jfr_param(udma_dev, jfr, opt, buf);
 	if (ret)
-		udma_err_rl(udma_dev->dev, "failed to get JFR parameter.\n");
+		udma_err_rl(udma_dev->dev, "failed to set JFR parameter.\n");
 
 	return ret;
 }

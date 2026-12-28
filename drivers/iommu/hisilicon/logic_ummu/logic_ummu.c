@@ -69,7 +69,9 @@ struct logic_ummu_identity_device {
 static DEFINE_SPINLOCK(eid_list_lock);
 static LIST_HEAD(cached_eid_list);
 static DEFINE_XARRAY(logic_ummu_ops_info);
+#if IS_ENABLED(CONFIG_UB_UMMU_SVA)
 static DEFINE_XARRAY(mmu_notifier_xa);
+#endif /* CONFIG_UB_UMMU_SVA */
 static u32 global_ummu_cnt;
 static struct logic_ummu_device logic_ummu;
 static struct platform_device *logic_ummu_dev;
@@ -103,6 +105,44 @@ struct iommu_domain *iommu_to_agent_domain(struct iommu_domain *dom)
 	agent_domain = base_to_logic_domain(base_domain)->agent_domain;
 	return &agent_domain->domain;
 }
+
+#ifdef CONFIG_HISI_CCA_UB
+/*
+ * A Realm domain maps and unmaps only through its agent UMMU instance: the
+ * agent is the software root whose pgtable vttbr is registered with the RMM
+ * (rme_add_dev_entry), so only its vttbr can be resolved for Realm MSI /
+ * MMIO mapping.  Non-Realm domains must still program every physical
+ * instance, so they must NOT use this helper.  The check is read-only and
+ * reuses the same predicate the rest of the driver keys Realm behaviour on.
+ */
+bool logic_ummu_domain_is_realm(struct iommu_domain *domain)
+{
+	struct logic_ummu_domain *logic_domain = iommu_to_logic_domain(domain);
+	struct ummu_domain *u_domain;
+
+	if (!logic_domain->agent_domain)
+		return false;
+
+	u_domain = to_ummu_domain(&logic_domain->agent_domain->domain);
+	return ummu_domain_is_realm(u_domain);
+}
+
+/*
+ * True only for the agent UMMU instance of the logic domain.  Used to make
+ * sure Realm state (the MSI vttbr entry) is recorded exactly once, for the
+ * instance whose mapping vttbr the RMM resolves.
+ */
+bool ummu_domain_is_agent_instance(struct iommu_domain *dom)
+{
+	struct ummu_base_domain *base_domain;
+
+	if (!logic_ummu.agent_device)
+		return false;
+
+	base_domain = container_of(dom, struct ummu_base_domain, domain);
+	return base_domain->core_dev == &logic_ummu.agent_device->core_dev;
+}
+#endif
 
 static inline const struct iommu_ops *get_agent_iommu_ops(void)
 {
@@ -410,7 +450,7 @@ static void logic_ummu_remove_dev_pasid(struct device *dev, ioasid_t pasid,
 	iommu_flush_iotlb_all(domain);
 	logic_domain_sva_free_tid(logic_domain->base_domain.tid);
 }
-#endif
+#endif /* CONFIG_UB_UMMU_SVA */
 
 static int logic_ummu_map_pages(struct iommu_domain *domain, unsigned long iova,
 				phys_addr_t paddr, size_t pgsize,
@@ -424,6 +464,18 @@ static int logic_ummu_map_pages(struct iommu_domain *domain, unsigned long iova,
 	int ret;
 
 	ops = logic_domain->agent_domain->domain.ops;
+
+#ifdef CONFIG_HISI_CCA_UB
+	/*
+	 * Realm devices are mapped through the agent instance only; mapping the
+	 * other physical instances would use a vttbr that the RMM cannot resolve
+	 * (Realm MSI/MMIO lookups are keyed by the agent's vttbr).  Keep the
+	 * all-instance walk unchanged for every non-Realm domain.
+	 */
+	if (logic_ummu_domain_is_realm(domain))
+		return ops->map_pages(&logic_domain->agent_domain->domain, iova,
+				      paddr, pgsize, pgcount, prot, gfp, mapped);
+#endif
 
 	list_for_each_entry(base_domain, &logic_domain->base_domain.list, list) {
 		instance_mapped = 0;
@@ -453,6 +505,13 @@ static size_t logic_ummu_unmap_pages(struct iommu_domain *domain,
 	size_t instance_size = 0;
 
 	ops = logic_domain->agent_domain->domain.ops;
+
+#ifdef CONFIG_HISI_CCA_UB
+	/* Mirror logic_ummu_map_pages(): Realm unmaps only via the agent. */
+	if (logic_ummu_domain_is_realm(domain))
+		return ops->unmap_pages(&logic_domain->agent_domain->domain, iova,
+					pgsize, pgcount, gather);
+#endif
 
 	list_for_each_entry(base_domain, &logic_domain->base_domain.list, list)
 		instance_size = ops->unmap_pages(&base_domain->domain, iova,
@@ -513,6 +572,47 @@ static phys_addr_t logic_ummu_iova_to_phys(struct iommu_domain *domain, dma_addr
 	return ops->iova_to_phys(&agent_domain->domain, iova);
 }
 
+#ifdef CONFIG_HISI_CCA_UB
+static int logic_ummu_enable_rme(struct iommu_domain *domain)
+{
+	struct logic_ummu_domain *logic_domain = iommu_to_logic_domain(domain);
+	struct ummu_base_domain *agent_domain, *base_domain;
+	const struct iommu_domain_ops *ops;
+	int ret;
+
+	agent_domain = logic_domain->agent_domain;
+	if (!agent_domain) {
+		pr_err("failed to find ummu agent domain.\n");
+		return -ENODEV;
+	}
+	ops = agent_domain->domain.ops;
+	if (!ops || !ops->enable_rme) {
+		pr_err("unsupported ops.\n");
+		return -EOPNOTSUPP;
+	}
+
+	if (list_empty(&logic_domain->base_domain.list))
+		return -ENODEV;
+	/* Validate every physical member before changing any Realm state. */
+	list_for_each_entry(base_domain, &logic_domain->base_domain.list, list) {
+		const struct iommu_domain_ops *member_ops = base_domain->domain.ops;
+
+		if (!member_ops || !member_ops->enable_rme)
+			return -EOPNOTSUPP;
+		ret = ummu_realm_validate_domain(&base_domain->domain);
+		if (ret)
+			return ret;
+	}
+
+	list_for_each_entry(base_domain, &logic_domain->base_domain.list, list) {
+		ret = base_domain->domain.ops->enable_rme(&base_domain->domain);
+		if (ret)
+			return ret;
+	}
+	return 0;
+}
+#endif
+
 static bool logic_ummu_enforce_cache_coherency(struct iommu_domain *domain)
 {
 	struct ummu_base_domain *agent_domain;
@@ -569,6 +669,7 @@ static void logic_nested_domain_free(struct logic_ummu_domain *logic_domain,
 	}
 }
 
+#if IS_ENABLED(CONFIG_UB_UMMU_SVA)
 static void logic_ummu_mmu_notifier_list_del(struct logic_ummu_domain *logic_domain)
 {
 	struct iommu_domain *domain = &logic_domain->base_domain.domain;
@@ -585,6 +686,7 @@ static void logic_ummu_mmu_notifier_list_del(struct logic_ummu_domain *logic_dom
 		up_write(&logic_mn->rwsem);
 	}
 }
+#endif /* CONFIG_UB_UMMU_SVA */
 
 static void logic_ummu_free(struct iommu_domain *domain)
 {
@@ -600,8 +702,10 @@ static void logic_ummu_free(struct iommu_domain *domain)
 		return;
 	}
 
+#if IS_ENABLED(CONFIG_UB_UMMU_SVA)
 	if ((domain->type == IOMMU_DOMAIN_SVA) && !iommu_is_ksva_domain(domain))
 		logic_ummu_mmu_notifier_list_del(logic_domain);
+#endif /* CONFIG_UB_UMMU_SVA */
 
 	ops = agent_domain->domain.ops;
 	if (!ops || !ops->free) {
@@ -909,6 +1013,25 @@ static int logic_domain_set_ops(struct logic_ummu_domain *logic_domain)
 	return ret;
 }
 
+static void logic_ummu_sync_iommu_domain(struct iommu_domain *domain)
+{
+	const struct ummu_device_helper *helper = get_agent_helper();
+	struct ummu_base_domain *base_domain;
+	struct logic_ummu_domain *logic_domain;
+
+	if (!domain)
+		return;
+
+	logic_domain = iommu_to_logic_domain(domain);
+	if (!logic_domain)
+		return;
+
+	if (helper && helper->sync_iommu_domain)
+		list_for_each_entry(base_domain, &logic_domain->base_domain.list, list)
+			helper->sync_iommu_domain(base_domain, domain);
+}
+
+#if IS_ENABLED(CONFIG_UB_UMMU_SVA)
 static void logic_ummu_mm_arch_invalidate_secondary_tlbs(struct mmu_notifier *mn,
 						struct mm_struct *mm,
 						unsigned long start,
@@ -989,24 +1112,6 @@ mn_error:
 	return ret;
 }
 
-static void logic_ummu_sync_iommu_domain(struct iommu_domain *domain)
-{
-	const struct ummu_device_helper *helper = get_agent_helper();
-	struct ummu_base_domain *base_domain;
-	struct logic_ummu_domain *logic_domain;
-
-	if (!domain)
-		return;
-
-	logic_domain = iommu_to_logic_domain(domain);
-	if (!logic_domain)
-		return;
-
-	if (helper && helper->sync_iommu_domain)
-		list_for_each_entry(base_domain, &logic_domain->base_domain.list, list)
-			helper->sync_iommu_domain(base_domain, domain);
-}
-
 static struct iommu_domain *logic_ummu_domain_alloc_sva(struct device *dev,
 							struct mm_struct *mm)
 {
@@ -1070,6 +1175,7 @@ error_handle:
 	kfree(logic_domain);
 	return ERR_PTR(ret);
 }
+#endif /* CONFIG_UB_UMMU_SVA */
 
 static struct iommu_domain *logic_ummu_domain_alloc(unsigned int domain_type)
 {
@@ -1849,7 +1955,9 @@ static void gen_iommu_ops(const struct iommu_ops *src, struct iommu_ops *dst)
 	__GEN_OPS(hw_info, src, dst);
 	__GEN_OPS(domain_alloc, src, dst);
 	__GEN_OPS(domain_alloc_user_v2, src, dst);
+#if IS_ENABLED(CONFIG_UB_UMMU_SVA)
 	__GEN_OPS(domain_alloc_sva, src, dst);
+#endif /* CONFIG_UB_UMMU_SVA */
 	__GEN_OPS(probe_device, src, dst);
 	__GEN_OPS(release_device, src, dst);
 	__GEN_OPS(probe_finalize, src, dst);
@@ -1880,6 +1988,9 @@ static void gen_iommu_domain_ops(const struct iommu_domain_ops *src, struct iomm
 	__GEN_OPS(flush_iotlb_all, src, dst);
 	__GEN_OPS(iotlb_sync, src, dst);
 	__GEN_OPS(iova_to_phys, src, dst);
+#ifdef CONFIG_HISI_CCA_UB
+	__GEN_OPS(enable_rme, src, dst);
+#endif
 	__GEN_OPS(enforce_cache_coherency, src, dst);
 	__GEN_OPS(free, src, dst);
 	__GEN_OPS(get_msi_mapping_domain, src, dst);
@@ -2073,6 +2184,8 @@ static const char *get_domain_type_str(u32 domain_type)
 	switch (domain_type) {
 	case IOMMU_DOMAIN_DMA:
 		return "IOMMU_DOMAIN_DMA";
+	case IOMMU_DOMAIN_DMA_FQ:
+		return "IOMMU_DOMAIN_DMA_FQ";
 	case IOMMU_DOMAIN_IDENTITY:
 		return "IOMMU_DOMAIN_IDENTITY";
 	case IOMMU_DOMAIN_SVA:
@@ -2117,7 +2230,7 @@ static struct attribute_group logic_ummu_group = {
 	.attrs = logic_ummu_attrs,
 };
 
-const struct attribute_group *logic_ummu_groups[] = {
+static const struct attribute_group *logic_ummu_groups[] = {
 	&logic_ummu_group,
 	NULL,
 };

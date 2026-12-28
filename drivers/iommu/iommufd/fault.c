@@ -44,12 +44,15 @@ static int iommufd_fault_iopf_enable(struct iommufd_device *idev)
 
 	ret = iommu_dev_enable_feature(dev, IOMMU_DEV_FEAT_IOPF);
 	if (ret)
-		--idev->iopf_enabled;
+		goto out_undo;
 
-	ret = iommu_dev_enable_feature(idev->dev, IOMMU_DEV_FEAT_SVA);
+	ret = iommu_dev_enable_feature(dev, IOMMU_DEV_FEAT_SVA);
 	if (ret)
-		return ret;
+		iommu_dev_disable_feature(dev, IOMMU_DEV_FEAT_IOPF);
 
+out_undo:
+	if (ret)
+		--idev->iopf_enabled;
 	mutex_unlock(&idev->iopf_lock);
 
 	return ret;
@@ -364,9 +367,11 @@ static __poll_t iommufd_fault_fops_poll(struct file *filep,
 static int iommufd_fault_fops_release(struct inode *inode, struct file *filep)
 {
 	struct iommufd_fault *fault = filep->private_data;
+	/* fault may be freed once the users reference is dropped. */
+	struct iommufd_ctx *ictx = fault->ictx;
 
 	refcount_dec(&fault->obj.users);
-	iommufd_ctx_put(fault->ictx);
+	iommufd_ctx_put(ictx);
 	return 0;
 }
 

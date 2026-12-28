@@ -68,6 +68,22 @@ enum hisi_ext_cmd {
 	CCADA_DEV_MAP,
 	CCADA_DEV_UNMAP,
 	CCADA_DEV_MMIO_RW,
+
+	/* vSMMU / PSMMU: realm virtual SMMU and physical SMMU driver commands */
+	CCADA_VSMMU_CREATE,
+	CCADA_VSMMU_DESTROY,
+	CCADA_VSMMU_FEATURES,
+	CCADA_PSMMU_ACTIVATE,
+	CCADA_PSMMU_DEACTIVATE,
+	CCADA_PSMMU_READ_EVENT,
+	CCADA_PSMMU_PTE_IOVA_TO_IPA,
+	CCADA_PSMMU_MAP,
+	CCADA_PSMMU_PAGE_TABLE_CREATE,
+	CCADA_PSMMU_PAGE_TABLE_DESTROY,
+	CCADA_PSMMU_STE_WRITE,
+	CCADA_PSMMU_READ_PTE,
+	CCADA_PSMMU_READ_GERROR,
+	CCADA_RTT_ARCH_DEV_MAP,
 #endif
 	CCA_HISI_DELEGATE_RANGE = 0x50,
 	CCA_HISI_UNDELEGATE_RANGE,
@@ -77,6 +93,23 @@ enum hisi_ext_cmd {
 	CCA_HISI_SET_LOG_LEVEL = 0x60,
 	CCA_HISI_SET_LOG_MODE,
 	CCA_HISI_READ_LOG,
+
+#ifdef CONFIG_HISI_CCA_UB
+	CCADA_VUMMU_CREATE		= 0x70,
+	CCADA_VUMMU_DESTROY,
+	CCADA_VUMMU_FEATURES,
+	CCADA_PUMMU_ACTIVATE,
+	CCADA_PUMMU_DEACTIVATE,
+	CCADA_PUMMU_READ_GERROR,
+	CCADA_PUMMU_DRAIN_EVTQ,
+	CCADA_PUMMU_CONFIG_KVTBL,
+	CCADA_PUMMU_GET_REALM_CAPS,
+	CCADA_VUMMU_PTE_IOVA_TO_IPA,
+	CCADA_UB_DEV_DELEGATE,
+	CCADA_UB_DEV_UNDELEGATE,
+	CCADA_UB_DEV_DEV_ATTACH,
+	CCADA_UB_DEV_DEV_DETACH,
+#endif
 };
 #endif
 
@@ -235,14 +268,25 @@ struct rec_enter {
 		};
 		u8 padding2[0x100];
 	};
-	/* 0x400 */
-	u8 padding3[0x3f8];
-	union {
-		struct { /* 0x7f8 */
+	union { /* 0x400 */
+		u64 clidr_el1;
+		u8 padding3[0x100];
+	};
+	u8 padding4[0x2e0];
+	union { /* 0x7e0 */
+		struct {
+			u64 ub_phys_eid_lo;
+			u64 ub_phys_eid_hi;
+			u8 ub_is_realm;
+		};
+		u8 padding5[0x18];
+	};
+	union { /* 0x7f8 */
+		struct {
 			u16 dev_bdf;
 			u16 vfio_dev;
 		};
-		u8 padding4[0x8];
+		u8 padding6[0x8];
 	};
 };
 
@@ -256,6 +300,7 @@ struct rec_enter {
 #ifdef CONFIG_HISI_CCADA_HOST
 #define RMI_EXIT_DEV_VALIDATE		0xB
 #define RMI_EXIT_DEV_START		0xC
+#define RMI_EXIT_UB_DEV_RESOLVE		0xD
 #endif
 
 struct rec_exit {
@@ -309,7 +354,13 @@ struct rec_exit {
 		struct {
 			u8 pmu_ovf_status;
 		};
-		u8 padding7[0xf8];
+		u8 padding7[0xd8];
+	};
+	struct { /* 0x7d8 */
+			u64 ub_entity_eid_lo;
+			u64 ub_entity_eid_hi;
+			u64 ub_bi_eid_lo;
+			u64 ub_bi_eid_hi;
 	};
 	union { /* 0x7f8 */
 		struct {
@@ -322,6 +373,106 @@ struct rec_exit {
 struct rec_run {
 	struct rec_enter enter;
 	struct rec_exit exit;
+};
+
+#define RMI_VSMMU_NUM_IDR	7
+
+struct RmiVsmmuFeatures {
+	u64 aidr;
+	u64 idr[RMI_VSMMU_NUM_IDR];
+};
+
+struct VsmmuCreateParams {
+	u64 flags;
+	u64 reg_base;
+	u64 reg_top;
+};
+
+#define RMI_PSMMU_EVENT_HITS_MAX 64
+
+struct rmi_psmmu_event_hits {
+	u32 count;
+	u32 _reserved;
+	u64 rd_pa[RMI_PSMMU_EVENT_HITS_MAX];
+};
+
+#define RMI_PSMMU_FLAG_MSI BIT(0)
+#define RMI_PSMMU_FLAG_ATS BIT(1)
+#define RMI_PSMMU_FLAG_PRI BIT(2)
+
+struct rmi_psmmu_params {
+	u64 flags;
+	u64 grr_addr;
+	u64 grr_data;
+	u64 eventq_addr;
+	u64 eventq_data;
+	u64 priq_addr;
+	u64 priq_data;
+	u64 strtab_dma;
+	u64 l2_ste_ptr;
+	u64 cdtab_dma;
+	u64 l2_cd_ptr;
+};
+
+struct rmi_vummu_create_params {
+	u64 flags;
+	u64 reg_base;
+	u64 reg_top;
+};
+
+#define RMI_PUMMU_KVTBL_CREATE 0
+#define RMI_PUMMU_KVTBL_DELETE 1
+
+#define RMI_PUMMU_FLAG_MSI BIT(0)
+/* UB attach returns this status with x1 = required table bytes. */
+#define RMI_UB_ATTACH_NEED_TABLE 9
+#define RMI_UB_TECT_L2_BYTES SZ_16K
+
+/**
+ * struct rmi_ub_dev_attach_params - RMI UB device attach arguments and results
+ * @eid: entity EID of the UB device
+ * @rd: PA of the RD the device is attached to
+ * @pummu: PA of the physical UMMU (pUMMU) backing the device
+ * @bi_eid: EID of the UB bus instance the device belongs to
+ * @table_pa: PA of the donated TECT L2 table, or 0 to query the size
+ * @table_bytes: size of the donated table, or 0 to query the size
+ * @required: out, bytes the RMM needs when it returns RMI_UB_ATTACH_NEED_TABLE
+ * @accepted: out, bytes the RMM accepted, including on a later failure
+ */
+struct rmi_ub_dev_attach_params {
+	unsigned long eid;
+	unsigned long rd;
+	unsigned long pummu;
+	unsigned long bi_eid;
+	phys_addr_t table_pa;
+	size_t table_bytes;
+	size_t required;
+	size_t accepted;
+};
+
+struct rmi_pummu_params {
+	u64 flags;
+	u64 gerr_addr;
+	u64 gerr_data;
+	u64 eventq_addr;
+	u64 eventq_data;
+	u64 tect_base;
+	u64 tect_base_cfg;
+	u64 kv_tbl_base;
+	u64 kv_tbl_cfg;
+	u64 cam_tbl_base;
+	u64 cam_tbl_cfg;
+};
+
+#define RMI_PUMMU_REALM_TECT_FMT_LINEAR 0
+#define RMI_PUMMU_REALM_TECT_FMT_2LVL   1
+
+struct rmi_pummu_realm_caps {
+	u32 features;
+	u32 mcmdq_log2size;
+	u32 evtq_log2size;
+	u32 tect_fmt;
+	u32 tect_l1_slots;
 };
 
 #endif /* __ASM_RMI_SMC_H */

@@ -7,6 +7,9 @@
 #define __ASM_RMI_CMDS_H
 
 #include <linux/arm-smccc.h>
+#include <linux/io.h>
+#include <linux/kernel.h>
+#include <linux/mm.h>
 
 #include <asm/rmi_smc.h>
 
@@ -22,6 +25,8 @@ bool folio_isolate_lru(struct folio *folio);
 
 bool rme_isolate_hugetlb(struct folio *folio);
 #endif
+
+#define ALIGN_UP(x, align) (((x) + (align) - 1) & ~((align) - 1))
 
 /**
  * rmi_data_create() - Create a data granule
@@ -165,8 +170,10 @@ static inline int granule_delegate_range(unsigned long phys, size_t size)
 			break;
 	}
 
-	if (ret)
-		granule_undelegate_range(phys, off - GRANULE_DELEGATE_SIZE);
+	if (ret) {
+		if (off >= GRANULE_DELEGATE_SIZE)
+			granule_undelegate_range(phys, off - GRANULE_DELEGATE_SIZE);
+	}
 
 	return ret;
 }
@@ -535,6 +542,63 @@ static inline int rmi_rtt_unmap_unprotected(unsigned long rd,
 }
 
 #ifdef CONFIG_HISI_CCADA_HOST
+static inline int rmi_psmmu_activate(unsigned long psmmu_phys, unsigned long params)
+{
+	struct arm_smccc_1_2_regs regs = {
+		SMC_RMI_HISI_EXT, CCADA_PSMMU_ACTIVATE,
+		psmmu_phys, params,
+	};
+
+	arm_smccc_1_2_smc(&regs, &regs);
+
+	return regs.a0;
+}
+
+static inline int rmi_psmmu_deactivate(unsigned long psmmu_phys)
+{
+	struct arm_smccc_1_2_regs regs = {
+		SMC_RMI_HISI_EXT, CCADA_PSMMU_DEACTIVATE,
+		psmmu_phys,
+	};
+
+	arm_smccc_1_2_smc(&regs, &regs);
+
+	return regs.a0;
+}
+
+static inline int rmi_psmmu_read_event(unsigned long psmmu_phys,
+				       phys_addr_t out_pa,
+				       struct rmi_psmmu_event_hits *out)
+{
+	struct arm_smccc_1_2_regs regs = {
+		SMC_RMI_HISI_EXT, CCADA_PSMMU_READ_EVENT,
+		psmmu_phys, (unsigned long)out_pa,
+	};
+
+	if (out)
+		out->count = 0;
+
+	arm_smccc_1_2_smc(&regs, &regs);
+
+	return regs.a0;
+}
+
+static inline int rmi_psmmu_pte_iova_to_ipa(unsigned long dev_bdf, unsigned long iova,
+					unsigned long *ipa)
+{
+	struct arm_smccc_1_2_regs regs = {
+		SMC_RMI_HISI_EXT, CCADA_PSMMU_PTE_IOVA_TO_IPA,
+		dev_bdf, iova
+	};
+
+	arm_smccc_1_2_smc(&regs, &regs);
+
+	if (regs.a0 == 0)
+		*ipa = regs.a1;
+
+	return regs.a0;
+}
+
 /**
  * rmi_dev_init() - Initialize the dev info
  * @dev_bdf: Bdf of the pci dev
@@ -613,6 +677,27 @@ static inline int rmi_dev_delegate(unsigned long dev_bdf, unsigned long root_bdf
  * Request the rmm to attach the device to realm and config ste for the device.
  *
  * Return: RMI return code
+ */
+/*
+ * vSMMU-model attach: the RMM owns the stream table layout, no lvl_strtab.
+ * Used when the RMM implements the vSMMU/PSMMU model (rmm_supports_vsmmu()).
+ */
+static inline int rmi_dev_attach_vsmmu(unsigned long dev_bdf, unsigned long rd,
+				 unsigned long smmu_addr, unsigned long s2_vmid)
+{
+	struct arm_smccc_1_2_regs regs = {
+		SMC_RMI_HISI_EXT, CCADA_DEV_ATTACH,
+		dev_bdf, rd, smmu_addr, s2_vmid
+	};
+
+	arm_smccc_1_2_smc(&regs, &regs);
+
+	return regs.a0;
+}
+
+/*
+ * Legacy-model attach (pre-vSMMU RMM): takes lvl_strtab so the RMM can
+ * place the STE in the 2-level/linear stream table the host set up.
  */
 static inline int rmi_dev_attach(unsigned long dev_bdf, unsigned long rd,
 				 unsigned long smmu_addr, unsigned long s2_vmid,
@@ -822,7 +907,8 @@ static inline int rmi_smmu_reg_read32(unsigned long ioaddr, unsigned long reg,
 	int ret;
 
 	ret = rmi_smmu_reg_read(ioaddr, reg, SMMU_R_REG_32_BIT, &reg_value);
-	*value = (u32)reg_value;
+	if (!ret)
+		*value = (u32)reg_value;
 
 	return ret;
 }
@@ -1074,6 +1160,46 @@ static inline int rmi_smmu_send_cmdlist(unsigned long ioaddr,
 	return regs.a0;
 }
 
+static inline int rmi_vsmmu_create(unsigned long rd, unsigned long vsmmu_pa,
+				     unsigned long params_pa)
+{
+	struct arm_smccc_1_2_regs regs = {
+		SMC_RMI_HISI_EXT, CCADA_VSMMU_CREATE,
+		rd,
+		vsmmu_pa,
+		params_pa,
+	};
+
+	arm_smccc_1_2_smc(&regs, &regs);
+
+	return regs.a0;
+}
+
+static inline int rmi_vsmmu_destroy(unsigned long rd, unsigned long vsmmu_pa)
+{
+	struct arm_smccc_1_2_regs regs = {
+		SMC_RMI_HISI_EXT, CCADA_VSMMU_DESTROY,
+		rd,
+		vsmmu_pa,
+	};
+
+	arm_smccc_1_2_smc(&regs, &regs);
+
+	return regs.a0;
+}
+
+static inline int rmi_vsmmu_features(unsigned long features_pa)
+{
+	struct arm_smccc_1_2_regs regs = {
+		SMC_RMI_HISI_EXT, CCADA_VSMMU_FEATURES,
+		features_pa,
+	};
+
+	arm_smccc_1_2_smc(&regs, &regs);
+
+	return regs.a0;
+}
+
 /**
  * rmi_smmu_map() - Create non-secure mapping from iova to pa for the realm smmu
  * @pgd: Realm page table dentry
@@ -1088,6 +1214,15 @@ static inline int rmi_smmu_send_cmdlist(unsigned long ioaddr,
  *
  * Return: RMI return code
  */
+/*
+ * Set by the SMMU probe after querying the RMM's vSMMU capability; shared
+ * by all SMMU instances since there is a single RMM per system.
+ */
+void rmm_set_vsmmu_mode(bool mode);
+
+/* True when the RMM implements the vSMMU/PSMMU model. */
+bool rmm_supports_vsmmu(void);
+
 static inline int rmi_smmu_map(unsigned long pgd, unsigned long iova,
 			       unsigned long pa, unsigned long prot,
 			       unsigned long page_attr, unsigned long *map_cnt)
@@ -1185,8 +1320,26 @@ static inline int rmi_smmu_read_pte(unsigned long pgd, unsigned long iova,
 	return regs.a0;
 }
 
+/*
+ * rmi_smmu_ste_write_psmmu() - PSMMU-model STE write (RMM owns the stream
+ * table layout; no lvl_strtab argument).
+ */
+static inline int rmi_smmu_ste_write_psmmu(unsigned long smmu_addr,
+				     unsigned long sid,
+				     unsigned long ste_pa)
+{
+	struct arm_smccc_1_2_regs regs = {
+		SMC_RMI_HISI_EXT, CCADA_PSMMU_STE_WRITE,
+		smmu_addr, sid, ste_pa
+	};
+
+	arm_smccc_1_2_smc(&regs, &regs);
+
+	return regs.a0;
+}
+
 /**
- * rmi_smmu_ste_write() - Write realm smmu stream table entry
+ * rmi_smmu_ste_write() - Write realm smmu stream table entry (legacy model)
  * @smmu_addr: PA of the realm smmu
  * @sid: Steam id
  * @ste_pa: PA of stream table entry
@@ -1208,6 +1361,235 @@ static inline int rmi_smmu_ste_write(unsigned long smmu_addr,
 
 	arm_smccc_1_2_smc(&regs, &regs);
 
+	return regs.a0;
+}
+
+static inline int rmi_rtt_arch_dev_map(unsigned long rd, unsigned long dev_pa,
+					   unsigned long base_ipa,
+					   unsigned long top_ipa)
+{
+	struct arm_smccc_1_2_regs regs = {
+		SMC_RMI_HISI_EXT, CCADA_RTT_ARCH_DEV_MAP,
+		rd,
+		dev_pa,
+		base_ipa,
+		top_ipa,
+	};
+
+	arm_smccc_1_2_smc(&regs, &regs);
+
+	return regs.a0;
+}
+
+static inline int rmi_psmmu_read_gerror(unsigned long psmmu_phys,
+					phys_addr_t out_pa,
+					struct rmi_psmmu_event_hits *out)
+{
+	struct arm_smccc_1_2_regs regs = {
+		SMC_RMI_HISI_EXT, CCADA_PSMMU_READ_GERROR,
+		psmmu_phys, (unsigned long)out_pa,
+	};
+
+	if (out)
+		out->count = 0;
+
+	arm_smccc_1_2_smc(&regs, &regs);
+
+	return regs.a0;
+}
+
+#endif
+
+#ifdef CONFIG_HISI_CCA_UB
+
+static inline int rmi_pummu_config_kvtbl(unsigned long pummu_addr, u32 tag,
+					 u64 eid_low, u64 eid_high,
+					 u32 kv_index, u32 action)
+{
+	struct arm_smccc_1_2_regs regs = {
+		SMC_RMI_HISI_EXT,
+		CCADA_PUMMU_CONFIG_KVTBL,
+		pummu_addr, tag, eid_low, eid_high, kv_index, action,
+	};
+
+	arm_smccc_1_2_smc(&regs, &regs);
+
+	return regs.a0;
+}
+
+static inline int rmi_pummu_get_realm_caps(unsigned long pummu_addr,
+					   struct rmi_pummu_realm_caps *out)
+{
+	struct arm_smccc_1_2_regs regs = {
+		SMC_RMI_HISI_EXT,
+		CCADA_PUMMU_GET_REALM_CAPS,
+		pummu_addr,
+	};
+
+	arm_smccc_1_2_smc(&regs, &regs);
+
+	if (out) {
+		out->features = (u32)regs.a1;
+		out->mcmdq_log2size = (u32)regs.a2;
+		out->evtq_log2size = (u32)regs.a3;
+		out->tect_fmt = lower_32_bits(regs.a4);
+		out->tect_l1_slots = upper_32_bits(regs.a4);
+	}
+	return regs.a0;
+}
+
+static inline int rmi_pummu_drain_evtq(unsigned long pummu_addr, u32 *ret1)
+{
+	struct arm_smccc_1_2_regs regs = {
+		SMC_RMI_HISI_EXT,
+		CCADA_PUMMU_DRAIN_EVTQ,
+		pummu_addr,
+	};
+
+	arm_smccc_1_2_smc(&regs, &regs);
+	*ret1 = regs.a1;
+
+	return regs.a0;
+}
+
+enum device_operation {
+	SWITCH_ADD_REALM_DEV,
+	SWITCH_REMOVE_REALM_DEV,
+	ADD_REALM_DEV,
+};
+
+static inline int rmi_ub_dev_delegate(unsigned long fe_index)
+{
+	struct arm_smccc_1_2_regs regs = {
+		SMC_RMI_HISI_EXT,
+		CCADA_UB_DEV_DELEGATE,
+		fe_index,
+	};
+
+	arm_smccc_1_2_smc(&regs, &regs);
+
+	return regs.a0;
+}
+
+static inline int rmi_ub_dev_undelegate(unsigned long eid)
+{
+	struct arm_smccc_1_2_regs regs = {
+		SMC_RMI_HISI_EXT,
+		CCADA_UB_DEV_UNDELEGATE,
+		eid,
+	};
+
+	arm_smccc_1_2_smc(&regs, &regs);
+
+	return regs.a0;
+}
+
+static inline int rmi_ub_dev_detach(unsigned long eid)
+{
+	struct arm_smccc_1_2_regs regs = {
+		SMC_RMI_HISI_EXT,
+		CCADA_UB_DEV_DEV_DETACH,
+		eid,
+	};
+
+	arm_smccc_1_2_smc(&regs, &regs);
+
+	return regs.a0;
+}
+
+/*
+ * The attach request and its x1/x2 results travel in a non-secure granule, so
+ * only its PA crosses the SMC boundary.  The caller keeps @params_page alive
+ * for the duration of the call; RMM copies the block in, then writes the
+ * required/accepted sizes back into the same page.
+ */
+static inline int rmi_ub_dev_attach(phys_addr_t params_page)
+{
+	struct arm_smccc_1_2_regs regs = {
+		SMC_RMI_HISI_EXT, CCADA_UB_DEV_DEV_ATTACH,
+		params_page,
+	};
+
+	arm_smccc_1_2_smc(&regs, &regs);
+
+	return regs.a0;
+}
+
+static inline int rmi_vummu_create(unsigned long rd, unsigned long vummu_pa,
+				   unsigned long params_pa)
+{
+	struct arm_smccc_1_2_regs regs = {
+		SMC_RMI_HISI_EXT, CCADA_VUMMU_CREATE,
+		rd,
+		vummu_pa,
+		params_pa,
+	};
+
+	arm_smccc_1_2_smc(&regs, &regs);
+
+	return regs.a0;
+}
+
+static inline int rmi_vummu_destroy(unsigned long rd, unsigned long vummu_pa)
+{
+	struct arm_smccc_1_2_regs regs = {
+		SMC_RMI_HISI_EXT, CCADA_VUMMU_DESTROY,
+		rd,
+		vummu_pa,
+	};
+
+	arm_smccc_1_2_smc(&regs, &regs);
+
+	return regs.a0;
+}
+
+static inline int rmi_vummu_pte_iova_to_ipa(unsigned long eid, unsigned long tid,
+					    unsigned long iova, unsigned long *ipa)
+{
+	struct arm_smccc_1_2_regs regs = {
+		SMC_RMI_HISI_EXT, CCADA_VUMMU_PTE_IOVA_TO_IPA,
+		eid, tid, iova
+	};
+
+	arm_smccc_1_2_smc(&regs, &regs);
+
+	if (regs.a0 == 0)
+		*ipa = regs.a1;
+
+	return regs.a0;
+}
+
+static inline int rmi_pummu_activate(unsigned long pummu_phys, unsigned long params)
+{
+	struct arm_smccc_1_2_regs regs = {
+		SMC_RMI_HISI_EXT, CCADA_PUMMU_ACTIVATE,
+		pummu_phys, params,
+	};
+
+	arm_smccc_1_2_smc(&regs, &regs);
+
+	return regs.a0;
+}
+
+static inline int rmi_pummu_deactivate(unsigned long pummu_phys, bool *tables_released)
+{
+	struct arm_smccc_1_2_regs regs = {
+		SMC_RMI_HISI_EXT, CCADA_PUMMU_DEACTIVATE,
+		pummu_phys,
+	};
+
+	arm_smccc_1_2_smc(&regs, &regs);
+
+	return regs.a0;
+}
+
+static inline int rmi_pummu_read_gerror(unsigned long pummu_phys)
+{
+	struct arm_smccc_1_2_regs regs = {
+		SMC_RMI_HISI_EXT, CCADA_PUMMU_READ_GERROR, pummu_phys,
+	};
+
+	arm_smccc_1_2_smc(&regs, &regs);
 	return regs.a0;
 }
 

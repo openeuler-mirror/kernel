@@ -26,6 +26,7 @@
 #include <asm/kvm_emulate.h>
 #include <asm/kvm_nested.h>
 #include <asm/sigcontext.h>
+#include <asm/virt.h>
 #include <asm/kvm_tmi.h>
 
 #include "trace.h"
@@ -300,7 +301,8 @@ static int set_core_reg(struct kvm_vcpu *vcpu, const struct kvm_one_reg *reg)
 		u64 mode = (*(u64 *)valp) & PSR_AA32_MODE_MASK;
 		switch (mode) {
 		case PSR_AA32_MODE_USR:
-			if (!kvm_supports_32bit_el0())
+			/* PVM does not support AArch32, not even at EL0 */
+			if (!kvm_supports_32bit_el0() || is_pvm_mode())
 				return -EINVAL;
 			break;
 		case PSR_AA32_MODE_FIQ:
@@ -317,8 +319,11 @@ static int set_core_reg(struct kvm_vcpu *vcpu, const struct kvm_one_reg *reg)
 			if (!vcpu_has_nv(vcpu))
 				return -EINVAL;
 			fallthrough;
-		case PSR_MODE_EL0t:
 		case PSR_MODE_EL1t:
+			if (is_pvm_mode())
+				return -EINVAL;
+			fallthrough;
+		case PSR_MODE_EL0t:
 		case PSR_MODE_EL1h:
 			if (vcpu_el1_is_32bit(vcpu))
 				return -EINVAL;
@@ -657,6 +662,12 @@ static const u64 timer_reg_list[] = {
 	KVM_REG_ARM_PTIMER_CVAL,
 };
 
+static const u64 pvm_timer_reg_list[] = {
+	KVM_REG_ARM_TIMER_CTL,
+	KVM_REG_ARM_TIMER_CNT,
+	KVM_REG_ARM_TIMER_CVAL,
+};
+
 static bool is_timer_reg(u64 index)
 {
 	switch (index) {
@@ -673,13 +684,20 @@ static bool is_timer_reg(u64 index)
 
 static unsigned long num_timer_regs(struct kvm_vcpu *vcpu)
 {
-	return kvm_is_realm(vcpu->kvm) ? 0 : ARRAY_SIZE(timer_reg_list);
+	if (kvm_is_realm(vcpu->kvm))
+		return 0;
+	if (is_pvm_mode())
+		return ARRAY_SIZE(pvm_timer_reg_list);
+
+	return ARRAY_SIZE(timer_reg_list);
 }
 
 static int copy_timer_indices(struct kvm_vcpu *vcpu, u64 __user *uindices)
 {
+	const u64 *reg_list = is_pvm_mode() ? pvm_timer_reg_list : timer_reg_list;
+
 	for (int i = 0; i < num_timer_regs(vcpu); i++) {
-		if (put_user(timer_reg_list[i], uindices))
+		if (put_user(reg_list[i], uindices))
 			return -EFAULT;
 		uindices++;
 	}
@@ -1038,6 +1056,9 @@ int kvm_arch_vcpu_ioctl_set_guest_debug(struct kvm_vcpu *vcpu,
 					struct kvm_guest_debug *dbg)
 {
 	int ret = 0;
+
+	if (is_pvm_mode())
+		return -EOPNOTSUPP;
 
 	trace_kvm_set_guest_debug(vcpu, dbg->control);
 

@@ -1170,6 +1170,13 @@ static int anon_vma_compatible(struct vm_area_struct *a, struct vm_area_struct *
  * acceptable for merging, so we can do all of this optimistically. But
  * we do that READ_ONCE() to make sure that we never re-load the pointer.
  *
+ * The READ_ONCE() establishes an address dependency between anon_vma and
+ * any access to its fields, which pairs with the assignment to
+ * vma->anon_vma performed with release semantics in __anon_vma_prepare().
+ *
+ * This is especially important as anon_vma's are SLAB_TYPESAFE_BY_RCU so
+ * accessing an uninitialised anon_vma's fields may result in a UAF.
+ *
  * IOW: that the "list_is_singular()" test on the anon_vma_chain only
  * matters for the 'stable anon_vma' case (ie the thing we want to avoid
  * is to return an anon_vma that is "complex" due to having gone through
@@ -1182,6 +1189,7 @@ static int anon_vma_compatible(struct vm_area_struct *a, struct vm_area_struct *
 static struct anon_vma *reusable_anon_vma(struct vm_area_struct *old, struct vm_area_struct *a, struct vm_area_struct *b)
 {
 	if (anon_vma_compatible(a, b)) {
+		/* Paired with a memory barrier in __anon_vma_prepare(). */
 		struct anon_vma *anon_vma = READ_ONCE(old->anon_vma);
 
 		if (anon_vma && list_is_singular(&old->anon_vma_chain))
@@ -2077,7 +2085,8 @@ static int acct_stack_growth(struct vm_area_struct *vma,
 	 * Overcommit..  This must be the final test, as it will
 	 * update security statistics.
 	 */
-	if (security_vm_enough_memory_mm(mm, grow))
+	if ((vma->vm_flags & VM_ACCOUNT) &&
+	    security_vm_enough_memory_mm(mm, grow))
 		return -ENOMEM;
 
 	return 0;
@@ -2860,6 +2869,22 @@ static unsigned long __mmap_region(struct mm_struct *mm, struct file *file,
 		vm_flags |= VM_ACCOUNT;
 	}
 
+	/*
+	 * For process-wide KSM (prctl PR_SET_MEMORY_MERGE), pre-set
+	 * VM_MERGEABLE on the proposed flags *before* the vma_merge() attempt
+	 * below. Otherwise adjacent VMAs already carry VM_MERGEABLE while the
+	 * proposed flags do not, and is_mergeable_vma() rejects the merge on
+	 * the flag mismatch, fragmenting the VMA space for every new mapping.
+	 *
+	 * Only anonymous mappings are handled here: for file-backed mappings
+	 * the driver's .mmap() callback (call_mmap) may adjust vm_flags and
+	 * thus KSM eligibility, so we cannot safely decide up front. Those
+	 * keep the existing post-merge ksm_add_vma() path, which also covers
+	 * the second merge attempt after call_mmap().
+	 */
+	if (!file)
+		vm_flags = ksm_vma_flags(mm, file, vm_flags);
+
 	next = vma_next(&vmi);
 	prev = vma_prev(&vmi);
 	if (vm_flags & VM_SPECIAL) {
@@ -3299,6 +3324,12 @@ static int do_brk_flags(struct vma_iterator *vmi, struct vm_area_struct *vma,
 	 * Note: This happens *after* clearing old mappings in some code paths.
 	 */
 	flags |= VM_DATA_DEFAULT_FLAGS | VM_ACCOUNT | mm->def_flags;
+	/*
+	 * brk() always creates anonymous mappings, so it is safe to pre-set
+	 * VM_MERGEABLE for process-wide KSM before the merge attempt below;
+	 * there is no driver .mmap() callback that could later alter flags.
+	 */
+	flags = ksm_vma_flags(mm, NULL, flags);
 	if (!may_expand_vm(mm, flags, len >> PAGE_SHIFT))
 		return -ENOMEM;
 

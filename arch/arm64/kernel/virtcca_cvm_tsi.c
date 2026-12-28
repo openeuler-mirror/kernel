@@ -242,6 +242,7 @@ static int tmm_get_set_migration_info(struct virtcca_migvm_info __user *arg)
 	unsigned long ret = 0;
 	struct virtcca_migvm_info migvm_info = {0};
 	struct pending_guest_rd_s *rdcontent = NULL;
+	struct migration_info *kcontent = NULL;
 
 	if (!access_ok(arg, sizeof(*arg))) {
 		pr_err("tmm_tsi: invalid user pointer\n");
@@ -267,8 +268,7 @@ static int tmm_get_set_migration_info(struct virtcca_migvm_info __user *arg)
 		goto out;
 	}
 
-	struct migration_info *kcontent = kmalloc(sizeof(struct migration_info), GFP_KERNEL);
-
+	kcontent = kmalloc(sizeof(struct migration_info), GFP_KERNEL);
 	if (!kcontent) {
 		ret = -ENOMEM;
 		goto out;

@@ -39,7 +39,6 @@
 
 #define __KVM_HAVE_GUEST_DEBUG
 #define __KVM_HAVE_IRQ_LINE
-#define __KVM_HAVE_READONLY_MEM
 #define __KVM_HAVE_VCPU_EVENTS
 
 #define KVM_COALESCED_MMIO_PAGE_OFFSET 1
@@ -208,6 +207,12 @@ struct kvm_arm_counter_offset {
 	__u64 reserved;
 };
 
+struct kvm_arm_vummu_init {
+	__u64 ipa_base;
+	__u64 ipa_size;
+	__u64 flags;
+};
+
 #define KVM_ARM_TAGS_TO_GUEST		0
 #define KVM_ARM_TAGS_FROM_GUEST		1
 
@@ -253,6 +258,8 @@ struct kvm_arm_counter_offset {
 	ARM64_SYS_REG_SHIFT_MASK(op2, OP2))
 
 #define ARM64_SYS_REG(...) (__ARM64_SYS_REG(__VA_ARGS__) | KVM_REG_SIZE_U64)
+
+#define KVM_REG_ARM_ID_AA64MMFR4_EL1 ARM64_SYS_REG(3, 0, 0, 7, 4)
 
 /* Physical Timer EL0 Registers */
 #define KVM_REG_ARM_PTIMER_CTL		ARM64_SYS_REG(3, 3, 14, 2, 1)
@@ -385,6 +392,11 @@ enum {
 	KVM_REG_ARM_VENDOR_HYP_BIT_IPIV		= 2,
 	KVM_REG_ARM_VENDOR_HYP_BIT_PVTIMER_STATUS		= 3,
 	KVM_REG_ARM_VENDOR_HYP_BIT_TIMER_EARLY_INJECT	= 4,
+	/*
+	 * Negative polarity: when set the guest is told PV queued spinlock is
+	 * not usable. Cleared by userspace to enable it. Defaults to set (off).
+	 */
+	KVM_REG_ARM_VENDOR_HYP_BIT_NOPVSPINLOCK		= 5,
 #ifdef __KERNEL__
 	KVM_REG_ARM_VENDOR_HYP_BMAP_BIT_COUNT,
 #endif
@@ -449,11 +461,20 @@ enum {
 #define KVM_CAP_ARM_RME_POPULATE_REALM		3
 #define KVM_CAP_ARM_RME_ACTIVATE_REALM		4
 #define KVM_CAP_ARM_RME_MAP_RAM_REALM		5
+#define KVM_CAP_ARM_RME_PTE_IOVA_TO_IPA		6
+#define KVM_CAP_ARM_RME_UB_IOVA_TO_IPA		7
 
 /* List of configuration items accepted for KVM_CAP_ARM_RME_CONFIG_REALM */
 #define ARM_RME_CONFIG_RPV			0
 #define ARM_RME_CONFIG_HASH_ALGO		1
 #define ARM_RME_CONFIG_HISI_CCA			2
+/*
+ * Config id 3 is ARM_RME_CONFIG_VSMMU_IRQS on the vSMMU series this builds on.
+ * A host may send it when an SMMU is configured; this tree accepts it without
+ * consuming the payload, so keep the id defined for readability.
+ */
+#define ARM_RME_CONFIG_VSMMU_IRQS		3
+#define ARM_RME_CONFIG_UMMU_IRQS		4
 
 #define ARM_RME_CONFIG_MEASUREMENT_ALGO_SHA256		0
 #define ARM_RME_CONFIG_MEASUREMENT_ALGO_SHA512		1
@@ -477,6 +498,19 @@ struct arm_rme_config {
 		struct {
 			__u8	hisi_cca_enable;
 		};
+
+		/* cfg == ARM_RME_CONFIG_VSMMU_IRQS */
+		struct {
+			__u32	event_spi;
+			__u32	gerror_spi;
+		} vsmmu_irqs;
+
+		/* cfg == ARM_RME_CONFIG_UMMU_IRQS */
+		struct {
+			__u32	event_spi;
+			__u32	gerror_spi;
+		} ummu_irqs;
+
 		/* Fix the size of the union */
 		__u8	reserved[256];
 	};
@@ -500,6 +534,21 @@ struct arm_rme_map_ram_args {
 	__u64 ram_base;
 	__u64 ram_size;
 	__u64 reserved[2];
+};
+
+struct arm_rme_pte_iova_to_ipa {
+	__u64 host_dev_bdf;
+	__u64 iova;
+	__u64 ipa;
+	__u64 reserved;
+};
+
+struct arm_rme_ub_iova_to_ipa {
+	__u64 eid;
+	__u64 iova;
+	__u64 ipa;
+	__u64 tid;
+	__u64 reserved;
 };
 
 /* Device Control API on vcpu fd */

@@ -67,7 +67,7 @@ static int vpsp_restore_cmd_ctx(struct cmd_ctx_ctl *ctl);
  */
 DEFINE_HASHTABLE(vpsp_cmd_ctx_table, 11);
 DEFINE_RWLOCK(table_rwlock);
-static struct vpsp_cmd_ctx *vpsp_cmd_ctx_array[CSV_COMMAND_PRIORITY_NUM]
+static struct vpsp_cmd_ctx *vpsp_ring_cmd_ctx_lookup[CSV_COMMAND_PRIORITY_NUM]
 				[CSV_RING_BUFFER_SIZE / CSV_RING_BUFFER_ESIZE];
 
 static struct vpsp_cmd_ctx *vpsp_hashtable_find_cmd_ctx(gpa_t key1, pid_t key2)
@@ -78,7 +78,13 @@ static struct vpsp_cmd_ctx *vpsp_hashtable_find_cmd_ctx(gpa_t key1, pid_t key2)
 	read_lock(&table_rwlock);
 	hash_for_each_possible(vpsp_cmd_ctx_table, entry, node, key1) {
 		if (entry->key1 == key1 && entry->key2 == key2) {
-			is_found = true;
+			/*
+			 * The table reference only guarantees that the
+			 * object is linked. Take a reference before the
+			 * lock is dropped so that a concurrent completion
+			 * or destroy cannot free it under this caller.
+			 */
+			is_found = refcount_inc_not_zero(&entry->ref);
 			break;
 		}
 	}
@@ -116,31 +122,55 @@ static int vpsp_hashtable_save_cmd_ctx_by_pid(pid_t pid, struct vpsp_cmd_ctx *ct
 static void vpsp_hashtable_add_cmd_ctx(struct vpsp_cmd_ctx *ctx)
 {
 	struct vpsp_cmd_ctx *entry = NULL;
+	struct vpsp_cmd_ctx *stale = NULL;
 
 	write_lock(&table_rwlock);
 	hash_for_each_possible(vpsp_cmd_ctx_table, entry, node, ctx->key1) {
 		if (entry->key1 == ctx->key1 &&
 				entry->key2 == ctx->key2) {
-			vpsp_cmd_ctx_obj_put(entry, true);
+			/*
+			 * The stale entry is still linked and its command
+			 * may still be running. Unlink it and let the new
+			 * command take over the key. Its table reference
+			 * is dropped below, so the stale object is freed
+			 * once its creator and ring references are
+			 * returned.
+			 */
+			hash_del(&entry->node);
+			stale = entry;
 			break;
 		}
 	}
 	hash_add(vpsp_cmd_ctx_table, &ctx->node, ctx->key1);
+	vpsp_cmd_ctx_obj_get(ctx);
 	write_unlock(&table_rwlock);
 
-	vpsp_cmd_ctx_obj_get(ctx);
+	if (stale)
+		vpsp_cmd_ctx_obj_put(stale);
 
 	pr_debug("add cmd ctx gpa 0x%llx pid %d\n", ctx->key1, ctx->key2);
 }
 
-static void vpsp_hashtable_remove_cmd_ctx(struct vpsp_cmd_ctx *ctx)
+static bool vpsp_hashtable_unlink_cmd_ctx(struct vpsp_cmd_ctx *ctx)
 {
+	bool was_linked;
+
 	write_lock(&table_rwlock);
-	hash_del(&ctx->node);
+	was_linked = !hlist_unhashed(&ctx->node);
+	if (was_linked)
+		hash_del(&ctx->node);
 	write_unlock(&table_rwlock);
 
+	return was_linked;
+}
+
+static void vpsp_hashtable_remove_cmd_ctx(struct vpsp_cmd_ctx *ctx)
+{
+	if (!vpsp_hashtable_unlink_cmd_ctx(ctx))
+		return;
+
 	pr_debug("remove cmd ctx gpa 0x%llx pid %d\n", ctx->key1, ctx->key2);
-	vpsp_cmd_ctx_obj_put(ctx, false);
+	vpsp_cmd_ctx_obj_put(ctx);
 }
 
 /**
@@ -154,7 +184,17 @@ static void vpsp_hashtable_remove_cmd_ctx(struct vpsp_cmd_ctx *ctx)
  */
 static struct vpsp_cmd_ctx *vpsp_cmd_ctx_create(gpa_t key1, pid_t key2)
 {
-	struct vpsp_cmd_ctx *cmd_ctx = kmem_cache_zalloc(vpsp_cmd_ctx_slab, GFP_KERNEL);
+	struct vpsp_cmd_ctx *cmd_ctx;
+
+	/*
+	 * The slab is created only when the Hygon PSP device is set up.
+	 * Never reach kmem_cache_zalloc() with a NULL cache, which happens
+	 * on platforms where the virtual PSP is not available at all.
+	 */
+	if (unlikely(!vpsp_cmd_ctx_slab))
+		return NULL;
+
+	cmd_ctx = kmem_cache_zalloc(vpsp_cmd_ctx_slab, GFP_KERNEL);
 
 	if (cmd_ctx) {
 		/**
@@ -193,11 +233,13 @@ static void vpsp_cmd_ctx_destroy(struct vpsp_cmd_ctx *cmd_ctx)
 			cmd_ctx->key1, cmd_ctx->key2);
 
 	/**
-	 * The initial refcount is 1,
-	 * need to additional decrement a refcount.
+	 * Release the table reference only if this caller is the one
+	 * that takes the object out of the table, then release the
+	 * reference this caller itself owns. The ring completion path
+	 * keeps the object alive until it drops its own reference.
 	 */
-	vpsp_cmd_ctx_obj_put(cmd_ctx, false);
 	vpsp_hashtable_remove_cmd_ctx(cmd_ctx);
+	vpsp_cmd_ctx_obj_put(cmd_ctx);
 }
 
 void vpsp_cmd_ctx_obj_get(struct vpsp_cmd_ctx *cmd_ctx)
@@ -205,16 +247,13 @@ void vpsp_cmd_ctx_obj_get(struct vpsp_cmd_ctx *cmd_ctx)
 	refcount_inc(&cmd_ctx->ref);
 }
 
-void vpsp_cmd_ctx_obj_put(struct vpsp_cmd_ctx *cmd_ctx, bool force)
+void vpsp_cmd_ctx_obj_put(struct vpsp_cmd_ctx *cmd_ctx)
 {
-	do {
-		if (refcount_dec_and_test(&cmd_ctx->ref)) {
-			kfree(cmd_ctx->data);
-			memset(cmd_ctx, 0, sizeof(*cmd_ctx));
-			kmem_cache_free(vpsp_cmd_ctx_slab, cmd_ctx);
-			force = false;
-		}
-	} while (force);
+	if (refcount_dec_and_test(&cmd_ctx->ref)) {
+		kfree(cmd_ctx->data);
+		memset(cmd_ctx, 0, sizeof(*cmd_ctx));
+		kmem_cache_free(vpsp_cmd_ctx_slab, cmd_ctx);
+	}
 }
 
 struct psp_cmdresp_head {
@@ -292,27 +331,28 @@ static int kvm_pv_psp_cmd_pre_op(struct kvm_vpsp *vpsp, gpa_t data_gpa,
 end:
 	if (ret) {
 		vpsp_cmd_ctx_destroy(*cmd_ctx);
+		*cmd_ctx = NULL;
 		kfree(data);
 	}
 	return ret;
 }
 
+/*
+ * Copy the command response back to the guest. The context is owned by the
+ * caller and is not released here.
+ */
 static int kvm_pv_psp_cmd_post_op(struct kvm_vpsp *vpsp, gpa_t data_gpa,
 				struct vpsp_cmd_ctx *cmd_ctx)
 {
-	int ret = 0;
-
 	/* restore cmdresp's buffer from context */
 	if (unlikely(vpsp->write_guest(vpsp->kvm, data_gpa, cmd_ctx->data,
 					cmd_ctx->data_size))) {
 		pr_err("[%s]: kvm_write_guest for cmdresp data failed\n",
 			__func__);
-		ret = -EFAULT;
-		goto end;
+		return -EFAULT;
 	}
-end:
-	vpsp_cmd_ctx_destroy(cmd_ctx);
-	return ret;
+
+	return 0;
 }
 
 static int cmd_type_is_tkm(int cmd)
@@ -431,6 +471,28 @@ static int check_cmd_forward_op_permission(struct kvm_vpsp *vpsp, struct vpsp_de
 	}
 
 	if (vpsp->is_csv_guest) {
+		if (vpsp->is_csv3_guest) {
+			if (!vpsp_ctx) {
+				pr_err("[%s]: No set vid in csv3 guest\n", __func__);
+				return -EPERM;
+			}
+
+			/*
+			 * The VID is encoded in bits 56-63 of the address word
+			 * passed to the PSP and PUT_PSP_VID() only ORs it in, so
+			 * a guest supplied GPA must not set those bits. Otherwise
+			 * the guest could select another guest's VID and have the
+			 * command executed in that context.
+			 */
+			if (data >> PSP_VID_SHIFT) {
+				pr_err("[%s]: invalid gpa %llx from csv3 guest\n",
+					__func__, data);
+				return -EFAULT;
+			}
+
+			return 0;
+		}
+
 		/**
 		 * If the gpa address range exists,
 		 * it means there must be a legal vid
@@ -540,7 +602,13 @@ int kvm_pv_psp_forward_op(struct kvm_vpsp *vpsp, uint32_t cmd,
 	struct vpsp_ret psp_async = {0};
 	struct vpsp_dev_ctx *vpsp_dev_ctx = NULL;
 	struct vpsp_cmd_ctx *cmd_ctx = NULL;
-	phys_addr_t hpa;
+	phys_addr_t data_addr;
+
+	/* Reject the request before touching any vpsp state. */
+	if (unlikely(!vpsp || !vpsp->kvm)) {
+		ret = -EINVAL;
+		goto end;
+	}
 
 	vpsp_get_dev_ctx(&vpsp_dev_ctx, vpsp->kvm->userspace_pid);
 
@@ -571,13 +639,19 @@ int kvm_pv_psp_forward_op(struct kvm_vpsp *vpsp, uint32_t cmd,
 			goto end;
 		}
 
-		hpa = gpa_to_hpa(vpsp, data_gpa);
-		if (unlikely(!hpa)) {
-			ret = -EFAULT;
-			goto end;
+		if (vpsp->is_csv3_guest) {
+			/* csv3 guest uses the gpa as the address for the device */
+			data_addr = data_gpa;
+		} else {
+			data_addr = gpa_to_hpa(vpsp, data_gpa);
+			if (unlikely(!data_addr)) {
+				ret = -EFAULT;
+				goto end;
+			}
 		}
+
 		/* try to send command to the device for execution*/
-		ret = vpsp_try_do_cmd(cmd, PUT_PSP_VID(hpa, vid), cmd_ctx, &psp_async);
+		ret = vpsp_try_do_cmd(cmd, PUT_PSP_VID(data_addr, vid), cmd_ctx, &psp_async);
 		if (unlikely(ret)) {
 			pr_err("[%s]: vpsp_try_do_cmd failed\n", __func__);
 			goto end;
@@ -606,10 +680,14 @@ int kvm_pv_psp_forward_op(struct kvm_vpsp *vpsp, uint32_t cmd,
 		break;
 	}
 
-	if (psp_async.status == VPSP_FINISH)
-		vpsp_cmd_ctx_destroy(cmd_ctx);
-
 end:
+	if (cmd_ctx) {
+		if (unlikely(ret) || psp_async.status == VPSP_FINISH)
+			vpsp_cmd_ctx_destroy(cmd_ctx);
+		else
+			vpsp_cmd_ctx_obj_put(cmd_ctx);
+	}
+
 	/**
 	 * In order to indicate both system errors and PSP errors,
 	 * the psp_async.pret field needs to be reused.
@@ -621,7 +699,6 @@ end:
 			ret = -ret;
 		psp_async.pret = (uint16_t)ret;
 		psp_async.status = VPSP_FINISH;
-		vpsp_cmd_ctx_destroy(cmd_ctx);
 	}
 	return *((int *)&psp_async);
 }
@@ -643,6 +720,10 @@ int kvm_pv_psp_copy_forward_op(struct kvm_vpsp *vpsp, int cmd, gpa_t data_gpa, g
 	struct vpsp_dev_ctx *vpsp_dev_ctx = NULL;
 	phys_addr_t data_paddr = 0;
 	uint32_t vid = 0;
+
+	/* Reject the request before touching any vpsp state. */
+	if (unlikely(!vpsp || !vpsp->kvm))
+		return -EINVAL;
 
 	vpsp_get_dev_ctx(&vpsp_dev_ctx, vpsp->kvm->userspace_pid);
 
@@ -713,7 +794,6 @@ int kvm_pv_psp_copy_forward_op(struct kvm_vpsp *vpsp, int cmd, gpa_t data_gpa, g
 		} else if (psp_ret.status == VPSP_FINISH) {
 			/* copy data to guest */
 			ret = kvm_pv_psp_cmd_post_op(vpsp, data_gpa, cmd_ctx);
-			cmd_ctx = NULL;
 			if (unlikely(ret)) {
 				pr_err("[%s]: kvm_pv_psp_cmd_post_op failed\n",
 						__func__);
@@ -730,10 +810,14 @@ int kvm_pv_psp_copy_forward_op(struct kvm_vpsp *vpsp, int cmd, gpa_t data_gpa, g
 		break;
 	}
 end:
-	if (ret) {
-		psp_ret.status = VPSP_FINISH;
-		vpsp_cmd_ctx_destroy(cmd_ctx);
+	if (cmd_ctx) {
+		if (unlikely(ret) || psp_ret.status == VPSP_FINISH)
+			vpsp_cmd_ctx_destroy(cmd_ctx);
+		else
+			vpsp_cmd_ctx_obj_put(cmd_ctx);
 	}
+	if (ret)
+		psp_ret.status = VPSP_FINISH;
 	/* return psp_ret to guest */
 	vpsp->write_guest(vpsp->kvm, psp_ret_gpa, &psp_ret, sizeof(psp_ret));
 	return ret;
@@ -858,8 +942,13 @@ static int vpsp_del_vid(void)
 			}
 
 			vpsp_hashtable_save_cmd_ctx_by_pid(cur_pid, cmd_ctx, &cmd_ctx_nums);
+			/*
+			 * This path only owns the reference held by the
+			 * table; the creator and any lookup release their
+			 * own references.
+			 */
 			for (j = 0; j < cmd_ctx_nums; ++j)
-				vpsp_cmd_ctx_destroy(cmd_ctx[j]);
+				vpsp_hashtable_remove_cmd_ctx(cmd_ctx[j]);
 
 			--g_vpsp_vid_num;
 			pr_info("PSP: delete vid %d, by pid %d, total vid num is %d\n",
@@ -946,12 +1035,23 @@ int do_vpsp_op_ioctl(struct vpsp_dev_ctrl *ctrl)
 }
 
 struct csv_ringbuffer_queue vpsp_ring_buffer[CSV_COMMAND_PRIORITY_NUM];
+static void vpsp_complete_ring_cmd_ctx(int prio, uint32_t index, uint32_t statval)
+{
+	struct vpsp_cmd_ctx *ctx = vpsp_ring_cmd_ctx_lookup[prio][index];
+
+	if (!ctx)
+		return;
+
+	ctx->statval = statval;
+	vpsp_ring_cmd_ctx_lookup[prio][index] = NULL;
+	vpsp_cmd_ctx_obj_put(ctx);
+}
+
 static void vpsp_ring_update_head(int prio, uint32_t new_head)
 {
 	struct csv_ringbuffer_queue *ring_buffer = &vpsp_ring_buffer[prio];
 	uint32_t orig_head = cmd_queue_head(&ring_buffer->cmd_ptr);
 	uint32_t comple_num = 0, index = orig_head;
-	struct vpsp_cmd_ctx *ctx = NULL;
 	int i, mask = ring_buffer->cmd_ptr.mask;
 
 	if (new_head >= orig_head)
@@ -961,17 +1061,13 @@ static void vpsp_ring_update_head(int prio, uint32_t new_head)
 
 	for (i = 0; i < comple_num; ++i) {
 		index = (orig_head + i) & mask;
-		ctx = vpsp_cmd_ctx_array[prio][index];
-		if (ctx) {
-			/**
-			 * Write the result back to the cmd ctx,
-			 * after which we can safely perform
-			 * the ringbuffer dequeue operation without
-			 * waiting for the Guest to retrieve the result.
-			 */
-			ctx->statval = ringbuffer_get_status(ring_buffer, index);
-			vpsp_cmd_ctx_obj_put(ctx, false);
-		}
+		/**
+		 * Write the result back to the cmd ctx, after which we can
+		 * safely perform the ringbuffer dequeue operation without
+		 * waiting for the Guest to retrieve the result.
+		 */
+		vpsp_complete_ring_cmd_ctx(prio, index,
+					   ringbuffer_get_status(ring_buffer, index));
 	}
 	psp_ringbuffer_dequeue(ring_buffer, NULL, NULL, comple_num);
 }
@@ -1080,11 +1176,14 @@ int vpsp_try_get_result(struct vpsp_cmd_ctx *cmd_ctx, struct vpsp_ret *psp_ret)
 	if (vpsp_psp_mutex_trylock()) {
 		/* Use mailbox mode to execute a command if there is only one command */
 		if (cmd_queue_size(&vpsp_ring_buffer[prio].cmd_ptr) == 1) {
+			uint32_t head = cmd_queue_head(&vpsp_ring_buffer[prio].cmd_ptr);
+
 			/* dequeue command from queue*/
 			psp_ringbuffer_dequeue(&vpsp_ring_buffer[prio], &cmd, NULL, 1);
 			ret = psp_do_cmd_locked(cmd.cmd_id, (void *)phy_addr,
 						(int *)psp_ret, PSP_DO_CMD_OP_PHYADDR);
 			psp_ret->status = VPSP_FINISH;
+			vpsp_complete_ring_cmd_ctx(prio, head, psp_ret->pret);
 			vpsp_psp_mutex_unlock();
 			if (unlikely(ret)) {
 				if (ret == -EIO) {
@@ -1162,7 +1261,7 @@ int vpsp_try_do_cmd(int cmd, phys_addr_t phy_addr,
 		cmd_ctx->rb_index = index;
 		cmd_ctx->rb_prio = prio;
 		cmd_ctx->psp_cmdbuf_paddr = phy_addr;
-		vpsp_cmd_ctx_array[prio][index] = cmd_ctx;
+		vpsp_ring_cmd_ctx_lookup[prio][index] = cmd_ctx;
 		vpsp_cmd_ctx_obj_get(cmd_ctx);
 
 		/* try to get result from the ringbuffer command */
@@ -1696,6 +1795,15 @@ static int vpsp_restore_cmd_ctx(struct cmd_ctx_ctl *ctl)
 
 	for (i = 0; i < cmd_ctx_nums; ++i)
 		vpsp_hashtable_add_cmd_ctx(load_cmd_ctx[i]);
+
+	/*
+	 * The table reference keeps those contexts alive from here on;
+	 * the reference taken when they were allocated is not needed
+	 * anymore and would keep them reachable after the guest
+	 * consumes the result.
+	 */
+	for (i = 0; i < cmd_ctx_nums; ++i)
+		vpsp_cmd_ctx_obj_put(load_cmd_ctx[i]);
 
 	pr_info("migrate(%d) load: %d command contexts loaded\n", cur_pid, cmd_ctx_nums);
 	ret = 0;

@@ -45,6 +45,7 @@ bool ubase_ctx_in_usc(u8 mb_attr_op)
 		if (mb_attr_op == ubase_usc_opcodes[i])
 			return true;
 	}
+
 	return false;
 }
 
@@ -55,26 +56,26 @@ int ubase_usc_init(struct ubase_dev *udev)
 	if (!ubase_dev_usc_supported(udev))
 		return 0;
 
-	udev->mem_init_ops.mem_init = (mem_init_t)symbol_get(usc_mem_init);
-	if (!udev->mem_init_ops.mem_init) {
+	udev->usc_info.init_ops.mem_init = (mem_init_t)symbol_get(usc_mem_init);
+	if (!udev->usc_info.init_ops.mem_init) {
 		ubase_err(udev, "failed to get usc_mem_init symbol.\n");
 		return -ENOENT;
 	}
 
-	udev->mem_init_ops.mem_uninit = (mem_uninit_t)symbol_get(usc_mem_uninit);
-	if (!udev->mem_init_ops.mem_uninit) {
+	udev->usc_info.init_ops.mem_uninit = (mem_uninit_t)symbol_get(usc_mem_uninit);
+	if (!udev->usc_info.init_ops.mem_uninit) {
 		ubase_err(udev, "failed to get usc_mem_uninit symbol.\n");
 		symbol_put(usc_mem_init);
-		udev->mem_init_ops.mem_init = NULL;
+		udev->usc_info.init_ops.mem_init = NULL;
 		return -ENOENT;
 	}
 
-	ret = udev->mem_init_ops.mem_init(udev->dev, &udev->mm_ops);
+	ret = udev->usc_info.init_ops.mem_init(udev->dev, &udev->usc_info.ops);
 	if (ret) {
 		symbol_put(usc_mem_init);
 		symbol_put(usc_mem_uninit);
-		udev->mem_init_ops.mem_init = NULL;
-		udev->mem_init_ops.mem_uninit = NULL;
+		udev->usc_info.init_ops.mem_init = NULL;
+		udev->usc_info.init_ops.mem_uninit = NULL;
 	}
 
 	return ret;
@@ -85,10 +86,10 @@ void ubase_usc_uninit(struct ubase_dev *udev)
 	if (!ubase_dev_usc_supported(udev))
 		return;
 
-	if (!udev->mem_init_ops.mem_uninit)
+	if (!udev->usc_info.init_ops.mem_uninit)
 		return;
 
-	udev->mem_init_ops.mem_uninit(udev->dev, &udev->mm_ops);
+	udev->usc_info.init_ops.mem_uninit(udev->dev, &udev->usc_info.ops);
 
 	symbol_put(usc_mem_init);
 	symbol_put(usc_mem_uninit);
@@ -105,7 +106,8 @@ int ubase_cmd_ctx_buf_alloc_usc(struct ubase_dev *udev,
 	if (!size)
 		return 0;
 
-	udev->mm_ops.alloc_mem(udev->dev, &ctx_buf->dma_ctx_buf_ba, size, attr->op);
+	udev->usc_info.ops.alloc_mem(udev->dev, &ctx_buf->dma_ctx_buf_ba,
+				     size, attr->op);
 
 	if (!ctx_buf->dma_ctx_buf_ba)
 		return -ENOMEM;
@@ -126,17 +128,18 @@ void ubase_cmd_ctx_buf_free_usc(struct ubase_dev *udev,
 	if (!size)
 		return;
 
-	udev->mm_ops.free_mem(udev->dev, &ctx_buf->dma_ctx_buf_ba, size, mb_cmd);
+	udev->usc_info.ops.free_mem(udev->dev, &ctx_buf->dma_ctx_buf_ba,
+				    size, mb_cmd);
 	ctx_buf->dma_ctx_buf_ba = 0;
 }
 
 int ubase_alloc_rc_buf_usc(struct ubase_dev *udev,
 			   struct ubase_rc_queue *entry, size_t size)
 {
-	entry->va = udev->mm_ops.alloc_mem(udev->dev,
-					   &entry->iova,
-					   size,
-					   UBASE_ALLOC_RC_ENTRY);
+	entry->va = udev->usc_info.ops.alloc_mem(udev->dev,
+						 &entry->iova,
+						 size,
+						 UBASE_ALLOC_RC_ENTRY);
 	if (!entry->va)
 		return -ENOMEM;
 
@@ -149,7 +152,7 @@ void ubase_free_rc_buf_usc(struct ubase_dev *udev,
 	if (!entry->va)
 		return;
 
-	udev->mm_ops.free_mem(udev->dev, &entry->iova,
-			      size, UBASE_FREE_RC_ENTRY);
+	udev->usc_info.ops.free_mem(udev->dev, &entry->iova,
+				    size, UBASE_FREE_RC_ENTRY);
 	entry->va = NULL;
 }

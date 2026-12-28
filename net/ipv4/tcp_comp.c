@@ -6,6 +6,7 @@
  */
 
 #include <linux/skmsg.h>
+#include <linux/workqueue.h>
 #include <linux/zstd.h>
 
 #define TCP_COMP_MAX_PADDING	64
@@ -47,7 +48,7 @@ struct tcp_comp_context_rx {
 };
 
 struct tcp_comp_context {
-	struct rcu_head rcu;
+	struct rcu_work rwork;
 
 	struct proto *sk_proto;
 	void (*sk_write_space)(struct sock *sk);
@@ -100,7 +101,7 @@ bool tcp_synack_comp_enabled(struct sock *sk,
 
 static struct tcp_comp_context *comp_get_ctx(const struct sock *sk)
 {
-	struct inet_connection_sock *icsk = inet_csk(sk);
+	const struct inet_connection_sock *icsk = inet_csk(sk);
 
 	return (__force void *)icsk->icsk_ulp_data;
 }
@@ -612,6 +613,7 @@ static int tcp_comp_decompress(struct sock *sk, struct sk_buff *skb, int flags)
 		inbuf.size = plen;
 
 		outbuf.dst = ctx->rx.plaintext_data;
+		to = outbuf.dst;
 		outbuf.pos = 0;
 		outbuf.size = MAX_SKB_FRAGS * TCP_COMP_DATA_SIZE;
 		outbuf.size -= skb_shinfo(nskb)->nr_frags * TCP_COMP_DATA_SIZE;
@@ -824,7 +826,7 @@ void tcp_init_compression(struct sock *sk)
 	struct sk_msg *msg = NULL;
 	struct tcp_sock *tp = tcp_sk(sk);
 
-	if (!tp->rx_opt.comp_ok)
+	if (!tp->rx_opt.comp_ok || icsk->icsk_ulp_ops)
 		return;
 
 	ctx = kzalloc(sizeof(*ctx), GFP_ATOMIC);
@@ -866,16 +868,17 @@ static void tcp_comp_context_rx_free(struct tcp_comp_context *ctx)
 	ctx->rx.plaintext_data = NULL;
 }
 
-static void tcp_comp_context_free(struct rcu_head *head)
+static void tcp_comp_context_free(struct work_struct *work)
 {
-	struct tcp_comp_context *ctx;
-
-	ctx = container_of(head, struct tcp_comp_context, rcu);
+	struct tcp_comp_context *ctx =
+		container_of(to_rcu_work(work), struct tcp_comp_context, rwork);
+	struct sock *sk = ctx->rx.strp.sk;
 
 	tcp_comp_context_tx_free(ctx);
 	tcp_comp_context_rx_free(ctx);
 	strp_done(&ctx->rx.strp);
 	kfree(ctx);
+	sock_put(sk);
 }
 
 void tcp_cleanup_compression(struct sock *sk)
@@ -898,7 +901,10 @@ void tcp_cleanup_compression(struct sock *sk)
 	strp_stop(&ctx->rx.strp);
 
 	rcu_assign_pointer(icsk->icsk_ulp_data, NULL);
-	call_rcu(&ctx->rcu, tcp_comp_context_free);
+
+	sock_hold(sk);
+	INIT_RCU_WORK(&ctx->rwork, tcp_comp_context_free);
+	queue_rcu_work(system_wq, &ctx->rwork);
 }
 
 int tcp_comp_init(void)

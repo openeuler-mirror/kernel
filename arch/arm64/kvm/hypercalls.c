@@ -9,6 +9,9 @@
 #include <kvm/arm_hypercalls.h>
 #include <kvm/arm_psci.h>
 
+#include "pvm/pvm.h"
+#include "trace.h"
+
 #ifdef CONFIG_ARM64_HISI_IPIV
 #include "hisilicon/hisi_virt.h"
 #endif
@@ -25,7 +28,7 @@
 static void kvm_ptp_get_time(struct kvm_vcpu *vcpu, u64 *val)
 {
 	struct system_time_snapshot systime_snapshot;
-	u64 cycles = ~0UL;
+	u64 cycles, *offset;
 	u32 feature;
 
 	/*
@@ -50,14 +53,19 @@ static void kvm_ptp_get_time(struct kvm_vcpu *vcpu, u64 *val)
 	feature = smccc_get_arg1(vcpu);
 	switch (feature) {
 	case KVM_PTP_VIRT_COUNTER:
-		cycles = systime_snapshot.cycles - vcpu->kvm->arch.timer_data.voffset;
+		offset = &vcpu->kvm->arch.timer_data.voffset;
 		break;
 	case KVM_PTP_PHYS_COUNTER:
-		cycles = systime_snapshot.cycles - vcpu->kvm->arch.timer_data.poffset;
+		offset = &vcpu->kvm->arch.timer_data.poffset;
 		break;
 	default:
 		return;
 	}
+
+	/* Both PVM counter views use the same private VM offset. */
+	if (is_pvm_mode())
+		offset = &kvm_to_pvm(vcpu->kvm)->timer_data.offset;
+	cycles = systime_snapshot.cycles - READ_ONCE(*offset);
 
 	/*
 	 * This relies on the top bit of val[0] never being set for
@@ -99,6 +107,23 @@ static bool kvm_smccc_default_allowed(u32 func_id)
 	}
 }
 
+#ifdef CONFIG_PARAVIRT_SPINLOCKS
+static bool kvm_pvspin_is_enabled(struct kvm_smccc_features *smccc_feat)
+{
+	if (pv_qspinlock_force_enable)
+		return true;
+
+	/*
+	 * NOPVSPINLOCK carries negative polarity: the bit is set by
+	 * default (feature disabled) and userspace clears it to enable
+	 * the PV queued spinlock. KICK_CPU is therefore allowed only
+	 * while the bit is clear.
+	 */
+	return !test_bit(KVM_REG_ARM_VENDOR_HYP_BIT_NOPVSPINLOCK,
+			 &smccc_feat->vendor_hyp_bmap);
+}
+#endif
+
 static bool kvm_smccc_test_fw_bmap(struct kvm_vcpu *vcpu, u32 func_id)
 {
 	struct kvm_smccc_features *smccc_feat = &vcpu->kvm->arch.smccc_feat;
@@ -139,6 +164,10 @@ static bool kvm_smccc_test_fw_bmap(struct kvm_vcpu *vcpu, u32 func_id)
 	case ARM_SMCCC_VENDOR_TIMER_EARLY_INJECT_ENABLE:
 		return test_bit(KVM_REG_ARM_VENDOR_HYP_BIT_TIMER_EARLY_INJECT,
 				&smccc_feat->vendor_hyp_bmap);
+#endif
+#ifdef CONFIG_PARAVIRT_SPINLOCKS
+	case ARM_SMCCC_VENDOR_KICK_CPU:
+		return kvm_pvspin_is_enabled(smccc_feat);
 #endif
 	default:
 		return false;
@@ -198,7 +227,8 @@ static int kvm_smccc_set_filter(struct kvm *kvm, struct kvm_smccc_filter __user 
 	start = filter.base;
 	end = start + filter.nr_functions - 1;
 
-	if (end < start || filter.action >= NR_SMCCC_FILTER_ACTIONS)
+	if (!filter.nr_functions || end < start ||
+	    filter.action >= NR_SMCCC_FILTER_ACTIONS)
 		return -EINVAL;
 
 	mutex_lock(&kvm->arch.config_lock);
@@ -273,6 +303,34 @@ static void kvm_prepare_hypercall_exit(struct kvm_vcpu *vcpu, u32 func_id)
 		.flags	= flags,
 	};
 }
+
+#ifdef CONFIG_PARAVIRT_SPINLOCKS
+/*
+ * Wake up a WFI-state vCPU so that it can return to the guest and
+ * re-check the condition (e.g. a queued spinlock) it was busy-waiting on.
+ */
+static long kvm_pvspin_kick_vcpu(struct kvm_vcpu *vcpu)
+{
+	unsigned int target_idx;
+	struct kvm *kvm = vcpu->kvm;
+	struct kvm_vcpu *target = NULL;
+
+	target_idx = smccc_get_arg1(vcpu);
+	target = kvm_get_vcpu(kvm, target_idx);
+	if (!target)
+		return SMCCC_RET_NOT_SUPPORTED;
+
+	target->arch.pv.pv_unhalted = true;
+	kvm_make_request(KVM_REQ_IRQ_PENDING, target);
+	kvm_vcpu_kick(target);
+	if (READ_ONCE(target->ready))
+		kvm_vcpu_yield_to(target);
+
+	trace_kvm_pvspin_kick_vcpu(vcpu->vcpu_id, target->vcpu_id);
+
+	return SMCCC_RET_SUCCESS;
+}
+#endif /* CONFIG_PARAVIRT_SPINLOCKS */
 
 int kvm_smccc_call_handler(struct kvm_vcpu *vcpu)
 {
@@ -361,6 +419,12 @@ int kvm_smccc_call_handler(struct kvm_vcpu *vcpu)
 			val[0] = SMCCC_RET_SUCCESS;
 			break;
 #endif /* CONFIG_PARAVIRT_SCHED */
+#ifdef CONFIG_PARAVIRT_SPINLOCKS
+		case ARM_SMCCC_VENDOR_KICK_CPU:
+			if (kvm_pvspin_is_enabled(smccc_feat))
+				val[0] = SMCCC_RET_SUCCESS;
+			break;
+#endif /* CONFIG_PARAVIRT_SPINLOCKS */
 		}
 		break;
 	case ARM_SMCCC_HV_PV_TIME_FEATURES:
@@ -387,6 +451,14 @@ int kvm_smccc_call_handler(struct kvm_vcpu *vcpu)
 		val[0] = SMCCC_RET_SUCCESS;
 		break;
 #endif /* CONFIG_PARAVIRT_SCHED */
+#ifdef CONFIG_PARAVIRT_SPINLOCKS
+	case ARM_SMCCC_VENDOR_KICK_CPU:
+		if (kvm_pvspin_is_enabled(smccc_feat))
+			val[0] = kvm_pvspin_kick_vcpu(vcpu);
+		else
+			val[0] = SMCCC_RET_NOT_SUPPORTED;
+		break;
+#endif /* CONFIG_PARAVIRT_SPINLOCKS */
 #ifdef CONFIG_ARM64_HISI_IPIV
 	case ARM_SMCCC_VENDOR_PV_SGI_FEATURES:
 		if (hisi_ipiv_supported_per_vm(vcpu->kvm))

@@ -78,6 +78,15 @@ static inline bool rsi_is_realm_dev(u16 bdf)
 	return is_realm_dev;
 }
 
+static inline bool rsi_ub_bind_dev(u32 entity_eid, u32 bi_eid)
+{
+	bool is_realm_dev = false;
+
+	WARN_ON(rsi_validate_ub_dev((u64)entity_eid, 0, (u64)bi_eid, 0, &is_realm_dev));
+
+	return is_realm_dev;
+}
+
 static inline int rsi_set_mmio_range_protected(phys_addr_t addr, size_t len)
 {
 	return rsi_set_memory_range(addr, addr + len, RSI_RIPAS_DEV,

@@ -32,6 +32,10 @@
 	} while (0)
 
 struct iommu_domain *iommu_to_agent_domain(struct iommu_domain *dom);
+#ifdef CONFIG_HISI_CCA_UB
+bool logic_ummu_domain_is_realm(struct iommu_domain *domain);
+bool ummu_domain_is_agent_instance(struct iommu_domain *dom);
+#endif
 int logic_add_ummu_device(struct ummu_device *ummu,
 			  const struct iommu_ops *iommu_ops,
 			  const struct ummu_core_ops *core_ops);

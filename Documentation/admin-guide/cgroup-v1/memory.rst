@@ -47,7 +47,6 @@ Features:
  - pages are linked to per-memcg LRU exclusively, and there is no global LRU.
  - optionally, memory+swap usage can be accounted and limited.
  - hierarchical accounting
- - soft limit
  - moving (recharging) account at moving a task is selectable.
  - usage threshold notifier
  - memory pressure notifier
@@ -76,8 +75,9 @@ Brief summary of control files.
  memory.memsw.failcnt		     show the number of memory+Swap hits limits
  memory.max_usage_in_bytes	     show max memory usage recorded
  memory.memsw.max_usage_in_bytes     show max memory+Swap usage recorded
- memory.soft_limit_in_bytes	     set/show soft limit of memory usage
-				     This knob is not available on CONFIG_PREEMPT_RT systems.
+ memory.soft_limit_in_bytes	     This knob is deprecated and has no effect.
+                                     Writes are ignored and reads always
+                                     return the maximum value.
  memory.stat			     show various statistics
  memory.use_hierarchy		     set/show hierarchical account enabled
                                      This knob is deprecated and shouldn't be
@@ -87,6 +87,9 @@ Brief summary of control files.
  memory.swap.max		     set/show limit for the difference between memsw.usage
 				     and memory.usage
  memory.swapfile		     set/show available swap file
+ memory.zram_reclaim		     set/show zram reclaim policy state and
+				     swap ratio limit on supported ARM64
+				     platforms
  memory.pressure_level		     set memory pressure notifications
  memory.swappiness		     set/show swappiness parameter of vmscan
 				     (See sysctl's vm.swappiness)
@@ -94,6 +97,7 @@ Brief summary of control files.
                                      This knob is deprecated and shouldn't be
                                      used.
  memory.oom_control		     set/show oom controls.
+ memory.qos_level		     set/show OOM priority level of the cgroup.
  memory.numa_stat		     show the number of memory usage per numa
 				     node
  memory.kmem.limit_in_bytes          Deprecated knob to set and read the kernel
@@ -336,9 +340,6 @@ memory.kmem.usage_in_bytes, or in a separate counter when it makes sense.
 
 The main "kmem" counter is fed into the main counter, so kmem charges will
 also be visible from the user counter.
-
-Currently no soft limit is implemented for kernel memory. It is future work
-to trigger slab reclaim when those limits are reached.
 
 2.7.1 Current Kernel Memory resources accounted
 -----------------------------------------------
@@ -621,7 +622,33 @@ enforces that 0 swappiness really prevents from any swapping even if
 there is a swap storage available. This might lead to memcg OOM killer
 if there are no file pages to reclaim.
 
-5.4 failcnt
+5.4 zram_reclaim
+----------------
+
+On supported ARM64 platforms with ``CONFIG_ZRAM_RECLAIM=y``,
+``memory.zram_reclaim`` controls a memcg-scoped reclaim policy for
+compressed-swap environments.
+
+Reading the file returns::
+
+  <enabled> <limit_ratio>
+
+Writing accepts::
+
+  echo 1 > memory.zram_reclaim
+  echo "1 <limit_ratio>" > memory.zram_reclaim
+  echo "0 0" > memory.zram_reclaim
+
+``echo 1`` enables the policy with the default ``limit_ratio`` of ``30``.
+``limit_ratio`` may be set explicitly in the range ``1`` to ``60``.
+Disabling requires writing ``0 0``.
+
+Changing ``limit_ratio`` while enabled is rejected; disable and re-enable the
+policy to apply a different value.
+
+See Documentation/admin-guide/mm/zram_reclaim.rst for details.
+
+5.5 failcnt
 -----------
 
 A memory cgroup provides memory.failcnt and memory.memsw.failcnt files.
@@ -633,7 +660,7 @@ You can reset failcnt by writing 0 to failcnt file::
 
 	# echo 0 > .../memory.failcnt
 
-5.5 usage_in_bytes
+5.6 usage_in_bytes
 ------------------
 
 For efficiency, as other kernel components, memory cgroup uses some optimization
@@ -643,7 +670,7 @@ value for efficient access. (Of course, when necessary, it's synchronized.)
 If you want to know more exact memory usage, you should use RSS+CACHE(+SWAP)
 value in memory.stat(see 5.2).
 
-5.6 numa_stat
+5.7 numa_stat
 -------------
 
 This is similar to numa_maps but operates on a per-memcg basis.  This is
@@ -701,42 +728,10 @@ For compatibility reasons writing 1 to memory.use_hierarchy will always pass::
 7. Soft limits
 ==============
 
-Soft limits allow for greater sharing of memory. The idea behind soft limits
-is to allow control groups to use as much of the memory as needed, provided
+Writing to memory.soft_limit_in_bytes has no effect and reading it will
+always return the maximum value.
 
-a. There is no memory contention
-b. They do not exceed their hard limit
-
-When the system detects memory contention or low memory, control groups
-are pushed back to their soft limits. If the soft limit of each control
-group is very high, they are pushed back as much as possible to make
-sure that one control group does not starve the others of memory.
-
-Please note that soft limits is a best-effort feature; it comes with
-no guarantees, but it does its best to make sure that when memory is
-heavily contended for, memory is allocated based on the soft limit
-hints/setup. Currently soft limit based reclaim is set up such that
-it gets invoked from balance_pgdat (kswapd).
-
-7.1 Interface
--------------
-
-Soft limits can be setup by using the following commands (in this example we
-assume a soft limit of 256 MiB)::
-
-	# echo 256M > memory.soft_limit_in_bytes
-
-If we want to change this to 1G, we can at any time use::
-
-	# echo 1G > memory.soft_limit_in_bytes
-
-.. note::
-       Soft limits take effect over a long period of time, since they involve
-       reclaiming memory for balancing between memory cgroups
-
-.. note::
-       It is recommended to set the soft limit always below the hard limit,
-       otherwise the hard limit will take precedence.
+Use memory.low and memory.min in cgroup v2 instead.
 
 .. _cgroup-v1-memory-move-charges:
 
@@ -886,6 +881,36 @@ At reading, current status of OOM is shown.
         - oom_kill         integer counter
           The number of processes belonging to this cgroup killed by any
           kind of OOM killer.
+
+memory.qos_level
+----------------
+
+A read-write single value file.  The default value is "0".
+
+Controls the OOM priority level of the cgroup.  When the system or a
+cgroup tree is under OOM, the kernel prefers to kill tasks from
+cgroups with the lower priority (that is, the cgroup whose
+``qos_level`` is set to -1) before killing tasks from cgroups at the
+default level.  Among tasks at the same priority level, the regular
+OOM badness score is used to pick the victim.
+
+The following values are defined:
+
+  -1  Low priority.  Tasks in this cgroup and its descendants are
+      preferred OOM victims.
+  0   Default/high priority.  Tasks are killed only after all
+      low-priority cgroups have been exhausted.
+
+When a value is written, it is applied to the cgroup and propagated to
+all its descendants.  A newly created cgroup inherits the
+``qos_level`` of its parent.
+
+This interface is gated by the ``memcg_qos_enable`` sysctl (see
+Documentation/admin-guide/sysctl/vm.rst).  When the sysctl is 0,
+reading this file returns 0 and writing to it returns -EACCES.
+Writing to the root cgroup, or writing a value other than 0 and -1,
+returns -EINVAL.  When the sysctl is switched from 1 to 0,
+``qos_level`` of all memory cgroups is reset to 0.
 
 11. Memory Pressure
 ===================

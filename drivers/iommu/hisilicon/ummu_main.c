@@ -39,6 +39,18 @@ module_param(sva_separated_mode, bool, 0444);
 MODULE_PARM_DESC(sva_separated_mode,
 	"Enable user-mode SVA with an independent page table (no process page table sharing).");
 
+static bool cont_hint_enabled;
+module_param(cont_hint_enabled, bool, 0444);
+MODULE_PARM_DESC(cont_hint_enabled,
+		 "Enable contiguous hint for tdevs from ummu_core_alloc_separate_tdev()\n"
+		 "\t\tConstraints when enabled:\n"
+		 "\t\tpartial unmap is NOT supported: a contiguous block must\n"
+		 "\t\tbe unmapped as a whole.\n"
+		 "\t\tAn unmap request covering only part of a contiguous\n"
+		 "\t\tblock is rejected with a kernel warning, and that block\n"
+		 "\t\tstays mapped.\n"
+		 "\t\tDirty tracking is not supported either.");
+
 static u16 ummu_chip_identifier;
 static bool ummu_first_gen;
 bool hw_bypass;
@@ -46,6 +58,11 @@ bool hw_bypass;
 bool ummu_sva_separated_enabled(void)
 {
 	return sva_separated_mode;
+}
+
+bool ummu_cont_hint_enabled(void)
+{
+	return cont_hint_enabled;
 }
 
 int ummu_write_reg_sync(struct ummu_device *ummu, u32 val,
@@ -433,7 +450,7 @@ static int ummu_device_hw_probe_cap3(struct ummu_device *ummu)
 
 	if (reg & CAP3_COHACC_BIT) {
 		ummu->cap.features |= UMMU_FEAT_COHERENCY;
-		if (ummu->cap.features & UMMU_FEAT_MSI)
+		if (ummu->cap.features & UMMU_FEAT_MSI && !ummu_realm_skip_irqs())
 			ummu->cap.options |= UMMU_OPT_MSIPOLL;
 	}
 
@@ -536,6 +553,8 @@ static int ummu_device_hw_init(struct ummu_device *ummu)
 	ummu_device_hw_probe_cap5(ummu);
 	ummu_device_hw_probe_cap6(ummu);
 	ummu_device_hw_probe_iidr(ummu);
+
+	ummu_realm_device_hw_probe(ummu);
 
 	return 0;
 }
@@ -727,6 +746,8 @@ static int ummu_device_probe(struct platform_device *pdev)
 
 	ummu->dev = dev;
 
+	ummu_realm_prepare_device(dev);
+
 	ret = ummu_device_ubrt_probe(ummu);
 	if (ret) {
 		dev_err(dev, "failed to probe ummu_node: %d\n", ret);
@@ -752,6 +773,8 @@ static int ummu_device_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
+	ummu_realm_set_base(ummu, res->start);
+
 	/* hardware init */
 	ret = ummu_device_hw_init(ummu);
 	if (ret)
@@ -766,6 +789,10 @@ static int ummu_device_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
+	ret = ummu_realm_init_structures(ummu);
+	if (ret)
+		return ret;
+
 	ret = devm_add_action_or_reset(dev, release_ummu_dev_res, ummu);
 	if (ret)
 		return ret;
@@ -774,6 +801,10 @@ static int ummu_device_probe(struct platform_device *pdev)
 	platform_set_drvdata(pdev, ummu);
 
 	ret = ummu_device_reset(ummu);
+	if (ret)
+		goto err_disable_ummu;
+
+	ret = ummu_realm_device_reset(ummu);
 	if (ret)
 		goto err_disable_ummu;
 
@@ -817,6 +848,8 @@ static int ummu_device_remove(struct platform_device *pdev)
 	ummu_device_disable(ummu);
 	ummu_device_unregister(ummu);
 
+	ummu_realm_device_deinit(ummu);
+
 	dev_dbg(&pdev->dev, "Remove ummu successful!\n");
 	return 0;
 }
@@ -826,6 +859,7 @@ static void ummu_device_shutdown(struct platform_device *pdev)
 	struct ummu_device *ummu = platform_get_drvdata(pdev);
 
 	ummu_device_disable(ummu);
+	ummu_realm_device_deinit(ummu);
 }
 
 #ifdef CONFIG_OF
@@ -850,6 +884,7 @@ struct platform_driver ummu_driver = {
 		.suppress_bind_attrs = true,
 		.of_match_table = of_match_ptr(hisi_ummu_of_match),
 		.acpi_match_table = ACPI_PTR(hisi_ummu_acpi_match),
+		.probe_type = PROBE_FORCE_SYNCHRONOUS,
 	},
 	.probe = ummu_device_probe,
 	.remove = ummu_device_remove,

@@ -220,6 +220,30 @@ int ummu_core_fill_pages(struct iova_slot *slot, dma_addr_t iova,
 int ummu_core_drain_pages(struct iova_slot *slot, dma_addr_t iova, unsigned long nr_pages);
 
 /**
+ * domain_alloc_iova() - Allocate a range of IOVA from the iova domain of @domain.
+ * @domain: iommu domain which owns the iova domain.
+ * @size: iova size to allocate, must be non-zero. It is rounded up to the
+ *        granule size of the iova domain, so the allocated range is at
+ *        least @size bytes.
+ * @limit: upper bound of the iova, zero means no extra limit.
+ * @dev: related device.
+ *
+ * Return: iova start address on success, zero on failure.
+ */
+dma_addr_t domain_alloc_iova(struct iommu_domain *domain, size_t size,
+			     u64 limit, struct device *dev);
+
+/**
+ * domain_free_iova() - Free a range of IOVA allocated by domain_alloc_iova().
+ * @domain: iommu domain which owns the iova domain.
+ * @iova: iova start address.
+ * @size: iova size to free. It is rounded up to the granule size of the
+ *        iova domain, the same way as domain_alloc_iova().
+ */
+void domain_free_iova(struct iommu_domain *domain, dma_addr_t iova,
+		      size_t size);
+
+/**
  * ummu_core_get_domain_by_tid() - Get iommu_domain by tid and dev.
  * @dev: related device.
  * @tid: tid
@@ -272,6 +296,18 @@ static inline int ummu_core_drain_pages(struct iova_slot *slot, dma_addr_t iova,
 					unsigned long nr_pages)
 {
 	return -EOPNOTSUPP;
+}
+
+static inline dma_addr_t domain_alloc_iova(struct iommu_domain *domain,
+					   size_t size, u64 limit,
+					   struct device *dev)
+{
+	return 0;
+}
+
+static inline void domain_free_iova(struct iommu_domain *domain,
+				    dma_addr_t iova, size_t size)
+{
 }
 
 static inline struct iommu_domain *

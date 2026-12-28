@@ -224,6 +224,7 @@ int enfs_query_lookup_cache(struct lookupcache_work *work_info)
 						"The xprt multipath ctx is not valid.\n");
 					xprt_put(pos->client->cl_xprt);
 					spin_unlock(&nn->nfs_client_lock);
+					rcu_read_unlock();
 					return ret;
 				}
 				if (enfsRes.version ==
@@ -305,7 +306,7 @@ int lookupcache_add_work(struct nfs_fh *fh, struct nfs_server *server,
 	if (work_info == NULL)
 		return -ENOMEM;
 
-	item = kzalloc(sizeof(*item), GFP_KERNEL);
+	item = kzalloc(sizeof(*item), GFP_ATOMIC);
 	if (!item) {
 		enfs_log_error("alloc item failed.\n");
 		kfree(work_info);
@@ -316,6 +317,7 @@ int lookupcache_add_work(struct nfs_fh *fh, struct nfs_server *server,
 		    &server->nfs_client->cl_rpcclient->cl_count)) {
 		kfree(work_info);
 		kfree(item);
+		return -EINVAL;
 	}
 	work_info->fh = *fh;
 	work_info->server = server;
@@ -422,11 +424,11 @@ void enfs_lookupcache_update_switch(void)
 int lookupcache_routine(void *data)
 {
 	ktime_t start = ktime_get();
-	int32_t interval_ms;
+	s64 interval_ms;
 
 	while (!kthread_should_stop()) {
 		enfs_lookupcache_update_switch();
-		interval_ms = enfs_get_config_lookupcache_interval() * 1000;
+		interval_ms = (s64)enfs_get_config_lookupcache_interval() * MSEC_PER_SEC;
 		if ((g_lookupcache_switch == ENFS_LOOKUPCACHE_ENABLE) &&
 		    enfs_timeout_ms(&start, interval_ms) &&
 		    (enfs_get_config_multipath_state() ==

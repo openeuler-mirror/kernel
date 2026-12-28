@@ -219,6 +219,7 @@ enum ubase_dev_state_bit {
 
 	/* cmd channel state */
 	UBASE_STATE_CMD_DISABLE_B	= 32,
+	UBASE_STATE_CMD_ISOLATED_B	= 33,
 
 	/* ctrlq state */
 	UBASE_STATE_CTRLQ_ENABLE_B	= 40,
@@ -387,7 +388,6 @@ struct ubase_prealloc_mem_info {
 struct ubase_mbox_over_cmdq_info {
 	atomic_t seq_num;
 	struct xarray seq_tbl;
-	wait_queue_head_t queue;
 };
 
 struct ubase_dtu_info {
@@ -412,16 +412,16 @@ struct ubase_dev_qos {
 	struct ubase_adev_utp_qos	utp_qos;
 };
 
-struct ubase_mm_ops {
+struct ubase_usc_mem_ops {
 	void *(*alloc_mem)(struct device *dev, dma_addr_t *dma_ctx_buf_ba,
 			   size_t size, u32 ubase_mem_op);
 	void (*free_mem)(struct device *dev, dma_addr_t *dma_ctx_buf_ba,
 			 size_t size, u32 ubase_mem_op);
 };
 
-struct ubase_mem_init_ops {
-	int (*mem_init)(struct device *dev, struct ubase_mm_ops *mm_ops);
-	void (*mem_uninit)(struct device *dev, struct ubase_mm_ops *mm_ops);
+struct ubase_usc_mem_init_ops {
+	int (*mem_init)(struct device *dev, struct ubase_usc_mem_ops *mm_ops);
+	void (*mem_uninit)(struct device *dev, struct ubase_usc_mem_ops *mm_ops);
 };
 
 struct ubase_eq_ops {
@@ -429,8 +429,16 @@ struct ubase_eq_ops {
 	void (*free)(struct ubase_dev *udev, struct ubase_eq *eq);
 };
 
+struct ubase_rc_buf_ops {
+	int (*alloc)(struct ubase_dev *udev, struct ubase_rc_queue *entry,
+		     size_t size);
+	void (*free)(struct ubase_dev *udev, struct ubase_rc_queue *entry,
+		     size_t size);
+};
+
 struct ubase_mem_ops {
 	struct ubase_eq_ops		eq;
+	struct ubase_rc_buf_ops		rc_buf;
 };
 
 typedef int (*ub_entity_enable_ret)(struct ub_entity *uent, u8 enable);
@@ -446,6 +454,11 @@ struct ubase_mbx_stats {
 	u64	buff_cnt;
 	u64	buff_free_cnt;
 	u64	buff_not_empty_cnt;
+};
+
+struct ubase_usc_info {
+	struct ubase_usc_mem_init_ops	init_ops;
+	struct ubase_usc_mem_ops	ops;
 };
 
 struct ubase_dev {
@@ -499,8 +512,7 @@ struct ubase_dev {
 	struct ubase_mbox_over_cmdq_info	*moc_info;
 	struct ubase_log_rs	log_rs;
 	struct ubase_dtu_info	dtu_info;
-	struct ubase_mem_init_ops	mem_init_ops;
-	struct ubase_mm_ops	mm_ops;
+	struct ubase_usc_info	usc_info;
 	struct ubase_mem_ops	mem_ops;
 	gfp_t			gfp;
 	unsigned long		status;

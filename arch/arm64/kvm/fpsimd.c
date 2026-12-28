@@ -9,6 +9,7 @@
 #include <linux/sched.h>
 #include <linux/kvm_host.h>
 #include <asm/fpsimd.h>
+#include <asm/virt.h>
 #include <asm/kvm_asm.h>
 #include <asm/kvm_hyp.h>
 #include <asm/kvm_mmu.h>
@@ -109,8 +110,17 @@ void kvm_arch_vcpu_load_fp(struct kvm_vcpu *vcpu)
  */
 void kvm_arch_vcpu_ctxflush_fp(struct kvm_vcpu *vcpu)
 {
-	if (test_thread_flag(TIF_FOREIGN_FPSTATE))
+	if (test_thread_flag(TIF_FOREIGN_FPSTATE)) {
 		*host_data_ptr(fp_owner) = FP_STATE_FREE;
+		if (is_pvm_mode()) {
+			__fpsimd_restore_state(&vcpu->arch.ctxt.fp_regs);
+#ifdef CONFIG_ENABLE_KVM_FPMR
+			if (kvm_has_fpmr(vcpu->kvm))
+				write_sysreg_s(__vcpu_sys_reg(vcpu, FPMR), SYS_FPMR);
+#endif
+			*host_data_ptr(fp_owner) = FP_STATE_GUEST_OWNED;
+		}
+	}
 }
 
 /*
@@ -122,7 +132,7 @@ void kvm_arch_vcpu_ctxflush_fp(struct kvm_vcpu *vcpu)
  */
 void kvm_arch_vcpu_ctxsync_fp(struct kvm_vcpu *vcpu)
 {
-	struct cpu_fp_state fp_state;
+	struct cpu_fp_state fp_state = { };
 
 	WARN_ON_ONCE(!irqs_disabled());
 
@@ -137,6 +147,11 @@ void kvm_arch_vcpu_ctxsync_fp(struct kvm_vcpu *vcpu)
 		fp_state.sve_vl = vcpu->arch.sve_max_vl;
 		fp_state.sme_state = NULL;
 		fp_state.svcr = &vcpu->arch.svcr;
+#ifdef CONFIG_ENABLE_KVM_FPMR
+		fp_state.fpmr = &__vcpu_sys_reg(vcpu, FPMR);
+#else
+		fp_state.fpmr = NULL;
+#endif
 		fp_state.fp_type = &vcpu->arch.fp_type;
 
 		if (vcpu_has_sve(vcpu))

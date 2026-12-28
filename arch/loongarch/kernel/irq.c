@@ -19,6 +19,7 @@
 
 #include <asm/irq.h>
 #include <asm/loongson.h>
+#include <asm/numa.h>
 #include <asm/setup.h>
 #include "legacy_boot.h"
 
@@ -75,7 +76,7 @@ static int __init early_pci_mcfg_parse(struct acpi_table_header *header)
 
 	for (i = 0; i < n; i++, mptr++) {
 		msi_group[i].pci_segment = mptr->pci_segment;
-		pch_group[i].node = msi_group[i].node = (mptr->address >> 44) & 0xf;
+		pch_group[i].node = msi_group[i].node = pa_to_nid(mptr->address);
 	}
 
 	return 0;
@@ -86,46 +87,9 @@ static void __init init_vec_parent_group(void)
 	acpi_table_parse(ACPI_SIG_MCFG, early_pci_mcfg_parse);
 }
 
-#ifdef CONFIG_HOTPLUG_CPU
-static void handle_irq_affinity(void)
-{
-	struct irq_desc *desc;
-	struct irq_chip *chip;
-	unsigned int irq;
-	unsigned long flags;
-	struct cpumask *affinity;
-
-	for_each_active_irq(irq) {
-		desc = irq_to_desc(irq);
-		if (!desc)
-			continue;
-
-		raw_spin_lock_irqsave(&desc->lock, flags);
-
-		affinity = desc->irq_data.common->affinity;
-		if (!cpumask_intersects(affinity, cpu_online_mask))
-			cpumask_copy(affinity, cpu_online_mask);
-
-		chip = irq_data_get_irq_chip(&desc->irq_data);
-		if (chip && chip->irq_set_affinity)
-			chip->irq_set_affinity(&desc->irq_data,
-					desc->irq_data.common->affinity, true);
-		raw_spin_unlock_irqrestore(&desc->lock, flags);
-	}
-}
-
-void fixup_irqs(void)
-{
-	handle_irq_affinity();
-	irq_cpu_offline();
-	clear_csr_ecfg(ECFG0_IM);
-}
-#endif
-
 int __init arch_probe_nr_irqs(void)
 {
-	int nr_io_pics = bitmap_weight(&loongson_sysconf.cores_io_master,
-				sizeof(loongson_sysconf.cores_io_master)*8);
+	int nr_io_pics = bitmap_weight(loongson_sysconf.cores_io_master, NR_CPUS);
 
 	if (!cpu_has_avecint)
 		nr_irqs = (64 + NR_VECTORS * nr_io_pics);

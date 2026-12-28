@@ -78,6 +78,7 @@
 #include <net/ip.h>
 #include "slab.h"
 #include "swap.h"
+#include "zram_reclaim.h"
 
 #include <linux/uaccess.h>
 
@@ -2539,6 +2540,8 @@ static void drain_all_stock(struct mem_cgroup *root_memcg)
 				drain_local_stock(&stock->work);
 			else if (!cpu_is_isolated(cpu))
 				schedule_work_on(cpu, &stock->work);
+			else
+				clear_bit(FLUSHING_CACHED_CHARGE, &stock->flags);
 		}
 	}
 	migrate_enable();
@@ -2623,12 +2626,17 @@ static void high_work_func(struct work_struct *work)
 	struct mem_cgroup *memcg = container_of(work, struct mem_cgroup,
 						high_work);
 
+	if (!css_tryget_online(&memcg->css))
+		return;
+
 #ifdef CONFIG_MEMCG_QOS
 	if (READ_ONCE(memcg->high_async_reclaim))
 		async_reclaim_high(memcg);
 	else
 #endif
 		reclaim_high(memcg, MEMCG_CHARGE_BATCH, GFP_KERNEL);
+
+	css_put(&memcg->css);
 }
 
 /*
@@ -4084,8 +4092,31 @@ enum {
 	RES_LIMIT,
 	RES_MAX_USAGE,
 	RES_FAILCNT,
-	RES_SOFT_LIMIT,
 };
+
+static u64 mem_cgroup_soft_limit_read(struct cgroup_subsys_state *css,
+				      struct cftype *cft)
+{
+	return (u64)PAGE_COUNTER_MAX * PAGE_SIZE;
+}
+
+static ssize_t mem_cgroup_soft_limit_write(struct kernfs_open_file *of,
+					   char *buf, size_t nbytes, loff_t off)
+{
+	unsigned long nr_pages;
+	int ret;
+
+	ret = page_counter_memparse(strstrip(buf), "-1", &nr_pages);
+	if (ret)
+		return ret;
+
+	pr_warn_once("soft_limit_in_bytes is deprecated and will be removed. "
+		     "Writing any value to this file has no effect. "
+		     "Please report your usecase to linux-mm@kvack.org if you "
+		     "depend on this functionality.\n");
+
+	return nbytes;
+}
 
 static u64 mem_cgroup_read_u64(struct cgroup_subsys_state *css,
 			       struct cftype *cft)
@@ -4123,8 +4154,6 @@ static u64 mem_cgroup_read_u64(struct cgroup_subsys_state *css,
 		return (u64)counter->watermark * PAGE_SIZE;
 	case RES_FAILCNT:
 		return counter->failcnt;
-	case RES_SOFT_LIMIT:
-		return (u64)READ_ONCE(memcg->soft_limit) * PAGE_SIZE;
 	default:
 		BUG();
 	}
@@ -4275,14 +4304,6 @@ static ssize_t mem_cgroup_write(struct kernfs_open_file *of,
 		case _TCP:
 			ret = memcg_update_tcp_max(memcg, nr_pages);
 			break;
-		}
-		break;
-	case RES_SOFT_LIMIT:
-		if (IS_ENABLED(CONFIG_PREEMPT_RT)) {
-			ret = -EOPNOTSUPP;
-		} else {
-			WRITE_ONCE(memcg->soft_limit, nr_pages);
-			ret = 0;
 		}
 		break;
 	}
@@ -5950,7 +5971,7 @@ static int mem_cgroup_slab_show(struct seq_file *m, void *p)
 #endif
 
 #ifdef CONFIG_KSM
-static int memcg_set_ksm_for_tasks(struct mem_cgroup *memcg, bool enable)
+static int __memcg_set_ksm_for_tasks(struct mem_cgroup *memcg, bool enable)
 {
 	struct task_struct *task;
 	struct mm_struct *mm;
@@ -5984,6 +6005,27 @@ static int memcg_set_ksm_for_tasks(struct mem_cgroup *memcg, bool enable)
 	return ret;
 }
 
+static int memcg_set_ksm_for_tasks(struct mem_cgroup *memcg, bool enable)
+{
+	struct mem_cgroup *iter;
+	int ret = 0;
+
+	for_each_mem_cgroup_tree(iter, memcg) {
+		if (READ_ONCE(iter->auto_ksm_enabled) == enable)
+			continue;
+
+		ret = __memcg_set_ksm_for_tasks(iter, enable);
+		if (ret) {
+			mem_cgroup_iter_break(memcg, iter);
+			break;
+		}
+
+		WRITE_ONCE(iter->auto_ksm_enabled, enable);
+	}
+
+	return ret;
+}
+
 static int memory_ksm_show(struct seq_file *m, void *v)
 {
 	unsigned long ksm_merging_pages = 0;
@@ -6011,6 +6053,7 @@ static int memory_ksm_show(struct seq_file *m, void *v)
 	}
 	css_task_iter_end(&it);
 
+	seq_printf(m, "auto ksm enabled: %d\n", READ_ONCE(memcg->auto_ksm_enabled));
 	seq_printf(m, "merge any tasks: %u\n", tasks);
 	seq_printf(m, "ksm_rmap_items %lu\n", ksm_rmap_items);
 	seq_printf(m, "ksm_merging_pages %lu\n", ksm_merging_pages);
@@ -6033,11 +6076,54 @@ static ssize_t memory_ksm_write(struct kernfs_open_file *of, char *buf,
 	if (err)
 		return err;
 
+	if (READ_ONCE(memcg->auto_ksm_enabled) == enable)
+		return nbytes;
+
 	err = memcg_set_ksm_for_tasks(memcg, enable);
 	if (err)
 		return err;
 
 	return nbytes;
+}
+
+static void memcg_attach_ksm(struct cgroup_taskset *tset)
+{
+	struct cgroup_subsys_state *css;
+	struct mem_cgroup *memcg;
+	struct task_struct *task;
+
+	cgroup_taskset_first(tset, &css);
+	memcg = mem_cgroup_from_css(css);
+	if (!READ_ONCE(memcg->auto_ksm_enabled))
+		return;
+
+	/*
+	 * Taking mmap_lock here may deadlock with mem_cgroup_wait_acct_move().
+	 * Skip enabling KSM while task charges are being migrated.
+	 */
+	if (mc.moving_task)
+		return;
+
+	cgroup_taskset_for_each(task, css, tset) {
+		struct mm_struct *mm = get_task_mm(task);
+
+		if (!mm)
+			continue;
+
+		if (mmap_write_lock_killable(mm)) {
+			mmput(mm);
+			continue;
+		}
+
+		ksm_enable_merge_any(mm);
+
+		mmap_write_unlock(mm);
+		mmput(mm);
+	}
+}
+#else
+static inline void memcg_attach_ksm(struct cgroup_taskset *tset)
+{
 }
 #endif /* CONFIG_KSM */
 
@@ -6282,9 +6368,8 @@ static struct cftype mem_cgroup_legacy_files[] = {
 	},
 	{
 		.name = "soft_limit_in_bytes",
-		.private = MEMFILE_PRIVATE(_MEM, RES_SOFT_LIMIT),
-		.write = mem_cgroup_write,
-		.read_u64 = mem_cgroup_read_u64,
+		.write = mem_cgroup_soft_limit_write,
+		.read_u64 = mem_cgroup_soft_limit_read,
 	},
 	{
 		.name = "failcnt",
@@ -6656,6 +6741,7 @@ static void __mem_cgroup_free(struct mem_cgroup *memcg)
 	kfree(memcg->vmstats);
 	free_percpu(memcg->vmstats_percpu);
 	memcg_free_swap_device(memcg);
+	zram_reclaim_memcg_free(memcg);
 	kfree(memcg);
 }
 
@@ -6763,6 +6849,9 @@ mem_cgroup_css_alloc(struct cgroup_subsys_state *parent_css)
 		page_counter_init(&memcg->kmem, &parent->kmem);
 		page_counter_init(&memcg->tcpmem, &parent->tcpmem);
 		memcg_swap_device_init(memcg, parent);
+#ifdef CONFIG_KSM
+		memcg->auto_ksm_enabled = READ_ONCE(parent->auto_ksm_enabled);
+#endif
 	} else {
 		init_memcg_events();
 		page_counter_init(&memcg->memory, NULL);
@@ -6858,6 +6947,8 @@ static void mem_cgroup_css_offline(struct cgroup_subsys_state *css)
 
 	page_counter_set_min(&memcg->memory, 0);
 	page_counter_set_low(&memcg->memory, 0);
+	page_counter_set_high(&memcg->memory, PAGE_COUNTER_MAX);
+	page_counter_set_high(&memcg->swap, PAGE_COUNTER_MAX);
 
 	memcg_offline_kmem(memcg);
 	reparent_shrinker_deferred(memcg);
@@ -7882,6 +7973,8 @@ static void mem_cgroup_attach(struct cgroup_taskset *tset)
 {
 	mem_cgroup_lru_gen_attach(tset);
 	mem_cgroup_kmem_attach(tset);
+	if (!cgroup_subsys_on_dfl(memory_cgrp_subsys))
+		memcg_attach_ksm(tset);
 }
 #endif
 
@@ -7983,6 +8076,9 @@ static ssize_t memory_high_write(struct kernfs_open_file *of,
 		unsigned long nr_pages = page_counter_read(&memcg->memory);
 		unsigned long reclaimed;
 
+		if (high != READ_ONCE(memcg->memory.high))
+			break;
+
 		if (nr_pages <= high)
 			break;
 
@@ -8030,6 +8126,9 @@ static ssize_t memory_max_write(struct kernfs_open_file *of,
 
 	for (;;) {
 		unsigned long nr_pages = page_counter_read(&memcg->memory);
+
+		if (max != READ_ONCE(memcg->memory.max))
+			break;
 
 		if (nr_pages <= max)
 			break;
@@ -8349,6 +8448,18 @@ static struct cftype memory_files[] = {
 		.flags = CFTYPE_NS_DELEGATABLE,
 		.write = memory_reclaim,
 	},
+#ifdef CONFIG_MEMCG_OOM_PRIORITY
+	{
+		/*
+		 * This interface is used to control the oom priority
+		 * of the memcg. The interface name is for compatibility.
+		 */
+		.name = "qos_level",
+		.flags = CFTYPE_NOT_ON_ROOT | CFTYPE_NS_DELEGATABLE,
+		.read_s64 = memcg_oom_prio_read,
+		.write_s64 = memcg_oom_prio_write,
+	},
+#endif
 	{ }	/* terminate */
 };
 
@@ -8361,7 +8472,7 @@ struct cgroup_subsys memory_cgrp_subsys = {
 	.css_reset = mem_cgroup_css_reset,
 	.css_rstat_flush = mem_cgroup_css_rstat_flush,
 	.can_attach = mem_cgroup_can_attach,
-#if defined(CONFIG_LRU_GEN) || defined(CONFIG_MEMCG_KMEM)
+#if defined(CONFIG_LRU_GEN) || defined(CONFIG_MEMCG_KMEM) || defined(CONFIG_KSM)
 	.attach = mem_cgroup_attach,
 #endif
 	.cancel_attach = mem_cgroup_cancel_attach,
@@ -8397,6 +8508,47 @@ void mem_cgroup_calculate_protection(struct mem_cgroup *root,
 
 	page_counter_calculate_protection(&root->memory, &memcg->memory, recursive_protection);
 }
+
+#ifdef CONFIG_LRU_GEN
+/**
+ * mem_cgroup_calculate_protection_path - compute protection along a path
+ * @root: the top ancestor of the sub-tree being checked (NULL for root_mem_cgroup)
+ * @memcg: the target memory cgroup
+ *
+ * Walk the ancestor path from @root down to @memcg and compute the effective
+ * protection at each level.  This is safe for isolated queries because it
+ * ensures parents are computed before children.
+ */
+void mem_cgroup_calculate_protection_path(struct mem_cgroup *root,
+					  struct mem_cgroup *memcg)
+{
+	struct cgroup *cg;
+	int root_level, i;
+
+	if (mem_cgroup_disabled())
+		return;
+
+	if (!root)
+		root = root_mem_cgroup;
+
+	if (memcg == root)
+		return;
+
+	root_level = root->css.cgroup->level;
+	cg = memcg->css.cgroup;
+
+	rcu_read_lock();
+	for (i = root_level + 1; i <= cg->level; i++) {
+		struct mem_cgroup *cur;
+
+		cur = mem_cgroup_from_css(rcu_dereference(
+				cg->ancestors[i]->subsys[memory_cgrp_id]));
+		if (cur)
+			mem_cgroup_calculate_protection(root, cur);
+	}
+	rcu_read_unlock();
+}
+#endif /* CONFIG_LRU_GEN */
 
 static int charge_memcg(struct folio *folio, struct mem_cgroup *memcg,
 			gfp_t gfp)
