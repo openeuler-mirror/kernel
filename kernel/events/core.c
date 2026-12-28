@@ -11543,6 +11543,14 @@ static int perf_event_idx_default(struct perf_event *event)
 
 static void free_pmu_context(struct pmu *pmu)
 {
+	int cpu;
+
+	for_each_possible_cpu(cpu) {
+		struct perf_cpu_pmu_context *cpc;
+
+		cpc = per_cpu_ptr(pmu->cpu_pmu_context, cpu);
+		hrtimer_cancel(&cpc->hrtimer);
+	}
 	free_percpu(pmu->cpu_pmu_context);
 }
 
