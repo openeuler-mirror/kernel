@@ -960,7 +960,7 @@ static ssize_t debugfs_read_file_cpumask(struct file *file,
 	kernel_buf = kmalloc(PAGE_SIZE, GFP_KERNEL);
 	if (!kernel_buf) {
 		ret = -ENOMEM;
-		goto kfree;
+		goto debugfs_put;
 	}
 
 	cpumask = (struct cpumask *)file->private_data;
@@ -975,7 +975,6 @@ static ssize_t debugfs_read_file_cpumask(struct file *file,
 
 debugfs_put:
 	debugfs_file_put(dentry);
-kfree:
 	kfree(kernel_buf);
 	return ret;
 }

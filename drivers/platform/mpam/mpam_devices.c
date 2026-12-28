@@ -164,6 +164,23 @@ static void __mpam_write_reg(struct mpam_msc *msc, u16 reg, u32 val)
 	__mpam_write_reg(msc, MSMON_##reg, val);		\
 })
 
+static bool mpam_msc_check_aidr(u32 aidr)
+{
+	u32 major = FIELD_GET(MPAMF_AIDR_ARCH_MAJOR_REV, aidr);
+	u32 minor = FIELD_GET(MPAMF_AIDR_ARCH_MINOR_REV, aidr);
+
+	/*
+	 * v0.0 and >v2.x aren't supported, but anything else should be backward
+	 * compatible to v0.1 or v1.0.
+	 */
+	if (!major && !minor)
+		return false;
+	if (major > 1)
+		return false;
+
+	return true;
+}
+
 static u64 mpam_msc_read_idr(struct mpam_msc *msc)
 {
 	u64 idr_high = 0, idr_low;
@@ -259,6 +276,7 @@ mpam_component_alloc(struct mpam_class *class, int id, gfp_t gfp)
 		return ERR_PTR(-ENOMEM);
 
 	comp->comp_id = id;
+	mutex_init(&comp->cfg_lock);
 	INIT_LIST_HEAD_RCU(&comp->ris);
 	/* affinity is updated when ris are added */
 	INIT_LIST_HEAD_RCU(&comp->class_list);
@@ -339,6 +357,15 @@ static void mpam_class_destroy(struct mpam_class *class)
 {
 	lockdep_assert_held(&mpam_list_lock);
 
+	/*
+	 * class.N is a sibling of msc.N in debugfs, so removing the MSC's
+	 * subtree does not remove it. The files below it point straight at
+	 * class->props and class->affinity: remove them, and wait for
+	 * readers to drain, before the class is freed.
+	 */
+	debugfs_remove_recursive(class->debugfs);
+	class->debugfs = NULL;
+
 	list_del_rcu(&class->classes_list);
 	synchronize_srcu(&mpam_srcu);
 	kfree(class);
@@ -349,6 +376,9 @@ static void mpam_comp_destroy(struct mpam_component *comp)
 	struct mpam_class *class = comp->class;
 
 	lockdep_assert_held(&mpam_list_lock);
+
+	debugfs_remove_recursive(comp->debugfs);
+	comp->debugfs = NULL;
 
 	list_del_rcu(&comp->class_list);
 	synchronize_srcu(&mpam_srcu);
@@ -924,9 +954,17 @@ static void mpam_ris_hw_probe(struct mpam_msc_ris *ris)
 		u16 partid_max = FIELD_GET(MPAMF_PARTID_NRW_IDR_INTPARTID_MAX, nrwidr);
 
 		mpam_set_feature(mpam_feat_partid_nrw, props);
-		msc->intpartid_max = min(msc->partid_max, partid_max);
+		msc->intpartid_max = min(msc->intpartid_max, partid_max);
 	} else {
-		msc->intpartid_max = msc->partid_max;
+		/*
+		 * Without narrowing every request PARTID needs its own
+		 * configuration, so the intPARTID space is the RIS's own
+		 * PARTID space. Take the minimum over all RIS instead of
+		 * overwriting: a previous RIS may have had a smaller limit.
+		 */
+		msc->intpartid_max = min(msc->intpartid_max,
+					 FIELD_GET(MPAMF_IDR_PARTID_MAX,
+						   ris->idr));
 	}
 }
 
@@ -941,7 +979,7 @@ static int mpam_msc_hw_probe(struct mpam_msc *msc)
 
 	spin_lock(&msc->part_sel_lock);
 	idr = mpam_read_partsel_reg(msc, AIDR);
-	if ((idr & MPAMF_AIDR_ARCH_MAJOR_REV) != MPAM_ARCHITECTURE_V1) {
+	if (!mpam_msc_check_aidr(idr)) {
 		pr_err_once("%s does not match MPAM architecture v1.0\n",
 			    dev_name(&msc->pdev->dev));
 		spin_unlock(&msc->part_sel_lock);
@@ -958,6 +996,7 @@ static int mpam_msc_hw_probe(struct mpam_msc *msc)
 
 	/* Use these values so partid/pmg always starts with a valid value */
 	msc->partid_max = FIELD_GET(MPAMF_IDR_PARTID_MAX, idr);
+	msc->intpartid_max = msc->partid_max;
 	msc->pmg_max = FIELD_GET(MPAMF_IDR_PMG_MAX, idr);
 
 	if (mpam_has_quirk(HISI_SHRINK_PMG_MAX, msc))
@@ -1171,12 +1210,10 @@ static bool read_msmon_mbwu_is_overflow(struct mpam_msc *msc)
 	return overflow;
 }
 
-static void __ris_msmon_read(void *arg)
+static void __ris_msmon_read_locked(struct mon_read *m)
 {
 	bool nrdy = false;
-	unsigned long flags;
 	bool config_mismatch;
-	struct mon_read *m = arg;
 	u64 now;
 	bool mbwu_overflow = false;
 	struct mon_cfg *ctx = m->ctx;
@@ -1187,9 +1224,8 @@ static void __ris_msmon_read(void *arg)
 	struct msmon_csu_state *csu_state = NULL;
 	u32 mon_sel, ctl_val, flt_val, cur_ctl, cur_flt;
 
-	lockdep_assert_held(&msc->lock);
+	lockdep_assert_held(&msc->mon_sel_lock);
 
-	spin_lock_irqsave(&msc->mon_sel_lock, flags);
 	mon_sel = FIELD_PREP(MSMON_CFG_MON_SEL_MON_SEL, ctx->mon) |
 		  FIELD_PREP(MSMON_CFG_MON_SEL_RIS, ris->ris_idx);
 	mpam_write_monsel_reg(msc, CFG_MON_SEL, mon_sel);
@@ -1232,7 +1268,15 @@ static void __ris_msmon_read(void *arg)
 	if (config_mismatch || reset_on_next_read) {
 		write_msmon_ctl_flt_vals(m, ctl_val, flt_val);
 		if (mbwu_state) {
-			mbwu_state->correction = 0;
+			/*
+			 * Reconfiguring a multiplexed monitor for another
+			 * PARTID/PMG invalidates the saved correction.
+			 * Callers setting reset_on_next_read either already
+			 * reset correction themselves (the reset helpers) or
+			 * preserve it across a monitor reset (save/restore).
+			 */
+			if (config_mismatch && !reset_on_next_read)
+				mbwu_state->correction = 0;
 			mbwu_overflow = false;
 		}
 	}
@@ -1300,7 +1344,6 @@ static void __ris_msmon_read(void *arg)
 		m->err = -EINVAL;
 		break;
 	}
-	spin_unlock_irqrestore(&msc->mon_sel_lock, flags);
 
 	if (nrdy) {
 		m->err = -EBUSY;
@@ -1312,6 +1355,19 @@ static void __ris_msmon_read(void *arg)
 
 	*(m->val) += now;
 	m->err = 0;
+}
+
+static void __ris_msmon_read(void *arg)
+{
+	struct mon_read *m = arg;
+	struct mpam_msc *msc = m->ris->msc;
+	unsigned long flags;
+
+	lockdep_assert_held(&msc->lock);
+
+	spin_lock_irqsave(&msc->mon_sel_lock, flags);
+	__ris_msmon_read_locked(m);
+	spin_unlock_irqrestore(&msc->mon_sel_lock, flags);
 }
 
 static int _msmon_read(struct mpam_component *comp, struct mon_read *arg)
@@ -1671,17 +1727,30 @@ static int mpam_reprogram_ris(void *_arg)
 static int mpam_restore_mbwu_state(void *_ris)
 {
 	int i;
+	u64 val;
+	unsigned long flags;
 	struct mon_read mwbu_arg = {};
 	struct mpam_msc_ris *ris = _ris;
+	struct mpam_msc *msc = ris->msc;
 
 	for (i = 0; i < ris->props.num_mbwu_mon; i++) {
-		if (ris->mbwu_state[i].enabled) {
-			mwbu_arg.ris = ris;
-			mwbu_arg.ctx = &ris->mbwu_state[i].cfg;
-			mwbu_arg.type = mpam_feat_msmon_mbwu;
-
-			__ris_msmon_read(&mwbu_arg);
+		spin_lock_irqsave(&msc->mon_sel_lock, flags);
+		if (!ris->mbwu_state[i].enabled) {
+			spin_unlock_irqrestore(&msc->mon_sel_lock, flags);
+			continue;
 		}
+
+		val = 0;
+		mwbu_arg.ris = ris;
+		mwbu_arg.ctx = &ris->mbwu_state[i].cfg;
+		mwbu_arg.type = mpam_feat_msmon_mbwu;
+		mwbu_arg.val = &val;
+
+		ris->mbwu_state[i].reset_on_next_read = true;
+
+		__ris_msmon_read_locked(&mwbu_arg);
+
+		spin_unlock_irqrestore(&msc->mon_sel_lock, flags);
 	}
 
 	return 0;
@@ -1691,40 +1760,58 @@ static int mpam_save_mbwu_state(void *arg)
 {
 	int i;
 	u64 val;
-	struct mon_cfg *cfg;
 	unsigned long flags;
+	struct mon_cfg *cfg;
+	struct mon_read mbwu_arg;
 	u32 cur_flt, cur_ctl, mon_sel;
 	struct mpam_msc_ris *ris = arg;
 	struct mpam_msc *msc = ris->msc;
 	struct msmon_mbwu_state *mbwu_state;
 
 	for (i = 0; i < ris->props.num_mbwu_mon; i++) {
+		spin_lock_irqsave(&msc->mon_sel_lock, flags);
 		mbwu_state = &ris->mbwu_state[i];
 		cfg = &mbwu_state->cfg;
 
-		spin_lock_irqsave(&msc->mon_sel_lock, flags);
 		mon_sel = FIELD_PREP(MSMON_CFG_MON_SEL_MON_SEL, i) |
 			  FIELD_PREP(MSMON_CFG_MON_SEL_RIS, ris->ris_idx);
 		mpam_write_monsel_reg(msc, CFG_MON_SEL, mon_sel);
 
 		cur_flt = mpam_read_monsel_reg(msc, CFG_MBWU_FLT);
 		cur_ctl = mpam_read_monsel_reg(msc, CFG_MBWU_CTL);
-		mpam_write_monsel_reg(msc, CFG_MBWU_CTL, 0);
-
-		if (mpam_ris_has_mbwu_long_counter(ris)) {
-			val = mpam_msc_read_mbwu_l(msc);
-			mpam_msc_zero_mbwu_l(msc);
-		} else {
-			val = mpam_read_monsel_reg(msc, MBWU);
-			mpam_write_monsel_reg(msc, MBWU, 0);
-		}
 
 		cfg->mon = i;
 		cfg->pmg = FIELD_GET(MSMON_CFG_MBWU_FLT_PMG, cur_flt);
 		cfg->match_pmg = FIELD_GET(MSMON_CFG_x_CTL_MATCH_PMG, cur_ctl);
 		cfg->partid = FIELD_GET(MSMON_CFG_MBWU_FLT_PARTID, cur_flt);
-		mbwu_state->correction += val;
 		mbwu_state->enabled = FIELD_GET(MSMON_CFG_x_CTL_EN, cur_ctl);
+
+		if (!mbwu_state->enabled) {
+			spin_unlock_irqrestore(&msc->mon_sel_lock, flags);
+			continue;
+		}
+
+		val = 0;
+		mbwu_arg = (struct mon_read) {
+			.ris = ris,
+			.ctx = cfg,
+			.type = mpam_feat_msmon_mbwu,
+			.val = &val,
+		};
+
+		__ris_msmon_read_locked(&mbwu_arg);
+
+		mbwu_state->reset_on_next_read = true;
+		if (!mbwu_arg.err &&
+		    !mpam_has_quirk(HISI_SKIP_MBM_OVERFLOW, msc)) {
+			/*
+			 * __ris_msmon_read_locked() already included the
+			 * previous correction value.
+			 */
+			mbwu_state->correction = val;
+		}
+
+		mpam_write_monsel_reg(msc, CFG_MBWU_CTL, 0);
 		spin_unlock_irqrestore(&msc->mon_sel_lock, flags);
 	}
 
@@ -1799,6 +1886,8 @@ static void mpam_reset_msc(struct mpam_msc *msc, bool online)
 	srcu_read_unlock(&mpam_srcu, idx);
 }
 
+static int mpam_enable_msc_ecr(void *_msc);
+
 static void mpam_reprogram_msc(struct mpam_msc *msc)
 {
 	int idx;
@@ -1853,8 +1942,17 @@ static int mpam_cpu_online(unsigned int cpu)
 		if (msc->reenable_error_ppi)
 			_enable_percpu_irq(&msc->reenable_error_ppi);
 
-		if (atomic_fetch_inc(&msc->online_refs) == 0)
+		if (atomic_fetch_inc(&msc->online_refs) == 0) {
+			/*
+			 * The MSC may have lost its state, including
+			 * MPAMF_ECR.INTEN, while no associated CPU was
+			 * online. Restore the error interrupt enable.
+			 */
+			if (msc->error_irq_hw_enabled)
+				mpam_touch_msc(msc, mpam_enable_msc_ecr, msc);
+
 			mpam_reprogram_msc(msc);
+		}
 		mutex_unlock(&msc->lock);
 	}
 	srcu_read_unlock(&mpam_srcu, idx);
@@ -2403,13 +2501,15 @@ static irqreturn_t __mpam_irq_handler(int irq, struct mpam_msc *msc)
 	pr_err("error irq from msc:%u '%s', partid:%u, pmg: %u, ris: %u\n",
 	       msc->id, mpam_errcode_names[errcode], partid, pmg, ris);
 
-	if (irq_is_percpu(irq)) {
-		mpam_disable_msc_ecr(msc);
+	/*
+	 * Teardown frees this IRQ and takes mutexes, so defer it to a
+	 * workqueue.
+	 */
+	mpam_disable_msc_ecr(msc);
+	if (mpam_is_enabled())
 		schedule_work(&mpam_broken_work);
-		return IRQ_HANDLED;
-	}
 
-	return IRQ_WAKE_THREAD;
+	return IRQ_HANDLED;
 }
 
 static irqreturn_t mpam_ppi_handler(int irq, void *dev_id)
@@ -2425,8 +2525,6 @@ static irqreturn_t mpam_spi_handler(int irq, void *dev_id)
 
 	return __mpam_irq_handler(irq, msc);
 }
-
-static irqreturn_t mpam_disable_thread(int irq, void *dev_id);
 
 static int mpam_register_irqs(void)
 {
@@ -2457,11 +2555,9 @@ static int mpam_register_irqs(void)
 					       true);
 			mutex_unlock(&msc->lock);
 		} else {
-			err = devm_request_threaded_irq(&msc->pdev->dev, irq,
-							&mpam_spi_handler,
-							&mpam_disable_thread,
-							IRQF_SHARED,
-							"mpam:msc:error", msc);
+			err = devm_request_irq(&msc->pdev->dev, irq,
+					       &mpam_spi_handler, IRQF_SHARED,
+					       "mpam:msc:error", msc);
 			if (err)
 				return err;
 		}
@@ -2766,15 +2862,18 @@ void mpam_reset_class(struct mpam_class *class)
 	struct mpam_msc_ris *ris;
 	struct mpam_component *comp;
 
+	lockdep_assert_cpus_held();
+
 	idx = srcu_read_lock(&mpam_srcu);
 	list_for_each_entry_rcu(comp, &class->components, class_list) {
+		guard(mutex)(&comp->cfg_lock);
 		memset(comp->cfg, 0, resctrl_arch_get_num_closid(NULL) * sizeof(*comp->cfg));
 
 		list_for_each_entry_rcu(ris, &comp->ris, comp_list) {
 			mutex_lock(&ris->msc->lock);
 			mpam_touch_msc(ris->msc, mpam_reset_ris, ris);
-			mutex_unlock(&ris->msc->lock);
 			ris->in_reset_state = true;
+			mutex_unlock(&ris->msc->lock);
 		}
 	}
 	srcu_read_unlock(&mpam_srcu, idx);
@@ -2785,7 +2884,7 @@ void mpam_reset_class(struct mpam_class *class)
  * All of MPAMs errors indicate a software bug, restore any modified
  * controls to their reset values.
  */
-static irqreturn_t mpam_disable_thread(int irq, void *dev_id)
+void mpam_disable(struct work_struct *ignored)
 {
 	int idx;
 	struct mpam_class *class;
@@ -2797,23 +2896,19 @@ static irqreturn_t mpam_disable_thread(int irq, void *dev_id)
 	}
 	mutex_unlock(&mpam_cpuhp_state_lock);
 
-	mpam_resctrl_exit();
+	if (mpam_is_enabled())
+		static_branch_disable(&mpam_enabled);
 
-	static_branch_disable(&mpam_enabled);
+	mpam_resctrl_exit();
 
 	mpam_unregister_irqs();
 
+	cpus_read_lock();
 	idx = srcu_read_lock(&mpam_srcu);
 	list_for_each_entry_rcu(class, &mpam_classes, classes_list)
 		mpam_reset_class(class);
 	srcu_read_unlock(&mpam_srcu, idx);
-
-	return IRQ_HANDLED;
-}
-
-void mpam_disable(struct work_struct *ignored)
-{
-	mpam_disable_thread(0, NULL);
+	cpus_read_unlock();
 }
 
 /*
@@ -2914,6 +3009,7 @@ int mpam_apply_config(struct mpam_component *comp, u16 partid,
 	int idx;
 
 	lockdep_assert_cpus_held();
+	lockdep_assert_held(&comp->cfg_lock);
 
 	if (!sync) {
 		/* The partid is within the range of intPARTIDs */
@@ -2951,6 +3047,7 @@ MODULE_DEVICE_TABLE(of, mpam_of_match);
 static struct platform_driver mpam_msc_driver = {
 	.driver = {
 		.name = "mpam_msc",
+		.suppress_bind_attrs = true,
 		.of_match_table = of_match_ptr(mpam_of_match),
 	},
 	.probe = mpam_msc_drv_probe,

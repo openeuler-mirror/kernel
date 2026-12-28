@@ -43,6 +43,9 @@ LIST_HEAD(rdt_all_groups);
 /* list of entries for the schemata file */
 LIST_HEAD(resctrl_schema_all);
 
+/* List of allocated struct mon_data, one per monitoring event file */
+static LIST_HEAD(mon_data_kn_priv_list);
+
 /* The filesystem can only be mounted once. */
 bool resctrl_mounted;
 
@@ -66,6 +69,7 @@ static char last_cmd_status_buf[512];
 
 static int rdtgroup_setup_root(struct rdt_fs_context *ctx);
 static void rdtgroup_destroy_root(void);
+static void mon_put_kn_priv(void);
 
 struct dentry *debugfs_resctrl;
 
@@ -570,14 +574,20 @@ unlock:
  *
  * On resource group creation via a mkdir, an extra kernfs_node reference is
  * taken to ensure that the rdtgroup structure remains accessible for the
- * rdtgroup_kn_unlock() calls where it is removed.
+ * rdtgroup_kn_unlock() calls where it is removed. The default group is
+ * statically allocated: it does not have an extra reference but will have
+ * RDT_DELETED set on unmount to support safe access to its associated files
+ * via rdtgroup_kn_lock_live/rdtgroup_kn_unlock().
  *
- * Drop the extra reference here, then free the rdtgroup structure.
+ * For all but the default group: drop the extra reference, then free the
+ * rdtgroup structure.
  *
  * Return: void
  */
 static void rdtgroup_remove(struct rdtgroup *rdtgrp)
 {
+	if (rdtgrp == &rdtgroup_default)
+		return;
 	kernfs_put(rdtgrp->kn);
 	kfree(rdtgrp);
 }
@@ -2490,15 +2500,24 @@ static void rdtgroup_kn_get(struct rdtgroup *rdtgrp, struct kernfs_node *kn)
 
 static void rdtgroup_kn_put(struct rdtgroup *rdtgrp, struct kernfs_node *kn)
 {
-	if (atomic_dec_and_test(&rdtgrp->waitcount) &&
-	    (rdtgrp->flags & RDT_DELETED)) {
+	bool needs_free;
+
+	if (!atomic_dec_and_mutex_lock(&rdtgrp->waitcount, &rdtgroup_mutex)) {
+		kernfs_unbreak_active_protection(kn);
+		return;
+	}
+
+	needs_free = rdtgrp->flags & RDT_DELETED;
+
+	mutex_unlock(&rdtgroup_mutex);
+
+	kernfs_unbreak_active_protection(kn);
+
+	if (needs_free) {
 		if (rdtgrp->mode == RDT_MODE_PSEUDO_LOCKSETUP ||
 		    rdtgrp->mode == RDT_MODE_PSEUDO_LOCKED)
 			rdtgroup_pseudo_lock_remove(rdtgrp);
-		kernfs_unbreak_active_protection(kn);
 		rdtgroup_remove(rdtgrp);
-	} else {
-		kernfs_unbreak_active_protection(kn);
 	}
 }
 
@@ -2715,6 +2734,12 @@ static int rdt_get_tree(struct fs_context *fc)
 		goto out;
 	}
 
+	/* Avoid races from pending operations from a previous mount */
+	if (atomic_read(&rdtgroup_default.waitcount) != 0) {
+		ret = -EBUSY;
+		goto out;
+	}
+
 	ret = rdtgroup_setup_root(ctx);
 	if (ret)
 		goto out;
@@ -2787,8 +2812,10 @@ out_mondata:
 	if (resctrl_arch_mon_capable())
 		kernfs_remove(kn_mondata);
 out_mongrp:
-	if (resctrl_arch_mon_capable())
+	if (resctrl_arch_mon_capable()) {
+		mon_put_kn_priv();
 		kernfs_remove(kn_mongrp);
+	}
 out_info:
 	kernfs_remove(kn_info);
 out_closid:
@@ -3041,8 +3068,10 @@ static void rdt_kill_sb(struct super_block *sb)
 	if (IS_ENABLED(CONFIG_RESCTRL_FS_PSEUDO_LOCK))
 		rdt_pseudo_lock_release();
 	rdtgroup_default.mode = RDT_MODE_SHAREABLE;
+	rdtgroup_default.flags = RDT_DELETED;
 	closid_exit();
 	schemata_list_destroy();
+	mon_put_kn_priv();
 	rdtgroup_destroy_root();
 	if (resctrl_arch_alloc_capable())
 		resctrl_arch_disable_alloc();
@@ -3101,12 +3130,54 @@ static void rmdir_mondata_subdir_allrdtgrp(struct rdt_resource *r,
 	}
 }
 
+static struct mon_data *mon_get_kn_priv(struct rdt_resource *r,
+					enum resctrl_event_id evtid, int domid)
+{
+	struct mon_data *priv;
+
+	lockdep_assert_held(&rdtgroup_mutex);
+
+	list_for_each_entry(priv, &mon_data_kn_priv_list, list) {
+		if (priv->rid == r->rid && priv->domid == domid &&
+		    priv->evtid == evtid)
+			return priv;
+	}
+
+	priv = kzalloc(sizeof(*priv), GFP_KERNEL);
+	if (!priv)
+		return NULL;
+
+	priv->rid = r->rid;
+	priv->domid = domid;
+	priv->evtid = evtid;
+	list_add_tail(&priv->list, &mon_data_kn_priv_list);
+
+	return priv;
+}
+
+/*
+ * Free all allocated mon_data structures. Called with rdtgroup_mutex held
+ * when the filesystem is unmounted: the kernfs files that point at them
+ * are gone by then.
+ */
+static void mon_put_kn_priv(void)
+{
+	struct mon_data *priv, *tmp;
+
+	lockdep_assert_held(&rdtgroup_mutex);
+
+	list_for_each_entry_safe(priv, tmp, &mon_data_kn_priv_list, list) {
+		list_del(&priv->list);
+		kfree(priv);
+	}
+}
+
 static int mkdir_mondata_subdir(struct kernfs_node *parent_kn,
 				struct rdt_domain *d,
 				struct rdt_resource *r, struct rdtgroup *prgrp)
 {
-	union mon_data_bits priv;
 	struct kernfs_node *kn;
+	struct mon_data *priv;
 	struct mon_evt *mevt;
 	struct rmid_read rr;
 	char name[32];
@@ -3127,11 +3198,14 @@ static int mkdir_mondata_subdir(struct kernfs_node *parent_kn,
 		goto out_destroy;
 	}
 
-	priv.u.rid = r->rid;
-	priv.u.domid = d->id;
 	list_for_each_entry(mevt, &r->evt_list, list) {
-		priv.u.evtid = mevt->evtid;
-		ret = mon_addfile(kn, mevt->name, priv.priv);
+		priv = mon_get_kn_priv(r, mevt->evtid, d->id);
+		if (WARN_ON_ONCE(!priv)) {
+			ret = -ENOMEM;
+			goto out_destroy;
+		}
+
+		ret = mon_addfile(kn, mevt->name, priv);
 		if (ret)
 			goto out_destroy;
 
@@ -4016,6 +4090,7 @@ static int rdtgroup_setup_root(struct rdt_fs_context *ctx)
 
 	ctx->kfc.root = rdt_root;
 	rdtgroup_default.kn = kernfs_root_to_node(rdt_root);
+	rdtgroup_default.flags = 0;
 
 	return 0;
 }
@@ -4136,17 +4211,26 @@ int resctrl_online_domain(struct rdt_resource *r, struct rdt_domain *d)
 	mutex_lock(&rdtgroup_mutex);
 
 	if (supports_mba_mbps() && r->rid == RDT_RESOURCE_MBA) {
-		/* RDT_RESOURCE_MBA is never mon_capable */
 		err = mba_sc_domain_allocate(r, d);
-		goto out_unlock;
+
+		/*
+		 * MPAM's memory-side MSC has MBWU counters, so MBA can be
+		 * mon_capable. Continue with the monitor state and overflow
+		 * handler setup below.
+		 */
+		if (err || !r->mon_capable)
+			goto out_unlock;
 	}
 
 	if (!r->mon_capable)
 		goto out_unlock;
 
 	err = domain_setup_mon_state(r, d);
-	if (err)
+	if (err) {
+		if (supports_mba_mbps() && r->rid == RDT_RESOURCE_MBA)
+			mba_sc_domain_destroy(r, d);
 		goto out_unlock;
+	}
 
 	if (resctrl_arch_is_mbm_enabled(r->rid) && resctrl_arch_would_mbm_overflow(r)) {
 		INIT_DELAYED_WORK(&d->mbm_over, mbm_handle_overflow);
@@ -4235,9 +4319,14 @@ void resctrl_offline_cpu(unsigned int cpu)
 		}
 	}
 
+out_unlock:
+	/*
+	 * The L3 overflow handler is not the only one: a mon_capable MBA
+	 * domain also has an mbm_over worker, so re-pin all resources'
+	 * handlers even when L3 monitoring is unavailable.
+	 */
 	resctrl_arch_setup_res_mbm_over_exclude_cpu(cpu);
 
-out_unlock:
 	mutex_unlock(&rdtgroup_mutex);
 }
 

@@ -131,11 +131,35 @@ static inline u64 mpam_get_regval(struct task_struct *tsk)
 
 u32 req2intpartid(u32 reqpartid);
 
-static inline u32 mpam_get_regval_partid(u64 regval)
+/*
+ * Does the task carry a resctrl label of its own? Only the request side
+ * matters: PARTID_D identifies the control group and PMG_D the monitor
+ * group within it.
+ *
+ * The instruction-side fields are not useful here. Under CDP
+ * mpam_set_task_partid_pmg() writes partid_i as partid_d + 1 but leaves
+ * pmg_i equal to pmg_d, so PARTID_I is derived rather than independent,
+ * and PMG_I only repeats PMG_D.
+ *
+ * Looking at PARTID_I, or at req2intpartid() of PARTID_D, gets it wrong in
+ * both directions:
+ *
+ *  - Under CDP a task moved back to the root control group is given
+ *    (0, 1, _, _). It must follow the CPU's default label, see
+ *    ec5074d9367a. A raw "any field non-zero" test would keep the stale
+ *    label instead.
+ *
+ *  - With Narrow-PARTID a task in a root monitor group can carry
+ *    reqPARTID above the intPARTID count, which maps back to intPARTID 0.
+ *    It must keep its own label so the monitor group sees the traffic.
+ *
+ * PMG_D has to be part of the test: RMID encodes as
+ * (reqPARTID << shift) | PMG, so a monitor group of control group 0 with a
+ * non-zero PMG still has PARTID_D == 0.
+ */
+static inline bool mpam_regval_has_tag(u64 regval)
 {
-	u32 reqpartid = (regval & MPAM_SYSREG_PARTID_D) >> 16;
-
-	return req2intpartid(reqpartid);
+	return regval & (MPAM_SYSREG_PARTID_D | MPAM_SYSREG_PMG_D);
 }
 
 static inline void mpam_thread_switch(struct task_struct *tsk)
@@ -148,7 +172,7 @@ static inline void mpam_thread_switch(struct task_struct *tsk)
 	    !static_branch_likely(&mpam_enabled))
 		return;
 
-	if (!regval || !mpam_get_regval_partid(regval))
+	if (!mpam_regval_has_tag(regval))
 		regval = READ_ONCE(per_cpu(arm64_mpam_default, cpu));
 
 	oldregval = READ_ONCE(per_cpu(arm64_mpam_current, cpu));

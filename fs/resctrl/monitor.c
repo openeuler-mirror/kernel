@@ -137,8 +137,8 @@ void __check_limbo(struct rdt_domain *d, bool force_free)
 
 	arch_mon_ctx = resctrl_arch_mon_ctx_alloc(r, QOS_L3_OCCUP_EVENT_ID);
 	if (IS_ERR(arch_mon_ctx)) {
-		pr_warn_ratelimited("Failed to allocate monitor context: %ld",
-				    PTR_ERR(arch_mon_ctx));
+		pr_warn_ratelimited("Failed to allocate monitor context: %pe",
+				    arch_mon_ctx);
 		return;
 	}
 
@@ -518,8 +518,11 @@ static void update_mba_bw(struct rdtgroup *rgrp, struct rdt_domain *dom_mbm)
 	idx = resctrl_arch_rmid_idx_encode(closid, rmid);
 	pmbm_data = &dom_mbm->mbm_local[idx];
 
-	guard(rcu)();
+	lockdep_assert_cpus_held();
+
+	rcu_read_lock();
 	dom_mba = resctrl_get_domain_from_cpu(smp_processor_id(), r_mba);
+	rcu_read_unlock();
 	if (!dom_mba) {
 		pr_warn_once("Failure to get domain for MBA update\n");
 		return;
@@ -602,8 +605,8 @@ void resctrl_mbm_update_one(struct rdt_resource *r, struct rdt_domain *d,
 	rr.val = 0;
 	rr.arch_mon_ctx = resctrl_arch_mon_ctx_alloc(rr.r, rr.evtid);
 	if (IS_ERR(rr.arch_mon_ctx)) {
-		pr_warn_ratelimited("Failed to allocate monitor context: %ld",
-				     PTR_ERR(rr.arch_mon_ctx));
+		pr_warn_ratelimited("Failed to allocate monitor context: %pe",
+				     rr.arch_mon_ctx);
 		return;
 	}
 
@@ -685,14 +688,23 @@ void cqm_setup_limbo_handler(struct rdt_domain *dom, unsigned long delay_ms,
 void mbm_handle_overflow(struct work_struct *work)
 {
 	unsigned long delay = msecs_to_jiffies(MBM_OVERFLOW_INTERVAL);
+	bool cpus_read_locked = false;
 	struct rdtgroup *prgrp, *crgrp;
 	struct list_head *head;
 	struct rdt_domain *d;
 
 	/*
-	 * Safe to run without CPU hotplug lock. Work is guaranteed to be
-	 * canceled before the domain structure is removed.
+	 * Reading counters is safe without the CPU hotplug lock: work is
+	 * canceled before the domain structure is removed. Software
+	 * controller updates may sleep and need the hotplug lock to keep the
+	 * MBA domain alive. Take it before rdtgroup_mutex: CPU offline takes
+	 * cpus_write_lock first and then rdtgroup_mutex, so taking the
+	 * hotplug lock after rdtgroup_mutex could deadlock. If hotplug is in
+	 * progress, skip the update for this round.
 	 */
+	if (READ_ONCE(resctrl_arch_get_resource(RDT_RESOURCE_MBA)->membw.mba_sc))
+		cpus_read_locked = cpus_read_trylock();
+
 	mutex_lock(&rdtgroup_mutex);
 
 	/*
@@ -726,7 +738,15 @@ void mbm_handle_overflow(struct work_struct *work)
 		list_for_each_entry(crgrp, head, mon.crdtgrp_list)
 			resctrl_arch_mbm_update(d, crgrp->closid, crgrp->mon.rmid);
 
-		if (is_mba_sc(NULL))
+		/*
+		 * update_mba_bw() works from the local bandwidth counters,
+		 * which only L3 domains maintain. Domains monitoring a
+		 * different event, like the memory-side MBA domains' total,
+		 * leave mbm_local[] zero, and the feedback loop would raise
+		 * the bandwidth allocation by one granularity every second.
+		 */
+		if (is_mba_sc(NULL) && d->res->rid == RDT_RESOURCE_L3 &&
+		    cpus_read_locked)
 			update_mba_bw(prgrp, d);
 	}
 
@@ -740,6 +760,8 @@ void mbm_handle_overflow(struct work_struct *work)
 
 out_unlock:
 	mutex_unlock(&rdtgroup_mutex);
+	if (cpus_read_locked)
+		cpus_read_unlock();
 }
 
 /**
