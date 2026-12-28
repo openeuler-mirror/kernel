@@ -37,6 +37,27 @@
 #include "cifs_ioctl.h"
 #include "cached_dir.h"
 
+/* flags for cifs_reopen_file() */
+#define CIFS_REOPEN_BOUND	BIT(0)	/* caller bounds the retries */
+
+static int cifs_reopen_file(struct cifsFileInfo *cfile, bool can_flush,
+			    unsigned int flags);
+
+static int cifs_reopen_file_retry(struct cifsFileInfo *cfile, bool can_flush)
+{
+	struct cifs_tcon *tcon = tlink_tcon(cfile->tlink);
+	int retries = 0, cur_sleep = 1;
+	int rc;
+
+	for (;;) {
+		rc = cifs_reopen_file(cfile, can_flush, CIFS_REOPEN_BOUND);
+		if (!rc || !is_replayable_error(rc))
+			return rc;
+		if (!smb2_should_replay(tcon, &retries, &cur_sleep))
+			return rc;
+	}
+}
+
 /*
  * Allocate a bio_vec array and extract up to sg_max pages from a KVEC-type
  * iterator and add them to the array.  This can deal with vmalloc'd buffers as
@@ -1036,7 +1057,7 @@ cifs_relock_file(struct cifsFileInfo *cfile)
 }
 
 static int
-cifs_reopen_file(struct cifsFileInfo *cfile, bool can_flush)
+cifs_reopen_file(struct cifsFileInfo *cfile, bool can_flush, unsigned int flags)
 {
 	int rc = -EACCES;
 	unsigned int xid;
@@ -1053,6 +1074,7 @@ cifs_reopen_file(struct cifsFileInfo *cfile, bool can_flush)
 	int create_options = CREATE_NOT_DIR;
 	struct cifs_open_parms oparms;
 	int rdwr_for_fscache = 0;
+	bool fresh;
 
 	xid = get_xid();
 	mutex_lock(&cfile->fh_mutex);
@@ -1120,6 +1142,10 @@ cifs_reopen_file(struct cifsFileInfo *cfile, bool can_flush)
 	if (cifs_fscache_enabled(inode) && (cfile->f_flags & O_ACCMODE) == O_WRONLY)
 		rdwr_for_fscache = 1;
 
+	if (cfile->reopen_replay && rdwr_for_fscache == 1 &&
+	    !(cfile->reopen_access & GENERIC_READ))
+		rdwr_for_fscache = 2;
+
 	desired_access = cifs_convert_flags(cfile->f_flags, rdwr_for_fscache);
 
 	/* O_SYNC also has bit for O_DSYNC so following check picks up either */
@@ -1133,15 +1159,20 @@ cifs_reopen_file(struct cifsFileInfo *cfile, bool can_flush)
 		server->ops->get_lease_key(inode, &cfile->fid);
 
 retry_open:
+	fresh = cfile->reopen_fresh;
 	oparms = (struct cifs_open_parms) {
 		.tcon = tcon,
 		.cifs_sb = cifs_sb,
-		.desired_access = desired_access,
+		.desired_access = cfile->reopen_replay ?
+				  cfile->reopen_access : desired_access,
 		.create_options = cifs_create_options(cifs_sb, create_options),
 		.disposition = disposition,
 		.path = full_path,
 		.fid = &cfile->fid,
-		.reconnect = true,
+		.reconnect = !fresh,
+		.replay = cfile->reopen_replay,
+		.pending = cfile->reopen_replay,
+		.no_replay = !!(flags & CIFS_REOPEN_BOUND),
 	};
 
 	/*
@@ -1152,13 +1183,21 @@ retry_open:
 	 * not dirty locally we could do this.
 	 */
 	rc = server->ops->open(xid, &oparms, &oplock, NULL);
-	if (rc == -ENOENT && oparms.reconnect == false) {
+	if (rc == -ENOENT && !fresh && !oparms.reconnect && !oparms.pending) {
 		/* durable handle timeout is expired - open the file again */
+		fresh = true;
+		oparms.desired_access = desired_access;
+		oparms.replay = false;
 		rc = server->ops->open(xid, &oparms, &oplock, NULL);
-		/* indicate that we need to relock the file */
-		oparms.reconnect = true;
 	}
-	if (rc == -EACCES && rdwr_for_fscache == 1) {
+	cfile->reopen_fresh = rc && fresh;
+	cfile->reopen_replay = rc && oparms.pending;
+	if (cfile->reopen_replay)
+		cfile->reopen_access = oparms.desired_access;
+	/* indicate that we need to relock the file */
+	if (fresh)
+		oparms.reconnect = true;
+	if (rc == -EACCES && rdwr_for_fscache == 1 && !oparms.pending) {
 		desired_access = cifs_convert_flags(cfile->f_flags, 0);
 		rdwr_for_fscache = 2;
 		goto retry_open;
@@ -1335,7 +1374,8 @@ cifs_reopen_persistent_handles(struct cifs_tcon *tcon)
 
 	list_for_each_entry_safe(open_file, tmp, &tmp_list, rlist) {
 		cifs_sb = CIFS_SB(open_file->dentry->d_sb);
-		if (cifs_reopen_file(open_file, false /* do not flush */))
+		/* do not flush */
+		if (cifs_reopen_file(open_file, false, 0))
 			tcon->need_reopen_files = true;
 		list_del_init(&open_file->rlist);
 		cifsFileInfo_put(open_file);
@@ -2375,7 +2415,7 @@ cifs_write(struct cifsFileInfo *open_file, __u32 pid, const char *write_data,
 				   filemap_fdatawait from here so tell
 				   reopen_file not to flush data to
 				   server now */
-				rc = cifs_reopen_file(open_file, false);
+				rc = cifs_reopen_file(open_file, false, 0);
 				if (rc != 0)
 					break;
 			}
@@ -2531,7 +2571,7 @@ refind_writable:
 	spin_unlock(&cifs_inode->open_file_lock);
 
 	if (inv_file) {
-		rc = cifs_reopen_file(inv_file, false);
+		rc = cifs_reopen_file(inv_file, false, 0);
 		if (!rc) {
 			*ret_file = inv_file;
 			return 0;
@@ -3622,10 +3662,8 @@ cifs_resend_wdata(struct cifs_writedata *wdata, struct list_head *wdata_list,
 
 	do {
 		if (wdata->cfile->invalidHandle) {
-			rc = cifs_reopen_file(wdata->cfile, false);
-			if (rc == -EAGAIN)
-				continue;
-			else if (rc)
+			rc = cifs_reopen_file_retry(wdata->cfile, false);
+			if (rc)
 				break;
 		}
 
@@ -3759,10 +3797,8 @@ cifs_write_from_iter(loff_t fpos, size_t len, struct iov_iter *from,
 		}
 
 		if (open_file->invalidHandle) {
-			rc = cifs_reopen_file(open_file, false);
-			if (rc == -EAGAIN)
-				continue;
-			else if (rc)
+			rc = cifs_reopen_file_retry(open_file, false);
+			if (rc)
 				break;
 		}
 
@@ -4204,10 +4240,8 @@ static int cifs_resend_rdata(struct cifs_readdata *rdata,
 
 	do {
 		if (rdata->cfile->invalidHandle) {
-			rc = cifs_reopen_file(rdata->cfile, true);
-			if (rc == -EAGAIN)
-				continue;
-			else if (rc)
+			rc = cifs_reopen_file_retry(rdata->cfile, true);
+			if (rc)
 				break;
 		}
 
@@ -4290,10 +4324,8 @@ cifs_send_async_read(loff_t fpos, size_t len, struct cifsFileInfo *open_file,
 
 	do {
 		if (open_file->invalidHandle) {
-			rc = cifs_reopen_file(open_file, true);
-			if (rc == -EAGAIN)
-				continue;
-			else if (rc)
+			rc = cifs_reopen_file_retry(open_file, true);
+			if (rc)
 				break;
 		}
 
@@ -4705,7 +4737,7 @@ cifs_read(struct file *file, char *read_data, size_t read_size, loff_t *offset)
 					current_read_size, CIFSMaxBufSize);
 			}
 			if (open_file->invalidHandle) {
-				rc = cifs_reopen_file(open_file, true);
+				rc = cifs_reopen_file(open_file, true, 0);
 				if (rc != 0)
 					break;
 			}
@@ -4934,12 +4966,9 @@ static void cifs_readahead(struct readahead_control *ractl)
 		}
 
 		if (open_file->invalidHandle) {
-			rc = cifs_reopen_file(open_file, true);
-			if (rc) {
-				if (rc == -EAGAIN)
-					continue;
+			rc = cifs_reopen_file_retry(open_file, true);
+			if (rc)
 				break;
-			}
 		}
 
 		if (cifs_sb->ctx->rsize == 0)
