@@ -1610,7 +1610,6 @@ struct bpf_prog_aux {
 	struct mutex dst_mutex; /* protects dst_* pointers below, *after* prog becomes visible */
 	struct bpf_prog *dst_prog;
 	struct bpf_trampoline *dst_trampoline;
-	enum bpf_prog_type saved_dst_ctx_type;
 	enum bpf_prog_type saved_dst_prog_type;
 	enum bpf_attach_type saved_dst_attach_type;
 	bool verifier_zext; /* Zero extensions has been inserted by verifier. */
@@ -1678,6 +1677,7 @@ struct bpf_prog_aux {
 	u32 linfo_idx;
 	struct module *mod;
 	u32 num_exentries;
+	KABI_FILL_HOLE(enum bpf_prog_type saved_dst_ctx_type)
 	struct exception_table_entry *extable;
 	union {
 		struct work_struct work;
