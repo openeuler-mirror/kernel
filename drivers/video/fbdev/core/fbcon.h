@@ -82,6 +82,11 @@ struct fbcon_par {
 	char  *cursor_data;
 	u8    *fontbuffer;
 	u8    *fontdata;
+#ifdef CONFIG_FRAMEBUFFER_CONSOLE_ROTATION
+	unsigned int font_width;      /* geometry of source font */
+	unsigned int font_height;
+	unsigned int font_charcount;
+#endif
 	u8    *cursor_src;
 	u32    cursor_size;
 	u32    fd_size;
