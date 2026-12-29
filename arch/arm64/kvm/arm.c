@@ -44,6 +44,7 @@
 #include <asm/hisi_cca_da.h>
 #include <asm/sections.h>
 #include <asm/kvm_tmi.h>
+#include <asm/kvm_extend.h>
 #include <asm/tlbid.h>
 #include <asm/kvm_pvm.h>
 #include <kvm/arm_hypercalls.h>
@@ -752,12 +753,15 @@ long kvm_arch_dev_ioctl(struct file *filp,
 	return -EINVAL;
 }
 
+/* The VM extension must also work with kzalloc(). */
+static_assert(__alignof__(struct extend_kvm) <= ARCH_KMALLOC_MINALIGN);
+
+size_t kvm_arm_vm_ext_offset __ro_after_init;
+size_t kvm_arm_vcpu_ext_offset __ro_after_init;
+
 struct kvm *kvm_arch_alloc_vm(void)
 {
-	size_t sz = sizeof(struct kvm);
-
-	if (is_pvm_mode())
-		sz = sizeof(struct kvm_pvm);
+	size_t sz = kvm_arm_vm_ext_offset + sizeof(struct extend_kvm);
 
 	if (!has_vhe() && !is_pvm_mode())
 		return kzalloc(sz, GFP_KERNEL_ACCOUNT);
@@ -3626,6 +3630,36 @@ void kvm_arch_pre_destroy_vm(struct kvm *kvm)
 }
 #endif
 
+static int __init kvm_arm_init_extend(void)
+{
+	size_t vcpu_ext_align = __alignof__(struct extend_kvm_vcpu);
+	size_t vcpu_align = __alignof__(struct kvm_vcpu);
+	size_t vm_size = sizeof(struct kvm);
+	size_t vcpu_size = sizeof(struct kvm_vcpu);
+
+	/* PVM stores private state after each base object. */
+	if (is_pvm_mode()) {
+		vm_size = sizeof(struct kvm_pvm);
+		vcpu_size = sizeof(struct kvm_pvm_vcpu);
+		vcpu_align = __alignof__(struct kvm_pvm_vcpu);
+	}
+
+	/*
+	 * The host mode determines the VM and vCPU layouts and does
+	 * not change at runtime. Compute the extension offsets once
+	 * for all VMs and vCPUs.
+	 */
+	kvm_arm_vm_ext_offset = ALIGN(vm_size, __alignof__(struct extend_kvm));
+	kvm_arm_vcpu_ext_offset = ALIGN(vcpu_size, vcpu_ext_align);
+
+	/*
+	 * ALIGN() only aligns the offset. Use the stricter alignment so the
+	 * base address is suitable for both the vCPU and its extension.
+	 */
+	return kvm_init(kvm_arm_vcpu_ext_offset + sizeof(struct extend_kvm_vcpu),
+			max(vcpu_align, vcpu_ext_align), THIS_MODULE);
+}
+
 /* Initialize Hyp-mode and memory mappings on all CPUs */
 static __init int kvm_arm_init(void)
 {
@@ -3725,8 +3759,7 @@ static __init int kvm_arm_init(void)
 		}
 	}
 
-	err = kvm_init(is_pvm_mode() ? sizeof(struct kvm_pvm_vcpu) :
-				      sizeof(struct kvm_vcpu), 0, THIS_MODULE);
+	err = kvm_arm_init_extend();
 	if (err)
 		goto out_subs;
 
