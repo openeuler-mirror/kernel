@@ -1153,6 +1153,17 @@ enum bpf_async_type {
 
 static DEFINE_PER_CPU(struct bpf_hrtimer *, hrtimer_running);
 
+struct bpf_run_ctx bpf_async_run_ctx;
+
+static void bpf_run_async_cb(bpf_callback_t callback_fn, struct bpf_map *map,
+			     void *key, void *value)
+{
+	struct bpf_run_ctx *old_ctx = bpf_set_run_ctx(&bpf_async_run_ctx);
+
+	callback_fn((u64)(long)map, (u64)(long)key, (u64)(long)value, 0, 0);
+	bpf_reset_run_ctx(old_ctx);
+}
+
 static enum hrtimer_restart bpf_timer_cb(struct hrtimer *hrtimer)
 {
 	struct bpf_hrtimer *t = container_of(hrtimer, struct bpf_hrtimer, timer);
@@ -1184,8 +1195,8 @@ static enum hrtimer_restart bpf_timer_cb(struct hrtimer *hrtimer)
 		key = value - round_up(map->key_size, 8);
 	}
 
-	callback_fn((u64)(long)map, (u64)(long)key, (u64)(long)value, 0, 0);
 	/* The verifier checked that return value is zero. */
+	bpf_run_async_cb(callback_fn, map, key, value);
 
 	this_cpu_write(hrtimer_running, NULL);
 out:
