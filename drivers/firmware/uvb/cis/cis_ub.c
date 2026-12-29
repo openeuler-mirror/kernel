@@ -28,7 +28,7 @@ static struct ubase_crq_event_nb uvb_crq_events;
 
 void ub_msg_header_init(struct msg_pkt_header *header)
 {
-	memset(header, 0, sizeof(struct msg_pkt_header));
+	memset(header, 0, offsetof(struct msg_pkt_header, pload));
 
 	/* Fill fixed fields per UB message format spec (by_stream.jpg) */
 	header->ulh.cfg = UB_COMPACT_LINK_CFG;
