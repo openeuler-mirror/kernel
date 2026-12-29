@@ -1787,6 +1787,15 @@ static void trace_create_maxlat_file(struct trace_array *tr,
 					      &tracing_max_lat_fops);
 }
 
+static void trace_destroy_maxlat_file(struct trace_array *tr)
+{
+	if (tr->d_max_latency) {
+		irq_work_sync(&tr->fsnotify_irqwork);
+		disable_work_sync(&tr->fsnotify_work);
+	}
+	tr->d_max_latency = NULL;
+}
+
 __init static int latency_fsnotify_init(void)
 {
 	fsnotify_wq = alloc_workqueue("tr_max_lat_wq",
@@ -1802,7 +1811,7 @@ late_initcall_sync(latency_fsnotify_init);
 
 void latency_fsnotify(struct trace_array *tr)
 {
-	if (!fsnotify_wq)
+	if (!fsnotify_wq || !tr->d_max_latency)
 		return;
 	/*
 	 * We cannot call queue_work(&tr->fsnotify_work) from here because it's
@@ -1817,6 +1826,11 @@ void latency_fsnotify(struct trace_array *tr)
 #define trace_create_maxlat_file(tr, d_tracer)				\
 	trace_create_file("tracing_max_latency", TRACE_MODE_WRITE,	\
 			  d_tracer, tr, &tracing_max_lat_fops)
+
+static void trace_destroy_maxlat_file(struct trace_array *tr)
+{
+	/* d_max_latency only exists under CONFIG_FSNOTIFY; nothing to do. */
+}
 
 #endif
 
@@ -1955,6 +1969,10 @@ update_max_tr_single(struct trace_array *tr, struct task_struct *tsk, int cpu)
 }
 
 #endif /* CONFIG_TRACER_MAX_TRACE */
+
+#ifndef CONFIG_TRACER_MAX_TRACE
+static inline void trace_destroy_maxlat_file(struct trace_array *tr) { }
+#endif
 
 struct pipe_wait {
 	struct trace_iterator		*iter;
@@ -9725,6 +9743,7 @@ static int __remove_instance(struct trace_array *tr)
 	event_trace_del_tracer(tr);
 	ftrace_clear_pids(tr);
 	ftrace_destroy_function_files(tr);
+	trace_destroy_maxlat_file(tr);
 	tracefs_remove(tr->dir);
 	free_percpu(tr->last_func_repeats);
 	free_trace_buffers(tr);
