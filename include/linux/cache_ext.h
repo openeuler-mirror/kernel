@@ -84,7 +84,7 @@ static inline bool folio_test_cache_ext_special_list(struct folio *folio)
 	if (unlikely(!page_ext))
 		return false;
 
-	result = test_bit(PAGE_EXT_CACHE_EXT, &page_ext->flags);
+	result = test_bit(PAGE_EXT_CACHE_EXT_SPECIAL_LIST, &page_ext->flags);
 
 	page_ext_put(page_ext);
 	return result;
@@ -143,6 +143,13 @@ struct cache_ext_list_node {
 		s64 cookie;
 	};
 	struct list_head node;
+};
+
+enum cache_ext_iterate_mode {
+	CACHE_EXT_ITERATE_SKIP = 0,
+	CACHE_EXT_ITERATE_HEAD,
+	CACHE_EXT_ITERATE_TAIL,
+	CACHE_EXT_ITERATE_MAX,
 };
 
 struct cache_ext_iterate_opts {
@@ -204,13 +211,13 @@ struct cache_ext_policy {
 int cache_ext_policy_init(struct mem_cgroup *memcg);
 void cache_ext_policy_free(struct mem_cgroup *memcg);
 
-void cache_ext_folio_added(struct folio *folio, bool increase_ref, s64 cookie);
+void cache_ext_folio_added(struct folio *folio, s64 cookie);
 void cache_ext_folio_accessed(struct folio *folio);
 s64 cache_ext_folio_evicted(struct folio *folio);
 int cache_ext_isolate_folios(struct cache_ext_isolation_ctx *ctx, struct mem_cgroup *memcg);
 int cache_ext_policy_stat_show(struct seq_file *m, void *v);
 
-int cache_ext_folio_meta_init(struct folio *folio, bool increase_ref);
+int cache_ext_folio_meta_init(struct folio *folio);
 int cache_ext_folio_meta_fini(struct folio *folio);
 
 struct cache_ext_list_node *get_cache_ext_list_node(struct folio *folio);
@@ -243,7 +250,7 @@ static inline bool cache_ext_is_callback_calling_kfunc_sample(u32 btf_id) { retu
 static inline int cache_ext_policy_init(struct mem_cgroup *memcg) { return 0; }
 static inline void cache_ext_policy_free(struct mem_cgroup *memcg) { }
 
-static inline void cache_ext_folio_added(struct folio *folio, bool increase_ref, s64 cookie) { }
+static inline void cache_ext_folio_added(struct folio *folio, s64 cookie) { }
 static inline void cache_ext_folio_accessed(struct folio *folio) { }
 static inline int cache_ext_folio_evicted(struct folio *folio) { return -EOPNOTSUPP; }
 

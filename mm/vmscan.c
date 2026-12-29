@@ -704,6 +704,10 @@ static int __remove_mapping(struct address_space *mapping, struct folio *folio,
 	BUG_ON(!folio_test_locked(folio));
 	BUG_ON(mapping != folio_mapping(folio));
 
+	/*
+	 * Folios from cache_ext_isolate_and_reclaim were already evicted
+	 * from cache_ext. This path for normal reclaim from page cache
+	 */
 	if (folio_is_file_lru(folio)) {
 		if (folio_test_cache_ext(folio) &&
 			folio_ref_count(folio) > 2 + folio_nr_pages(folio))
@@ -805,7 +809,7 @@ cannot_free:
 	 * If the folio was successfully evicted above - re-add back
 	 */
 	if (folio_is_file_lru(folio) && (cookie >= 0))
-		cache_ext_folio_added(folio, true, cookie);
+		cache_ext_folio_added(folio, cookie);
 out:
 	return 0;
 }
@@ -2605,28 +2609,20 @@ static bool can_age_anon_pages(struct pglist_data *pgdat,
 bool allow_direct_cache_ext = true;
 
 static unsigned int reclaim_cache_ext_folio_list(struct list_head *folio_list,
-				      struct pglist_data *pgdat,
-				      bool ignore_references)
+				      struct pglist_data *pgdat, struct scan_control *sc)
 {
 	struct reclaim_stat dummy_stat;
 	unsigned int nr_reclaimed;
 	struct folio *folio;
-	struct scan_control sc = {
-		.gfp_mask = GFP_KERNEL,
-		.may_writepage = 0,
-		.may_unmap = 1,
-		.may_swap = 0,
-		.no_demotion = 0,
-	};
 
-	nr_reclaimed = shrink_folio_list(folio_list, pgdat, &sc, &dummy_stat, ignore_references);
+	nr_reclaimed = shrink_folio_list(folio_list, pgdat, sc, &dummy_stat, true);
 	while (!list_empty(folio_list)) {
 		folio = lru_to_folio(folio_list);
 		list_del(&folio->lru);
 
 		if (folio_is_file_lru(folio))
-			cache_ext_folio_added(folio, true,
-					get_and_clear_cookie_from_folio_page_ext(folio));
+			cache_ext_folio_added(folio,
+				get_and_clear_cookie_from_folio_page_ext(folio));
 
 		folio_putback_lru(folio);
 	}
@@ -2669,11 +2665,17 @@ static void return_isolated_folios_to_policy(struct cache_ext_isolation_ctx *ctx
 
 		VM_BUG_ON(!pfn_valid(folio_pfn(folio)));
 
-		cache_ext_folio_added(folio, false, ctx->cookies[i]);
+		cache_ext_folio_added(folio, ctx->cookies[i]);
+
+		/*
+		 * Drop isolation reference here.
+		 */
+		folio_put(folio);
 	}
 }
 
-static unsigned long cache_ext_isolate_and_reclaim(struct lruvec *lruvec, int nr_to_reclaim)
+static unsigned long cache_ext_isolate_and_reclaim(struct lruvec *lruvec, int nr_to_reclaim,
+							struct scan_control *sc)
 {
 	int ret = 0;
 	LIST_HEAD(free_folios);
@@ -2716,6 +2718,11 @@ static unsigned long cache_ext_isolate_and_reclaim(struct lruvec *lruvec, int nr
 
 			set_cookie_to_folio_page_ext(untrusted_folio, ctx.cookies[i]);
 
+			/*
+			 * Debug sanity check. This is not possible due to policy holds
+			 * an extra refcount on folio, and on folio free,
+			 * folio is removed from policy completely.
+			 */
 			VM_BUG_ON_FOLIO(lruvec != folio_lruvec(untrusted_folio), untrusted_folio);
 
 			if (!isolate_cache_ext_folio(untrusted_folio))
@@ -2735,10 +2742,15 @@ static unsigned long cache_ext_isolate_and_reclaim(struct lruvec *lruvec, int nr
 
 		current->flags |= PF_CACHE_EXT_RECLAIM;
 		nr_reclaimed_batch =
-			reclaim_cache_ext_folio_list(&free_folios, NODE_DATA(nid), true);
+			reclaim_cache_ext_folio_list(&free_folios, NODE_DATA(nid), sc);
 		current->flags &= ~PF_CACHE_EXT_RECLAIM;
 
 		nr_reclaimed += nr_reclaimed_batch;
+
+		/*
+		 * To avoid infinite loops if policy is unable to satisfy requested amount of pages,
+		 * subtract at least CACHE_EXT_NR_ISOLATED from remaining amount to reclaim.
+		 */
 		nr_to_reclaim -= max(CACHE_EXT_NR_ISOLATED, nr_reclaimed_batch);
 
 		cond_resched();
@@ -2748,7 +2760,8 @@ out:
 }
 
 static unsigned long
-kswapd_reclaim_from_cache_ext_memcg(struct lruvec *lruvec, unsigned long nr_to_reclaim)
+kswapd_reclaim_from_cache_ext_memcg(struct lruvec *lruvec, unsigned long nr_to_reclaim,
+					struct scan_control *sc)
 {
 	struct mem_cgroup *memcg = lruvec_memcg(lruvec);
 	unsigned long reclaimed;
@@ -2762,7 +2775,7 @@ kswapd_reclaim_from_cache_ext_memcg(struct lruvec *lruvec, unsigned long nr_to_r
 	if (!nr_to_reclaim)
 		return 0;
 
-	reclaimed = cache_ext_isolate_and_reclaim(lruvec, nr_to_reclaim);
+	reclaimed = cache_ext_isolate_and_reclaim(lruvec, nr_to_reclaim, sc);
 
 	mod_lruvec_state(lruvec, NR_FILE_CACHE_EXT_KSWAPD_RECLAIMED, reclaimed);
 
@@ -2774,7 +2787,8 @@ kswapd_reclaim_from_cache_ext_memcg(struct lruvec *lruvec, unsigned long nr_to_r
 #define allow_direct_cache_ext (false)
 
 static unsigned long
-kswapd_reclaim_from_cache_ext_memcg(struct lruvec *lruvec, unsigned long nr_to_reclaim)
+kswapd_reclaim_from_cache_ext_memcg(struct lruvec *lruvec, unsigned long nr_to_reclaim,
+					struct scan_control *sc)
 {
 	return 0;
 }
@@ -4762,6 +4776,9 @@ static bool should_lru_gen_reclaim_file(struct lruvec *lruvec, int swappiness)
 	int tier = -1;
 	DEFINE_MIN_SEQ(lruvec);
 
+	if (static_branch_unlikely(&cache_ext_disabled))
+		return false;
+
 	/*
 	 * Try to make the obvious choice first. When anon and file are both
 	 * available from the same generation, interpret swappiness 1 as file
@@ -4810,13 +4827,12 @@ static int evict_folios(struct lruvec *lruvec, struct scan_control *sc, int swap
 
 	if (should_lru_gen_reclaim_file(lruvec, swappiness) &&
 			(allow_direct_cache_ext || current_is_kswapd())) {
-		unsigned long nr_to_reclaim = min(sc->nr_to_reclaim, MIN_LRU_BATCH);
 		unsigned long reclaimed =
-				kswapd_reclaim_from_cache_ext_memcg(lruvec, nr_to_reclaim);
+				kswapd_reclaim_from_cache_ext_memcg(lruvec, MIN_LRU_BATCH, sc);
 
 		sc->nr_reclaimed += reclaimed;
 
-		if (reclaimed >= nr_to_reclaim)
+		if (reclaimed >= MIN_LRU_BATCH)
 			return reclaimed;
 	}
 
@@ -5975,7 +5991,7 @@ static void shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc)
 					(allow_direct_cache_ext || current_is_kswapd())) {
 					unsigned long cache_ext_reclaimed =
 						kswapd_reclaim_from_cache_ext_memcg(lruvec,
-								     nr_to_scan);
+								     nr_to_scan, sc);
 
 					nr_reclaimed += cache_ext_reclaimed;
 

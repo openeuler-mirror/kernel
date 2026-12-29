@@ -79,7 +79,7 @@ static const struct btf_type *cache_ext_stats_ctx_type;
 
 static int bpf_cache_ext_init(struct btf *btf)
 {
-	u32 isolation_type_id, stats_type_id;
+	s32 isolation_type_id, stats_type_id;
 
 	isolation_type_id = btf_find_by_name_kind(btf, "cache_ext_isolation_ctx",
 					BTF_KIND_STRUCT);
@@ -250,19 +250,18 @@ static bool return_folios_to_lru(struct list_head *dst, struct list_head *src,
 		list_del(&folio->lru);
 		if (unlikely(!folio_evictable(folio))) {
 			list_add(&folio->lru, putback_list);
+			result = false;
 			continue;
 		}
 
 		folio_set_lru(folio);
 
 		if (unlikely(folio_put_testzero(folio))) {
+			result = false;
 			__folio_clear_lru_flags(folio);
-
 			folio_unqueue_deferred_split(folio);
-			if (folio_batch_add(free_folios, folio) == 0) {
-				result = false;
+			if (folio_batch_add(free_folios, folio) == 0)
 				break;
-			}
 
 			continue;
 		}
@@ -304,7 +303,7 @@ static bool add_folio_list_to_policy(struct list_head *src, struct list_head *re
 		if (folio_test_cache_ext(folio))
 			goto skip;
 
-		if (cache_ext_folio_meta_init(folio, true))
+		if (cache_ext_folio_meta_init(folio))
 			goto skip;
 
 		if (ops->folio_added)
@@ -456,7 +455,7 @@ static bool unload_folios_from_policy(struct mem_cgroup *memcg)
 	if (!ops)
 		return true;
 
-	for_each_node_state(nid, N_MEMORY) {
+	for_each_node(nid) {
 		struct lruvec *lruvec = &memcg->nodeinfo[nid]->lruvec;
 		struct cache_ext_ds_registry *registry =
 				memcg->nodeinfo[nid]->cache_ext_ds_registry;
@@ -604,6 +603,10 @@ static int bpf_cache_ext_reg(void *kdata)
 		}
 	}
 
+	/*
+	 * Not a single cache_ext_ptr points to these ops yet,
+	 * do not need locking here
+	 */
 	memcg->cache_ext_policy->cache_ext_ops = ops;
 
 	load_folios_to_new_policy(memcg, memcg->cache_ext_policy);
@@ -637,6 +640,10 @@ static void bpf_cache_ext_unreg(void *kdata)
 
 	unload_folios_from_prev_policy(memcg);
 
+	/*
+	 * At this point, all cache_ext_ptr pointed to these ops
+	 * were NULLed, we do not need to hold lock here
+	 */
 	memcg->cache_ext_policy->cache_ext_ops = NULL;
 
 	load_folios_to_new_policy(memcg, parent_policy);
@@ -716,40 +723,41 @@ static int __init cache_ext_ops_init(void)
 late_initcall(cache_ext_ops_init);
 
 
-void cache_ext_folio_added(struct folio *folio, bool increase_ref, s64 cookie)
+void cache_ext_folio_added(struct folio *folio, s64 cookie)
 {
-	struct mem_cgroup *memcg = folio_memcg(folio);
+	struct mem_cgroup *memcg;
 	struct cache_ext_ops *pcext_ops = NULL;
 	unsigned long flags;
-	struct lruvec *lruvec = folio_lruvec(folio);
 	int ret;
 
 	if (static_branch_unlikely(&cache_ext_disabled))
 		return;
 
+	if (!folio_is_file_lru(folio))
+		return;
+
 	if (cookie < 0)
 		return;
 
+	rcu_read_lock();
+
+	memcg = folio_memcg(folio);
+
 	if (!memcg)
-		return;
+		goto rcu_out;
 
 	if (!memcg->cache_ext_ptr)
-		return;
-
-	if (!folio_is_file_lru(folio))
-		return;
+		goto rcu_out;
 
 	read_lock_irqsave(&memcg->cache_ext_policy->lock, flags);
 
 	pcext_ops = get_cache_ext_ops_memcg(memcg);
 
-	if (pcext_ops && folio_test_cache_ext(folio)) {
-		read_unlock_irqrestore(&memcg->cache_ext_policy->lock, flags);
-		return;
-	}
+	if (pcext_ops && folio_test_cache_ext(folio))
+		goto out;
 
 	if (pcext_ops) {
-		ret = cache_ext_folio_meta_init(folio, increase_ref);
+		ret = cache_ext_folio_meta_init(folio);
 		if (ret)
 			goto out;
 	}
@@ -758,30 +766,38 @@ void cache_ext_folio_added(struct folio *folio, bool increase_ref, s64 cookie)
 		pcext_ops->folio_added(folio, cookie);
 
 	if (pcext_ops)
-		mod_lruvec_state(lruvec, NR_FILE_CACHE_EXT, folio_nr_pages(folio));
+		mod_lruvec_state(folio_lruvec(folio), NR_FILE_CACHE_EXT, folio_nr_pages(folio));
 
 out:
 
 	read_unlock_irqrestore(&memcg->cache_ext_policy->lock, flags);
+
+rcu_out:
+	rcu_read_unlock();
+
 }
 
 void cache_ext_folio_accessed(struct folio *folio)
 {
-	struct mem_cgroup *memcg = folio_memcg(folio);
+	struct mem_cgroup *memcg;
 	struct cache_ext_ops *pcext_ops = NULL;
 	unsigned long flags;
 
 	if (static_branch_unlikely(&cache_ext_disabled))
 		return;
 
+	rcu_read_lock();
+
+	memcg = folio_memcg(folio);
+
 	if (!memcg)
-		return;
+		goto out;
 
 	if (!memcg->cache_ext_ptr)
-		return;
+		goto out;
 
 	if (!folio_test_cache_ext(folio))
-		return;
+		goto out;
 
 	WARN_ON(!folio_is_file_lru(folio));
 
@@ -792,26 +808,33 @@ void cache_ext_folio_accessed(struct folio *folio)
 		pcext_ops->folio_accessed(folio);
 
 	read_unlock_irqrestore(&memcg->cache_ext_policy->lock, flags);
+
+out:
+	rcu_read_unlock();
 }
 
 s64 cache_ext_folio_evicted(struct folio *folio)
 {
 	s64 ret = -EINVAL;
-	struct mem_cgroup *memcg = folio_memcg(folio);
+	struct mem_cgroup *memcg;
 	struct cache_ext_ops *pcext_ops = NULL;
 	unsigned long flags;
 
 	if (static_branch_unlikely(&cache_ext_disabled))
 		return ret;
 
-	if (!memcg)
-		return ret;
-
 	if (!folio_test_cache_ext(folio))
 		return ret;
 
+	rcu_read_lock();
+
+	memcg = folio_memcg(folio);
+
+	if (!memcg)
+		goto out;
+
 	if (!memcg->cache_ext_ptr)
-		return ret;
+		goto out;
 
 	WARN_ON(!folio_is_file_lru(folio));
 
@@ -836,6 +859,10 @@ s64 cache_ext_folio_evicted(struct folio *folio)
 	}
 
 	read_unlock_irqrestore(&memcg->cache_ext_policy->lock, flags);
+
+out:
+	rcu_read_unlock();
+
 	return ret;
 }
 
@@ -863,6 +890,7 @@ int cache_ext_isolate_folios(struct cache_ext_isolation_ctx *ctx, struct mem_cgr
 	if (!memcg->cache_ext_ptr)
 		return ret;
 
+	rcu_read_lock();
 	read_lock_irqsave(&memcg->cache_ext_policy->lock, flags);
 
 	pcext_ops = get_cache_ext_ops_memcg(memcg);
@@ -871,6 +899,8 @@ int cache_ext_isolate_folios(struct cache_ext_isolation_ctx *ctx, struct mem_cgr
 		ret = pcext_ops->isolate_folios(ctx, memcg);
 
 	read_unlock_irqrestore(&memcg->cache_ext_policy->lock, flags);
+	rcu_read_unlock();
+
 	return ret;
 }
 

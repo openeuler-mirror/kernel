@@ -984,7 +984,7 @@ int filemap_add_folio(struct address_space *mapping, struct folio *folio,
 		if (!(gfp & __GFP_WRITE) && shadow)
 			workingset_refault(folio, shadow);
 		folio_add_lru(folio);
-		cache_ext_folio_added(folio, true, 0);
+		cache_ext_folio_added(folio, 0);
 	}
 	return ret;
 }
