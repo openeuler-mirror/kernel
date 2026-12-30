@@ -3415,7 +3415,9 @@ static int bpf_tracing_prog_attach(struct bpf_prog *prog,
 	     tgt_prog->type == BPF_PROG_TYPE_LWT_IN ||
 	     tgt_prog->type == BPF_PROG_TYPE_LWT_OUT ||
 	     tgt_prog->type == BPF_PROG_TYPE_LWT_XMIT ||
-	     tgt_prog->type == BPF_PROG_TYPE_LWT_SEG6LOCAL) &&
+	     tgt_prog->type == BPF_PROG_TYPE_LWT_SEG6LOCAL ||
+	     (tgt_prog->type == BPF_PROG_TYPE_HISOCK &&
+	      tgt_prog->expected_attach_type == BPF_HISOCK_EGRESS)) &&
 	    prog->cb_access && !tgt_prog->cb_access) {
 		err = -EINVAL;
 		goto out_unlock;

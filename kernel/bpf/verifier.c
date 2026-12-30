@@ -20888,7 +20888,8 @@ int bpf_check_attach_target(struct bpf_verifier_log *log,
 		if (prog_extension &&
 		    (tgt_prog->type == BPF_PROG_TYPE_TRACING ||
 		     tgt_prog->type == BPF_PROG_TYPE_LSM ||
-		     tgt_prog->type == BPF_PROG_TYPE_STRUCT_OPS)) {
+		     tgt_prog->type == BPF_PROG_TYPE_STRUCT_OPS ||
+		     tgt_prog->type == BPF_PROG_TYPE_SCHED)) {
 			/*
 			 * These types are checked against the BTF of their hook,
 			 * and an extension has the BTF of its target instead.
