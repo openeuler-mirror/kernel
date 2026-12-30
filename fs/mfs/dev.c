@@ -147,6 +147,7 @@ static __poll_t mfs_dev_poll(struct file *file,
 static long mfs_dev_ioctl(struct file *filp,
 			      unsigned int cmd, unsigned long arg)
 {
+	unsigned long evmask;
 	struct mfs_ioc_fsinfo fsinfo;
 	unsigned minor = iminor(file_inode(filp));
 	struct mfs_sb_info *sbi = minor < U8_MAX ?
@@ -154,15 +155,25 @@ static long mfs_dev_ioctl(struct file *filp,
 	if (!sbi)
 		return -EOPNOTSUPP;
 
-	if (cmd != MFS_IOC_FSINFO)
-		return -EINVAL;
 	if (!test_bit(MFS_MOUNTED, &sbi->flags))
 		return -EBUSY;
 
-	fsinfo.mode = sbi->mode;
-	if (copy_to_user((void __user *)arg, &fsinfo,
-			  sizeof(struct mfs_ioc_fsinfo)))
-		return -EFAULT;
+	if (cmd == MFS_IOC_FSINFO) {
+		fsinfo.mode = sbi->mode;
+		if (copy_to_user((void __user *)arg, &fsinfo,
+			sizeof(struct mfs_ioc_fsinfo)))
+			return -EFAULT;
+	} else if (cmd == MFS_IOC_GETEVMASK) {
+		evmask = sbi->ev_mask;
+		if (copy_to_user((void __user *)arg, &evmask, sizeof(evmask)))
+			return -EFAULT;
+	} else if (cmd == MFS_IOC_SETEVMASK) {
+		if (copy_from_user(&evmask, (void __user *)arg, sizeof(evmask)))
+			return -EFAULT;
+		mfs_fs_set_evmask(sbi, evmask);
+	} else
+		return -EINVAL;
+
 	return 0;
 }
 
