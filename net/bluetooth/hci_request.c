@@ -3418,7 +3418,9 @@ int __hci_req_hci_power_on(struct hci_dev *hdev)
 	 * registration is required so that LE SMP can clearly decide if
 	 * the public address or static address is used.
 	 */
+	hci_dev_lock(hdev);
 	smp_register(hdev);
+	hci_dev_unlock(hdev);
 
 	return __hci_req_sync(hdev, powered_update_hci, 0, HCI_CMD_TIMEOUT,
 			      NULL);
