@@ -301,6 +301,17 @@ struct pswiotlb_dma_map_ops *pswiotlb_clone_orig_dma_ops(struct device *dev,
 	return new_dma_ops;
 }
 
+static void pswiotlb_restore_dma_ops(void *data)
+{
+	struct device *dev = data;
+
+	if (dev->dma_ops &&
+	    dev->dma_ops->alloc == pswiotlb_dma_alloc_distribute) {
+		set_dma_ops(dev, dev->orig_dma_ops);
+		dev->orig_dma_ops = NULL;
+	}
+}
+
 void pswiotlb_setup_dma_ops(struct device *dev)
 {
 	const struct dma_map_ops *orig_ops = get_dma_ops(dev);
@@ -349,6 +360,11 @@ void pswiotlb_setup_dma_ops(struct device *dev)
 				pswiotlb_dma_max_mapping_size_distribute;
 
 			set_dma_ops(dev, (const struct dma_map_ops *)new_ops);
+			if (devm_add_action_or_reset(dev, pswiotlb_restore_dma_ops, dev)) {
+				dev_warn(dev, "Failed to register pswiotlb dma ops cleanup\n");
+				devm_kfree(dev, new_ops);
+				return;
+			}
 		}
 	}
 }
