@@ -998,7 +998,7 @@ int avc_ss_reset(struct selinux_avc *avc, u32 seqno)
  * Slow-path helper function for avc_has_perm_noaudit,
  * when the avc_node lookup fails. We get called with
  * the RCU read lock held, and need to return with it
- * still held, but drop if for the security compute.
+ * still held.
  *
  * Don't inline this, since it's the slow-path and just
  * results in a bigger stack frame.
@@ -1009,10 +1009,13 @@ struct avc_node *avc_compute_av(struct selinux_state *state,
 				u16 tclass, struct av_decision *avd,
 				struct avc_xperms_node *xp_node)
 {
-	rcu_read_unlock();
 	INIT_LIST_HEAD(&xp_node->xpd_head);
+	/*
+	 * Compute and insert under one RCU read lock: policy changes wait
+	 * for a grace period before flushing the AVC, so a decision based
+	 * on the old policy cannot be inserted after the flush.
+	 */
 	security_compute_av(state, ssid, tsid, tclass, avd, &xp_node->xp);
-	rcu_read_lock();
 	return avc_insert(state->avc, ssid, tsid, tclass, avd, xp_node);
 }
 
