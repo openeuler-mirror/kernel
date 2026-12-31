@@ -277,7 +277,9 @@ struct bpf_map_owner {
 	bool xdp_has_frags;
 	u64 storage_cookie[MAX_BPF_CGROUP_STORAGE_TYPE];
 	const struct btf_type *attach_func_proto;
+	const struct bpf_struct_ops *st_ops;
 	enum bpf_attach_type expected_attach_type;
+	u64 hook_key;
 };
 
 struct bpf_map {
@@ -1675,6 +1677,7 @@ struct bpf_prog_aux {
 	u32 linfo_idx;
 	struct module *mod;
 	u32 num_exentries;
+	KABI_FILL_HOLE(enum bpf_prog_type saved_dst_ctx_type)
 	struct exception_table_entry *extable;
 	union {
 		struct work_struct work;
@@ -1690,8 +1693,8 @@ struct bpf_prog_aux {
 #else
 	struct mutex ext_mutex; /* mutex for freplace_link_cnt and prog_array_member_cnt */
 #endif
-	KABI_RESERVE(6)
-	KABI_RESERVE(7)
+	KABI_USE(6, const struct bpf_struct_ops *st_ops)
+	KABI_USE(7, u32 attach_st_ops_member_off)
 	KABI_RESERVE(8)
 };
 
