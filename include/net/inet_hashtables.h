@@ -86,6 +86,8 @@ struct inet_bind_bucket {
 	__be32			fast_rcv_saddr;
 	unsigned short		fast_sk_family;
 	bool			fast_ipv6_only;
+	KABI_FILL_HOLE(unsigned char fast_sk_reuse)
+	KABI_FILL_HOLE(int fast_bound_dev_if)
 	struct hlist_node	node;
 	struct hlist_head	owners;
 };
